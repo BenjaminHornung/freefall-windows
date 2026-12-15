@@ -1,0 +1,42 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Rust
+target/
+**/*.rs.bk
+
+# Secrets, keys, local config
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+freefall.toml
+*.local.toml
+
+# Model weights & runtime logs
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+runs/
+logs/
+*.jsonl
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

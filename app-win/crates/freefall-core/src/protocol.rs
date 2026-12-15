@@ -1,0 +1,287 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Envelope {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub ts: f64,
+    pub data: Value,
+}
+
+impl Envelope {
+    pub fn new(kind: impl Into<String>, session: Option<String>, ts: f64, data: Value) -> Self {
+        Self {
+            kind: kind.into(),
+            id: format!("evt_{}", uuid::Uuid::new_v4().simple()),
+            session,
+            ts,
+            data,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DisplayInfo {
+    pub id: u32,
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub scale: f64,
+    pub origin: [f64; 2],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionCreateData {
+    pub client: String,
+    pub displays: Vec<DisplayInfo>,
+    pub modes: Vec<String>,
+    pub mode: String,
+    pub input_backend: String,
+    pub drive_consent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MediaFrameMetaData {
+    pub seq: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_rect: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<[i32; 4]>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CommandTarget {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub display: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RemoteCommand {
+    pub cmd_id: String,
+    pub line: String,
+    #[serde(default)]
+    pub target: Option<CommandTarget>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub frame_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CommandResultItem {
+    pub cmd_id: String,
+    pub at: f64,
+    pub ok: bool,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AxElement {
+    pub role: String,
+    pub title: String,
+    pub description: String,
+    pub value: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AxResultData {
+    pub query_id: String,
+    pub windows: Vec<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[i32; 2]>,
+    pub elements: Vec<AxElement>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrainEvent {
+    SessionCreated {
+        session: String,
+        brain: String,
+        provider: String,
+        decider: String,
+    },
+    LabelUpdated {
+        label: String,
+        detail: Option<String>,
+    },
+    Commands {
+        cmds: Vec<RemoteCommand>,
+        turn: Option<u64>,
+        frame_seq: Option<u64>,
+    },
+    ConfirmRequest {
+        confirm_id: String,
+        cmd_id: String,
+        summary: String,
+        countdown_s: u64,
+    },
+    InkDraw {
+        shape: String,
+        params: Value,
+        color: String,
+        ttl_ms: u64,
+    },
+    Say {
+        text: String,
+    },
+    TaskUpdated {
+        task_id: Value,
+        state: String,
+        title: String,
+        notes: Value,
+    },
+    AxQuery {
+        query_id: String,
+    },
+    SafetyStarted {
+        cmd_id: String,
+    },
+    SafetyFinished {
+        cmd_id: String,
+        outcome: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    Other {
+        kind: String,
+        data: Value,
+    },
+}
+
+impl BrainEvent {
+    pub fn from_envelope(env: &Envelope) -> Result<Self, serde_json::Error> {
+        let d = &env.data;
+        Ok(match env.kind.as_str() {
+            "session.created" => Self::SessionCreated {
+                session: d.get("session").and_then(Value::as_str).unwrap_or_default().to_string(),
+                brain: d.get("brain").and_then(Value::as_str).unwrap_or_default().to_string(),
+                provider: d.get("provider").and_then(Value::as_str).unwrap_or_default().to_string(),
+                decider: d.get("decider").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            "computer.label.updated" => Self::LabelUpdated {
+                label: d.get("label").and_then(Value::as_str).unwrap_or("Listening").to_string(),
+                detail: d.get("detail").and_then(Value::as_str).map(ToString::to_string),
+            },
+            "computer.commands" => {
+                #[derive(Deserialize)]
+                struct CmdsPayload {
+                    cmds: Vec<RemoteCommand>,
+                    #[serde(default)]
+                    turn: Option<u64>,
+                    #[serde(default)]
+                    frame_seq: Option<u64>,
+                }
+                let parsed: CmdsPayload = serde_json::from_value(d.clone())?;
+                Self::Commands {
+                    cmds: parsed.cmds,
+                    turn: parsed.turn,
+                    frame_seq: parsed.frame_seq,
+                }
+            }
+            "confirm.request" => Self::ConfirmRequest {
+                confirm_id: d.get("confirm_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                summary: d.get("summary").and_then(Value::as_str).unwrap_or_default().to_string(),
+                countdown_s: d.get("countdown_s").and_then(Value::as_u64).unwrap_or(60),
+            },
+            "ink.draw" => Self::InkDraw {
+                shape: d.get("shape").and_then(Value::as_str).unwrap_or("rect").to_string(),
+                params: d.get("params").cloned().unwrap_or(Value::Null),
+                color: d.get("color").and_then(Value::as_str).unwrap_or("#4285ff").to_string(),
+                ttl_ms: d.get("ttl_ms").and_then(Value::as_u64).unwrap_or(1200),
+            },
+            "say" => Self::Say {
+                text: d.get("text").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            "task.updated" => Self::TaskUpdated {
+                task_id: d.get("task_id").cloned().unwrap_or(Value::Null),
+                state: d.get("state").and_then(Value::as_str).unwrap_or_default().to_string(),
+                title: d.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
+                notes: d.get("notes").cloned().unwrap_or_else(|| json!([])),
+            },
+            "ax.query" => Self::AxQuery {
+                query_id: d.get("query_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            "computer.safety.started" => Self::SafetyStarted {
+                cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            "computer.safety.finished" => Self::SafetyFinished {
+                cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                outcome: d.get("outcome").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            "error" => Self::Error {
+                code: d.get("code").and_then(Value::as_str).unwrap_or("error").to_string(),
+                message: d.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            other => Self::Other {
+                kind: other.to_string(),
+                data: d.clone(),
+            },
+        })
+    }
+}
+
+pub fn build_client_state(held: &[String], drive_consent: Option<bool>) -> Value {
+    match drive_consent {
+        Some(consent) => json!({ "held": held, "drive_consent": consent }),
+        None => json!({ "held": held }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_session_created_and_commands_without_turn() {
+        let env = Envelope {
+            kind: "computer.commands".to_string(),
+            id: "evt_1".to_string(),
+            session: Some("s_abc".to_string()),
+            ts: 1.25,
+            data: json!({
+                "cmds": [{
+                    "cmd_id": "c_0001",
+                    "line": "click 100 200 left",
+                    "seq": 3,
+                    "frame_seq": 3,
+                    "mode": "drive",
+                    "target": {"x": 100, "y": 200, "display": 1}
+                }]
+            }),
+        };
+        let ev = BrainEvent::from_envelope(&env).unwrap();
+        match ev {
+            BrainEvent::Commands { cmds, turn, frame_seq } => {
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].cmd_id, "c_0001");
+                assert_eq!(turn, None);
+                assert_eq!(frame_seq, None);
+            }
+            _ => panic!("expected Commands variant"),
+        }
+    }
+}

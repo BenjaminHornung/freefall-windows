@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dexter-interfaces"
+version = "0.1.0"
+description = "The Dexter-1 wire protocol, and the session client that speaks it"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "msgpack>=1.0,<2",
+    "websockets>=16.0,<17",
+    "httpx>=0.27,<1",
+    "numpy>=2.0,<3",
+    "pillow>=10",
+]
+
+[project.optional-dependencies]
+mac = [
+    "pynput>=1.7,<2",
+    "mss>=10.2,<11",
+    "pyobjc-framework-Quartz>=12.0,<13; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=12.0,<13; sys_platform == 'darwin'",
+    "pyobjc-framework-screencapturekit>=12.0,<13; sys_platform == 'darwin'",
+    "pyobjc-framework-coremedia>=12.0,<13; sys_platform == 'darwin'",
+    "pyobjc-framework-libdispatch>=12.0,<13; sys_platform == 'darwin'",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vla_protocol", "src/vla_client"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+pythonpath = [".."]

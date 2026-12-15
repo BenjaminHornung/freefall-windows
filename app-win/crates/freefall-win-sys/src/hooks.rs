@@ -1,0 +1,157 @@
+use std::sync::OnceLock;
+
+use anyhow::Result;
+#[cfg(any(windows, test))]
+use freefall_core::safety::is_our_injected_event;
+use freefall_core::safety::InputInterrupt;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+static HOOK_SENDER: OnceLock<std::sync::Mutex<Option<UnboundedSender<InputInterrupt>>>> =
+    OnceLock::new();
+
+pub struct WinHookHandle {
+    #[cfg(windows)]
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WinHookHandle {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = HOOK_SENDER
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        {
+            *guard = None;
+        }
+        #[cfg(windows)]
+        if self.thread_id != 0 {
+            unsafe {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn start_interrupt_hooks() -> Result<(WinHookHandle, UnboundedReceiver<InputInterrupt>)> {
+    let (tx, rx) = mpsc::unbounded_channel::<InputInterrupt>();
+    {
+        let mut guard = HOOK_SENDER
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap();
+        *guard = Some(tx);
+    }
+
+    #[cfg(windows)]
+    {
+        let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel::<u32>(1);
+        let join = std::thread::Builder::new()
+            .name("freefall-ll-hooks".to_string())
+            .spawn(move || hook_thread_main(tid_tx))?;
+        let thread_id = tid_rx.recv().unwrap_or(0);
+        Ok((
+            WinHookHandle {
+                thread_id,
+                join: Some(join),
+            },
+            rx,
+        ))
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok((WinHookHandle { join: None }, rx))
+    }
+}
+
+#[cfg(windows)]
+fn emit_interrupt(ev: InputInterrupt) {
+    if let Some(lock) = HOOK_SENDER.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hook_thread_main(tid_tx: std::sync::mpsc::SyncSender<u32>) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+        WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    };
+
+    unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam.0 != 0 {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if !is_our_injected_event(kb.dwExtraInfo) {
+                let msg = wparam.0 as u32;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    if kb.vkCode == VK_ESCAPE.0 as u32 {
+                        emit_interrupt(InputInterrupt::Escape);
+                    } else {
+                        emit_interrupt(InputInterrupt::UserInput {
+                            kind: "keyboard".into(),
+                        });
+                    }
+                }
+            }
+        }
+        CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    }
+
+    unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam.0 != 0 {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if !is_our_injected_event(ms.dwExtraInfo) {
+                let msg = wparam.0 as u32;
+                if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MOUSEWHEEL {
+                    emit_interrupt(InputInterrupt::UserInput {
+                        kind: "mouse".into(),
+                    });
+                }
+            }
+        }
+        CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    }
+
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let _ = tid_tx.send(tid);
+        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), None, 0).ok();
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok();
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if let Some(h) = kb_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some(h) = mouse_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefall_core::safety::OUR_TAG;
+
+    #[test]
+    fn hook_filter_distinguishes_our_tag_from_human_input() {
+        assert!(is_our_injected_event(OUR_TAG));
+        assert!(!is_our_injected_event(0));
+    }
+}

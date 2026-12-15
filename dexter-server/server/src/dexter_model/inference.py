@@ -1,0 +1,668 @@
+from __future__ import annotations
+
+import copy
+import logging
+import time
+from collections import OrderedDict
+from pathlib import Path
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import torch
+import numpy as np
+
+log = logging.getLogger(__name__)
+from lerobot.configs.types import NormalizationMode
+from lerobot.processor.normalize_processor import NormalizerProcessorStep
+from torch import Tensor
+from safetensors.torch import load_file
+from lerobot.policies.smolvla.processor_smolvla import make_smolvla_pre_post_processors
+from transformers import AutoConfig
+
+from dexter_model.config import (
+    IDENTITY_ACTION_NORM,
+    NATIVE_FRAMES_TCHW_NDIM,
+    PREPROCESSOR_FILENAME,
+    PROMPT_TENSORS,
+    STAT_SUFFIXES,
+)
+from dexter_model.episode import (
+    CURSOR_DIM,
+    VISION_TEMPORAL_PATCH_FRAMES,
+    SOURCE_SCREEN_WH,
+    FOVEA_KEYS,
+    IMAGE_KEY,
+    ImagePipeline,
+    NativeFrameSpec,
+    find_stackable_input_frames,
+    validate_source_screen_wh,
+    ActionDim,
+    upload,
+    obs_frame_dt,
+    require_prompt_tokenizer_processor,
+)
+from dexter_model.prefix import (
+    PixelStats,
+    PrefixLayout,
+    read_layout_spec,
+    build_batch_layout,
+    build_layout_spec,
+    LayoutSpec,
+    load_processor,
+    read_pixel_stats,
+)
+from dexter_model.policy import GuiVLAConfig, GuiVLAPolicy
+
+
+def validate_cursor_normalization(preprocessor, features: tuple[str, ...]) -> None:
+    if not features:
+        return
+    normalizer = next(
+        (
+            step
+            for step in preprocessor.steps
+            if isinstance(step, NormalizerProcessorStep)
+        ),
+        None,
+    )
+    if (
+        normalizer is None
+        or any(
+            feature not in normalizer.features
+            or normalizer.norm_map.get(normalizer.features[feature].type)
+            is not NormalizationMode.MEAN_STD
+            for feature in features
+        )
+        or (
+            "observation.state" in features
+            and normalizer.normalize_observation_keys is not None
+            and "observation.state" not in normalizer.normalize_observation_keys
+        )
+    ):
+        raise ValueError(
+            "cursor normalization requires MEAN_STD normalization of "
+            + ", ".join(features)
+        )
+    stats = normalizer.state_dict()
+    for feature in features:
+        for stat in ("mean", "std"):
+            values = stats.get(f"{feature}.{stat}")
+            if (
+                values is None
+                or values.numel() < CURSOR_DIM
+                or not values[:CURSOR_DIM].eq(IDENTITY_ACTION_NORM).all()
+            ):
+                raise ValueError(
+                    f"cursor normalization requires {feature} XY {stat} of 0.5"
+                )
+
+
+def load_checkpoint_stats(
+    checkpoint_dir: Path,
+) -> dict[str, dict[str, list[float]]]:
+    safetensors_path = checkpoint_dir / PREPROCESSOR_FILENAME
+    if not safetensors_path.is_file():
+        raise FileNotFoundError(
+            f"Preprocessor safetensors not found at {safetensors_path}. "
+            f"Stats can only be loaded from a saved checkpoint."
+        )
+    flat = load_file(str(safetensors_path))
+    return regroup_flat_stats(flat)
+
+
+def regroup_flat_stats(
+    flat: dict[str, "object"],
+) -> dict[str, dict[str, list[float]]]:
+    grouped: dict[str, dict[str, list[float]]] = {}
+    for key, tensor in flat.items():
+        feature, stat = split_stat_key(key)
+        if stat is None:
+            continue
+        grouped.setdefault(feature, {})[stat] = to_python(tensor)
+    return grouped
+
+
+def stats_as_tensors(
+    stats: dict[str, dict[str, list[float]]],
+) -> dict[str, dict[str, torch.Tensor]]:
+    return {
+        feature: {
+            stat: torch.tensor(vals, dtype=torch.float32)
+            for stat, vals in by_stat.items()
+        }
+        for feature, by_stat in stats.items()
+    }
+
+
+def split_stat_key(key: str) -> tuple[str, str | None]:
+    last_dot = key.rfind(".")
+    if last_dot < 0:
+        return key, None
+    suffix = key[last_dot + 1 :]
+    if suffix not in STAT_SUFFIXES:
+        return key, None
+    return key[:last_dot], suffix
+
+
+def to_python(vals):
+    if hasattr(vals, "detach"):
+        return vals.detach().cpu().tolist()
+    if hasattr(vals, "tolist"):
+        return vals.tolist()
+    if isinstance(vals, (int, float)):
+        return vals
+    return list(vals)
+
+
+class RowPreparer:
+
+    def __init__(self, config, preprocessor, stats: PixelStats):
+        self.config = config
+        self.preprocessor = preprocessor
+        self.stats = stats
+        self.image_pipeline = ImagePipeline.build(
+            native=NativeFrameSpec.from_policy(config, stats)
+        )
+
+    def prepare(
+        self,
+        frames: list[Tensor],
+        states: list[Tensor],
+        task: str,
+    ) -> dict:
+        sample = build_sample(frames, states, task, self.image_pipeline)
+        return preprocess_sample(
+            sample, self.preprocessor, self.config.n_history_cursor_states
+        )
+
+
+def build_sample(
+    frames: list[torch.Tensor],
+    states: list[torch.Tensor],
+    task: str,
+    image_pipeline: ImagePipeline,
+) -> dict:
+    if len(frames) != VISION_TEMPORAL_PATCH_FRAMES:
+        raise ValueError(
+            f"a row has {VISION_TEMPORAL_PATCH_FRAMES} input frames, got {len(frames)}"
+        )
+    order = find_stackable_input_frames(frames)
+    source = torch.stack([frames[i] for i in order])
+    state = torch.stack(states)
+    return {
+        **image_pipeline.build_image_inputs(source, state),
+        "observation.state": state,
+        "task": task,
+    }
+
+
+def preprocess_sample(sample: dict, preprocessor, n_history_cursor_states: int) -> dict:
+    validate_source_screen_wh(sample.get(SOURCE_SCREEN_WH))
+    processed = preprocessor(sample)
+    device = processed["observation.state"].device
+    for key in (*FOVEA_KEYS, SOURCE_SCREEN_WH):
+        if key in sample:
+            processed[key] = sample[key].to(device).unsqueeze(0)
+    return fix_batch_dim_for_multiframe(processed, n_history_cursor_states)
+
+
+def fix_batch_dim_for_multiframe(batch: dict, n_history_cursor_states: int) -> dict:
+    result = {}
+    for key, value in batch.items():
+        if not isinstance(value, torch.Tensor) or value.ndim == 0:
+            result[key] = value
+            continue
+        needs_batch = (
+            (n_history_cursor_states > 1 and value.shape[0] == n_history_cursor_states)
+            or value.ndim == 1
+            or (key == IMAGE_KEY and value.ndim == NATIVE_FRAMES_TCHW_NDIM)
+        )
+        result[key] = value.unsqueeze(0) if needs_batch else value
+    return result
+
+
+_ACTION_STATS_CACHE: OrderedDict[
+    tuple[int, str, torch.dtype],
+    tuple[tuple[float, ...], tuple[float, ...], Tensor, Tensor],
+] = OrderedDict()
+_ACTION_STATS_CACHE_LIMIT = 64
+
+
+def resolve_weight_dtype(
+    dtype_spec: str | torch.dtype | None, device: str | torch.device
+) -> torch.dtype:
+    target = torch.device(device)
+    if isinstance(dtype_spec, torch.dtype):
+        return dtype_spec
+    spec = "auto" if dtype_spec is None else str(dtype_spec).strip().lower()
+    if spec in ("", "auto"):
+        if target.type != "cuda":
+            return torch.float32
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if spec in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if spec in ("fp16", "float16"):
+        return torch.float16
+    if spec in ("fp32", "float32"):
+        return torch.float32
+    raise ValueError(f"unsupported dtype {dtype_spec!r}; choose auto, bf16, fp16, or fp32")
+
+
+def configure_torch_backends(device: str | torch.device) -> None:
+    if torch.device(device).type != "cuda":
+        return
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+
+
+def action_stats_tensors(
+    action_stats: dict, device: torch.device | str, dtype: torch.dtype
+) -> tuple[Tensor, Tensor]:
+    target = torch.device(device)
+    mean_vals = tuple(float(x) for x in action_stats["mean"])
+    std_vals = tuple(float(x) for x in action_stats["std"])
+    key = (id(action_stats), str(target), dtype)
+    cached = _ACTION_STATS_CACHE.get(key)
+    if cached is not None and cached[0] == mean_vals and cached[1] == std_vals:
+        _ACTION_STATS_CACHE.move_to_end(key)
+        return cached[2], cached[3]
+    mean_t = upload(torch.tensor(mean_vals, dtype=dtype), target)
+    std_t = upload(torch.tensor(std_vals, dtype=dtype), target)
+    _ACTION_STATS_CACHE[key] = (mean_vals, std_vals, mean_t, std_t)
+    _ACTION_STATS_CACHE.move_to_end(key)
+    if len(_ACTION_STATS_CACHE) > _ACTION_STATS_CACHE_LIMIT:
+        _ACTION_STATS_CACHE.popitem(last=False)
+    return mean_t, std_t
+
+
+def unnormalize_action(action: torch.Tensor, action_stats: dict) -> torch.Tensor:
+    mean, std = action_stats_tensors(action_stats, action.device, action.dtype)
+    return action * std + mean
+
+
+def clamp_actions(actions: torch.Tensor, action_dim: int) -> torch.Tensor:
+    clamped = actions.clamp(0.0, 1.0)
+    if action_dim > ActionDim.SCROLL_V:
+        clamped[..., ActionDim.SCROLL_V] = actions[..., ActionDim.SCROLL_V].clamp(
+            -1.0, 1.0
+        )
+    return clamped
+
+
+class TimingRecorder:
+
+    def __init__(self, device: torch.device | str):
+        self.is_cuda = torch.device(device).type == "cuda"
+        self.cuda_pairs: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] = []
+        self.cpu_timings: dict[str, float] = {}
+
+    @contextmanager
+    def phase(self, name: str) -> Generator[None]:
+        if self.is_cuda:
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            yield
+            end.record()
+            self.cuda_pairs.append((name, start, end))
+        else:
+            t0 = time.perf_counter()
+            yield
+            self.cpu_timings[name] = (time.perf_counter() - t0) * 1000.0
+
+    def finalize(self) -> dict[str, float]:
+        if self.is_cuda:
+            self.cuda_pairs[-1][2].synchronize()
+            return {
+                name: start.elapsed_time(end) for name, start, end in self.cuda_pairs
+            }
+        return dict(self.cpu_timings)
+
+
+def validate_pointer_normalization(config, action_stats: dict) -> None:
+    if config.enable_pointer_head and any(
+        not np.array_equal(action_stats[key][:2], [IDENTITY_ACTION_NORM] * 2)
+        for key in ("mean", "std")
+    ):
+        raise ValueError(
+            "pointer coordinate normalization requires mean and std of 0.5"
+        )
+
+
+def require_step_pointer(auxiliary) -> None:
+    if auxiliary.pointer is None:
+        raise ValueError(
+            "a step expert decodes its cursor target from the pointer head"
+        )
+
+
+def _require_finite(*predictions: torch.Tensor) -> None:
+    for prediction in predictions:
+        if not torch.isfinite(prediction).all():
+            raise ValueError("inference produced nonfinite auxiliary predictions")
+
+
+def _resolve_autocast(model, device: torch.device) -> tuple[torch.dtype, bool]:
+    if device.type != "cuda":
+        return torch.float32, False
+    first_param = next(model.parameters(), None)
+    param_dtype = first_param.dtype if first_param is not None else torch.float32
+    if param_dtype in (torch.float16, torch.bfloat16):
+        return param_dtype, True
+    return (
+        torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    ), True
+
+
+def run_inference(policy, batch: dict, action_stats: dict, layout: PrefixLayout):
+    model = policy.model
+    config = policy.config
+    device = next(model.parameters()).device
+    validate_pointer_normalization(config, action_stats)
+    source_wh = batch.get(SOURCE_SCREEN_WH)
+    recorder = TimingRecorder(device)
+    autocast_dtype, autocast_enabled = _resolve_autocast(model, device)
+    with (
+        torch.inference_mode(),
+        torch.autocast(device.type, autocast_dtype, enabled=autocast_enabled),
+    ):
+        images = policy.prepare_images(batch)
+        state = policy.prepare_state(batch)
+        projection_state = config.action_coordinates.encode(state, source_wh)
+        with recorder.phase("embed"):
+            prefix = model.embed_prefix(
+                images,
+                projection_state,
+                layout,
+                fovea_images=policy.prepare_fovea_native(batch),
+            )
+        with recorder.phase("prefix"):
+            prefix_hidden = model.encode_prefix(prefix)
+            auxiliary = model.predict_heads(prefix_hidden, prefix)
+            require_step_pointer(auxiliary)
+        with recorder.phase("decode"):
+            x_t = decode_steps(model, auxiliary, state, source_wh)
+        with recorder.phase("transfer"):
+            copy = HostCopy.start(
+                select_outputs(config, x_t, batch, action_stats, auxiliary)
+            )
+    actions, raw, pointer, status = read_outputs(copy.wait())
+    timings = {f"{name}_ms": elapsed for name, elapsed in recorder.finalize().items()}
+    return actions, timings, raw, pointer, status
+
+
+def select_outputs(
+    config, x_t: torch.Tensor, batch: dict, action_stats: dict, auxiliary
+) -> dict[str, torch.Tensor]:
+    raw = (
+        config.action_coordinates.decode(
+            x_t[:, :, : config.action_dim], batch.get(SOURCE_SCREEN_WH)
+        )
+        .float()
+        .detach()
+    )
+    actions = unnormalize_action(raw, action_stats)
+    return {
+        "actions": clamp_actions(actions, config.action_dim),
+        "raw": raw,
+        "pointer": auxiliary.pointer.xy,
+        "status": auxiliary.status,
+        "gesture": auxiliary.gesture,
+    }
+
+
+def read_outputs(
+    host: dict[str, torch.Tensor],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    _require_finite(host["pointer"], host["status"], host["gesture"])
+    pointer = host["pointer"].clamp(0, 1).numpy()
+    status = host["status"].softmax(-1).numpy()
+    return host["actions"].numpy(), host["raw"].numpy(), pointer, status
+
+
+@dataclass(frozen=True)
+class HostCopy:
+
+    flat: torch.Tensor
+    shapes: dict[str, torch.Size]
+    done: torch.cuda.Event | None
+
+    @classmethod
+    def start(cls, outputs: dict[str, torch.Tensor]) -> "HostCopy":
+        shapes = {name: value.shape for name, value in outputs.items()}
+        flat = torch.cat(
+            [value.float().flatten(1) for value in outputs.values()], dim=1
+        ).detach()
+        if not flat.is_cuda:
+            return cls(flat.cpu(), shapes, None)
+        host = torch.empty(flat.shape, dtype=flat.dtype, pin_memory=True)
+        host.copy_(flat, non_blocking=True)
+        done = torch.cuda.Event()
+        done.record()
+        return cls(host, shapes, done)
+
+    def wait(self) -> dict[str, torch.Tensor]:
+        if self.done is not None:
+            self.done.synchronize()
+        parts = self.flat.split(
+            [shape[1:].numel() for shape in self.shapes.values()], dim=1
+        )
+        return {
+            name: part.reshape(shape)
+            for (name, shape), part in zip(self.shapes.items(), parts, strict=True)
+        }
+
+
+def decode_steps(
+    model, auxiliary, state: torch.Tensor, source_wh: torch.Tensor | None
+) -> torch.Tensor:
+    return model.step_expert.decode(
+        auxiliary.pointer.xy,
+        auxiliary.gesture,
+        state,
+        model.config.chunk_size,
+        coordinates=model.config.action_coordinates,
+        source_wh=source_wh,
+    )
+
+
+@dataclass(frozen=True)
+class PreparedBatch:
+    batch: dict
+    layout: PrefixLayout
+    prep_ms: float
+
+
+class PyTorchBackend:
+    def __init__(self, policy, preprocessor, action_stats: dict):
+        validate_cursor_normalization(preprocessor, ("action", "observation.state"))
+        self.policy = policy
+        self.action_stats = action_stats
+        self.rows = RowPreparer(
+            policy.config, preprocessor, policy.model.vlm_with_expert.pixel_stats
+        )
+        self.image_pipeline = self.rows.image_pipeline
+
+    def prepare_batch(
+        self,
+        frames_B: list[list],
+        states_B: list[list],
+        tasks: list[str],
+        *,
+        obs_times_B: list[list[float]],
+    ) -> PreparedBatch:
+        if not len(frames_B) == len(states_B) == len(tasks) == len(obs_times_B) == 1:
+            raise ValueError("the backend serves exactly one row per call")
+        started = time.perf_counter()
+        batch = self.rows.prepare(frames_B[0], states_B[0], tasks[0])
+        prep_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        obs_dt = torch.from_numpy(obs_frame_dt(obs_times_B))
+        layout = build_batch_layout(
+            read_layout_spec(self.policy.model), self.rows.stats, batch, obs_dt
+        )
+        return PreparedBatch(batch, layout, prep_ms)
+
+    def run_prepared(self, prepared: PreparedBatch):
+        device = next(self.policy.model.parameters()).device
+        batch = {
+            key: move_to_device(value, device) for key, value in prepared.batch.items()
+        }
+        actions, timings, raw, pointer, status = run_inference(
+            self.policy, batch, self.action_stats, prepared.layout
+        )
+        timings = {
+            "prep_ms": prepared.prep_ms,
+            **{k: round(v, 1) for k, v in timings.items()},
+        }
+        return list(actions), timings, list(raw), pointer, status
+
+
+def move_to_device(value, device: torch.device):
+    if isinstance(value, torch.Tensor):
+        return upload(value, device)
+    if isinstance(value, list) and value and isinstance(value[0], torch.Tensor):
+        return [upload(tensor, device) for tensor in value]
+    return value
+
+
+def configure_prompt_tokenizer(preprocessor, *, max_length: int) -> None:
+    processor = require_prompt_tokenizer_processor(preprocessor)
+    processor.max_length = max_length
+    processor.truncation = False
+    processor.input_tokenizer.model_input_names = PROMPT_TENSORS
+
+
+def load_policy_and_preprocessor_for_inference(
+    checkpoint_dir: Path,
+    device: str,
+    *,
+    dtype: str | torch.dtype | None = None,
+):
+    configure_torch_backends(device)
+    pretrained_dir = checkpoint_dir / "pretrained_model"
+    policy = GuiVLAPolicy.from_pretrained(pretrained_dir)
+    policy.eval()
+    target = torch.device(device)
+    is_auto = dtype is None or (
+        isinstance(dtype, str) and dtype.strip().lower() in ("", "auto")
+    )
+    if is_auto and target.type != "cuda":
+        policy.to(device)
+    else:
+        weight_dtype = resolve_weight_dtype(dtype, target)
+        policy.to(device=device, dtype=weight_dtype)
+    if (
+        (not is_auto or target.type == "cuda")
+        and getattr(policy.config, "enable_pointer_head", False)
+        and hasattr(policy.model, "pointer_head")
+    ):
+        policy.model.pointer_head.use_fp32()
+    policy.config.device = device
+    policy.config.pad_language_to = "max_length"
+    stats = load_checkpoint_stats(pretrained_dir)
+    preprocessor = load_preprocessor(policy.config, stats)
+    return policy, preprocessor, stats
+
+
+def load_preprocessor(config, stats: dict):
+    on_cpu = copy.copy(config)
+    on_cpu.device = "cpu"
+    preprocessor, _ = make_smolvla_pre_post_processors(
+        config=on_cpu,
+        dataset_stats=stats_as_tensors(stats),
+    )
+    configure_prompt_tokenizer(
+        preprocessor,
+        max_length=config.tokenizer_max_length,
+    )
+    return preprocessor
+
+
+@dataclass(frozen=True)
+class RowPreparation:
+
+    rows: RowPreparer
+    layout_spec: LayoutSpec
+
+
+def load_row_preparation(checkpoint_dir: Path) -> RowPreparation:
+    pretrained_dir = checkpoint_dir / "pretrained_model"
+    config = GuiVLAConfig.from_pretrained(pretrained_dir)
+    config.pad_language_to = "max_length"
+    processor = load_processor(config.vlm_model_name)
+    vlm = AutoConfig.from_pretrained(config.vlm_model_name)
+    return RowPreparation(
+        RowPreparer(
+            config,
+            load_preprocessor(config, load_checkpoint_stats(pretrained_dir)),
+            read_pixel_stats(processor.image_processor),
+        ),
+        build_layout_spec(
+            config,
+            processor.tokenizer,
+            vlm,
+            timestamp_ids={},
+        ),
+    )
+
+
+def _apply_quantization(policy, quantize: str) -> None:
+    mode = quantize.strip().lower()
+    if mode in ("", "none"):
+        return
+    try:
+        from torchao.quantization import (  # type: ignore[import-not-found]
+            Float8WeightOnlyConfig,
+            Int8WeightOnlyConfig,
+            quantize_,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            f"quantization mode {mode!r} requires optional package 'torchao' "
+            "(install with: uv pip install torchao)"
+        ) from exc
+
+    if mode == "int8":
+        q_config = Int8WeightOnlyConfig()
+    elif mode == "fp8":
+        q_config = Float8WeightOnlyConfig()
+    else:
+        raise ValueError(f"unsupported quantize mode {quantize!r}; choose int8 or fp8")
+
+    quantize_(
+        policy.model,
+        q_config,
+        filter_fn=lambda _mod, fqn: "pointer_head" not in fqn,
+    )
+
+
+def setup_backend(
+    policy,
+    preprocessor,
+    action_stats: dict,
+    *,
+    pointer_fp32: bool = False,
+    compile_model: bool = False,
+    quantize: str | None = None,
+) -> PyTorchBackend:
+    if quantize and quantize.strip().lower() != "none":
+        _apply_quantization(policy, quantize)
+    backend = PyTorchBackend(policy, preprocessor, action_stats)
+    if pointer_fp32:
+        policy.model.pointer_head.use_fp32()
+    if compile_model:
+        try:
+            policy.model.encode_prefix = torch.compile(
+                policy.model.encode_prefix, mode="reduce-overhead"
+            )
+        except Exception as exc:  # pragma: no cover - optional runtime compile
+            log.warning("torch.compile unavailable, continuing uncompiled: %s", exc)
+    return backend

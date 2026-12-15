@@ -1,0 +1,118 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+
+use crate::commands::ParsedCommand;
+use crate::mapping::{DisplayMapping, VirtualDesktopBounds};
+use crate::protocol::{AxElement, DisplayInfo};
+
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub jpeg: Vec<u8>,
+    pub display_id: u32,
+    pub scale: f64,
+    pub region: Option<[i32; 4]>,
+    pub windows: Option<Vec<[i32; 4]>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSummary {
+    pub id: u64,
+    pub pid: u32,
+    pub exe: String,
+    pub title: String,
+    pub rect: [i32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxSnapshot {
+    pub windows: Vec<[i32; 4]>,
+    pub frame: Option<[i32; 2]>,
+    pub elements: Vec<AxElement>,
+}
+
+pub trait Capturer: Send + Sync {
+    fn displays(&self) -> Result<Vec<DisplayInfo>>;
+    fn virtual_desktop(&self) -> Result<VirtualDesktopBounds>;
+    fn capture(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CapturedFrame>;
+}
+
+pub trait InputActuator: Send + Sync {
+    fn execute_drive(&mut self, cmd: &ParsedCommand, mapping: &DisplayMapping, desktop: VirtualDesktopBounds) -> Result<()>;
+    fn release_all(&mut self, keys: &[String], buttons: &[crate::commands::MouseButton]) -> Result<()>;
+}
+
+pub trait BackgroundActuator: Send + Sync {
+    fn execute_background(&mut self, cmd: &ParsedCommand, target_app: &str, mapping: &DisplayMapping) -> Result<()>;
+}
+
+pub trait AxProvider: Send + Sync {
+    fn query(&self, target_app: Option<&str>) -> Result<AxSnapshot>;
+}
+
+pub trait KeepAwakeGuard: Send {}
+
+pub trait KeepAwakeProvider: Send + Sync {
+    fn acquire(&self) -> Box<dyn KeepAwakeGuard>;
+}
+
+pub trait CredentialStore: Send + Sync {
+    fn read_secret(&self, key: &str) -> Result<Option<String>>;
+    fn write_secret(&self, key: &str, value: &str) -> Result<()>;
+    fn delete_secret(&self, key: &str) -> Result<()>;
+}
+
+pub trait WindowFinder: Send + Sync {
+    fn list_windows(&self) -> Result<Vec<WindowSummary>>;
+}
+
+pub struct NoopKeepAwakeGuard;
+impl KeepAwakeGuard for NoopKeepAwakeGuard {}
+
+#[derive(Debug, Default, Clone)]
+pub struct MemoryCredentialStore {
+    values: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl CredentialStore for MemoryCredentialStore {
+    fn read_secret(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.values.lock().unwrap().get(key).cloned())
+    }
+
+    fn write_secret(&self, key: &str, value: &str) -> Result<()> {
+        self.values.lock().unwrap().insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<()> {
+        self.values.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MockActuator {
+    pub executed: Arc<Mutex<Vec<String>>>,
+}
+
+impl InputActuator for MockActuator {
+    fn execute_drive(&mut self, cmd: &ParsedCommand, _mapping: &DisplayMapping, _desktop: VirtualDesktopBounds) -> Result<()> {
+        self.executed.lock().unwrap().push(format!("drive:{cmd:?}"));
+        Ok(())
+    }
+
+    fn release_all(&mut self, _keys: &[String], _buttons: &[crate::commands::MouseButton]) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl BackgroundActuator for MockActuator {
+    fn execute_background(&mut self, cmd: &ParsedCommand, target_app: &str, _mapping: &DisplayMapping) -> Result<()> {
+        self.executed.lock().unwrap().push(format!("bg:{target_app}:{cmd:?}"));
+        Ok(())
+    }
+}

@@ -1,0 +1,281 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+use crate::media::{MediaFrame, MediaKind};
+use crate::protocol::{
+    build_client_state, AxResultData, BrainEvent, CommandResultItem, Envelope, MediaFrameMetaData,
+    SessionCreateData,
+};
+
+pub fn unix_ts_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[derive(Debug, Clone)]
+pub enum OutboundWs {
+    Text(String),
+    Binary(Vec<u8>),
+    Close,
+}
+
+#[derive(Debug, Clone)]
+pub enum InboundEvent {
+    Json(BrainEvent, Envelope),
+    VoicePcm24k(MediaFrame),
+    Closed,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionHandle {
+    pub session_id: String,
+    pub brain: String,
+    pub provider: String,
+    pub decider: String,
+    tx: mpsc::Sender<OutboundWs>,
+    seq: std::sync::Arc<AtomicU32>,
+    started: Instant,
+}
+
+impl SessionHandle {
+    pub fn ts(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    pub fn next_seq(&self) -> u32 {
+        self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn send_event(&self, kind: &str, data: serde_json::Value) -> Result<()> {
+        let env = Envelope::new(kind, Some(self.session_id.clone()), self.ts(), data);
+        let text = serde_json::to_string(&env)?;
+        self.tx
+            .send(OutboundWs::Text(text))
+            .await
+            .map_err(|_| anyhow!("session websocket closed"))
+    }
+
+    pub async fn send_jpeg_frame(&self, jpeg: Bytes, meta: Option<MediaFrameMetaData>) -> Result<u32> {
+        let seq = self.next_seq();
+        let ts = self.ts();
+        let frame = MediaFrame {
+            kind: MediaKind::Jpeg,
+            ts,
+            seq,
+            payload: jpeg,
+        };
+        let encoded = frame.encode()?;
+        self.tx
+            .send(OutboundWs::Binary(encoded))
+            .await
+            .map_err(|_| anyhow!("session websocket closed"))?;
+
+        let meta_payload = match meta {
+            Some(mut m) => {
+                m.seq = seq;
+                serde_json::to_value(m)?
+            }
+            None => json!({ "seq": seq }),
+        };
+        self.send_event("media.frame.meta", meta_payload).await?;
+        Ok(seq)
+    }
+
+    pub async fn send_pcm16_audio(&self, pcm16: Bytes) -> Result<()> {
+        let seq = self.next_seq();
+        let frame = MediaFrame {
+            kind: MediaKind::Pcm16,
+            ts: self.ts(),
+            seq,
+            payload: pcm16,
+        };
+        self.tx
+            .send(OutboundWs::Binary(frame.encode()?))
+            .await
+            .map_err(|_| anyhow!("session websocket closed"))
+    }
+
+    pub async fn send_audio_end(&self) -> Result<()> {
+        self.send_event("input.audio.end", json!({})).await
+    }
+
+    pub async fn send_text_task(&self, text: &str) -> Result<()> {
+        self.send_event("input.text.append", json!({ "text": text })).await
+    }
+
+    pub async fn send_client_state(&self, held: &[String], drive_consent: Option<bool>) -> Result<()> {
+        self.send_event("client.state", build_client_state(held, drive_consent)).await
+    }
+
+    pub async fn send_command_results(&self, results: Vec<CommandResultItem>) -> Result<()> {
+        self.send_event("computer.command.results", json!({ "results": results })).await
+    }
+
+    pub async fn send_nack(&self, scope: &str, cmd_ids: Vec<String>) -> Result<()> {
+        self.send_event("computer.input.nack", json!({ "scope": scope, "cmd_ids": cmd_ids })).await
+    }
+
+    pub async fn send_confirm_reply(&self, confirm_id: &str, approved: bool) -> Result<()> {
+        self.send_event(
+            "confirm.reply",
+            json!({ "confirm_id": confirm_id, "approved": approved }),
+        )
+        .await
+    }
+
+    pub async fn send_ax_result(&self, result: AxResultData) -> Result<()> {
+        self.send_event("ax.result", serde_json::to_value(result)?).await
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        let _ = self.tx.send(OutboundWs::Close).await;
+        Ok(())
+    }
+}
+
+pub struct SessionClient;
+
+impl SessionClient {
+    pub async fn connect(
+        url: &str,
+        create_data: SessionCreateData,
+    ) -> Result<(SessionHandle, mpsc::Receiver<InboundEvent>)> {
+        let mut req = url.into_client_request().context("invalid websocket url")?;
+        // Freefall Brain serves with origins=[None], so explicitly ensure no Origin header is sent.
+        req.headers_mut().remove("Origin");
+
+        let (ws_stream, _) = connect_async(req)
+            .await
+            .with_context(|| format!("failed connecting to Freefall Brain at {url}"))?;
+
+        Self::handshake(ws_stream, create_data).await
+    }
+
+    async fn handshake(
+        mut ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        create_data: SessionCreateData,
+    ) -> Result<(SessionHandle, mpsc::Receiver<InboundEvent>)> {
+        let started = Instant::now();
+        let create_env = Envelope::new(
+            "session.create",
+            None,
+            0.0,
+            serde_json::to_value(&create_data)?,
+        );
+        ws.send(Message::Text(serde_json::to_string(&create_env)?.into()))
+            .await
+            .context("failed sending session.create")?;
+
+        let first = loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(txt))) => {
+                    let env: Envelope = serde_json::from_str(&txt)?;
+                    if env.kind == "session.created" {
+                        break env;
+                    }
+                    if env.kind == "error" {
+                        return Err(anyhow!("brain refused session: {}", env.data));
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Err(anyhow!("brain closed during handshake: {frame:?}"));
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(anyhow!("websocket error during handshake: {e}")),
+                None => return Err(anyhow!("brain closed stream before session.created")),
+            }
+        };
+
+        let created = BrainEvent::from_envelope(&first)?;
+        let (session_id, brain, provider, decider) = match created {
+            BrainEvent::SessionCreated {
+                session,
+                brain,
+                provider,
+                decider,
+            } => (session, brain, provider, decider),
+            _ => unreachable!(),
+        };
+
+        let (out_tx, mut out_rx) = mpsc::channel::<OutboundWs>(64);
+        let (in_tx, in_rx) = mpsc::channel::<InboundEvent>(64);
+
+        let (mut sink, mut stream) = ws.split();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    outbound = out_rx.recv() => {
+                        match outbound {
+                            Some(OutboundWs::Text(t)) => {
+                                if sink.send(Message::Text(t.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(OutboundWs::Binary(b)) => {
+                                if sink.send(Message::Binary(b.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(OutboundWs::Close) | None => {
+                                let _ = sink.send(Message::Close(None)).await;
+                                break;
+                            }
+                        }
+                    }
+                    inbound = stream.next() => {
+                        match inbound {
+                            Some(Ok(Message::Text(txt))) => {
+                                if let Ok(env) = serde_json::from_str::<Envelope>(&txt) {
+                                    if let Ok(ev) = BrainEvent::from_envelope(&env) {
+                                        if in_tx.send(InboundEvent::Json(ev, env)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Binary(bin))) => {
+                                if let Ok(mf) = MediaFrame::decode(&bin) {
+                                    if mf.kind == MediaKind::Voice {
+                                        if in_tx.send(InboundEvent::VoicePcm24k(mf)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                let _ = in_tx.send(InboundEvent::Closed).await;
+                                break;
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((
+            SessionHandle {
+                session_id,
+                brain,
+                provider,
+                decider,
+                tx: out_tx,
+                seq: std::sync::Arc::new(AtomicU32::new(1)),
+                started,
+            },
+            in_rx,
+        ))
+    }
+}

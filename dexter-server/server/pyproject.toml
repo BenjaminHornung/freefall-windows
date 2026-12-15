@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dexter-server"
+version = "0.1.0"
+description = "Self-hosted Dexter-1 server: the session layer and the model that runs one step per fire"
+requires-python = ">=3.12,<3.14"
+license = "Apache-2.0"
+dependencies = [
+    "dexter-interfaces",
+    "torch",
+    "transformers==5.3.0",
+    "lerobot==0.5.1",
+    "safetensors",
+    "huggingface_hub",
+    "numpy>=2.0,<2.3",
+    "Pillow==12.1.1",
+    "websockets>=16.0,<17",
+    "click>=8.1,<9",
+    "flash-linear-attention>=0.5.0,<1; sys_platform == 'linux'",
+    "mlx>=0.32.5 ; sys_platform == 'darwin'",
+]
+
+[project.scripts]
+dexter-server = "dexter_server.server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff==0.15.6",
+    "dexter-interfaces[mac]; sys_platform == 'darwin'",
+]
+
+[tool.uv.sources]
+dexter-interfaces = { path = "../interfaces" }
+
+[tool.uv.workspace]
+members = []
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dexter_mlx", "src/dexter_model", "src/dexter_server"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -m 'not slow'"
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "slow: tests that load a real checkpoint or run heavy inference, deselected by default",
+]
