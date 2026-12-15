@@ -25,7 +25,11 @@ from dexter_model.episode import (
     decode_jpeg_chw,
     resize_native,
 )
-from dexter_model.inference import configure_torch_backends, resolve_weight_dtype
+from dexter_model.inference import (
+    _capture_cuda_graph,
+    configure_torch_backends,
+    resolve_weight_dtype,
+)
 from dexter_model.quantize import (
     estimate_model_memory_mb,
     normalize_quantize_mode,
@@ -66,6 +70,7 @@ class BenchReport:
     compile_active: bool = False
     nvjpeg_cuda: bool = False
     quantize_backend: str = "none"
+    cuda_graphs_active: bool = False
 
     @property
     def within_budget(self) -> bool:
@@ -169,6 +174,7 @@ def run_synthetic_bench(
     warmup: int = 5,
     compile_model: bool = False,
     quantize: str | None = None,
+    use_cuda_graphs: bool = False,
 ) -> BenchReport:
     resolved_device = resolve_bench_device(device)
     target = torch.device(resolved_device)
@@ -204,19 +210,45 @@ def run_synthetic_bench(
     if target.type == "cuda":
         torch.cuda.reset_peak_memory_stats(target)
 
-    def _step() -> None:
+    def _eager_step() -> None:
         with torch.inference_mode():
             _ = block(x)
 
     for _ in range(warmup):
-        _step()
+        _eager_step()
     if target.type == "cuda":
         torch.cuda.synchronize(target)
+
+    cuda_graph = None
+    cuda_graphs_active = False
+    if use_cuda_graphs and target.type == "cuda":
+        try:
+            with torch.inference_mode():
+                graph, _ = _capture_cuda_graph(
+                    lambda: block(x), warmup_runs=2, device=target
+                )
+            cuda_graph = graph
+            cuda_graphs_active = True
+        except Exception as error:
+            cuda_graph = None
+            cuda_graphs_active = False
+            try:
+                torch.cuda.synchronize(target)
+            except Exception:
+                pass
+            log.warning(
+                "CUDA graph capture failed for synthetic bench, continuing eager: %s",
+                error,
+            )
 
     samples_ms: list[float] = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        _step()
+        if cuda_graph is not None:
+            with torch.inference_mode():
+                cuda_graph.replay()
+        else:
+            _eager_step()
         if target.type == "cuda":
             torch.cuda.synchronize(target)
         samples_ms.append((time.perf_counter() - t0) * 1000.0)
@@ -247,6 +279,7 @@ def run_synthetic_bench(
         prep_stream_ms=prep_stream_ms,
         compile_active=compile_active,
         nvjpeg_cuda=bool(target.type == "cuda" and _nvjpeg_cuda_available()),
+        cuda_graphs_active=cuda_graphs_active,
     )
 
 
@@ -259,6 +292,7 @@ def run_model_bench(
     warmup: int = 5,
     compile_model: bool = False,
     quantize: str | None = None,
+    use_cuda_graphs: bool = False,
 ) -> BenchReport:
     resolved_device = resolve_bench_device(device)
     target = torch.device(resolved_device)
@@ -272,6 +306,10 @@ def run_model_bench(
         compile_model=compile_model,
         quantize=None if quantize in (None, "none") else quantize,
     )
+    if use_cuda_graphs:
+        enable = getattr(runner.backend, "enable_cuda_graphs", None)
+        if callable(enable):
+            enable()
     jpegs = _make_synthetic_jpegs(1366, 768)
     header_ms, decode_ms = _measure_jpeg_pipeline(jpegs[0], runs=max(runs, 1))
     n_hist = runner.checkpoint.n_history_cursor_states
@@ -311,6 +349,9 @@ def run_model_bench(
     p50_ms, p95_ms, max_ms = _percentiles(samples_ms)
     q_sum = runner.backend.quantize_summary
     mem_now = estimate_model_memory_mb(runner.backend.policy.model)["total_mb"]
+    cuda_graphs_active = bool(
+        getattr(runner.backend, "cuda_graphs_active", False)
+    )
     return BenchReport(
         mode="checkpoint",
         device=resolved_device,
@@ -332,6 +373,7 @@ def run_model_bench(
             getattr(runner.backend, "nvjpeg_active", False)
             or (target.type == "cuda" and _nvjpeg_cuda_available())
         ),
+        cuda_graphs_active=cuda_graphs_active,
     )
 
 
@@ -353,7 +395,9 @@ def format_bench_report(report: BenchReport, *, as_json: bool = False) -> str:
         )
     return (
         f"dexter-server bench ({report.mode})\n"
-        f"  device:       {report.device} (dtype={report.dtype}, quantize={report.quantize})\n"
+        f"  device:       {report.device} (dtype={report.dtype}, "
+        f"quantize={report.quantize}, "
+        f"cuda_graphs={'active' if report.cuda_graphs_active else 'off'})\n"
         f"  jpeg header:  {report.jpeg_header_ms:.3f} ms\n"
         f"  jpeg decode:  {report.jpeg_decode_ms:.3f} ms\n"
         f"  step p50/p95: {report.p50_ms:.2f} / {report.p95_ms:.2f} ms (max {report.max_ms:.2f} ms)\n"

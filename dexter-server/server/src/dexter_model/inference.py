@@ -433,6 +433,244 @@ class _CompiledFallback:
         return self.orig_fn(*args, **kwargs)
 
 
+def _autocast_signature() -> tuple[bool, torch.dtype | None]:
+    try:
+        enabled = bool(torch.is_autocast_enabled("cuda"))
+        dtype = torch.get_autocast_dtype("cuda") if enabled else None
+        return enabled, dtype
+    except Exception:
+        try:
+            enabled = bool(torch.is_autocast_enabled())
+            dtype = torch.get_autocast_gpu_dtype() if enabled else None
+            return enabled, dtype
+        except Exception:
+            return False, None
+
+
+def _tensor_graph_signature(tensor) -> tuple | None:
+    if not isinstance(tensor, Tensor):
+        return None
+    return (
+        tuple(tensor.shape),
+        tensor.dtype,
+        tensor.device.type,
+        tensor.device.index,
+    )
+
+
+def _prefix_graph_signature(prefix) -> tuple:
+    return (
+        _tensor_graph_signature(getattr(prefix, "embs", None)),
+        _tensor_graph_signature(getattr(prefix, "position_ids", None)),
+        _tensor_graph_signature(getattr(prefix, "pad_masks", None)),
+        _tensor_graph_signature(getattr(prefix, "att_masks", None)),
+        bool(getattr(prefix, "is_unpadded_causal", False)),
+        _autocast_signature(),
+    )
+
+
+@dataclass
+class _CudaGraphEntry:
+    graph: object
+    output: Tensor
+    static_embs: Tensor
+    static_position_ids: Tensor | None
+    static_pad_masks: Tensor | None
+    static_att_masks: Tensor | None
+    static_prefix: object
+
+    def copy_inputs(self, prefix) -> None:
+        self.static_embs.copy_(prefix.embs)
+        position_ids = getattr(prefix, "position_ids", None)
+        if self.static_position_ids is not None and isinstance(
+            position_ids, Tensor
+        ):
+            self.static_position_ids.copy_(position_ids)
+        pad_masks = getattr(prefix, "pad_masks", None)
+        if self.static_pad_masks is not None and isinstance(pad_masks, Tensor):
+            self.static_pad_masks.copy_(pad_masks)
+        att_masks = getattr(prefix, "att_masks", None)
+        if self.static_att_masks is not None and isinstance(att_masks, Tensor):
+            self.static_att_masks.copy_(att_masks)
+
+
+def _capture_cuda_graph(fn, *, warmup_runs: int = 3, device=None):
+    """Capture fn() into a CUDA Graph, cleaning up safely on capture failure."""
+    stream = torch.cuda.Stream(device=device)
+    current = torch.cuda.current_stream(device)
+    stream.wait_stream(current)
+    with torch.cuda.stream(stream):
+        for _ in range(max(1, warmup_runs)):
+            fn()
+    current.wait_stream(stream)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            graph.capture_begin()
+            try:
+                output = fn()
+            except Exception:
+                try:
+                    graph.capture_end()
+                except Exception:
+                    pass
+                raise
+            graph.capture_end()
+    except Exception:
+        try:
+            torch.cuda.synchronize(device)
+        except Exception:
+            pass
+        cleanup_device = device
+        if cleanup_device is None:
+            try:
+                cleanup_device = torch.device("cuda", torch.cuda.current_device())
+            except Exception:
+                cleanup_device = None
+        if cleanup_device is not None:
+            for _ in range(2):
+                try:
+                    probe = torch.empty(1, device=cleanup_device)
+                    probe.zero_()
+                    torch.cuda.synchronize(cleanup_device)
+                    break
+                except Exception:
+                    continue
+        raise
+    graph.replay()
+    return graph, output
+
+
+class _CudaGraphPrefix:
+    """Shape-keyed CUDA Graph capture/replay wrapper around encode_prefix."""
+
+    def __init__(
+        self,
+        orig_fn,
+        *,
+        max_entries: int = 4,
+        warmup_runs: int = 3,
+        on_capture=None,
+        on_failure=None,
+    ) -> None:
+        self.orig_fn = orig_fn
+        self._max_entries = max(1, max_entries)
+        self._warmup_runs = max(1, warmup_runs)
+        self._on_capture = on_capture
+        self._on_failure = on_failure
+        self._entries: OrderedDict[tuple, _CudaGraphEntry] = OrderedDict()
+        self._lock = threading.RLock()
+        self._disabled = False
+        self._captured_once = False
+        self._warned = False
+
+    @property
+    def is_active(self) -> bool:
+        return self._captured_once and not self._disabled
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._captured_once = False
+
+    def _warn_once(self, message: str) -> None:
+        if self._warned:
+            return
+        self._warned = True
+        log.warning(message)
+
+    def _mark_failed(self, exc: Exception) -> None:
+        self._disabled = True
+        self._captured_once = False
+        self._warn_once(
+            "CUDA graph capture/replay failed, falling back to eager execution: "
+            f"{exc}"
+        )
+        if self._on_failure is not None:
+            self._on_failure()
+
+    @staticmethod
+    def _copy_or_none(tensor):
+        return tensor.detach().clone() if isinstance(tensor, Tensor) else None
+
+    def _capture(self, prefix) -> _CudaGraphEntry:
+        static_embs = self._copy_or_none(prefix.embs)
+        assert static_embs is not None
+        static_position_ids = self._copy_or_none(
+            getattr(prefix, "position_ids", None)
+        )
+        static_pad_masks = self._copy_or_none(getattr(prefix, "pad_masks", None))
+        static_att_masks = self._copy_or_none(getattr(prefix, "att_masks", None))
+        static_prefix = copy.copy(prefix)
+        static_prefix.embs = static_embs
+        if static_position_ids is not None:
+            static_prefix.position_ids = static_position_ids
+        if static_pad_masks is not None:
+            static_prefix.pad_masks = static_pad_masks
+        if static_att_masks is not None:
+            static_prefix.att_masks = static_att_masks
+
+        graph, output = _capture_cuda_graph(
+            lambda: self.orig_fn(static_prefix),
+            warmup_runs=self._warmup_runs,
+            device=static_embs.device,
+        )
+        return _CudaGraphEntry(
+            graph,
+            output,
+            static_embs,
+            static_position_ids,
+            static_pad_masks,
+            static_att_masks,
+            static_prefix,
+        )
+
+    def __call__(self, prefix):
+        embs = getattr(prefix, "embs", None)
+        if (
+            self._disabled
+            or torch.is_grad_enabled()
+            or not torch.cuda.is_available()
+            or not isinstance(embs, Tensor)
+            or not embs.is_cuda
+        ):
+            return self.orig_fn(prefix)
+        key = _prefix_graph_signature(prefix)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            else:
+                if len(self._entries) >= self._max_entries:
+                    self._warn_once(
+                        "CUDA graph cache is full; falling back to eager for "
+                        "a new input shape"
+                    )
+                    return self.orig_fn(prefix)
+                try:
+                    entry = self._capture(prefix)
+                except Exception as exc:
+                    try:
+                        torch.cuda.synchronize(embs.device)
+                    except Exception:
+                        pass
+                    self._mark_failed(exc)
+                    return self.orig_fn(prefix)
+                self._entries[key] = entry
+                self._captured_once = True
+                if self._on_capture is not None:
+                    self._on_capture()
+        try:
+            entry.copy_inputs(prefix)
+            entry.graph.replay()
+            return entry.output.clone()
+        except Exception as exc:
+            self._mark_failed(exc)
+            return self.orig_fn(prefix)
+
+
 def run_inference(
     policy,
     batch: dict,
@@ -576,6 +814,7 @@ class PyTorchBackend:
         action_stats: dict,
         *,
         frame_cache: FrameDecodeCache | None = None,
+        use_cuda_graphs: bool = False,
     ):
         validate_cursor_normalization(preprocessor, ("action", "observation.state"))
         self.policy = policy
@@ -595,10 +834,47 @@ class PyTorchBackend:
         self.nvjpeg_active: bool = (
             self.target_device.type == "cuda" and nvjpeg_cuda_available()
         )
+        self.cuda_graphs_active: bool = False
+        self._graph_prefix: _CudaGraphPrefix | None = None
+        if use_cuda_graphs:
+            self.enable_cuda_graphs()
+
+    def enable_cuda_graphs(self) -> bool:
+        if self.target_device.type != "cuda" or not torch.cuda.is_available():
+            return False
+        if not (
+            hasattr(torch.cuda, "CUDAGraph") and hasattr(torch.cuda, "graph")
+        ):
+            return False
+        if self._graph_prefix is None:
+            model = getattr(self.policy, "model", None)
+            orig = getattr(model, "encode_prefix", None)
+            if not callable(orig):
+                return False
+            if isinstance(orig, _CudaGraphPrefix):
+                self._graph_prefix = orig
+            else:
+                wrapper = _CudaGraphPrefix(
+                    orig,
+                    on_capture=self._mark_cuda_graphs_captured,
+                    on_failure=self._mark_cuda_graphs_inactive,
+                )
+                model.encode_prefix = wrapper
+                self._graph_prefix = wrapper
+        return True
+
+    def _mark_cuda_graphs_captured(self) -> None:
+        self.cuda_graphs_active = True
+
+    def _mark_cuda_graphs_inactive(self) -> None:
+        self.cuda_graphs_active = False
 
     def sleep(self) -> bool:
         if self.target_device.type != "cuda" or self.is_asleep:
             return False
+        if self._graph_prefix is not None:
+            self._graph_prefix.clear()
+        self.cuda_graphs_active = False
         self.policy.to("cpu")
         for owner in (
             self.policy,
@@ -823,6 +1099,7 @@ def setup_backend(
     pointer_fp32: bool = False,
     compile_model: bool = False,
     quantize: str | None = None,
+    use_cuda_graphs: bool = False,
 ) -> PyTorchBackend:
     summary: QuantizeSummary | None = None
     if quantize and quantize.strip().lower() != "none":
@@ -848,4 +1125,6 @@ def setup_backend(
                 backend,
             )
             backend.compile_active = True
+    if use_cuda_graphs:
+        backend.enable_cuda_graphs()
     return backend
