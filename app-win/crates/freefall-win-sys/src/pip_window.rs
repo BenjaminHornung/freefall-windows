@@ -355,13 +355,13 @@ mod win_impl {
         DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-        GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-        RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, NULL_PEN, OUT_DEFAULT_PRECIS,
-        PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
+        DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GdiFlush, GetTextExtentPoint32W,
+        HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -384,13 +384,18 @@ mod win_impl {
     // Freefall design tokens stored in Win32 COLORREF (0x00BBGGRR) form.
     const COLOR_BACKDROP: u32 = 0x001C1715; // #15171C deep canvas letterbox
     const COLOR_FOOTER: u32 = 0x00261F1D; // #1D1F26 dark chrome / footer
-    const COLOR_PILL: u32 = 0x00382E2B; // #2B2E38 hairline divider / idle pill
-    const COLOR_PILL_HOVER: u32 = 0x004A3C38; // #383C4A hover pill
-    const COLOR_ACCENT: u32 = 0x004672FF; // #FF7246 canopy orange
+    // Button and badge tokens mirror freefall_app::theme (BUTTON, BUTTON_BORDER,
+    // BUTTON_PRESSED, CUTAWAY_ACTIVE, CANOPY_TEXT and a 14 % Canopy tint).
+    const COLOR_PILL: u32 = 0x00392E2A; // #2A2E39 divider / idle button
+    const COLOR_PILL_HOVER: u32 = 0x00473934; // #343947 hover button
+    const COLOR_BUTTON_BORDER: u32 = 0x004E3F39; // #393F4E button border
+    const COLOR_BADGE_FILL: u32 = 0x0028283D; // #3D2828 canopy-tinted badge
+    const COLOR_BADGE_BORDER: u32 = 0x002B3B7C; // #7C3B2B canopy badge border
+    const COLOR_BADGE_TEXT: u32 = 0x00668FFF; // #FF8F66 canopy label
     const COLOR_LIVE_GREEN: u32 = 0x008BC938; // #38C98B landed green
+    const COLOR_WINDOW_BORDER: u32 = 0x004C3F3A; // #3A3F4C panel border
     const COLOR_TEXT_PRIMARY: u32 = 0x00F7F4F3; // #F3F4F7
-    const COLOR_TEXT_SECONDARY: u32 = 0x00B5A9A4; // #A4A9B5
-    const COLOR_CLOSE_HOVER: u32 = 0x005A36E3; // #E3365A cutaway red
+    const COLOR_CLOSE_HOVER: u32 = 0x005436D9; // #D93654 cutaway crimson
     const COLOR_WHITE: u32 = 0x00FFFFFF;
 
     const BTN_UNPARK: usize = 0;
@@ -497,7 +502,7 @@ mod win_impl {
             std::ptr::addr_of!(corner_preference).cast(),
             size_of_val(&corner_preference) as u32,
         );
-        let border_color: u32 = COLOR_ACCENT;
+        let border_color: u32 = COLOR_WINDOW_BORDER;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -559,45 +564,77 @@ mod win_impl {
         let _ = DeleteObject(brush);
     }
 
-    unsafe fn fill_pip_round_rect(hdc: HDC, rect: [i32; 4], radius: i32, color: u32) {
-        if rect[2] <= rect[0] || rect[3] <= rect[1] {
-            return;
-        }
-        let brush = CreateSolidBrush(COLORREF(color));
-        if brush.0.is_null() {
-            return;
-        }
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        let roundness = radius.saturating_mul(2);
-        let _ = RoundRect(
-            hdc,
-            rect[0],
-            rect[1],
-            rect[2],
-            rect[3],
-            roundness,
-            roundness,
-        );
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(brush);
+    /// Pixels of the off-screen 32-bpp DIB the footer is painted into. Shapes
+    /// are filled with signed-distance coverage so pills and buttons get the
+    /// same anti-aliased curves as the main Freefall panel instead of GDI
+    /// `RoundRect` stair-steps.
+    struct PipPixels {
+        bits: *mut u32,
+        width: i32,
+        height: i32,
     }
 
-    unsafe fn fill_pip_ellipse(hdc: HDC, left: i32, top: i32, size: i32, color: u32) {
-        if size <= 0 {
-            return;
+    impl PipPixels {
+        /// Blends `colorref` into the pixels where `coverage` returns > 0.
+        unsafe fn shade(&self, rect: [i32; 4], color: u32, coverage: impl Fn(f32, f32) -> f32) {
+            // GDI may have pending fills/text on this DIB; flush before CPU writes.
+            let _ = GdiFlush();
+            let (r, g, b) = (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF);
+            for y in rect[1].max(0)..rect[3].min(self.height) {
+                for x in rect[0].max(0)..rect[2].min(self.width) {
+                    let alpha = coverage(x as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0);
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let pixel = self.bits.add((y * self.width + x) as usize);
+                    let dst = *pixel;
+                    let mixc = |d: u32, s: u32| {
+                        (d as f32 + (s as f32 - d as f32) * alpha).round() as u32 & 0xFF
+                    };
+                    let red = mixc((dst >> 16) & 0xFF, r);
+                    let green = mixc((dst >> 8) & 0xFF, g);
+                    let blue = mixc(dst & 0xFF, b);
+                    *pixel = (red << 16) | (green << 8) | blue;
+                }
+            }
         }
-        let brush = CreateSolidBrush(COLORREF(color));
-        if brush.0.is_null() {
-            return;
+
+        /// Fills an anti-aliased rounded rect given as `[left, top, right, bottom]`.
+        unsafe fn fill_round_rect(&self, rect: [i32; 4], radius: f32, color: u32) {
+            if rect[2] <= rect[0] || rect[3] <= rect[1] {
+                return;
+            }
+            let (left, top, right, bottom) =
+                (rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32);
+            let radius = radius.max(0.0).min((right - left) * 0.5).min((bottom - top) * 0.5);
+            self.shade(rect, color, |px, py| {
+                let qx = (px - (left + right) * 0.5).abs() - ((right - left) * 0.5 - radius);
+                let qy = (py - (top + bottom) * 0.5).abs() - ((bottom - top) * 0.5 - radius);
+                let distance =
+                    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+                0.5 - distance
+            });
         }
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        let _ = Ellipse(hdc, left, top, left + size, top + size);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(brush);
+
+        /// Fills a rounded body with a crisp 1 px border.
+        unsafe fn draw_round_card(&self, rect: [i32; 4], radius: f32, fill: u32, border: u32) {
+            self.fill_round_rect(rect, radius, border);
+            self.fill_round_rect(
+                [rect[0] + 1, rect[1] + 1, rect[2] - 1, rect[3] - 1],
+                (radius - 1.0).max(0.0),
+                fill,
+            );
+        }
+
+        unsafe fn fill_circle(&self, cx: f32, cy: f32, radius: f32, color: u32) {
+            let bounds = [
+                (cx - radius - 1.0).floor() as i32,
+                (cy - radius - 1.0).floor() as i32,
+                (cx + radius + 1.0).ceil() as i32,
+                (cy + radius + 1.0).ceil() as i32,
+            ];
+            self.shade(bounds, color, |px, py| 0.5 - ((px - cx).hypot(py - cy) - radius));
+        }
     }
 
     unsafe fn measure_pip_text(hdc: HDC, text: &str) -> i32 {
@@ -639,6 +676,7 @@ mod win_impl {
 
     unsafe fn draw_pip_button(
         hdc: HDC,
+        pixels: &PipPixels,
         rect: [i32; 4],
         label: &str,
         hovered: bool,
@@ -647,25 +685,12 @@ mod win_impl {
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             return;
         }
-        let fill_color = if hovered {
-            if destructive {
-                COLOR_CLOSE_HOVER
-            } else {
-                COLOR_PILL_HOVER
-            }
-        } else {
-            COLOR_PILL
+        let (fill_color, border_color, text_color) = match (hovered, destructive) {
+            (true, true) => (COLOR_CLOSE_HOVER, COLOR_CLOSE_HOVER, COLOR_WHITE),
+            (true, false) => (COLOR_PILL_HOVER, COLOR_BUTTON_BORDER, COLOR_TEXT_PRIMARY),
+            (false, _) => (COLOR_PILL, COLOR_BUTTON_BORDER, COLOR_TEXT_PRIMARY),
         };
-        fill_pip_round_rect(hdc, rect, 6, fill_color);
-        let text_color = if hovered {
-            if destructive {
-                COLOR_WHITE
-            } else {
-                COLOR_TEXT_PRIMARY
-            }
-        } else {
-            COLOR_TEXT_SECONDARY
-        };
+        pixels.draw_round_card(rect, 7.0, fill_color, border_color);
         let inset = 2.min((rect[2] - rect[0]) / 2);
         let text_rect = [rect[0] + inset, rect[1], rect[2] - inset, rect[3]];
         draw_pip_text(hdc, label, text_rect, text_color, DT_CENTER | DT_END_ELLIPSIS);
@@ -841,11 +866,36 @@ mod win_impl {
         if mem_dc.0.is_null() {
             return;
         }
-        let bitmap = CreateCompatibleBitmap(hdc, width, height);
-        if bitmap.0.is_null() {
-            let _ = DeleteDC(mem_dc);
-            return;
-        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = match CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bitmap) if !bits.is_null() => bitmap,
+            Ok(bitmap) => {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(mem_dc);
+                return;
+            }
+            Err(_) => {
+                let _ = DeleteDC(mem_dc);
+                return;
+            }
+        };
+        let pixels = PipPixels {
+            bits: bits.cast(),
+            width,
+            height,
+        };
         let old_bitmap = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
         let old_font = if font.0.is_null() {
             None
@@ -871,12 +921,10 @@ mod win_impl {
             let content_right = layout.btn_unpark[0].saturating_sub(8);
             if content_right > content_left {
                 let dot_size = 8.min(footer_h);
-                let dot_y = center_y - dot_size / 2;
-                fill_pip_ellipse(
-                    mem_dc,
-                    content_left,
-                    dot_y,
-                    dot_size,
+                pixels.fill_circle(
+                    content_left as f32 + dot_size as f32 / 2.0,
+                    footer[1] as f32 + footer_h as f32 / 2.0,
+                    dot_size as f32 / 2.0 - 0.5,
                     COLOR_LIVE_GREEN,
                 );
                 let mut cursor_x = content_left + dot_size + 8;
@@ -890,7 +938,7 @@ mod win_impl {
                     if pill_w >= 10 {
                         let pill_rect =
                             [cursor_x, pill_top, cursor_x + pill_w, pill_top + pill_h];
-                        fill_pip_round_rect(mem_dc, pill_rect, pill_h / 2, COLOR_PILL);
+                        pixels.draw_round_card(pill_rect, (pill_h / 2) as f32, COLOR_BADGE_FILL, COLOR_BADGE_BORDER);
                         let inset = 8.min((pill_w - 2) / 2);
                         draw_pip_text(
                             mem_dc,
@@ -901,7 +949,7 @@ mod win_impl {
                                 pill_rect[2] - inset,
                                 pill_top + pill_h,
                             ],
-                            COLOR_ACCENT,
+                            COLOR_BADGE_TEXT,
                             DT_CENTER | DT_END_ELLIPSIS,
                         );
                         cursor_x += pill_w + 8;
@@ -922,6 +970,7 @@ mod win_impl {
 
         draw_pip_button(
             mem_dc,
+            &pixels,
             layout.btn_unpark,
             "Unpark",
             hovered == Some(BTN_UNPARK),
@@ -929,6 +978,7 @@ mod win_impl {
         );
         draw_pip_button(
             mem_dc,
+            &pixels,
             layout.btn_focus,
             "Focus",
             hovered == Some(BTN_FOCUS),
@@ -936,6 +986,7 @@ mod win_impl {
         );
         draw_pip_button(
             mem_dc,
+            &pixels,
             layout.btn_close,
             "Close",
             hovered == Some(BTN_CLOSE),

@@ -7,6 +7,8 @@
 
 use std::collections::VecDeque;
 
+use crate::theme::{drop_shape_distance, rounded_rect_distance, DROP_GRID};
+
 /// Visual state of the Freefall Drop companion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayBuddyState {
@@ -618,7 +620,7 @@ impl Canvas {
         let y1 = (bottom + 1.0).ceil().min(self.height as f32) as i32;
         for y in y0..y1 {
             for x in x0..x1 {
-                let sd = sd_rounded_rect(
+                let sd = rounded_rect_distance(
                     x as f32 + 0.5,
                     y as f32 + 0.5,
                     left,
@@ -660,7 +662,7 @@ impl Canvas {
         let y1 = (bottom + 1.0).ceil().min(self.height as f32) as i32;
         for y in y0..y1 {
             for x in x0..x1 {
-                let sd = sd_rounded_rect(
+                let sd = rounded_rect_distance(
                     x as f32 + 0.5,
                     y as f32 + 0.5,
                     left,
@@ -706,7 +708,7 @@ impl Canvas {
             .min(self.height as f32) as i32;
         for y in y0..y1 {
             for x in x0..x1 {
-                let sd = sd_rounded_rect(
+                let sd = rounded_rect_distance(
                     x as f32 + 0.5,
                     y as f32 + 0.5,
                     left,
@@ -725,104 +727,8 @@ impl Canvas {
     }
 }
 
-fn sd_rounded_rect(
-    px: f32,
-    py: f32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-) -> f32 {
-    let cx = (left + right) * 0.5;
-    let cy = (top + bottom) * 0.5;
-    let hx = (right - left) * 0.5;
-    let hy = (bottom - top) * 0.5;
-    let qx = (px - cx).abs() - (hx - radius);
-    let qy = (py - cy).abs() - (hy - radius);
-    let outside = qx.max(0.0).hypot(qy.max(0.0));
-    let inside = qx.max(qy).min(0.0);
-    outside + inside - radius
-}
-
-fn sd_triangle(p: (f32, f32), p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
-    let e0 = (p1.0 - p0.0, p1.1 - p0.1);
-    let e1 = (p2.0 - p1.0, p2.1 - p1.1);
-    let e2 = (p0.0 - p2.0, p0.1 - p2.1);
-    let v0 = (p.0 - p0.0, p.1 - p0.1);
-    let v1 = (p.0 - p1.0, p.1 - p1.1);
-    let v2 = (p.0 - p2.0, p.1 - p2.1);
-
-    let project = |v: (f32, f32), e: (f32, f32)| -> (f32, f32) {
-        let denom = (e.0 * e.0 + e.1 * e.1).max(1e-8);
-        let t = ((v.0 * e.0 + v.1 * e.1) / denom).clamp(0.0, 1.0);
-        (v.0 - e.0 * t, v.1 - e.1 * t)
-    };
-    let pq0 = project(v0, e0);
-    let pq1 = project(v1, e1);
-    let pq2 = project(v2, e2);
-    let winding = (e0.0 * e2.1 - e0.1 * e2.0).signum();
-    let cross = |v: (f32, f32), e: (f32, f32)| winding * (v.0 * e.1 - v.1 * e.0);
-
-    let d0 = (pq0.0 * pq0.0 + pq0.1 * pq0.1, cross(v0, e0));
-    let d1 = (pq1.0 * pq1.0 + pq1.1 * pq1.1, cross(v1, e1));
-    let d2 = (pq2.0 * pq2.0 + pq2.1 * pq2.1, cross(v2, e2));
-    let d = if d0.0 < d1.0 { d0 } else { d1 };
-    let d = if d2.0 < d.0 { d2 } else { d };
-    if d.1 > 0.0 {
-        -d.0.sqrt()
-    } else {
-        d.0.sqrt()
-    }
-}
-
-struct TeardropGeometry {
-    tip: (f32, f32),
-    center: (f32, f32),
-    radius: f32,
-    tangent_a: (f32, f32),
-    tangent_b: (f32, f32),
-}
-
-impl TeardropGeometry {
-    fn new() -> Self {
-        let tip = (3.0_f32, 3.0_f32);
-        let center = (16.0_f32, 16.0_f32);
-        let radius = 9.0_f32;
-        let dx = center.0 - tip.0;
-        let dy = center.1 - tip.1;
-        let distance = (dx * dx + dy * dy).sqrt();
-        let ux = dx / distance;
-        let uy = dy / distance;
-        let vx = -uy;
-        let vy = ux;
-        let tangent_length_sq = distance * distance - radius * radius;
-        let tangent_length = tangent_length_sq.max(0.0).sqrt();
-        let along = tangent_length_sq / distance;
-        let across = tangent_length * radius / distance;
-        let tangent_a = (
-            tip.0 + ux * along + vx * across,
-            tip.1 + uy * along + vy * across,
-        );
-        let tangent_b = (
-            tip.0 + ux * along - vx * across,
-            tip.1 + uy * along - vy * across,
-        );
-        Self {
-            tip,
-            center,
-            radius,
-            tangent_a,
-            tangent_b,
-        }
-    }
-
-    fn signed_distance(&self, x: f32, y: f32) -> f32 {
-        let circle = (x - self.center.0).hypot(y - self.center.1) - self.radius;
-        let cone = sd_triangle((x, y), self.tip, self.tangent_a, self.tangent_b);
-        circle.min(cone)
-    }
-}
+/// Center of the Drop bulb on the 28-unit grid (used by the thinking ring).
+const DROP_BULB_CENTER: (f32, f32) = (16.0, 16.0);
 
 /// Renders the iconic Freefall Drop cursor as premultiplied BGRA pixels.
 ///
@@ -836,11 +742,15 @@ pub fn render_drop_cursor_bgra(size: u32, state: OverlayBuddyState, shimmer_phas
         return canvas.into_pixels();
     }
 
-    let geometry = TeardropGeometry::new();
-    let scale = size as f32 / 28.0;
+    let scale = size as f32 / DROP_GRID;
     let fill_color = state_color(state);
-    let outline_width = 1.8_f32;
-    let shadow_offset = (0.9_f32, 1.3_f32);
+    // A light sheen toward the tip and a slightly deeper base give the drop
+    // volume; the bulb center keeps the exact state color.
+    let sheen = mix_rgb(fill_color, (255, 255, 255), 0.22);
+    let base = mix_rgb(fill_color, (0, 0, 0), 0.12);
+    let outline_width = 1.6_f32;
+    let shadow_offset = (0.6_f32, 1.4_f32);
+    let shadow_blur = 2.6_f32;
     let phase = if shimmer_phase.is_finite() {
         shimmer_phase.rem_euclid(1.0)
     } else {
@@ -861,17 +771,17 @@ pub fn render_drop_cursor_bgra(size: u32, state: OverlayBuddyState, shimmer_phas
                 let ly = (py as f32 + sub_y) / scale;
 
                 let shadow_sd =
-                    geometry.signed_distance(lx - shadow_offset.0, ly - shadow_offset.1) * scale;
-                shadow_sum += (0.5 - shadow_sd / 3.2).clamp(0.0, 1.0);
+                    drop_shape_distance(lx - shadow_offset.0, ly - shadow_offset.1) * scale;
+                let t = ((shadow_blur - shadow_sd) / (2.0 * shadow_blur)).clamp(0.0, 1.0);
+                shadow_sum += t * t * (3.0 - 2.0 * t);
 
-                let sd = geometry.signed_distance(lx, ly);
-                let sd_px = sd * scale;
+                let sd_px = drop_shape_distance(lx, ly) * scale;
                 white_sum += (0.5 - sd_px).clamp(0.0, 1.0);
                 fill_sum += (0.5 - (sd_px + outline_width * scale)).clamp(0.0, 1.0);
 
                 if thinking {
-                    let dx = lx - geometry.center.0;
-                    let dy = ly - geometry.center.1;
+                    let dx = lx - DROP_BULB_CENTER.0;
+                    let dy = ly - DROP_BULB_CENTER.1;
                     let distance = dx.hypot(dy);
                     let ring_sd = ((distance - 10.8).abs() - 0.35) * scale;
                     let ring_cov = (0.5 - ring_sd).clamp(0.0, 1.0);
@@ -882,7 +792,7 @@ pub fn render_drop_cursor_bgra(size: u32, state: OverlayBuddyState, shimmer_phas
                 }
             }
 
-            let shadow_alpha = (shadow_sum * 0.25) * 0.30;
+            let shadow_alpha = (shadow_sum * 0.25) * 0.34;
             let shimmer_alpha = (shimmer_sum * 0.25) * 0.45;
             let white_alpha = white_sum * 0.25;
             let fill_alpha = fill_sum * 0.25;
@@ -893,11 +803,42 @@ pub fn render_drop_cursor_bgra(size: u32, state: OverlayBuddyState, shimmer_phas
                 canvas.blend_coverage(x, y, (255, 255, 255), shimmer_alpha);
             }
             canvas.blend_coverage(x, y, (255, 255, 255), white_alpha);
-            canvas.blend_coverage(x, y, fill_color, fill_alpha);
+            if fill_alpha > 0.0 {
+                let lx = (px as f32 + 0.5) / scale;
+                let ly = (py as f32 + 0.5) / scale;
+                let color = drop_body_color(lx, ly, fill_color, sheen, base);
+                canvas.blend_coverage(x, y, color, fill_alpha);
+            }
         }
     }
 
     canvas.into_pixels()
+}
+
+/// Diagonal body gradient: sheen toward the tip, the exact state color across
+/// the bulb center, and a slightly deeper tone at the lower-right base.
+fn drop_body_color(
+    lx: f32,
+    ly: f32,
+    fill: (u8, u8, u8),
+    sheen: (u8, u8, u8),
+    base: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    const FLAT_BAND: f32 = 0.18;
+    let along = ((lx + ly) - (DROP_BULB_CENTER.0 + DROP_BULB_CENTER.1)) / 18.0;
+    if along < -FLAT_BAND {
+        mix_rgb(fill, sheen, (-along - FLAT_BAND) / (1.0 - FLAT_BAND))
+    } else if along > FLAT_BAND {
+        mix_rgb(fill, base, (along - FLAT_BAND) / (1.0 - FLAT_BAND))
+    } else {
+        fill
+    }
+}
+
+fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * t).round() as u8;
+    (lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1023,7 +964,7 @@ pub fn render_ink_rect_bgra(w: u32, h: u32, accent_rgb: (u8, u8, u8), alpha_scal
         for x in 0..w as i32 {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            let sd = sd_rounded_rect(px, py, left, top, right, bottom, radius);
+            let sd = rounded_rect_distance(px, py, left, top, right, bottom, radius);
 
             if sd > 0.0 {
                 let glow = (1.0 - sd / 4.0).max(0.0);
@@ -1067,12 +1008,11 @@ mod platform {
         POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-        GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HDC, HFONT,
-        HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, DrawTextW, GetDC,
+        GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS,
+        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD, HDC, HFONT,
+        HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1100,10 +1040,10 @@ mod platform {
     const CURSOR_SPRITE_SIZE: u32 = 56;
 
     const HUD_CANVAS_W: i32 = 368;
-    const HUD_MARGIN: i32 = 4;
+    const HUD_MARGIN: i32 = 10;
     const HUD_PILL_H: i32 = 40;
     const HUD_SPEECH_H: i32 = 30;
-    const HUD_GAP: i32 = 6;
+    const HUD_GAP: i32 = 5;
     const HUD_CANVAS_H: i32 = HUD_MARGIN * 2 + HUD_PILL_H;
     const HUD_CANVAS_H_SPEECH: i32 = HUD_MARGIN * 2 + HUD_PILL_H + HUD_GAP + HUD_SPEECH_H;
     const HUD_BORDER: (u8, u8, u8) = (0x3A, 0x3F, 0x4D);
@@ -1503,16 +1443,16 @@ mod platform {
         let pill_top = HUD_MARGIN as f32;
         let pill_right = (HUD_CANVAS_W - HUD_MARGIN) as f32;
         let pill_bottom = (HUD_MARGIN + HUD_PILL_H) as f32;
-        let pill_radius = 18.0;
+        let pill_radius = (HUD_PILL_H / 2) as f32;
         canvas.draw_rounded_shadow(
             pill_left,
             pill_top,
             pill_right,
             pill_bottom,
             pill_radius,
-            2.0,
-            4.0,
-            0.34,
+            2.5,
+            6.5,
+            0.36,
         );
         canvas.fill_rounded_rect(
             pill_left,
@@ -1571,9 +1511,9 @@ mod platform {
                 speech_right,
                 speech_bottom,
                 speech_radius,
-                1.5,
-                3.5,
-                0.30,
+                2.0,
+                5.5,
+                0.32,
             );
             canvas.fill_rounded_rect(
                 speech_left,
@@ -1617,22 +1557,7 @@ mod platform {
     }
 
     unsafe fn create_hud_font(height: i32, weight: i32) -> HFONT {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Segoe UI"),
-        )
+        crate::theme::create_ui_font(height, weight)
     }
 
     unsafe fn draw_gdi_text(
@@ -1723,10 +1648,10 @@ mod platform {
                 mem_dc,
                 label,
                 RECT {
-                    left: 36,
-                    top: 4,
-                    right: 208,
-                    bottom: 44,
+                    left: 42,
+                    top: 10,
+                    right: 214,
+                    bottom: 50,
                 },
                 HUD_TEXT_PRIMARY,
                 label_font,
@@ -1736,10 +1661,10 @@ mod platform {
                 mem_dc,
                 metrics,
                 RECT {
-                    left: 212,
-                    top: 4,
-                    right: 354,
-                    bottom: 44,
+                    left: 218,
+                    top: 10,
+                    right: 348,
+                    bottom: 50,
                 },
                 HUD_TEXT_SECONDARY,
                 metrics_font,
@@ -1750,10 +1675,10 @@ mod platform {
                 mem_dc,
                 label,
                 RECT {
-                    left: 36,
-                    top: 4,
-                    right: 354,
-                    bottom: 44,
+                    left: 42,
+                    top: 10,
+                    right: 348,
+                    bottom: 50,
                 },
                 HUD_TEXT_PRIMARY,
                 label_font,
@@ -1767,10 +1692,10 @@ mod platform {
                     mem_dc,
                     speech,
                     RECT {
-                        left: 27,
-                        top: 50,
-                        right: 354,
-                        bottom: 80,
+                        left: 33,
+                        top: 55,
+                        right: 348,
+                        bottom: 85,
                     },
                     HUD_TEXT_PRIMARY,
                     speech_font,
