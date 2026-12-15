@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient, SessionHandle};
-use freefall_core::commands::{parse_command_line, ParsedCommand};
+use freefall_core::commands::{
+    parse_command_line, ExpectTarget, MouseButton, ParsedCommand, SemanticTarget,
+};
 use freefall_core::frame_gate::FrameGate;
 use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
@@ -475,16 +477,47 @@ where
     .map_err(|err| anyhow!("UIA blocking task failed: {err}"))?
 }
 
+async fn query_ax_cached_async(
+    actuator: &SharedBgActuator,
+    target_app: Option<String>,
+    max_age_ms: u64,
+    fresh: bool,
+) -> Result<(AxSnapshot, u64, u64)> {
+    run_uia_blocking(actuator, move |bg| {
+        let cached = bg.query_cached(target_app.as_deref(), max_age_ms, fresh)?;
+        let windows: Vec<[i32; 4]> = list_visible_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| {
+                target_app.as_deref().map_or(true, |t| {
+                    let tl = t.to_ascii_lowercase();
+                    w.exe.to_ascii_lowercase().contains(&tl)
+                        || w.title.to_ascii_lowercase().contains(&tl)
+                })
+            })
+            .map(|w| w.rect)
+            .collect();
+        let frame = windows.first().map(|r| [r[2], r[3]]);
+        Ok((
+            AxSnapshot {
+                windows,
+                frame,
+                elements: cached.elements,
+            },
+            cached.age_ms,
+            cached.seq,
+        ))
+    })
+    .await
+}
+
 async fn query_ax_async(
     actuator: &SharedBgActuator,
     target_app: Option<String>,
 ) -> Result<AxSnapshot> {
-    run_uia_blocking(actuator, move |bg| {
-        // MERGE_HOOK_P4_UIA_CACHE: replace `bg.query(...)` with
-        // `bg.query_cached(target_app.as_deref(), 250, false)` once P4-UIA-Cache merges.
-        bg.query(target_app.as_deref())
-    })
-    .await
+    query_ax_cached_async(actuator, target_app, 250, false)
+        .await
+        .map(|(snap, _, _)| snap)
 }
 
 async fn act_element_async(
@@ -1075,12 +1108,13 @@ pub async fn run_client_session(
                                 let _ = ui_tx.send(UiBridgeEvent::Log(format!("[{mode}] {}", cmd.line)));
                                 let step_started = Instant::now();
                                 let mut explicit_wait = false;
-                                let exec_res = match parse_command_line(&cmd.line) {
+                                let exec_res_and_abort = match parse_command_line(&cmd.line) {
                                     Ok(parsed) => {
                                         explicit_wait = matches!(
                                             &parsed,
                                             ParsedCommand::Wait { .. }
                                                 | ParsedCommand::WaitChange { .. }
+                                                | ParsedCommand::WaitSettle { .. }
                                                 | ParsedCommand::WaitUi { .. }
                                         );
                                         held.observe(&parsed);
@@ -1098,7 +1132,8 @@ pub async fn run_client_session(
                                                 y: point.y,
                                             });
                                         }
-                                        match &parsed {
+                                        let mut abort_batch = false;
+                                        let exec_res = match &parsed {
                                             ParsedCommand::WaitChange { ms } => {
                                                 execute_wait_settle(
                                                     &shared_cap,
@@ -1108,6 +1143,18 @@ pub async fn run_client_session(
                                                     &mut last_cap_ms,
                                                     SETTLE_QUIET_MS,
                                                     *ms as u64,
+                                                )
+                                                .await
+                                            }
+                                            ParsedCommand::WaitSettle { quiet_ms, max_ms } => {
+                                                execute_wait_settle(
+                                                    &shared_cap,
+                                                    &handle,
+                                                    &ui_tx,
+                                                    &mut last_shot,
+                                                    &mut last_cap_ms,
+                                                    *quiet_ms,
+                                                    *max_ms,
                                                 )
                                                 .await
                                             }
@@ -1122,8 +1169,6 @@ pub async fn run_client_session(
                                                         matched = true;
                                                         break;
                                                     }
-                                                    // MERGE_HOOK_P4_UIA_CACHE: use query_cached(target, 250, false)
-                                                    // once the P4-UIA-Cache query_cache API merges.
                                                     if let Ok(snap) = query_ax_async(
                                                         &bg_act,
                                                         config.target_app.clone(),
@@ -1161,6 +1206,243 @@ pub async fn run_client_session(
                                                     ))
                                                 }
                                             }
+                                            ParsedCommand::Expect { target, timeout_ms } => {
+                                                let deadline = Instant::now()
+                                                    + Duration::from_millis(*timeout_ms);
+                                                let ocr_index = ocr_worker.index();
+                                                let mut satisfied;
+                                                loop {
+                                                    satisfied = match target {
+                                                        ExpectTarget::Window(pat) => {
+                                                            let wins = list_visible_windows()
+                                                                .unwrap_or_default();
+                                                            check_expect_window(&wins, pat)
+                                                        }
+                                                        ExpectTarget::Text(pat) => !ocr_index
+                                                            .lock()
+                                                            .unwrap()
+                                                            .find(pat)
+                                                            .is_empty(),
+                                                        ExpectTarget::Ui(pat) => query_ax_async(
+                                                            &bg_act,
+                                                            config.target_app.clone(),
+                                                        )
+                                                        .await
+                                                        .map(|snap| {
+                                                            check_expect_ax(&snap.elements, pat)
+                                                        })
+                                                        .unwrap_or(false),
+                                                    };
+                                                    if satisfied
+                                                        || *timeout_ms == 0
+                                                        || Instant::now() >= deadline
+                                                    {
+                                                        break;
+                                                    }
+                                                    let remaining = deadline
+                                                        .saturating_duration_since(Instant::now());
+                                                    tokio::time::sleep(
+                                                        remaining.min(Duration::from_millis(50)),
+                                                    )
+                                                    .await;
+                                                }
+                                                if satisfied {
+                                                    Ok(())
+                                                } else {
+                                                    abort_batch = true;
+                                                    Err(anyhow!("expect failed: {target:?}"))
+                                                }
+                                            }
+                                            ParsedCommand::ClickSemantic { target }
+                                            | ParsedCommand::TypeSemantic { target, .. } => {
+                                                let type_text = match &parsed {
+                                                    ParsedCommand::TypeSemantic { text, .. } => {
+                                                        Some(text.clone())
+                                                    }
+                                                    _ => None,
+                                                };
+                                                let resolved: Result<(i32, i32, Option<[i32; 4]>, Option<String>)> =
+                                                    match target {
+                                                        SemanticTarget::OcrText(pat) => {
+                                                            let hits = ocr_worker
+                                                                .index()
+                                                                .lock()
+                                                                .unwrap()
+                                                                .find(pat);
+                                                            if let Some(hit) = hits.first() {
+                                                                let cx = hit.x + hit.w / 2;
+                                                                let cy = hit.y + hit.h / 2;
+                                                                Ok((
+                                                                    cx,
+                                                                    cy,
+                                                                    Some([hit.x, hit.y, hit.w, hit.h]),
+                                                                    None,
+                                                                ))
+                                                            } else {
+                                                                Err(anyhow!(
+                                                                    "ocr target not found: {pat:?}"
+                                                                ))
+                                                            }
+                                                        }
+                                                        SemanticTarget::UiId(id)
+                                                        | SemanticTarget::UiName(id) => {
+                                                            let by_id = matches!(
+                                                                target,
+                                                                SemanticTarget::UiId(_)
+                                                            );
+                                                            let snap = query_ax_async(
+                                                                &bg_act,
+                                                                config.target_app.clone(),
+                                                            )
+                                                            .await?;
+                                                            if let Some((cx, cy, bbox, matched_id)) =
+                                                                resolve_semantic_point_from_ax(
+                                                                    &snap.elements,
+                                                                    id,
+                                                                    by_id,
+                                                                )
+                                                            {
+                                                                let origin = snap
+                                                                    .windows
+                                                                    .first()
+                                                                    .copied()
+                                                                    .unwrap_or([0, 0, 0, 0]);
+                                                                let abs_x = origin[0] + cx;
+                                                                let abs_y = origin[1] + cy;
+                                                                let abs_box = [
+                                                                    origin[0] + bbox[0],
+                                                                    origin[1] + bbox[1],
+                                                                    bbox[2],
+                                                                    bbox[3],
+                                                                ];
+                                                                Ok((
+                                                                    abs_x,
+                                                                    abs_y,
+                                                                    Some(abs_box),
+                                                                    Some(matched_id),
+                                                                ))
+                                                            } else {
+                                                                Err(anyhow!(
+                                                                    "ui target not found: {id:?}"
+                                                                ))
+                                                            }
+                                                        }
+                                                    };
+                                                match resolved {
+                                                    Ok((px, py, bbox, matched_id)) => {
+                                                        any_input = true;
+                                                        let _ = ui_tx.send(
+                                                            UiBridgeEvent::GhostCursor {
+                                                                x: px,
+                                                                y: py,
+                                                                ttl_ms: GHOST_CURSOR_TTL_MS,
+                                                            },
+                                                        );
+                                                        let _ = ui_tx.send(
+                                                            UiBridgeEvent::GhostClick {
+                                                                x: px,
+                                                                y: py,
+                                                            },
+                                                        );
+                                                        if let Some(rect) = bbox {
+                                                            let _ = ui_tx.send(
+                                                                UiBridgeEvent::InkRect {
+                                                                    rect,
+                                                                    ttl_ms: AX_INK_TTL_MS,
+                                                                },
+                                                            );
+                                                        }
+                                                        let click_cmd = ParsedCommand::Click {
+                                                            x: px,
+                                                            y: py,
+                                                            button: MouseButton::Left,
+                                                            count: 1,
+                                                        };
+                                                        let type_cmd = type_text
+                                                            .as_ref()
+                                                            .map(|t| ParsedCommand::TypeText {
+                                                                text: t.clone(),
+                                                            });
+                                                        match mode {
+                                                            "dry-run" => Ok(()),
+                                                            "background" => {
+                                                                if let Some(el_id) =
+                                                                    matched_id.filter(|s| !s.is_empty())
+                                                                {
+                                                                    if let Some(t) = type_text {
+                                                                        act_element_async(
+                                                                            &bg_act,
+                                                                            el_id,
+                                                                            "set_value".to_string(),
+                                                                            Some(t),
+                                                                        )
+                                                                        .await
+                                                                    } else {
+                                                                        act_element_async(
+                                                                            &bg_act,
+                                                                            el_id,
+                                                                            "invoke".to_string(),
+                                                                            None,
+                                                                        )
+                                                                        .await
+                                                                    }
+                                                                } else if let Some(target_app) =
+                                                                    config.target_app.as_deref()
+                                                                {
+                                                                    execute_background_async(
+                                                                        &bg_act,
+                                                                        click_cmd,
+                                                                        target_app.to_string(),
+                                                                        mapping,
+                                                                    )
+                                                                    .await?;
+                                                                    if let Some(tc) = type_cmd {
+                                                                        execute_background_async(
+                                                                            &bg_act,
+                                                                            tc,
+                                                                            target_app.to_string(),
+                                                                            mapping,
+                                                                        )
+                                                                        .await
+                                                                    } else {
+                                                                        Ok(())
+                                                                    }
+                                                                } else {
+                                                                    Err(anyhow!(
+                                                                        "background mode requires target_app"
+                                                                    ))
+                                                                }
+                                                            }
+                                                            "drive" => {
+                                                                if config.drive_consent {
+                                                                    drive_act.execute_drive(
+                                                                        &click_cmd,
+                                                                        &mapping,
+                                                                        desktop,
+                                                                    )?;
+                                                                    if let Some(tc) = type_cmd {
+                                                                        drive_act.execute_drive(
+                                                                            &tc,
+                                                                            &mapping,
+                                                                            desktop,
+                                                                        )
+                                                                    } else {
+                                                                        Ok(())
+                                                                    }
+                                                                } else {
+                                                                    Err(anyhow!(
+                                                                        "drive mode without explicit consent"
+                                                                    ))
+                                                                }
+                                                            }
+                                                            other => Err(anyhow!(
+                                                                "unknown mode {other:?}"
+                                                            )),
+                                                        }
+                                                    }
+                                                    Err(err) => Err(err),
+                                                }
+                                            }
                                             _ => {
                                                 any_input = true;
                                                 match mode {
@@ -1192,10 +1474,12 @@ pub async fn run_client_session(
                                                     other => Err(anyhow!("unknown mode {other:?}")),
                                                 }
                                             }
-                                        }
+                                        };
+                                        (exec_res, abort_batch)
                                     }
-                                    Err(e) => Err(anyhow!("{e}")),
+                                    Err(e) => (Err(anyhow!("{e}")), false),
                                 };
+                                let (exec_res, abort_batch) = exec_res_and_abort;
                                 let total_ms = step_started.elapsed().as_secs_f64() * 1000.0;
                                 let (exec_ms, wait_ms) = if explicit_wait {
                                     (0.0, total_ms)
@@ -1219,44 +1503,46 @@ pub async fn run_client_session(
                                     at: unix_ts_now(),
                                     ok,
                                     error,
+                                    elapsed_ms: Some(total_ms),
+                                    aborted: if abort_batch { Some(true) } else { None },
                                 });
-                                // MERGE_HOOK_P4_GRAMMAR: wire semantic commands and fail-fast Expect here.
-                                // - WaitSettle { quiet_ms, max_ms } => execute_wait_settle(
-                                //       &shared_cap, &handle, &ui_tx, &mut last_shot, &mut last_cap_ms,
-                                //       quiet_ms, max_ms).await (set explicit_wait = true).
-                                // - ClickSemantic / TypeSemantic => query_ax_async(&bg_act,
-                                //       config.target_app.clone()).await, resolve_semantic_point_from_ax(
-                                //       &snap.elements, query, by_id), offset center/bbox by
-                                //       snap.windows.first() window origin, then dispatch the concrete
-                                //       click/type through the active mode.
-                                // - Fail-fast Expect: evaluate check_expect_window / check_expect_ax;
-                                //       if the expectation is false, push its failed CommandResultItem and
-                                //       `break;` out of this `for cmd in cmds` loop immediately so no
-                                //       remaining commands in the batch execute:
-                                //       if !expect_ok {
-                                //           results.push(CommandResultItem {
-                                //               cmd_id: cmd.cmd_id,
-                                //               at: unix_ts_now(),
-                                //               ok: false,
-                                //               error: format!("expect failed: {pattern}"),
-                                //           });
-                                //           break;
-                                //       }
+                                if abort_batch {
+                                    break;
+                                }
                             }
                             let _ = handle.send_client_state(&held.snapshot(), None).await;
                             handle.send_command_results(results).await?;
                             if any_input {
                                 shared_cap.trigger_now();
+                                if let Ok(bg) = bg_act.lock() {
+                                    bg.invalidate_cache();
+                                    bg.trigger_background_refresh(config.target_app.clone());
+                                }
                             }
                         }
-                        BrainEvent::AxQuery { query_id } => {
-                            let snap = query_ax_async(&bg_act, config.target_app.clone())
-                                .await
-                                .unwrap_or_else(|_| AxSnapshot {
-                                    windows: Vec::new(),
-                                    frame: None,
-                                    elements: Vec::new(),
-                                });
+                        BrainEvent::AxQuery {
+                            query_id,
+                            fresh,
+                            max_age_ms,
+                        } => {
+                            let (snap, age_ms, seq) = query_ax_cached_async(
+                                &bg_act,
+                                config.target_app.clone(),
+                                max_age_ms.unwrap_or(500),
+                                fresh,
+                            )
+                            .await
+                            .unwrap_or_else(|_| {
+                                (
+                                    AxSnapshot {
+                                        windows: Vec::new(),
+                                        frame: None,
+                                        elements: Vec::new(),
+                                    },
+                                    0,
+                                    0,
+                                )
+                            });
                             last_ax_targets.clear();
                             let win_origin = snap.windows.first().copied().unwrap_or([0, 0, 0, 0]);
                             for el in &snap.elements {
@@ -1267,12 +1553,16 @@ pub async fn run_client_session(
                                     );
                                 }
                             }
-                            handle.send_ax_result(AxResultData {
-                                query_id,
-                                windows: snap.windows,
-                                frame: snap.frame,
-                                elements: snap.elements,
-                            }).await?;
+                            handle
+                                .send_ax_result(AxResultData {
+                                    query_id,
+                                    windows: snap.windows,
+                                    frame: snap.frame,
+                                    elements: snap.elements,
+                                    age_ms: Some(age_ms),
+                                    seq: Some(seq),
+                                })
+                                .await?;
                         }
                         BrainEvent::AxAct { req_id, id, action, value } => {
                             let t0 = Instant::now();

@@ -475,7 +475,11 @@ impl InputActuator for WinDriveActuator {
                     std::thread::sleep(std::time::Duration::from_millis(*ms as u64));
                 }
                 ParsedCommand::WaitChange { .. }
+                | ParsedCommand::WaitSettle { .. }
                 | ParsedCommand::WaitUi { .. }
+                | ParsedCommand::ClickSemantic { .. }
+                | ParsedCommand::TypeSemantic { .. }
+                | ParsedCommand::Expect { .. }
                 | ParsedCommand::Inspect { .. }
                 | ParsedCommand::NonInput { .. } => {}
             }
