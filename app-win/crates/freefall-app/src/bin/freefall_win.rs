@@ -12,6 +12,10 @@ mod win_gui {
     use std::time::{Duration, Instant};
 
     use freefall_app::overlay::{state_from_label, OverlayBuddyState, OverlayManager};
+    use freefall_app::theme::{
+        self, colors, colors::*, compute_popover_layout, ButtonStyle, Canvas, Palette,
+        PopoverLayout, ThemeMode,
+    };
     use freefall_app::{
         read_all_credential_statuses, run_client_session, spawn_brain_process, SessionRunConfig,
         UiBridgeEvent, UiCommand, KNOWN_CREDENTIAL_KEYS,
@@ -26,49 +30,43 @@ mod win_gui {
     use windows::Win32::Foundation::{
         BOOL, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
-    use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateBitmap, CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn,
-        CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC,
-        GetStockObject, InvalidateRect, Polygon, Polyline, ReleaseDC, RoundRect, SelectObject,
-        SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-        DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-        DT_VCENTER, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ,
-        NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        BeginPaint, CreateBitmap, CreateDIBSection, CreatePen, CreateRoundRectRgn,
+        CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC, GetStockObject,
+        GetTextMetricsW, InvalidateRect, MapWindowPoints, Polygon, RedrawWindow, ReleaseDC,
+        SelectObject, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+        SetBkColor, SetTextCharacterExtra, SetTextColor, SetWindowRgn, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS,
+        DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH,
+        HDC, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TEXTMETRICW,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_CONTROL, VK_SPACE,
+        GetFocus, RegisterHotKey, UnregisterHotKey, MOD_CONTROL, VK_SPACE,
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, AppendMenuW, CallWindowProcW, CreateIconIndirect, CreatePopupMenu,
-        CreateWindowExW,
-        DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
-        GetCursorPos, GetDlgCtrlID, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
-        PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+        CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+        GetClientRect, GetCursorPos, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongPtrW,
+        GetWindowTextLengthW, GetWindowTextW, HideCaret, IsIconic, IsWindowVisible, LoadCursorW,
+        LoadIconW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-        SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-        TranslateMessage, BS_OWNERDRAW, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
-        DI_NORMAL, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
-        ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU,
+        SetWindowPos, SetWindowTextW, ShowCaret, ShowWindow, SystemParametersInfoW,
+        TrackPopupMenu, TranslateMessage, BS_OWNERDRAW, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
+        CBS_OWNERDRAWFIXED, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+        ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU,
         HWND_TOPMOST, ICONINFO, IDC_ARROW, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY, MF_STRING, MSG,
-        SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, STN_CLICKED, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-        WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_MEASUREITEM, WM_NCACTIVATE,
-        WM_NCPAINT, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+        WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_MEASUREITEM, WM_NCACTIVATE, WM_NCPAINT,
+        WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -93,12 +91,17 @@ mod win_gui {
     const WM_LBUTTONUP_MSG: u32 = 0x0202;
     const WM_LBUTTONDBLCLK_MSG: u32 = 0x0203;
 
-    const SS_CENTERIMAGE_VAL: i32 = 0x0200;
     const SS_NOPREFIX_VAL: i32 = 0x0080;
-    const SS_NOTIFY_VAL: i32 = 0x0100;
     const ODS_SELECTED_VAL: u32 = 0x0001;
     const ODS_DISABLED_VAL: u32 = 0x0004;
     const ODT_COMBOBOX_VAL: u32 = 3;
+    const ODS_COMBOBOXEDIT_VAL: u32 = 0x1000;
+    const WM_GETFONT_MSG: u32 = 0x0031;
+    const WM_SETTINGCHANGE_MSG: u32 = 0x001A;
+    const WM_SETFOCUS_MSG: u32 = 0x0007;
+    const WM_KILLFOCUS_MSG: u32 = 0x0008;
+    const WM_NCDESTROY_MSG: u32 = 0x0082;
+    const CBN_SELCHANGE_CODE: u32 = 1;
 
     const ID_MODE_DRY_RUN: usize = 101;
     const ID_MODE_BACKGROUND: usize = 102;
@@ -118,8 +121,6 @@ mod win_gui {
     const ID_PIP_UNPARK: usize = 116;
     const ID_PIP_CLOSE: usize = 117;
     const ID_OFFSCREEN: usize = 118;
-    const ID_PROMPT_PLACEHOLDER: usize = 119;
-    const ID_SHORTCUT_BADGE: usize = 120;
 
     const ID_CONFIRM_APPROVE: usize = 201;
     const ID_CONFIRM_DENY: usize = 202;
@@ -136,24 +137,6 @@ mod win_gui {
 
     const PANEL_W: i32 = 440;
     const PANEL_H: i32 = 680;
-
-    // MERGE_HOOK_P3_THEME: palette tokens and 440x680 popover geometry mirror
-    // P3-Theme's freefall_app::theme module (colors::*, POPOVER_WIDTH/HEIGHT and
-    // compute_popover_layout). Once pub mod theme is enabled in lib.rs, delete
-    // these local tokens and import freefall_app::theme::colors::*.
-    const CANOPY_ORANGE: u32 = 0x0033_62FF; // #FF6233
-    const CANOPY_BORDER: u32 = 0x0046_72FF; // #FF7246
-    const CANOPY_DEEP: u32 = 0x001C_4AE3; // #E34A1C
-    const HOLD: u32 = 0x0000_A6F2; // #F2A600
-    const CUTAWAY: u32 = 0x005A_36E3; // #E3365A
-    const LANDED: u32 = 0x008B_C938; // #38C98B
-    const SURFACE: u32 = 0x0026_1F1D; // #1D1F26
-    const SUNKEN: u32 = 0x001C_1715; // #15171C
-    const ELEVATED: u32 = 0x0034_2A26; // #262A34
-    const ELEVATED_HOVER: u32 = 0x0042_3530; // #303542
-    const BORDER: u32 = 0x0047_3A34; // #343A47
-    const INK: u32 = 0x00F7_F4F3; // #F3F4F7
-    const MUTED_INK: u32 = 0x00B2_A19A; // #9AA1B2
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -197,8 +180,10 @@ mod win_gui {
         target_combo: HWND,
         provider_edit: HWND,
         connect_btn: HWND,
+        stop_btn: HWND,
+        pip_open_btn: HWND,
+        pip_close_btn: HWND,
         prompt_edit: HWND,
-        prompt_placeholder: HWND,
         log_edit: HWND,
     }
 
@@ -228,7 +213,6 @@ mod win_gui {
         workspace_ok: bool,
         last_workspace_refresh: Instant,
         demo_overlay: bool,
-        app_icon: isize,
         overlay: Option<OverlayManager>,
     }
 
@@ -236,6 +220,11 @@ mod win_gui {
         static STATE: RefCell<Option<GuiRuntime>> = const { RefCell::new(None) };
         static BRUSH_CACHE: RefCell<HashMap<u32, isize>> = RefCell::new(HashMap::new());
         static FONT_CACHE: RefCell<HashMap<(i32, i32), isize>> = RefCell::new(HashMap::new());
+        static PANEL_CHROME: RefCell<Option<Canvas>> = const { RefCell::new(None) };
+        static THEME_MODE: std::cell::Cell<ThemeMode> =
+            const { std::cell::Cell::new(ThemeMode::Dark) };
+        static PANEL_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        static EDIT_SUBCLASSES: RefCell<HashMap<isize, EditSubclass>> = RefCell::new(HashMap::new());
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -280,22 +269,7 @@ mod win_gui {
         if let Some(raw) = FONT_CACHE.with(|cache| cache.borrow().get(&key).copied()) {
             return HFONT(raw as *mut c_void);
         }
-        let font = CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Segoe UI"),
-        );
+        let font = theme::create_ui_font(height, weight);
         if font.0.is_null() {
             let stock = GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT);
             return HFONT(stock.0);
@@ -329,63 +303,48 @@ mod win_gui {
         let _ = FillRect(hdc, &native, brush);
     }
 
-    unsafe fn paint_round_rect(
-        hdc: HDC,
-        rect: [i32; 4],
-        radius: i32,
-        fill: u32,
-        border: Option<u32>,
-    ) {
-        let [x, y, w, h] = rect;
-        if w <= 0 || h <= 0 {
+    /// Live neutral palette (dark or light), shared by every painter.
+    fn pal() -> &'static Palette {
+        THEME_MODE.with(|mode| mode.get()).palette()
+    }
+
+    /// `FREEFALL_THEME=light|dark` overrides the Windows app-mode setting.
+    fn resolve_theme_mode() -> ThemeMode {
+        let override_value = std::env::var("FREEFALL_THEME").ok();
+        ThemeMode::from_override(override_value.as_deref(), theme::system_prefers_light())
+    }
+
+    /// Re-reads the theme and repaints every Freefall window when it changed
+    /// (Windows broadcasts `ImmersiveColorSet` on a light/dark switch).
+    unsafe fn refresh_theme(panel: HWND) {
+        let mode = resolve_theme_mode();
+        if THEME_MODE.with(|current| current.replace(mode)) == mode {
             return;
         }
-        let radius = radius.max(0).min(w.min(h) / 2);
-        let brush = cached_brush(fill);
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let (old_pen, pen_raw) = match border {
-            Some(color) => {
-                let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
-                let old = SelectObject(hdc, HGDIOBJ(pen.0));
-                (old, pen.0 as isize)
+        PANEL_CHROME.with(|chrome| chrome.borrow_mut().take());
+        let mut windows = vec![(panel, pal().panel_border)];
+        STATE.with(|cell| {
+            let guard = cell.try_borrow().ok();
+            if let Some(state) = guard.as_ref().and_then(|guard| guard.as_ref()) {
+                windows.push((state.controls.confirm_win, HOLD));
+                if let Some(creds) = state.controls.creds_win {
+                    windows.push((creds, pal().panel_border));
+                }
             }
-            None => (SelectObject(hdc, GetStockObject(NULL_PEN)), 0),
-        };
-        let _ = RoundRect(
-            hdc,
-            x,
-            y,
-            x.saturating_add(w),
-            y.saturating_add(h),
-            radius.saturating_mul(2),
-            radius.saturating_mul(2),
-        );
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        if pen_raw != 0 {
-            let _ = DeleteObject(HGDIOBJ(pen_raw as *mut c_void));
+        });
+        for (hwnd, border) in windows {
+            theme::apply_win11_chrome(hwnd, border, pal());
+            let _ = RedrawWindow(
+                hwnd,
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
     }
 
-    unsafe fn draw_card(hdc: HDC, rect: [i32; 4], radius: i32, fill: u32, border: u32) {
-        paint_round_rect(hdc, rect, radius, fill, Some(border));
-    }
-
-    unsafe fn paint_input_frame(hdc: HDC, rect: [i32; 4], radius: i32) {
-        paint_round_rect(
-            hdc,
-            [rect[0] - 1, rect[1] - 1, rect[2] + 2, rect[3] + 2],
-            radius + 1,
-            BORDER,
-            None,
-        );
-    }
-
-    unsafe fn apply_child_round_region(hwnd: HWND, width: i32, height: i32, radius: i32) {
-        let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-        if !rgn.0.is_null() {
-            let _ = SetWindowRgn(hwnd, rgn, true);
-        }
+    fn panel_layout() -> PopoverLayout {
+        compute_popover_layout(PANEL_W, PANEL_H)
     }
 
     unsafe fn set_control_font(hwnd: HWND, height: i32, weight: i32) {
@@ -408,6 +367,33 @@ mod win_gui {
         );
     }
 
+    unsafe fn font_line_height(font: HFONT) -> i32 {
+        let screen = GetDC(HWND::default());
+        let previous = SelectObject(screen, HGDIOBJ(font.0));
+        let mut metrics = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(screen, &mut metrics).as_bool();
+        SelectObject(screen, previous);
+        let _ = ReleaseDC(HWND::default(), screen);
+        if ok {
+            metrics.tmHeight.max(1)
+        } else {
+            18
+        }
+    }
+
+    /// Places a borderless single-line EDIT vertically centered inside a
+    /// painted rounded `field`; Win32 single-line edits draw their text at the
+    /// top of their client rect, so centering the control centers the text.
+    unsafe fn field_edit_rect(field: [i32; 4], font: HFONT, inset_x: i32) -> [i32; 4] {
+        let line = font_line_height(font).min(field[3] - 4).max(1);
+        [
+            field[0] + inset_x,
+            field[1] + (field[3] - line) / 2,
+            (field[2] - inset_x * 2).max(1),
+            line,
+        ]
+    }
+
     unsafe fn draw_text(
         hdc: HDC,
         text: &str,
@@ -416,102 +402,63 @@ mod win_gui {
         font: HFONT,
         format: DRAW_TEXT_FORMAT,
     ) {
-        if text.is_empty() || rect[2] <= 0 || rect[3] <= 0 {
-            return;
-        }
-        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut native = RECT {
-            left: rect[0],
-            top: rect[1],
-            right: rect[0].saturating_add(rect[2]),
-            bottom: rect[1].saturating_add(rect[3]),
-        };
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(color));
-        let _ = DrawTextW(hdc, &mut wide, &mut native, format | DT_NOPREFIX);
-        SelectObject(hdc, old_font);
+        theme::draw_text(hdc, text, rect, color, font, format);
     }
 
-    fn drop_mark_polygon_28() -> Vec<(f32, f32)> {
-        let mut points = Vec::with_capacity(29);
-        points.push((3.0f32, 3.0f32));
-        const SEGMENTS: usize = 24;
-        let start_angle = (7.34f32 - 16.0).atan2(18.43f32 - 16.0);
-        let end_angle = (18.43f32 - 16.0).atan2(7.34f32 - 16.0);
-        for step in 0..=SEGMENTS {
-            let t = step as f32 / SEGMENTS as f32;
-            let angle = start_angle + (end_angle - start_angle) * t;
-            points.push((
-                16.0 + 9.0 * angle.cos(),
-                16.0 + 9.0 * angle.sin(),
-            ));
-        }
-        points
+    /// Small uppercase section caption with a touch of letter spacing.
+    unsafe fn draw_caption(hdc: HDC, text: &str, rect: [i32; 4], color: u32, format: DRAW_TEXT_FORMAT) {
+        let previous = SetTextCharacterExtra(hdc, 1);
+        draw_text(
+            hdc,
+            text,
+            rect,
+            color,
+            cached_font(-10, FW_SEMIBOLD.0 as i32),
+            format | DT_SINGLELINE | DT_VCENTER,
+        );
+        SetTextCharacterExtra(hdc, previous);
     }
 
-    fn point_in_polygon(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
-        let mut inside = false;
-        let count = polygon.len();
-        let mut j = count - 1;
-        for i in 0..count {
-            let (xi, yi) = polygon[i];
-            let (xj, yj) = polygon[j];
-            if ((yi > y) != (yj > y))
-                && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)
-            {
-                inside = !inside;
-            }
-            j = i;
-        }
-        inside
-    }
+    const TEXT_LEFT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
+        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+    );
+    const TEXT_RIGHT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
+        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+    );
+    const TEXT_CENTER: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
+        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+    );
 
-    fn drop_mark_colors_at(_gx: f32, gy: f32) -> (u8, u8, u8) {
-        let t = ((gy - 3.0) / 22.0).clamp(0.0, 1.0);
-        let start = (255.0f32, 114.0f32, 70.0f32); // #FF7246 canopy border
-        let end = (227.0f32, 74.0f32, 28.0f32); // #E34A1C canopy deep
-        let r = start.0 + (end.0 - start.0) * t;
-        let g = start.1 + (end.1 - start.1) * t;
-        let b = start.2 + (end.2 - start.2) * t;
-        (r as u8, g as u8, b as u8)
-    }
-
+    /// Renders the DropMark app icon with the shared `DropShape` distance
+    /// field, so the taskbar/tray icon matches the in-app mark and cursor.
     fn render_drop_mark_bgra(size: u32) -> Vec<u8> {
-        let polygon = drop_mark_polygon_28();
         let mut pixels = vec![0u8; (size * size * 4) as usize];
+        let scale = size as f32 / theme::DROP_GRID;
         let samples = 4u32;
-        let total = (samples * samples) as f32;
         for py in 0..size {
             for px in 0..size {
-                let mut r_sum = 0u32;
-                let mut g_sum = 0u32;
-                let mut b_sum = 0u32;
-                let mut hits = 0u32;
+                let mut coverage = 0.0f32;
                 for sy in 0..samples {
                     for sx in 0..samples {
-                        let gx = ((px as f32 + (sx as f32 + 0.5) / samples as f32)
-                            / size as f32)
-                            * 28.0;
-                        let gy = ((py as f32 + (sy as f32 + 0.5) / samples as f32)
-                            / size as f32)
-                            * 28.0;
-                        if point_in_polygon(gx, gy, &polygon) {
-                            let (r, g, b) = drop_mark_colors_at(gx, gy);
-                            r_sum += r as u32;
-                            g_sum += g as u32;
-                            b_sum += b as u32;
-                            hits += 1;
+                        let gx = (px as f32 + (sx as f32 + 0.5) / samples as f32) / scale;
+                        let gy = (py as f32 + (sy as f32 + 0.5) / samples as f32) / scale;
+                        if theme::drop_shape_distance(gx, gy) <= 0.0 {
+                            coverage += 1.0;
                         }
                     }
                 }
-                if hits > 0 {
-                    let index = ((py * size + px) * 4) as usize;
-                    pixels[index] = (b_sum / hits) as u8;
-                    pixels[index + 1] = (g_sum / hits) as u8;
-                    pixels[index + 2] = (r_sum / hits) as u8;
-                    pixels[index + 3] = ((hits as f32 / total) * 255.0).round() as u8;
+                if coverage <= 0.0 {
+                    continue;
                 }
+                let gy = (py as f32 + 0.5) / scale;
+                let color = colors::mix(CANOPY_BORDER, CANOPY_DEEP, (gy - 3.0) / 22.0);
+                let (r, g, b) = colors::rgb_tuple(color);
+                let index = ((py * size + px) * 4) as usize;
+                pixels[index] = b;
+                pixels[index + 1] = g;
+                pixels[index + 2] = r;
+                pixels[index + 3] =
+                    ((coverage / (samples * samples) as f32) * 255.0).round() as u8;
             }
         }
         pixels
@@ -559,215 +506,159 @@ mod win_gui {
         create_hicon_from_bgra(size, &pixels)
     }
 
-    unsafe fn draw_drop_mark_gdi(hdc: HDC, rect: [i32; 4], fill: u32, outline: u32) {
-        let [x, y, w, h] = rect;
-        if w <= 0 || h <= 0 {
-            return;
+    /// Static panel chrome (window fill, cards, segmented track, keycaps and
+    /// the workspace chip body). Child controls crop their exact backdrop from
+    /// this canvas, so anti-aliased corners blend into the real parent pixels
+    /// instead of a mismatched rectangle.
+    fn build_panel_chrome(layout: &PopoverLayout) -> Canvas {
+        let mut canvas = Canvas::new(PANEL_W, PANEL_H, pal().surface);
+        canvas.draw_card(layout.ask_card, 12.0, pal().card, pal().card_border);
+        canvas.draw_card(layout.mode_track, 10.0, pal().track, pal().track_border);
+        canvas.draw_card(layout.workspace_card, 12.0, pal().card, pal().card_border);
+        canvas.draw_card(layout.activity_log_card, 12.0, pal().card, pal().card_border);
+        canvas.draw_card(layout.status_badge, 12.0, pal().field, pal().field_border);
+        for keycap in shortcut_keycaps(layout) {
+            canvas.fill_round_rect(
+                [keycap[0], keycap[1] + 1, keycap[2], keycap[3]],
+                5.0,
+                pal().track,
+                1.0,
+            );
+            canvas.draw_card(keycap, 5.0, pal().button, pal().button_border);
         }
-        let side = w.min(h) as f32;
-        let scale = side / 28.0;
-        let origin_x = x as f32 + (w as f32 - side) / 2.0;
-        let origin_y = y as f32 + (h as f32 - side) / 2.0;
-        let source = drop_mark_polygon_28();
-        let points: Vec<POINT> = source
-            .iter()
-            .map(|(px, py)| POINT {
-                x: (origin_x + px * scale).round() as i32,
-                y: (origin_y + py * scale).round() as i32,
-            })
-            .collect();
-        let brush = cached_brush(fill);
-        let pen = CreatePen(PS_SOLID, 1, COLORREF(outline));
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = Polygon(hdc, &points);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
+        canvas
     }
 
-    unsafe fn draw_status_dot(hdc: HDC, rect: [i32; 4], color: u32) {
-        if rect[2] <= 0 || rect[3] <= 0 {
-            return;
-        }
-        let brush = cached_brush(color);
-        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        let _ = Ellipse(
-            hdc,
-            rect[0],
-            rect[1],
-            rect[0].saturating_add(rect[2]),
-            rect[1].saturating_add(rect[3]),
-        );
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
+    /// "Ctrl" and "Space" keycaps right-aligned in the shortcut hint rect.
+    fn shortcut_keycaps(layout: &PopoverLayout) -> [[i32; 4]; 2] {
+        let [x, y, w, h] = layout.shortcut_hint;
+        let right = x + w;
+        let space = [right - 46, y, 46, h];
+        let ctrl = [space[0] - 6 - 34, y, 34, h];
+        [ctrl, space]
     }
 
-
-    #[derive(Clone, Copy)]
-    enum PillStyle {
-        Primary,
-        Secondary,
-        Danger,
-        DangerSubtle,
-        Success,
-        Chip,
+    fn panel_chrome_crop(rect: [i32; 4]) -> Canvas {
+        PANEL_CHROME.with(|cell| {
+            let mut chrome = cell.borrow_mut();
+            let canvas = chrome.get_or_insert_with(|| build_panel_chrome(&panel_layout()));
+            canvas.crop(rect, pal().surface)
+        })
     }
 
-    fn shade_color(color: u32, num: u32, den: u32) -> u32 {
-        let r = (((color & 0xFF) * num) / den).min(255);
-        let g = ((((color >> 8) & 0xFF) * num) / den).min(255);
-        let b = ((((color >> 16) & 0xFF) * num) / den).min(255);
-        (b << 16) | (g << 8) | r
-    }
-
-    fn pill_colors(style: PillStyle, pressed: bool, disabled: bool) -> (u32, u32, u32) {
-        if disabled {
-            return (ELEVATED, BORDER, MUTED_INK);
-        }
-        match style {
-            PillStyle::Primary => {
-                if pressed {
-                    (CANOPY_DEEP, CANOPY_DEEP, SUNKEN)
-                } else {
-                    (CANOPY_ORANGE, CANOPY_BORDER, SUNKEN)
-                }
-            }
-            PillStyle::Secondary => {
-                if pressed {
-                    (BORDER, BORDER, INK)
-                } else {
-                    (ELEVATED, BORDER, INK)
-                }
-            }
-            PillStyle::Danger => {
-                if pressed {
-                    let deep = shade_color(CUTAWAY, 4, 5);
-                    (deep, deep, INK)
-                } else {
-                    (CUTAWAY, CUTAWAY, INK)
-                }
-            }
-            PillStyle::DangerSubtle => {
-                if pressed {
-                    (CUTAWAY, CUTAWAY, INK)
-                } else {
-                    (ELEVATED, CUTAWAY, CUTAWAY)
-                }
-            }
-            PillStyle::Success => {
-                if pressed {
-                    let deep = shade_color(LANDED, 4, 5);
-                    (deep, deep, SUNKEN)
-                } else {
-                    (LANDED, LANDED, SUNKEN)
-                }
-            }
-            PillStyle::Chip => (ELEVATED_HOVER, BORDER, MUTED_INK),
-        }
-    }
-
-    fn pill_style_for_id(ctl_id: usize, userdata: isize) -> PillStyle {
-        match ctl_id {
-            ID_CONNECT_BTN => {
-                if userdata != 0 {
-                    PillStyle::Secondary
-                } else {
-                    PillStyle::Primary
-                }
-            }
-            ID_SEND_BTN | ID_PIP_OPEN | ID_CRED_SAVE => PillStyle::Primary,
-            ID_STOP_BTN | ID_CONFIRM_DENY => PillStyle::Danger,
-            ID_PIP_CLOSE => PillStyle::DangerSubtle,
-            ID_CONFIRM_APPROVE => PillStyle::Success,
-            ID_SHORTCUT_BADGE => PillStyle::Chip,
-            _ => PillStyle::Secondary,
-        }
-    }
-
-    unsafe fn draw_pill_button(
-        hdc: HDC,
-        rect: [i32; 4],
-        label: &str,
-        style: PillStyle,
-        pressed: bool,
-        disabled: bool,
-        font_px: i32,
-        weight: i32,
-    ) {
-        let (fill, border, text_color) = pill_colors(style, pressed, disabled);
-        let radius = (rect[3] / 2).max(1);
-        paint_round_rect(hdc, rect, radius, fill, Some(border));
-        let inset = 5.min(rect[2] / 4);
-        let text_rect = [
-            rect[0] + inset,
-            rect[1],
-            (rect[2] - inset * 2).max(0),
-            rect[3],
-        ];
-        draw_text(
-            hdc,
-            label,
-            text_rect,
-            text_color,
-            cached_font(-font_px, weight),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-    }
-
-    unsafe fn draw_checkbox_button(
-        hdc: HDC,
-        rect: [i32; 4],
-        label: &str,
-        checked: bool,
-        background: u32,
-    ) {
-        fill_solid_rect(hdc, rect, background);
-        let box_size = 14;
-        let box_x = rect[0] + 1;
-        let box_y = rect[1] + (rect[3] - box_size) / 2;
-        let box_rect = [box_x, box_y, box_size, box_size];
-        if checked {
-            paint_round_rect(hdc, box_rect, 4, CANOPY_ORANGE, Some(CANOPY_BORDER));
-            let pen = CreatePen(PS_SOLID, 2, COLORREF(SUNKEN));
-            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-            let check = [
-                POINT {
-                    x: box_x + 3,
-                    y: box_y + 7,
-                },
-                POINT {
-                    x: box_x + 6,
-                    y: box_y + 10,
-                },
-                POINT {
-                    x: box_x + 11,
-                    y: box_y + 4,
-                },
-            ];
-            let _ = Polyline(hdc, &check);
-            SelectObject(hdc, old_pen);
-            let _ = DeleteObject(HGDIOBJ(pen.0));
+    /// Exact backdrop pixels behind a child control.
+    unsafe fn control_backdrop(control: HWND, width: i32, height: i32) -> Canvas {
+        let parent = GetParent(control).unwrap_or_default();
+        let panel = PANEL_HWND.with(|cell| cell.get());
+        if panel != 0 && parent.0 as isize == panel {
+            let mut origin = [POINT::default()];
+            MapWindowPoints(control, parent, &mut origin);
+            panel_chrome_crop([origin[0].x, origin[0].y, width, height])
         } else {
-            paint_round_rect(hdc, box_rect, 4, ELEVATED, Some(BORDER));
+            Canvas::new(width, height, pal().surface)
         }
-        let label_rect = [
-            box_x + box_size + 6,
-            rect[1],
-            (rect[2] - box_size - 7).max(0),
-            rect[3],
-        ];
-        if label_rect[2] > 0 {
-            draw_text(
-                hdc,
-                label,
-                label_rect,
-                INK,
-                cached_font(-12, FW_NORMAL.0 as i32),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    }
+
+    fn button_style_for(ctl_id: usize, userdata: isize) -> (ButtonStyle, Option<u32>) {
+        match ctl_id {
+            ID_CONNECT_BTN if userdata != 0 => (ButtonStyle::Secondary, None),
+            ID_CONNECT_BTN | ID_SEND_BTN | ID_CRED_SAVE | ID_CONFIRM_APPROVE => {
+                (ButtonStyle::Primary, None)
+            }
+            ID_STOP_BTN if userdata != 0 => (ButtonStyle::Danger, None),
+            ID_STOP_BTN => (ButtonStyle::Quiet, None),
+            ID_PIP_OPEN if userdata != 0 => (ButtonStyle::Primary, None),
+            ID_PIP_OPEN => (ButtonStyle::Tinted, None),
+            ID_PIP_CLOSE if userdata != 0 => (ButtonStyle::Secondary, Some(pal().cutaway_text)),
+            _ => (ButtonStyle::Secondary, None),
+        }
+    }
+
+    unsafe fn paint_checkbox(hdc: HDC, origin: [i32; 2], mut canvas: Canvas, label: &str, checked: bool) {
+        let height = canvas.height();
+        let size = 16;
+        let box_rect = [1, (height - size) / 2, size, size];
+        if checked {
+            canvas.fill_round_rect(box_rect, 4.5, CANOPY_PRIMARY, 1.0);
+            let (x, y) = (box_rect[0] as f32, box_rect[1] as f32);
+            canvas.stroke_polyline(
+                &[(x + 4.3, y + 8.4), (x + 7.0, y + 11.0), (x + 11.8, y + 5.4)],
+                1.8,
+                WHITE,
+                1.0,
+            );
+        } else {
+            canvas.draw_card(box_rect, 4.5, pal().field, pal().button_border);
+        }
+        let label_rect = [size + 9, 0, (canvas.width() - size - 9).max(0), height];
+        theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
+            draw_text(dc, label, label_rect, pal().ink, cached_font(-12, FW_NORMAL.0 as i32), TEXT_LEFT);
+        });
+    }
+
+    unsafe fn paint_segment(
+        hdc: HDC,
+        origin: [i32; 2],
+        mut canvas: Canvas,
+        label: &str,
+        active: bool,
+        pressed: bool,
+    ) {
+        let (width, height) = (canvas.width(), canvas.height());
+        if active {
+            canvas.draw_card([0, 0, width, height], 8.0, pal().segment_active, pal().segment_active_border);
+        } else if pressed {
+            canvas.fill_round_rect(
+                [0, 0, width, height],
+                8.0,
+                colors::mix(pal().track, pal().segment_active, 0.55),
+                1.0,
             );
         }
+        let weight = if active { FW_SEMIBOLD.0 } else { FW_MEDIUM.0 };
+        let font = cached_font(-12, weight as i32);
+        let text_width = theme::measure_text(hdc, label, font);
+        let dot = 6;
+        let gap = 7;
+        let total = if active { dot + gap + text_width } else { text_width };
+        let start = ((width - total) / 2).max(0);
+        if active {
+            canvas.fill_circle(start as f32 + 3.0, height as f32 / 2.0, 3.0, CANOPY_ORANGE, 1.0);
+        }
+        let text_x = if active { start + dot + gap } else { start };
+        let color = if active { pal().segment_active_text } else { pal().muted_ink };
+        theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
+            draw_text(dc, label, [text_x, 0, text_width + 4, height], color, font, TEXT_LEFT);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_push_button(
+        hdc: HDC,
+        origin: [i32; 2],
+        mut canvas: Canvas,
+        label: &str,
+        style: ButtonStyle,
+        text_override: Option<u32>,
+        pressed: bool,
+        disabled: bool,
+    ) {
+        let (width, height) = (canvas.width(), canvas.height());
+        let backdrop = canvas.pixel(width / 2, height / 2).unwrap_or(pal().surface);
+        let palette = style.colors(pressed, disabled, backdrop, pal());
+        let radius = if height >= 30 { 8.0 } else { 7.0 };
+        theme::paint_button_body(&mut canvas, [0, 0, width, height], radius, palette);
+        let text_color = text_override.unwrap_or(palette.text);
+        theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
+            draw_text(
+                dc,
+                label,
+                [4, 0, (width - 8).max(0), height],
+                text_color,
+                cached_font(-12, FW_SEMIBOLD.0 as i32),
+                TEXT_CENTER,
+            );
+        });
     }
 
     unsafe fn draw_owner_button(dis: &DrawItemStruct) {
@@ -775,65 +666,33 @@ mod win_gui {
         if rect[2] <= 0 || rect[3] <= 0 {
             return;
         }
+        let origin = [rect[0], rect[1]];
+        let canvas = control_backdrop(dis.hwnd_item, rect[2], rect[3]);
         let ctl_id = dis.ctl_id as usize;
         let pressed = (dis.item_state & ODS_SELECTED_VAL) != 0;
         let disabled = (dis.item_state & ODS_DISABLED_VAL) != 0;
         let label = get_window_string(dis.hwnd_item);
-        if matches!(
-            ctl_id,
-            ID_DRIVE_CONSENT | ID_KEEP_AWAKE | ID_OFFSCREEN
-        ) {
-            let checked = GetWindowLongPtrW(dis.hwnd_item, GWLP_USERDATA) != 0;
-            let background = if ctl_id == ID_OFFSCREEN { SUNKEN } else { SURFACE };
-            draw_checkbox_button(dis.hdc, rect, &label, checked, background);
-            return;
-        }
-        if matches!(
-            ctl_id,
-            ID_MODE_DRY_RUN | ID_MODE_BACKGROUND | ID_MODE_DRIVE
-        ) {
-            let active = GetWindowLongPtrW(dis.hwnd_item, GWLP_USERDATA) != 0;
-            let style = if active {
-                PillStyle::Primary
-            } else {
-                PillStyle::Secondary
-            };
-            draw_pill_button(
-                dis.hdc,
-                rect,
-                &label,
-                style,
-                pressed,
-                false,
-                12,
-                FW_SEMIBOLD.0 as i32,
-            );
-            return;
-        }
         let userdata = GetWindowLongPtrW(dis.hwnd_item, GWLP_USERDATA);
-        let style = pill_style_for_id(ctl_id, userdata);
-        if ctl_id == ID_SHORTCUT_BADGE {
-            draw_pill_button(
-                dis.hdc,
-                rect,
-                &label,
-                PillStyle::Chip,
-                false,
-                false,
-                10,
-                FW_MEDIUM.0 as i32,
-            );
-        } else {
-            draw_pill_button(
-                dis.hdc,
-                rect,
-                &label,
-                style,
-                pressed,
-                disabled,
-                12,
-                FW_SEMIBOLD.0 as i32,
-            );
+        match ctl_id {
+            ID_DRIVE_CONSENT | ID_KEEP_AWAKE | ID_OFFSCREEN => {
+                paint_checkbox(dis.hdc, origin, canvas, &label, userdata != 0);
+            }
+            ID_MODE_DRY_RUN | ID_MODE_BACKGROUND | ID_MODE_DRIVE => {
+                paint_segment(dis.hdc, origin, canvas, &label, userdata != 0, pressed);
+            }
+            _ => {
+                let (style, text_override) = button_style_for(ctl_id, userdata);
+                paint_push_button(
+                    dis.hdc,
+                    origin,
+                    canvas,
+                    &label,
+                    style,
+                    text_override,
+                    pressed,
+                    disabled,
+                );
+            }
         }
     }
 
@@ -870,41 +729,34 @@ mod win_gui {
         if rect[2] <= 0 || rect[3] <= 0 {
             return;
         }
-        let selection_field = dis.item_id == u32::MAX;
-        let index = if selection_field {
-            SendMessageW(dis.hwnd_item, CB_GETCURSEL_MSG, WPARAM(0), LPARAM(0)).0 as i32
-        } else {
-            dis.item_id as i32
-        };
-        let text = combo_text(dis.hwnd_item, index);
-        if selection_field {
-            fill_solid_rect(dis.hdc, rect, ELEVATED);
-            let text_rect = [rect[0] + 12, rect[1], (rect[2] - 24).max(0), rect[3]];
-            draw_text(
-                dis.hdc,
-                &text,
-                text_rect,
-                INK,
-                cached_font(-13, FW_NORMAL.0 as i32),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-        } else {
-            let selected = (dis.item_state & ODS_SELECTED_VAL) != 0;
+        if dis.item_id == u32::MAX || (dis.item_state & ODS_COMBOBOXEDIT_VAL) != 0 {
+            // The selection field is painted by the combo subclass with the
+            // anti-aliased field chrome; repaint it there instead.
+            let _ = InvalidateRect(dis.hwnd_item, None, false);
+            return;
+        }
+        let text = combo_text(dis.hwnd_item, dis.item_id as i32);
+        let selected = (dis.item_state & ODS_SELECTED_VAL) != 0;
+        fill_solid_rect(
+            dis.hdc,
+            rect,
+            if selected { pal().segment_active } else { pal().field },
+        );
+        if selected {
             fill_solid_rect(
                 dis.hdc,
-                rect,
-                if selected { ELEVATED_HOVER } else { SUNKEN },
-            );
-            let text_rect = [rect[0] + 10, rect[1], (rect[2] - 16).max(0), rect[3]];
-            draw_text(
-                dis.hdc,
-                &text,
-                text_rect,
-                INK,
-                cached_font(-12, FW_NORMAL.0 as i32),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                [rect[0], rect[1] + 6, 2, (rect[3] - 12).max(0)],
+                CANOPY_ORANGE,
             );
         }
+        draw_text(
+            dis.hdc,
+            &text,
+            [rect[0] + 12, rect[1], (rect[2] - 18).max(0), rect[3]],
+            pal().ink,
+            cached_font(-12, FW_NORMAL.0 as i32),
+            TEXT_LEFT,
+        );
     }
 
     struct PanelPaintSnapshot {
@@ -913,7 +765,8 @@ mod win_gui {
         workspace_text: String,
         workspace_active: bool,
         workspace_ok: bool,
-        app_icon: isize,
+        prompt_focused: bool,
+        provider_focused: bool,
     }
 
     fn status_presentation(state: &GuiRuntime) -> (&'static str, u32) {
@@ -921,13 +774,13 @@ mod win_gui {
             return ("Listening", LANDED);
         }
         if !state.session_active {
-            return ("Paused", MUTED_INK);
+            return ("Paused", pal().muted_ink);
         }
         match state.hud_label.trim().to_ascii_lowercase().as_str() {
             "working" | "acting" | "executing" => ("Acting", CANOPY_ORANGE),
             "thinking" => ("Thinking", HOLD),
             "error" | "failed" | "failure" => ("Paused", CUTAWAY),
-            "paused" | "idle" | "hold" => ("Paused", MUTED_INK),
+            "paused" | "idle" | "hold" => ("Paused", pal().muted_ink),
             _ => ("Listening", LANDED),
         }
     }
@@ -941,15 +794,17 @@ mod win_gui {
             );
         }
         if !state.session_active {
-            return ("Paused", MUTED_INK, String::new());
+            return ("Paused", pal().muted_ink, String::new());
         }
         let (word, color) = status_presentation(state);
         (word, color, state.hud_metrics.clone())
     }
 
     fn panel_paint_snapshot() -> PanelPaintSnapshot {
+        let focus = unsafe { GetFocus() };
         STATE.with(|cell| {
-            if let Some(state) = cell.borrow().as_ref() {
+            let guard = cell.try_borrow().ok();
+            if let Some(state) = guard.as_ref().and_then(|guard| guard.as_ref()) {
                 let (status_word, status_color) = status_presentation(state);
                 PanelPaintSnapshot {
                     status_word,
@@ -957,266 +812,390 @@ mod win_gui {
                     workspace_text: state.workspace_text.clone(),
                     workspace_active: state.workspace_active,
                     workspace_ok: state.workspace_ok,
-                    app_icon: state.app_icon,
+                    prompt_focused: focus == state.controls.prompt_edit,
+                    provider_focused: focus == state.controls.provider_edit,
                 }
             } else {
                 PanelPaintSnapshot {
                     status_word: "Paused",
-                    status_color: MUTED_INK,
+                    status_color: pal().muted_ink,
                     workspace_text: "Checking workspace...".to_string(),
                     workspace_active: false,
                     workspace_ok: false,
-                    app_icon: 0,
+                    prompt_focused: false,
+                    provider_focused: false,
                 }
             }
         })
     }
 
-    unsafe fn paint_panel(hdc: HDC, snapshot: &PanelPaintSnapshot) {
-        fill_solid_rect(hdc, [0, 0, PANEL_W, PANEL_H], SURFACE);
-
-        // Header: DropMark, wordmark and live status pill.
-        let icon_ok = if snapshot.app_icon != 0 {
-            DrawIconEx(
-                hdc,
-                14,
-                13,
-                HICON(snapshot.app_icon as *mut c_void),
-                26,
-                26,
-                0,
-                HBRUSH::default(),
-                DI_NORMAL,
-            )
-            .is_ok()
+    fn field_border(focused: bool) -> u32 {
+        if focused {
+            colors::mix(pal().field_border, CANOPY_ORANGE, 0.6)
         } else {
-            false
-        };
-        if !icon_ok {
-            draw_drop_mark_gdi(hdc, [14, 13, 26, 26], CANOPY_ORANGE, CANOPY_BORDER);
+            pal().field_border
         }
-        draw_text(
-            hdc,
-            "Freefall",
-            [48, 11, 90, 28],
-            INK,
-            cached_font(-18, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        paint_round_rect(hdc, [146, 16, 104, 20], 10, ELEVATED, Some(BORDER));
-        draw_status_dot(hdc, [156, 22, 8, 8], snapshot.status_color);
-        draw_text(
-            hdc,
-            snapshot.status_word,
-            [168, 16, 76, 20],
-            INK,
-            cached_font(-11, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    }
+
+    unsafe fn paint_panel(hdc: HDC, snapshot: &PanelPaintSnapshot) {
+        let layout = panel_layout();
+        let mut canvas = panel_chrome_crop([0, 0, PANEL_W, PANEL_H]);
+
+        // Header: live status pill sized to its word.
+        let status_font = cached_font(-12, FW_SEMIBOLD.0 as i32);
+        let status_width = theme::measure_text(hdc, snapshot.status_word, status_font);
+        let [header_x, header_y, _, header_h] = layout.header;
+        let pill = [header_x, header_y + 1, 36 + status_width, header_h - 2];
+        canvas.draw_card(pill, (pill[3] / 2) as f32, pal().card, pal().card_border);
+        let dot_cx = (layout.status_dot[0] + layout.status_dot[2] / 2) as f32;
+        let dot_cy = pill[1] as f32 + pill[3] as f32 / 2.0;
+        canvas.fill_circle(dot_cx, dot_cy, 6.0, snapshot.status_color, 0.22);
+        canvas.fill_circle(dot_cx, dot_cy, 3.5, snapshot.status_color, 1.0);
+
+        // Input fields with a Canopy focus ring.
+        canvas.draw_card(layout.ask_input, 8.0, pal().field, field_border(snapshot.prompt_focused));
+        canvas.draw_card(
+            layout.provider_input,
+            8.0,
+            pal().field,
+            field_border(snapshot.provider_focused),
         );
 
-        // Ask / task command bar card.
-        draw_card(hdc, [10, 42, 420, 54], 12, SUNKEN, BORDER);
-        paint_input_frame(hdc, [14, 50, 194, 38], 9);
-
-        // Segmented mode track.
-        draw_card(hdc, [14, 98, 412, 34], 17, SUNKEN, BORDER);
-
-        // Target app and integrated PiP workspace card.
-        draw_card(hdc, [14, 176, 412, 160], 12, SUNKEN, BORDER);
-        draw_text(
-            hdc,
-            "WORKSPACE",
-            [26, 188, 74, 24],
-            MUTED_INK,
-            cached_font(-10, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        paint_round_rect(hdc, [104, 186, 242, 26], 13, ELEVATED, Some(BORDER));
-        let strip_dot_color = if !snapshot.workspace_ok {
+        // Workspace chip dot.
+        let chip = layout.status_badge;
+        let chip_dot = if !snapshot.workspace_ok {
             HOLD
         } else if snapshot.workspace_active {
             CANOPY_ORANGE
         } else {
             LANDED
         };
-        draw_status_dot(hdc, [116, 195, 8, 8], strip_dot_color);
-        draw_text(
-            hdc,
-            &snapshot.workspace_text,
-            [130, 186, 208, 26],
-            if snapshot.workspace_ok { INK } else { MUTED_INK },
-            cached_font(-11, FW_MEDIUM.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        paint_input_frame(hdc, [26, 220, 388, 30], 9);
-        draw_text(
-            hdc,
-            "Off-screen keeps the target hidden from monitors",
-            [26, 300, 280, 24],
-            MUTED_INK,
-            cached_font(-11, FW_NORMAL.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        let chip_cy = chip[1] as f32 + chip[3] as f32 / 2.0;
+        canvas.fill_circle(chip[0] as f32 + 13.0, chip_cy, 3.5, chip_dot, 1.0);
 
-        // Provider strip.
-        draw_text(
-            hdc,
-            "PROVIDER",
-            [14, 351, 76, 24],
-            MUTED_INK,
-            cached_font(-10, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        paint_input_frame(hdc, [94, 348, 210, 30], 9);
-        draw_text(
-            hdc,
-            "no API key needed",
-            [316, 351, 110, 24],
-            MUTED_INK,
-            cached_font(-11, FW_NORMAL.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
+            draw_text(
+                dc,
+                snapshot.status_word,
+                [pill[0] + 26, pill[1], status_width + 4, pill[3]],
+                pal().ink,
+                status_font,
+                TEXT_LEFT,
+            );
 
-        // Activity log card.
-        draw_card(hdc, [14, 390, 412, 276], 12, SUNKEN, BORDER);
-        draw_text(
-            hdc,
-            "ACTIVITY LOG",
-            [26, 400, 180, 20],
-            MUTED_INK,
-            cached_font(-10, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        draw_text(
-            hdc,
-            "buddy speech · actions · telemetry",
-            [220, 400, 194, 20],
-            MUTED_INK,
-            cached_font(-10, FW_NORMAL.0 as i32),
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        paint_input_frame(hdc, [26, 424, 388, 230], 11);
+            let card = layout.ask_card;
+            let hint = layout.shortcut_hint;
+            draw_caption(
+                dc,
+                "ASK FREEFALL",
+                [card[0] + 14, hint[1], 160, hint[3]],
+                pal().caption_ink,
+                DT_LEFT,
+            );
+            let keycaps = shortcut_keycaps(&layout);
+            draw_text(
+                dc,
+                "Toggle",
+                [keycaps[0][0] - 64, hint[1], 58, hint[3]],
+                pal().caption_ink,
+                cached_font(-11, FW_NORMAL.0 as i32),
+                TEXT_RIGHT,
+            );
+            for (keycap, label) in keycaps.iter().zip(["Ctrl", "Space"]) {
+                draw_text(
+                    dc,
+                    label,
+                    *keycap,
+                    pal().muted_ink,
+                    cached_font(-10, FW_SEMIBOLD.0 as i32),
+                    TEXT_CENTER,
+                );
+            }
+
+            let workspace = layout.workspace_card;
+            draw_caption(
+                dc,
+                "WORKSPACE",
+                [workspace[0] + 14, chip[1], chip[0] - workspace[0] - 14, chip[3]],
+                pal().caption_ink,
+                DT_LEFT,
+            );
+            draw_text(
+                dc,
+                &snapshot.workspace_text,
+                [chip[0] + 23, chip[1], chip[2] - 31, chip[3]],
+                if snapshot.workspace_ok { pal().ink } else { pal().muted_ink },
+                cached_font(-11, FW_MEDIUM.0 as i32),
+                TEXT_LEFT,
+            );
+            draw_text(
+                dc,
+                "Off-screen keeps the target hidden from monitors",
+                layout.offscreen_hint,
+                pal().caption_ink,
+                cached_font(-11, FW_NORMAL.0 as i32),
+                TEXT_LEFT,
+            );
+
+            let provider = layout.provider_row;
+            let field = layout.provider_input;
+            draw_caption(
+                dc,
+                "PROVIDER",
+                [provider[0] + 2, provider[1], field[0] - provider[0] - 4, provider[3]],
+                pal().caption_ink,
+                DT_LEFT,
+            );
+            let hint_x = field[0] + field[2] + 8;
+            draw_text(
+                dc,
+                "no API key needed",
+                [hint_x, provider[1], provider[0] + provider[2] - hint_x, provider[3]],
+                pal().caption_ink,
+                cached_font(-11, FW_NORMAL.0 as i32),
+                TEXT_RIGHT,
+            );
+
+            let log_card = layout.activity_log_card;
+            let caption_row = [log_card[0] + 14, log_card[1] + 10, log_card[2] - 28, 18];
+            draw_caption(dc, "ACTIVITY", caption_row, pal().caption_ink, DT_LEFT);
+            draw_text(
+                dc,
+                "speech · actions · telemetry",
+                caption_row,
+                pal().caption_ink,
+                cached_font(-10, FW_NORMAL.0 as i32),
+                TEXT_RIGHT,
+            );
+        });
     }
 
     unsafe fn paint_confirm(hwnd: HWND, hdc: HDC) {
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
-        fill_solid_rect(hdc, [0, 0, client.right, client.bottom], SURFACE);
-        fill_solid_rect(hdc, [16, 12, 3, 14], HOLD);
-        draw_text(
-            hdc,
-            "CONFIRM ACTION",
-            [26, 8, 240, 22],
-            HOLD,
-            cached_font(-10, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        fill_solid_rect(hdc, [16, 86, 324, 1], BORDER);
+        let mut canvas = Canvas::new(client.right, client.bottom, pal().surface);
+        canvas.fill_round_rect([16, 12, 3, 16], 1.5, HOLD, 1.0);
+        canvas.fill_rect([16, 86, client.right - 32, 1], pal().card_border);
+        theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
+            draw_caption(dc, "CONFIRM ACTION", [26, 10, 240, 20], HOLD, DT_LEFT);
+        });
+    }
+
+    const CRED_FIRST_ROW_Y: i32 = 60;
+    const CRED_SAVED_PLACEHOLDER: &str = "Saved · type to replace";
+    const CRED_ROW_PITCH: i32 = 32;
+    const CRED_FIELD_H: i32 = 26;
+    const CRED_FOOTER_Y: i32 = 302;
+
+    fn cred_field_rect(idx: usize) -> [i32; 4] {
+        [192, CRED_FIRST_ROW_Y + (idx as i32) * CRED_ROW_PITCH, 272, CRED_FIELD_H]
     }
 
     unsafe fn paint_creds(hwnd: HWND, hdc: HDC, present: &[bool]) {
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
-        fill_solid_rect(hdc, [0, 0, client.right, client.bottom], SURFACE);
-        draw_text(
-            hdc,
-            "Credentials",
-            [18, 12, 300, 24],
-            INK,
-            cached_font(-16, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        draw_text(
-            hdc,
-            "Stored in Windows Credential Manager · leave blank to keep existing",
-            [18, 36, 444, 18],
-            MUTED_INK,
-            cached_font(-11, FW_NORMAL.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        for (idx, key) in KNOWN_CREDENTIAL_KEYS.iter().enumerate() {
-            let y = 56 + (idx as i32) * 32;
+        let mut canvas = Canvas::new(client.right, client.bottom, pal().surface);
+        for (idx, _) in KNOWN_CREDENTIAL_KEYS.iter().enumerate() {
+            let field = cred_field_rect(idx);
             let saved = present.get(idx).copied().unwrap_or(false);
-            draw_status_dot(
-                hdc,
-                [18, y + 9, 8, 8],
-                if saved { LANDED } else { BORDER },
+            canvas.fill_circle(
+                22.0,
+                field[1] as f32 + field[3] as f32 / 2.0,
+                3.5,
+                if saved { LANDED } else { pal().button_border },
+                1.0,
+            );
+            canvas.draw_card(field, 7.0, pal().field, pal().field_border);
+        }
+        canvas.fill_rect([18, CRED_FOOTER_Y - 10, client.right - 36, 1], pal().card_border);
+        theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
+            draw_text(
+                dc,
+                "Credentials",
+                [18, 12, 300, 24],
+                pal().ink,
+                cached_font(-16, FW_SEMIBOLD.0 as i32),
+                TEXT_LEFT,
             );
             draw_text(
-                hdc,
-                key,
-                [32, y + 2, 152, 22],
-                if saved { INK } else { MUTED_INK },
-                cached_font(-11, FW_SEMIBOLD.0 as i32),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                dc,
+                "Stored in Windows Credential Manager · leave blank to keep existing",
+                [18, 36, 444, 18],
+                pal().caption_ink,
+                cached_font(-11, FW_NORMAL.0 as i32),
+                TEXT_LEFT,
             );
-            paint_input_frame(hdc, [192, y, 272, 26], 7);
-        }
-        draw_text(
-            hdc,
-            "Secrets stay in Windows Credential Manager.",
-            [18, 304, 228, 28],
-            MUTED_INK,
-            cached_font(-10, FW_NORMAL.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+            for (idx, key) in KNOWN_CREDENTIAL_KEYS.iter().enumerate() {
+                let field = cred_field_rect(idx);
+                let saved = present.get(idx).copied().unwrap_or(false);
+                draw_text(
+                    dc,
+                    key,
+                    [32, field[1], 152, field[3]],
+                    if saved { pal().ink } else { pal().muted_ink },
+                    cached_font(-11, FW_SEMIBOLD.0 as i32),
+                    TEXT_LEFT,
+                );
+            }
+            draw_text(
+                dc,
+                "Secrets never leave this PC.",
+                [18, CRED_FOOTER_Y, 228, 32],
+                pal().caption_ink,
+                cached_font(-11, FW_NORMAL.0 as i32),
+                TEXT_LEFT,
+            );
+        });
     }
 
     unsafe fn paint_hud(hdc: HDC) {
-        let (word, color, metrics, app_icon) = STATE.with(|cell| {
-            if let Some(state) = cell.borrow().as_ref() {
-                let (word, color, metrics) = hud_presentation(state);
-                (word, color, metrics, state.app_icon)
+        let (word, color, metrics) = STATE.with(|cell| {
+            let guard = cell.try_borrow().ok();
+            if let Some(state) = guard.as_ref().and_then(|guard| guard.as_ref()) {
+                hud_presentation(state)
             } else {
-                ("Paused", MUTED_INK, String::new(), 0)
+                ("Paused", pal().muted_ink, String::new())
             }
         });
-        paint_round_rect(hdc, [0, 0, 320, 46], 14, SURFACE, Some(BORDER));
-        let icon_ok = if app_icon != 0 {
-            DrawIconEx(
-                hdc,
-                10,
-                11,
-                HICON(app_icon as *mut c_void),
-                24,
-                24,
-                0,
-                HBRUSH::default(),
-                DI_NORMAL,
-            )
-            .is_ok()
-        } else {
-            false
-        };
-        if !icon_ok {
-            draw_drop_mark_gdi(hdc, [10, 11, 24, 24], CANOPY_ORANGE, CANOPY_BORDER);
-        }
-        draw_status_dot(hdc, [42, 19, 8, 8], color);
+        let mut canvas = Canvas::new(320, 46, pal().surface);
+        canvas.stroke_round_rect([0, 0, 320, 46], 14.0, pal().panel_border, 1.0);
+        canvas.fill_drop_mark([10, 11, 24, 24], CANOPY_BORDER, CANOPY_DEEP);
+        canvas.fill_circle(46.0, 23.0, 3.5, color, 1.0);
         let label = format!("Freefall · {word}");
-        draw_text(
-            hdc,
-            &label,
-            [56, 8, 140, 30],
-            INK,
-            cached_font(-13, FW_SEMIBOLD.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        if !metrics.is_empty() {
+        theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
+            draw_text(
+                dc,
+                &label,
+                [56, 8, 140, 30],
+                pal().ink,
+                cached_font(-13, FW_SEMIBOLD.0 as i32),
+                TEXT_LEFT,
+            );
+            if !metrics.is_empty() {
+                draw_text(
+                    dc,
+                    &metrics,
+                    [190, 8, 118, 30],
+                    pal().muted_ink,
+                    cached_font(-11, FW_MEDIUM.0 as i32),
+                    TEXT_RIGHT,
+                );
+            }
+        });
+    }
+
+    /// Placeholder cue painted by an EDIT subclass whenever the edit is empty.
+    /// It works without a comctl32 v6 manifest (unlike `EM_SETCUEBANNER`).
+    struct EditSubclass {
+        old_proc: isize,
+        placeholder: String,
+        was_empty: bool,
+    }
+
+    unsafe fn install_edit_placeholder(edit: HWND, placeholder: &str) {
+        let old_proc = GetWindowLongPtrW(edit, GWLP_WNDPROC);
+        if old_proc == 0 {
+            return;
+        }
+        let was_empty = GetWindowTextLengthW(edit) == 0;
+        EDIT_SUBCLASSES.with(|map| {
+            map.borrow_mut().insert(
+                edit.0 as isize,
+                EditSubclass {
+                    old_proc,
+                    placeholder: placeholder.to_string(),
+                    was_empty,
+                },
+            );
+        });
+        let new_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            edit_subclass_proc;
+        let _ = SetWindowLongPtrW(edit, GWLP_WNDPROC, new_proc as usize as isize);
+    }
+
+    unsafe fn set_edit_placeholder(edit: HWND, placeholder: &str) {
+        EDIT_SUBCLASSES.with(|map| {
+            if let Some(entry) = map.borrow_mut().get_mut(&(edit.0 as isize)) {
+                entry.placeholder = placeholder.to_string();
+            }
+        });
+        let _ = InvalidateRect(edit, None, true);
+    }
+
+    /// Messages after which an EDIT's text may have changed: key input, IME,
+    /// WM_SETTEXT, EM_REPLACESEL, EM_UNDO and the clipboard edits.
+    fn may_change_text(msg: u32) -> bool {
+        matches!(
+            msg,
+            0x0100 | 0x0102 | 0x0286 | 0x000C | 0x00C2 | 0x00C7 | 0x0300 | 0x0302 | 0x0303 | 0x0304
+        )
+    }
+
+    unsafe extern "system" fn edit_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let key = hwnd.0 as isize;
+        let entry = EDIT_SUBCLASSES.with(|map| {
+            map.borrow()
+                .get(&key)
+                .map(|entry| (entry.old_proc, entry.placeholder.clone()))
+        });
+        let Some((old_raw, placeholder)) = entry else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        let old_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            std::mem::transmute(old_raw as usize);
+        if msg == WM_PAINT && !placeholder.is_empty() && GetWindowTextLengthW(hwnd) == 0 {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = HideCaret(hwnd);
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            fill_solid_rect(hdc, rect_array(client), pal().field);
+            let font =
+                HFONT(SendMessageW(hwnd, WM_GETFONT_MSG, WPARAM(0), LPARAM(0)).0 as *mut c_void);
             draw_text(
                 hdc,
-                &metrics,
-                [190, 8, 118, 30],
-                MUTED_INK,
-                cached_font(-11, FW_MEDIUM.0 as i32),
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                &placeholder,
+                [1, 0, (client.right - 1).max(0), client.bottom],
+                pal().placeholder,
+                font,
+                TEXT_LEFT,
             );
+            let _ = ShowCaret(hwnd);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
         }
+        if msg == WM_NCDESTROY_MSG {
+            EDIT_SUBCLASSES.with(|map| {
+                map.borrow_mut().remove(&key);
+            });
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, old_raw);
+            return CallWindowProcW(Some(old_proc), hwnd, msg, wparam, lparam);
+        }
+        let result = CallWindowProcW(Some(old_proc), hwnd, msg, wparam, lparam);
+        if may_change_text(msg) {
+            let empty = GetWindowTextLengthW(hwnd) == 0;
+            let changed = EDIT_SUBCLASSES.with(|map| {
+                map.borrow_mut()
+                    .get_mut(&key)
+                    .map(|entry| std::mem::replace(&mut entry.was_empty, empty) != empty)
+                    .unwrap_or(false)
+            });
+            if changed {
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+        }
+        result
     }
 
     unsafe fn paint_ghost(hdc: HDC) {
         fill_solid_rect(hdc, [0, 0, 32, 32], 0x0000_0000);
         let brush = cached_brush(CANOPY_ORANGE);
-        let pen = CreatePen(PS_SOLID, 2, COLORREF(INK));
+        let pen = CreatePen(PS_SOLID, 2, COLORREF(pal().ink));
         let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
         let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
         let arrow = [
@@ -1273,48 +1252,6 @@ mod win_gui {
             (rect.right - rect.left).max(client_w),
             (rect.bottom - rect.top).max(client_h),
         )
-    }
-
-    unsafe fn apply_dark_chrome(
-        hwnd: HWND,
-        border_color: u32,
-        caption_color: u32,
-        text_color: u32,
-    ) {
-        let dark_mode = BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark_mode as *const BOOL).cast(),
-            size_of::<BOOL>() as u32,
-        );
-        // Attribute 33 is DWMWA_WINDOW_CORNER_PREFERENCE; the value
-        // DWMWCP_ROUND is 2 (Windows 11 rounded corners).
-        let corner_preference = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::addr_of!(corner_preference).cast(),
-            std::mem::size_of_val(&corner_preference) as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&border_color as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&caption_color as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TEXT_COLOR,
-            (&text_color as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
     }
 
     unsafe fn exclude_from_capture(hwnd: HWND) {
@@ -1387,37 +1324,31 @@ mod win_gui {
         }
         let width = client.right.max(1);
         let height = client.bottom.max(1);
-        fill_solid_rect(hdc, [0, 0, width, height], ELEVATED);
-        let text = combo_selection_text(hwnd, old_proc);
-        draw_text(
-            hdc,
-            &text,
-            [12, 0, (width - 36).max(0), height],
-            INK,
-            cached_font(-13, FW_NORMAL.0 as i32),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        let mut canvas = control_backdrop(hwnd, width, height);
+        canvas.draw_card([0, 0, width, height], 8.0, pal().field, field_border(GetFocus() == hwnd));
+        let chevron_x = (width - 18) as f32;
+        let chevron_y = height as f32 / 2.0;
+        canvas.stroke_polyline(
+            &[
+                (chevron_x - 4.0, chevron_y - 2.0),
+                (chevron_x, chevron_y + 2.0),
+                (chevron_x + 4.0, chevron_y - 2.0),
+            ],
+            1.6,
+            pal().muted_ink,
+            1.0,
         );
-        let chevron_x = width - 15;
-        let chevron_y = height / 2;
-        let pen = CreatePen(PS_SOLID, 2, COLORREF(MUTED_INK));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let chevron = [
-            POINT {
-                x: chevron_x - 4,
-                y: chevron_y - 2,
-            },
-            POINT {
-                x: chevron_x,
-                y: chevron_y + 2,
-            },
-            POINT {
-                x: chevron_x + 4,
-                y: chevron_y - 2,
-            },
-        ];
-        let _ = Polyline(hdc, &chevron);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let text = combo_selection_text(hwnd, old_proc);
+        theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
+            draw_text(
+                dc,
+                &text,
+                [12, 0, (width - 40).max(0), height],
+                pal().ink,
+                cached_font(-13, FW_NORMAL.0 as i32),
+                TEXT_LEFT,
+            );
+        });
     }
 
     unsafe extern "system" fn combo_subclass_proc(
@@ -1440,6 +1371,14 @@ mod win_gui {
             }
             WM_NCPAINT => LRESULT(0),
             WM_NCACTIVATE => LRESULT(1),
+            WM_SETFOCUS_MSG | WM_KILLFOCUS_MSG => {
+                let Some(old_proc) = combo_old_proc(hwnd) else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                let result = CallWindowProcW(Some(old_proc), hwnd, msg, wparam, lparam);
+                let _ = InvalidateRect(hwnd, None, false);
+                result
+            }
             _ => {
                 let Some(old_proc) = combo_old_proc(hwnd) else {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1505,17 +1444,30 @@ mod win_gui {
         );
     }
 
-    unsafe fn set_placeholder_visible(state: &GuiRuntime, visible: bool) {
-        let _ = ShowWindow(
-            state.controls.prompt_placeholder,
-            if visible { SW_SHOW } else { SW_HIDE },
-        );
+    /// Repaints the rounded field ring around a focused/unfocused edit.
+    unsafe fn invalidate_field(panel: HWND, field: [i32; 4]) {
+        let rect = RECT {
+            left: field[0] - 1,
+            top: field[1] - 1,
+            right: field[0] + field[2] + 1,
+            bottom: field[1] + field[3] + 1,
+        };
+        let _ = InvalidateRect(panel, Some(&rect), false);
     }
 
-    unsafe fn sync_prompt_placeholder(state: &GuiRuntime) {
-        let text = get_window_string(state.controls.prompt_edit);
-        let focused = GetFocus() == state.controls.prompt_edit;
-        set_placeholder_visible(state, text.is_empty() && !focused);
+    /// Open PiP becomes the primary action once a concrete target app is
+    /// selected; with the full-display entry it stays a calm tinted button.
+    unsafe fn sync_pip_open_emphasis(state: &GuiRuntime) {
+        let index = SendMessageW(state.controls.target_combo, CB_GETCURSEL_MSG, WPARAM(0), LPARAM(0)).0;
+        set_button_flag(state.controls.pip_open_btn, index > 0);
+    }
+
+    unsafe fn set_button_flag(button: HWND, flag: bool) {
+        let value = if flag { 1 } else { 0 };
+        if GetWindowLongPtrW(button, GWLP_USERDATA) != value {
+            let _ = SetWindowLongPtrW(button, GWLP_USERDATA, value);
+            let _ = InvalidateRect(button, None, false);
+        }
     }
 
     unsafe fn push_target_choice(
@@ -1578,6 +1530,7 @@ mod win_gui {
             }
         }
         SendMessageW(combo, CB_SETCURSEL_MSG, WPARAM(0), LPARAM(0));
+        sync_pip_open_emphasis(state);
     }
 
     unsafe fn current_target_choice(state: &GuiRuntime) -> Option<TargetChoice> {
@@ -1608,6 +1561,7 @@ mod win_gui {
         state.workspace_active = status.active_pip_open;
         state.workspace_text = format!("{mode_label} · {display_count} {display_word}");
         state.last_workspace_refresh = Instant::now();
+        unsafe { set_button_flag(state.controls.pip_close_btn, state.workspace_active) };
     }
 
     unsafe fn select_mode(state: &mut GuiRuntime, index: usize) {
@@ -1646,6 +1600,7 @@ mod win_gui {
             if connected { 1 } else { 0 },
         );
         let _ = InvalidateRect(state.controls.connect_btn, None, true);
+        set_button_flag(state.controls.stop_btn, connected);
         let _ = InvalidateRect(state.controls.panel, None, false);
         if let Some(hud) = state.controls.hud {
             let _ = InvalidateRect(hud, None, false);
@@ -1952,7 +1907,7 @@ mod win_gui {
             return;
         }
         let statuses: Vec<(&'static str, bool)> = read_all_credential_statuses();
-        let cred_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let cred_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let cred_exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let (outer_w, outer_h) = window_outer_size(cred_style, cred_exstyle, 480, 350);
         let (work_l, work_t, work_r, work_b) = primary_work_area();
@@ -1976,8 +1931,9 @@ mod win_gui {
             Err(_) => return,
         };
         let mut edits = Vec::with_capacity(statuses.len());
-        for (idx, _) in statuses.iter().enumerate() {
-            let row_y = 56 + (idx as i32) * 32;
+        let edit_font = cached_font(-13, FW_NORMAL.0 as i32);
+        for (idx, (_, saved)) in statuses.iter().enumerate() {
+            let [x, y, w, h] = field_edit_rect(cred_field_rect(idx), edit_font, 10);
             if let Ok(edit) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
@@ -1986,18 +1942,21 @@ mod win_gui {
                     | WS_VISIBLE
                     | WS_TABSTOP
                     | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
-                192,
-                row_y,
-                272,
-                26,
+                x,
+                y,
+                w,
+                h,
                 hwnd,
                 HMENU((ID_CRED_FIRST_EDIT + idx) as isize as *mut c_void),
                 hinstance,
                 None,
             ) {
                 set_control_font(edit, -13, FW_NORMAL.0 as i32);
-                set_edit_margins(edit, 10, 8);
-                apply_child_round_region(edit, 272, 26, 7);
+                set_edit_margins(edit, 0, 0);
+                install_edit_placeholder(
+                    edit,
+                    if *saved { CRED_SAVED_PLACEHOLDER } else { "Not set" },
+                );
                 edits.push(edit);
             }
         }
@@ -2029,7 +1988,7 @@ mod win_gui {
             hinstance,
             None,
         );
-        apply_dark_chrome(hwnd, CANOPY_BORDER, SURFACE, INK);
+        theme::apply_win11_chrome(hwnd, pal().panel_border, pal());
         STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
                 state.controls.creds_win = Some(hwnd);
@@ -2080,6 +2039,15 @@ mod win_gui {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_SETTINGCHANGE_MSG => {
+                if lparam.0 != 0 {
+                    let area = PCWSTR(lparam.0 as *const u16).to_string().unwrap_or_default();
+                    if area == "ImmersiveColorSet" {
+                        refresh_theme(hwnd);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_HOTKEY => {
                 if wparam.0 as i32 == HOTKEY_TOGGLE_PANEL {
                     toggle_panel(hwnd);
@@ -2215,27 +2183,25 @@ mod win_gui {
                     ID_TRAY_EXIT => {
                         let _ = DestroyWindow(hwnd);
                     }
-                    ID_PROMPT_PLACEHOLDER => {
-                        if code == STN_CLICKED {
-                            STATE.with(|cell| {
-                                if let Some(state) = cell.borrow().as_ref() {
-                                    let _ = SetFocus(state.controls.prompt_edit);
-                                    set_placeholder_visible(state, false);
-                                }
-                            });
-                        }
-                    }
                     _ => {
                         STATE.with(|cell| {
                             if let Ok(mut guard) = cell.try_borrow_mut() {
                                 if let Some(state) = guard.as_mut() {
                                     match id {
-                                        ID_PROMPT_EDIT => match code {
-                                            EN_SETFOCUS => set_placeholder_visible(state, false),
-                                            EN_KILLFOCUS => sync_prompt_placeholder(state),
-                                            EN_CHANGE => sync_prompt_placeholder(state),
-                                            _ => {}
-                                        },
+                                        ID_PROMPT_EDIT | ID_PROVIDER_EDIT
+                                            if code == EN_SETFOCUS || code == EN_KILLFOCUS =>
+                                        {
+                                            let layout = panel_layout();
+                                            let field = if id == ID_PROMPT_EDIT {
+                                                layout.ask_input
+                                            } else {
+                                                layout.provider_input
+                                            };
+                                            invalidate_field(state.controls.panel, field);
+                                        }
+                                        ID_TARGET_COMBO if code == CBN_SELCHANGE_CODE => {
+                                            sync_pip_open_emphasis(state);
+                                        }
                                         ID_REFRESH_APPS => {
                                             populate_targets(state);
                                             refresh_workspace_status(state);
@@ -2260,7 +2226,6 @@ mod win_gui {
                                                         state.controls.prompt_edit,
                                                         "",
                                                     );
-                                                    sync_prompt_placeholder(state);
                                                 } else {
                                                     append_log(
                                                         state,
@@ -2294,37 +2259,29 @@ mod win_gui {
                 LRESULT(0)
             }
             WM_CTLCOLORSTATIC => {
+                // The only static-colored child is the read-only activity log.
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let control = HWND(lparam.0 as *mut c_void);
-                let control_id = GetDlgCtrlID(control);
-                let (foreground, background) = if control_id == ID_PROMPT_PLACEHOLDER as i32 {
-                    (MUTED_INK, ELEVATED)
-                } else if control_id == ID_LOG_EDIT as i32 {
-                    (INK, SUNKEN)
-                } else {
-                    (INK, SUNKEN)
-                };
-                let _ = SetTextColor(hdc, COLORREF(foreground));
-                let _ = SetBkColor(hdc, COLORREF(background));
-                LRESULT(cached_brush(background).0 as isize)
+                let _ = SetTextColor(hdc, COLORREF(pal().log_ink));
+                let _ = SetBkColor(hdc, COLORREF(pal().card));
+                LRESULT(cached_brush(pal().card).0 as isize)
             }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(INK));
-                let _ = SetBkColor(hdc, COLORREF(ELEVATED));
-                LRESULT(cached_brush(ELEVATED).0 as isize)
+                let _ = SetTextColor(hdc, COLORREF(pal().ink));
+                let _ = SetBkColor(hdc, COLORREF(pal().field));
+                LRESULT(cached_brush(pal().field).0 as isize)
             }
             WM_CTLCOLORLISTBOX => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(INK));
-                let _ = SetBkColor(hdc, COLORREF(SUNKEN));
-                LRESULT(cached_brush(SUNKEN).0 as isize)
+                let _ = SetTextColor(hdc, COLORREF(pal().ink));
+                let _ = SetBkColor(hdc, COLORREF(pal().field));
+                LRESULT(cached_brush(pal().field).0 as isize)
             }
             WM_CTLCOLORBTN => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(INK));
-                let _ = SetBkColor(hdc, COLORREF(SURFACE));
-                LRESULT(cached_brush(SURFACE).0 as isize)
+                let _ = SetTextColor(hdc, COLORREF(pal().ink));
+                let _ = SetBkColor(hdc, COLORREF(pal().surface));
+                LRESULT(cached_brush(pal().surface).0 as isize)
             }
             WM_DRAWITEM => {
                 let dis = &*(lparam.0 as *const DrawItemStruct);
@@ -2338,7 +2295,7 @@ mod win_gui {
             WM_MEASUREITEM => {
                 let mis = &mut *(lparam.0 as *mut MeasureItemStruct);
                 if mis.ctl_type == ODT_COMBOBOX_VAL {
-                    mis.item_height = 26;
+                    mis.item_height = 28;
                 }
                 LRESULT(1)
             }
@@ -2471,13 +2428,13 @@ mod win_gui {
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(INK));
-                let _ = SetBkColor(hdc, COLORREF(SURFACE));
-                LRESULT(cached_brush(SURFACE).0 as isize)
+                let _ = SetTextColor(hdc, COLORREF(pal().ink));
+                let _ = SetBkColor(hdc, COLORREF(pal().surface));
+                LRESULT(cached_brush(pal().surface).0 as isize)
             }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(INK));
+                let _ = SetTextColor(hdc, COLORREF(pal().ink));
                 let _ = SetBkColor(hdc, COLORREF(ELEVATED));
                 LRESULT(cached_brush(ELEVATED).0 as isize)
             }
@@ -2526,6 +2483,7 @@ mod win_gui {
                                         {
                                             saved += 1;
                                             set_window_string(*edit, "");
+                                            set_edit_placeholder(*edit, CRED_SAVED_PLACEHOLDER);
                                             if let Some(present) =
                                                 state.cred_present.get_mut(idx)
                                             {
@@ -2551,15 +2509,15 @@ mod win_gui {
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(INK));
-                let _ = SetBkColor(hdc, COLORREF(SURFACE));
-                LRESULT(cached_brush(SURFACE).0 as isize)
+                let _ = SetTextColor(hdc, COLORREF(pal().ink));
+                let _ = SetBkColor(hdc, COLORREF(pal().surface));
+                LRESULT(cached_brush(pal().surface).0 as isize)
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(INK));
-                let _ = SetBkColor(hdc, COLORREF(SUNKEN));
-                LRESULT(cached_brush(SUNKEN).0 as isize)
+                let _ = SetTextColor(hdc, COLORREF(pal().ink));
+                let _ = SetBkColor(hdc, COLORREF(pal().field));
+                LRESULT(cached_brush(pal().field).0 as isize)
             }
             WM_DRAWITEM => {
                 let dis = &*(lparam.0 as *const DrawItemStruct);
@@ -2603,6 +2561,7 @@ mod win_gui {
 
     pub fn run() -> anyhow::Result<()> {
         let _ = ensure_per_monitor_dpi_aware();
+        THEME_MODE.with(|mode| mode.set(resolve_theme_mode()));
         let args: Vec<String> = std::env::args().collect();
         let no_hud = args.iter().any(|arg| arg == "--no-hud")
             || std::env::var("FREEFALL_NO_HUD").as_deref() == Ok("1");
@@ -2662,14 +2621,16 @@ mod win_gui {
                 };
                 RegisterClassExW(&window_class);
             };
-            register(w!("FreefallPanelClass"), panel_wnd_proc, SURFACE);
-            register(w!("FreefallHudClass"), hud_wnd_proc, SURFACE);
+            register(w!("FreefallPanelClass"), panel_wnd_proc, pal().surface);
+            register(w!("FreefallHudClass"), hud_wnd_proc, pal().surface);
             register(w!("FreefallGhostClass"), ghost_wnd_proc, 0x0000_0000);
-            register(w!("FreefallConfirmClass"), confirm_wnd_proc, SURFACE);
-            register(w!("FreefallCredsClass"), creds_wnd_proc, SURFACE);
+            register(w!("FreefallConfirmClass"), confirm_wnd_proc, pal().surface);
+            register(w!("FreefallCredsClass"), creds_wnd_proc, pal().surface);
 
             let (work_l, work_t, work_r, work_b) = primary_work_area();
-            let panel_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            // Only a close button: the panel hides on close and is toggled with
+            // Ctrl+Space or the tray icon, so min/max boxes would be noise.
+            let panel_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
             let (panel_w, panel_h) =
                 window_outer_size(panel_style, WINDOW_EX_STYLE(0), PANEL_W, PANEL_H);
             let panel_x = (work_r - panel_w - 16).max(work_l);
@@ -2688,29 +2649,20 @@ mod win_gui {
                 hinstance,
                 None,
             )?;
-            apply_dark_chrome(panel, CANOPY_BORDER, SURFACE, INK);
+            PANEL_HWND.with(|cell| cell.set(panel.0 as isize));
+            theme::apply_win11_chrome(panel, pal().panel_border, pal());
 
-            let connect_btn = create_owner_button(
-                hinstance,
-                panel,
-                ID_CONNECT_BTN,
-                "Connect",
-                278,
-                14,
-                82,
-                24,
-            )?;
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_CREDS_BTN,
-                "Keys",
-                368,
-                14,
-                58,
-                24,
-            )?;
+            let layout = panel_layout();
+            let button = |id: usize, text: &str, rect: [i32; 4]| {
+                create_owner_button(hinstance, panel, id, text, rect[0], rect[1], rect[2], rect[3])
+            };
 
+            let connect_btn = button(ID_CONNECT_BTN, "Connect", layout.connect_button)?;
+            let _ = button(ID_CREDS_BTN, "Keys", layout.creds_button)?;
+
+            let prompt_font = cached_font(-14, FW_NORMAL.0 as i32);
+            let [prompt_x, prompt_y, prompt_w, prompt_h] =
+                field_edit_rect(layout.ask_input, prompt_font, 12);
             let prompt_edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
@@ -2719,127 +2671,35 @@ mod win_gui {
                     | WS_VISIBLE
                     | WS_TABSTOP
                     | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                14,
-                50,
-                194,
-                38,
+                prompt_x,
+                prompt_y,
+                prompt_w,
+                prompt_h,
                 panel,
                 HMENU(ID_PROMPT_EDIT as isize as *mut c_void),
                 hinstance,
                 None,
             )?;
             set_control_font(prompt_edit, -14, FW_NORMAL.0 as i32);
-            set_edit_margins(prompt_edit, 12, 10);
-            apply_child_round_region(prompt_edit, 194, 38, 9);
+            set_edit_margins(prompt_edit, 0, 0);
+            install_edit_placeholder(prompt_edit, "Ask Freefall…");
 
-            let prompt_placeholder = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!("Ask Freefall..."),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WINDOW_STYLE(
-                        (SS_CENTERIMAGE_VAL | SS_NOPREFIX_VAL | SS_NOTIFY_VAL) as u32,
-                    ),
-                24,
-                50,
-                172,
-                38,
-                panel,
-                HMENU(ID_PROMPT_PLACEHOLDER as isize as *mut c_void),
-                hinstance,
-                None,
-            )?;
-            set_control_font(prompt_placeholder, -14, FW_NORMAL.0 as i32);
+            let _ = button(ID_SEND_BTN, "Send", layout.send_button)?;
+            let stop_btn = button(ID_STOP_BTN, "Stop", layout.stop_button)?;
 
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_SHORTCUT_BADGE,
-                "Ctrl+Space",
-                214,
-                58,
-                70,
-                22,
-            )?;
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_SEND_BTN,
-                "Send",
-                306,
-                50,
-                58,
-                38,
-            )?;
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_STOP_BTN,
-                "Stop",
-                372,
-                50,
-                54,
-                38,
-            )?;
-
-            let mode_dry = create_owner_button(
-                hinstance,
-                panel,
-                ID_MODE_DRY_RUN,
-                "Dry-Run",
-                17,
-                101,
-                133,
-                28,
-            )?;
-            let mode_background = create_owner_button(
-                hinstance,
-                panel,
-                ID_MODE_BACKGROUND,
-                "Background",
-                154,
-                101,
-                132,
-                28,
-            )?;
-            let mode_drive = create_owner_button(
-                hinstance,
-                panel,
-                ID_MODE_DRIVE,
-                "Drive",
-                290,
-                101,
-                133,
-                28,
-            )?;
+            let mode_dry = button(ID_MODE_DRY_RUN, "Dry-Run", layout.mode_pills[0])?;
+            let mode_background = button(ID_MODE_BACKGROUND, "Background", layout.mode_pills[1])?;
+            let mode_drive = button(ID_MODE_DRIVE, "Drive", layout.mode_pills[2])?;
             let _ = SetWindowLongPtrW(mode_dry, GWLP_USERDATA, 1);
             let _ = SetWindowLongPtrW(mode_background, GWLP_USERDATA, 0);
             let _ = SetWindowLongPtrW(mode_drive, GWLP_USERDATA, 0);
 
-            let drive_consent = create_owner_button(
-                hinstance,
-                panel,
-                ID_DRIVE_CONSENT,
-                "Drive Consent",
-                14,
-                142,
-                136,
-                24,
-            )?;
+            let drive_consent = button(ID_DRIVE_CONSENT, "Drive Consent", layout.drive_consent)?;
             let _ = SetWindowLongPtrW(drive_consent, GWLP_USERDATA, 0);
-            let keep_awake = create_owner_button(
-                hinstance,
-                panel,
-                ID_KEEP_AWAKE,
-                "Keep Awake",
-                154,
-                142,
-                126,
-                24,
-            )?;
+            let keep_awake = button(ID_KEEP_AWAKE, "Keep Awake", layout.keep_awake)?;
             let _ = SetWindowLongPtrW(keep_awake, GWLP_USERDATA, 1);
 
+            let combo_rect = layout.target_combo;
             let target_combo = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("COMBOBOX"),
@@ -2850,9 +2710,9 @@ mod win_gui {
                     | WINDOW_STYLE(
                         (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
                     ),
-                26,
-                220,
-                388,
+                combo_rect[0],
+                combo_rect[1],
+                combo_rect[2],
                 280,
                 panel,
                 HMENU(ID_TARGET_COMBO as isize as *mut c_void),
@@ -2860,79 +2720,38 @@ mod win_gui {
                 None,
             )?;
             set_control_font(target_combo, -13, FW_NORMAL.0 as i32);
+            // The selection field height fixes the closed combo height; the
+            // combo adds 6 px of frame, which the subclass paints as the field.
             SendMessageW(
                 target_combo,
                 CB_SETITEMHEIGHT_MSG,
                 WPARAM((-1isize) as usize),
-                LPARAM(24),
+                LPARAM((combo_rect[3] - 6) as isize),
             );
             SendMessageW(
                 target_combo,
                 CB_SETITEMHEIGHT_MSG,
                 WPARAM(0),
-                LPARAM(26),
+                LPARAM(28),
             );
             SendMessageW(
                 target_combo,
                 CB_SETDROPPEDWIDTH_MSG,
                 WPARAM(0),
-                LPARAM(388),
+                LPARAM(combo_rect[2] as isize),
             );
-            apply_child_round_region(target_combo, 388, 34, 9);
             install_combo_subclass(target_combo);
 
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_REFRESH_APPS,
-                "Refresh",
-                352,
-                188,
-                62,
-                24,
-            )?;
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_PIP_OPEN,
-                "Open PiP",
-                26,
-                258,
-                132,
-                32,
-            )?;
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_PIP_UNPARK,
-                "Unpark",
-                168,
-                258,
-                112,
-                32,
-            )?;
-            let _ = create_owner_button(
-                hinstance,
-                panel,
-                ID_PIP_CLOSE,
-                "Close PiP",
-                290,
-                258,
-                124,
-                32,
-            )?;
-            let offscreen_check = create_owner_button(
-                hinstance,
-                panel,
-                ID_OFFSCREEN,
-                "Off-Screen",
-                320,
-                300,
-                94,
-                24,
-            )?;
+            let _ = button(ID_REFRESH_APPS, "Refresh", layout.refresh_button)?;
+            let pip_open_btn = button(ID_PIP_OPEN, "Open PiP", layout.open_pip_button)?;
+            let _ = button(ID_PIP_UNPARK, "Unpark", layout.unpark_button)?;
+            let pip_close_btn = button(ID_PIP_CLOSE, "Close PiP", layout.close_pip_button)?;
+            let offscreen_check = button(ID_OFFSCREEN, "Off-Screen", layout.offscreen_toggle)?;
             let _ = SetWindowLongPtrW(offscreen_check, GWLP_USERDATA, 1);
 
+            let provider_font = cached_font(-13, FW_NORMAL.0 as i32);
+            let [provider_x, provider_y, provider_w, provider_h] =
+                field_edit_rect(layout.provider_input, provider_font, 12);
             let provider_edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
@@ -2941,39 +2760,38 @@ mod win_gui {
                     | WS_VISIBLE
                     | WS_TABSTOP
                     | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                94,
-                348,
-                210,
-                30,
+                provider_x,
+                provider_y,
+                provider_w,
+                provider_h,
                 panel,
                 HMENU(ID_PROVIDER_EDIT as isize as *mut c_void),
                 hinstance,
                 None,
             )?;
             set_control_font(provider_edit, -13, FW_NORMAL.0 as i32);
-            set_edit_margins(provider_edit, 10, 8);
-            apply_child_round_region(provider_edit, 210, 30, 9);
+            set_edit_margins(provider_edit, 0, 0);
+            install_edit_placeholder(provider_edit, "fake:demo");
 
+            let log_rect = layout.activity_log;
             let log_edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
                 w!("Freefall ready. Ctrl+Space toggles the panel."),
                 WS_CHILD
                     | WS_VISIBLE
-                    | WS_TABSTOP
                     | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32),
-                26,
-                424,
-                388,
-                230,
+                log_rect[0],
+                log_rect[1],
+                log_rect[2],
+                log_rect[3],
                 panel,
                 HMENU(ID_LOG_EDIT as isize as *mut c_void),
                 hinstance,
                 None,
             )?;
             set_control_font(log_edit, -12, FW_NORMAL.0 as i32);
-            set_edit_margins(log_edit, 10, 10);
-            apply_child_round_region(log_edit, 388, 230, 11);
+            set_edit_margins(log_edit, 0, 0);
 
             let overlay = if no_hud {
                 None
@@ -3038,7 +2856,7 @@ mod win_gui {
                 Some(handle)
             };
 
-            let confirm_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+            let confirm_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
             let confirm_exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
             let (confirm_w, confirm_h) =
                 window_outer_size(confirm_style, confirm_exstyle, 356, 138);
@@ -3058,7 +2876,7 @@ mod win_gui {
                 hinstance,
                 None,
             )?;
-            apply_dark_chrome(confirm_win, HOLD, SURFACE, INK);
+            theme::apply_win11_chrome(confirm_win, HOLD, pal());
             let confirm_label = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
@@ -3112,8 +2930,10 @@ mod win_gui {
                         target_combo,
                         provider_edit,
                         connect_btn,
+                        stop_btn,
+                        pip_open_btn,
+                        pip_close_btn,
                         prompt_edit,
-                        prompt_placeholder,
                         log_edit,
                     },
                     rt,
@@ -3140,7 +2960,6 @@ mod win_gui {
                     workspace_ok: false,
                     last_workspace_refresh: Instant::now(),
                     demo_overlay,
-                    app_icon: icon_big_raw,
                     overlay,
                 };
                 populate_targets(&mut state);
