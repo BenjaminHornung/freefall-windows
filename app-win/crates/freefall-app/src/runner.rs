@@ -13,7 +13,7 @@ use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
 use freefall_core::protocol::{
     AxActResultData, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem, DisplayInfo,
-    MediaFrameMetaData, OcrResultData, SessionCreateData, WindowOpResultData,
+    MediaFrameMetaData, OcrResultData, SessionCreateData, WindowOpResultData, WorkspaceResultData,
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
@@ -161,6 +161,34 @@ pub fn read_all_credential_statuses() -> Vec<(&'static str, bool)> {
             (k, present)
         })
         .collect()
+}
+
+fn dispatch_workspace_op(
+    op: &str,
+    mode: Option<&str>,
+    target: Option<&str>,
+    exe: Option<&str>,
+    args: &[String],
+    display_id: Option<u32>,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<serde_json::Value> {
+    // MERGE_HOOK_W4: delegate to freefall_win_sys::workspace::handle_workspace_op(...)
+    let _ = (mode, target, exe, args, display_id, width, height);
+    match op {
+        "status" => {
+            let displays = freefall_win_sys::displays::enumerate_displays()?;
+            Ok(json!({
+                "displays": displays,
+                "workspace": {
+                    "available": false,
+                    "vdd_pip": false,
+                    "reason": "standalone build; workspace backend not merged",
+                },
+            }))
+        }
+        other => Err(anyhow!("unknown workspace.op {other:?}")),
+    }
 }
 
 struct CaptureControl {
@@ -406,6 +434,7 @@ pub async fn run_client_session(
             "ocr.query".into(),
             "window.op".into(),
             "clipboard.op".into(),
+            "workspace.vdd_pip".into(),
         ]),
     };
 
@@ -860,6 +889,43 @@ pub async fn run_client_session(
                                     text: out_text,
                                     error,
                                 })
+                                .await?;
+                        }
+                        BrainEvent::WorkspaceOp {
+                            req_id,
+                            op,
+                            mode,
+                            target,
+                            exe,
+                            args,
+                            display_id,
+                            width,
+                            height,
+                        } => {
+                            let res = dispatch_workspace_op(
+                                &op,
+                                mode.as_deref(),
+                                target.as_deref(),
+                                exe.as_deref(),
+                                &args,
+                                display_id,
+                                width,
+                                height,
+                            );
+                            let (ok, error, data) = match res {
+                                Ok(v) => (true, String::new(), v),
+                                Err(e) => (false, e.to_string(), json!({})),
+                            };
+                            handle
+                                .send_event(
+                                    "workspace.result",
+                                    serde_json::to_value(WorkspaceResultData {
+                                        req_id,
+                                        ok,
+                                        error,
+                                        data,
+                                    })?,
+                                )
                                 .await?;
                         }
                         BrainEvent::ClockReport { obs, inf, app, .. } => {
