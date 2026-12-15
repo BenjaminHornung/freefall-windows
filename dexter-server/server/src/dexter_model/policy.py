@@ -309,10 +309,19 @@ class PointerHead(nn.Module):
     ) -> Tensor:
         if prefix.prompt_mask is None:
             raise ValueError("pointer scores require a prompt mask")
-        mask = prefix.prompt_mask & prefix.pad_masks
         prompt_lengths = prefix.count_prompt_tokens()
         if not all(prompt_lengths):
             raise ValueError("pointer scores require prompt tokens in every sample")
+        if prefix.is_unpadded_causal and hidden.shape[0] == 1:
+            prompt = hidden[:, : prompt_lengths[0]]
+            queries = torch.cat(
+                (query[:, None], self.prompt_query(self.image_norm(prompt))), 1
+            )
+            return (
+                torch.einsum("bqh,blh->bql", queries, key)
+                / math.sqrt(key.shape[-1])
+            ).logsumexp(1)
+        mask = prefix.prompt_mask & prefix.pad_masks
         order = torch.argsort(mask.int(), dim=1, descending=True, stable=True)
         order = order[:, : max(prompt_lengths)]
         prompt = hidden.gather(1, order[..., None].expand(-1, -1, hidden.shape[-1]))
@@ -672,10 +681,15 @@ class GuiVLAModel(PredictionHeads):
         )
 
     def encode_prefix(self, prefix: PrefixBatch) -> Tensor:
+        attention_mask = (
+            None
+            if prefix.is_unpadded_causal
+            else make_att_2d_masks(prefix.pad_masks, prefix.att_masks)
+        )
         return self.vlm_with_expert(
             inputs_embeds=prefix.embs,
             position_ids=prefix.position_ids,
-            attention_mask=make_att_2d_masks(prefix.pad_masks, prefix.att_masks),
+            attention_mask=attention_mask,
         )
 
 

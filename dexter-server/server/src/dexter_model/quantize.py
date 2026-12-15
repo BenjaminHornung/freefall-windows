@@ -83,12 +83,17 @@ class Int8WeightOnlyLinear(nn.Module):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
-        self.register_buffer("weight_int8", weight_int8)
-        self.register_buffer("weight_scale", weight_scale)
+        self.register_buffer("weight_int8", weight_int8.contiguous())
+        self.register_buffer("weight_scale", weight_scale.contiguous())
         if bias is not None:
             self.register_buffer("bias", bias)
         else:
             self.register_parameter("bias", None)
+        self._can_cpu_int8pack = (
+            hasattr(torch, "_weight_int8pack_mm")
+            and (in_features % 32 == 0)
+            and (out_features % 32 == 0)
+        )
 
     @classmethod
     def from_linear(cls, linear: nn.Linear) -> Int8WeightOnlyLinear:
@@ -116,9 +121,28 @@ class Int8WeightOnlyLinear(nn.Module):
         return self.weight_int8.to(dtype) * self.weight_scale.to(dtype)
 
     def forward(self, x: Tensor) -> Tensor:
-        w = self.dequantize_weight(x.dtype)
-        bias = self.bias.to(x.dtype) if self.bias is not None else None
-        return F.linear(x, w, bias)
+        if (
+            self._can_cpu_int8pack
+            and x.device.type == "cpu"
+            and x.dtype == torch.bfloat16
+            and self.weight_int8.device.type == "cpu"
+            and self.weight_scale.dtype == torch.bfloat16
+            and x.numel() > 0
+        ):
+            x2d = x.reshape(-1, self.in_features).contiguous()
+            out = torch._weight_int8pack_mm(
+                x2d, self.weight_int8, self.weight_scale.view(-1)
+            )
+            if self.bias is not None:
+                out = out + self.bias.to(out.dtype)
+            return out.reshape(*x.shape[:-1], self.out_features)
+        # Post-scaling avoids N*K elementwise multiplications while remaining algebraically equivalent.
+        out = F.linear(x, self.weight_int8.to(x.dtype)) * self.weight_scale.to(
+            x.dtype
+        ).view(-1)
+        if self.bias is not None:
+            out = out + self.bias.to(x.dtype)
+        return out
 
     def extra_repr(self) -> str:
         return (
@@ -136,17 +160,34 @@ class Int4WeightOnlyLinear(nn.Module):
         out_features: int,
         group_size: int,
         padded_in_features: int,
-        weight_packed: Tensor,
-        weight_scale: Tensor,
+        weight_packed: Tensor | None,
+        weight_scale: Tensor | None,
         bias: Tensor | None = None,
+        *,
+        weight_packed_cpu: Tensor | None = None,
+        weight_scale_and_zeros: Tensor | None = None,
     ) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.group_size = group_size
         self.padded_in_features = padded_in_features
-        self.register_buffer("weight_packed", weight_packed)
-        self.register_buffer("weight_scale", weight_scale)
+        if weight_packed is not None:
+            self.register_buffer("weight_packed", weight_packed)
+        else:
+            self.register_buffer("weight_packed", None)
+        if weight_scale is not None:
+            self.register_buffer("weight_scale", weight_scale)
+        else:
+            self.register_buffer("weight_scale", None)
+        if weight_packed_cpu is not None:
+            self.register_buffer("weight_packed_cpu", weight_packed_cpu)
+        else:
+            self.register_buffer("weight_packed_cpu", None)
+        if weight_scale_and_zeros is not None:
+            self.register_buffer("weight_scale_and_zeros", weight_scale_and_zeros)
+        else:
+            self.register_buffer("weight_scale_and_zeros", None)
         if bias is not None:
             self.register_buffer("bias", bias)
         else:
@@ -178,6 +219,40 @@ class Int4WeightOnlyLinear(nn.Module):
             # Signed symmetric [-7, 7] shifted by +8 -> [1, 15] fits in 4 unsigned bits
             q = torch.round(w_g / scale).clamp(-7, 7).to(torch.int32) + 8
             q_flat = q.view(out_features, padded_in)
+            bias = linear.bias.detach().clone() if linear.bias is not None else None
+
+            use_cpu_int4pack = (
+                linear.weight.device.type == "cpu"
+                and linear.weight.dtype == torch.bfloat16
+                and hasattr(torch, "_convert_weight_to_int4pack_for_cpu")
+                and hasattr(torch, "_weight_int4pack_mm_for_cpu")
+                and in_features >= 32
+                and out_features % 32 == 0
+                and in_features % eff_group_size == 0
+                and padded_in == in_features
+                and os.environ.get("DEXTER_DISABLE_CPU_INT4PACK", "").lower()
+                not in ("1", "true", "yes")
+            )
+            if use_cpu_int4pack:
+                packed_cpu = torch._convert_weight_to_int4pack_for_cpu(q_flat, 1)
+                scale_2d = scale.squeeze(-1).to(torch.bfloat16)
+                sz = (
+                    torch.stack((scale_2d, torch.zeros_like(scale_2d)), dim=-1)
+                    .transpose(0, 1)
+                    .contiguous()
+                )
+                return cls(
+                    in_features,
+                    out_features,
+                    eff_group_size,
+                    padded_in,
+                    None,
+                    None,
+                    bias,
+                    weight_packed_cpu=packed_cpu,
+                    weight_scale_and_zeros=sz,
+                )
+
             low = q_flat[:, 0::2] & 0x0F
             high = q_flat[:, 1::2] & 0x0F
             packed = (low | (high << 4)).to(torch.uint8)
@@ -190,7 +265,6 @@ class Int4WeightOnlyLinear(nn.Module):
             scale_buf = scale.squeeze(-1).to(
                 dtype=scale_dtype, device=linear.weight.device
             )
-            bias = linear.bias.detach().clone() if linear.bias is not None else None
             return cls(
                 in_features,
                 out_features,
@@ -202,6 +276,21 @@ class Int4WeightOnlyLinear(nn.Module):
             )
 
     def dequantize_weight(self, dtype: torch.dtype) -> Tensor:
+        if self.weight_packed_cpu is not None and self.weight_scale_and_zeros is not None:
+            eye = torch.eye(
+                self.in_features, dtype=torch.bfloat16, device=self.weight_packed_cpu.device
+            )
+            return (
+                torch._weight_int4pack_mm_for_cpu(
+                    eye,
+                    self.weight_packed_cpu,
+                    self.group_size,
+                    self.weight_scale_and_zeros,
+                )
+                .t()
+                .to(dtype)
+            )
+        assert self.weight_packed is not None and self.weight_scale is not None
         packed = self.weight_packed
         low = (packed & 0x0F).to(torch.int8) - 8
         high = ((packed >> 4) & 0x0F).to(torch.int8) - 8
@@ -214,6 +303,25 @@ class Int4WeightOnlyLinear(nn.Module):
         return w.view(self.out_features, self.padded_in_features)[:, : self.in_features]
 
     def forward(self, x: Tensor) -> Tensor:
+        if (
+            self.weight_packed_cpu is not None
+            and self.weight_scale_and_zeros is not None
+            and x.device.type == "cpu"
+            and self.weight_packed_cpu.device.type == "cpu"
+            and x.numel() > 0
+        ):
+            x2d = x.reshape(-1, self.in_features).to(torch.bfloat16).contiguous()
+            out = torch._weight_int4pack_mm_for_cpu(
+                x2d,
+                self.weight_packed_cpu,
+                self.group_size,
+                self.weight_scale_and_zeros,
+            )
+            if self.bias is not None:
+                out = out + self.bias.to(out.dtype)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
+            return out.reshape(*x.shape[:-1], self.out_features)
         w = self.dequantize_weight(x.dtype)
         bias = self.bias.to(x.dtype) if self.bias is not None else None
         return F.linear(x, w, bias)
@@ -226,7 +334,9 @@ class Int4WeightOnlyLinear(nn.Module):
 
 
 class Float8WeightOnlyLinear(nn.Module):
-    """Per-output-channel FP8 E4M3 weight-only linear layer (PyTorch fallback)."""
+    """Per-output-channel FP8 E4M3 linear layer with post-scale and optional CUDA _scaled_mm."""
+
+    _FP8_MAX: float = 448.0
 
     def __init__(
         self,
@@ -235,20 +345,35 @@ class Float8WeightOnlyLinear(nn.Module):
         weight_fp8: Tensor,
         weight_scale: Tensor,
         bias: Tensor | None = None,
+        *,
+        dynamic: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
-        self.register_buffer("weight_fp8", weight_fp8)
-        self.register_buffer("weight_scale", weight_scale)
+        self.dynamic = dynamic
+        self.register_buffer("weight_fp8", weight_fp8.contiguous())
+        self.register_buffer("weight_scale", weight_scale.contiguous())
         if bias is not None:
             self.register_buffer("bias", bias)
         else:
             self.register_parameter("bias", None)
+        self._scaled_mm_ok: bool | None = (
+            None
+            if (
+                dynamic
+                and hasattr(torch, "_scaled_mm")
+                and (in_features % 16 == 0)
+                and (out_features % 16 == 0)
+            )
+            else False
+        )
 
     @classmethod
-    def from_linear(cls, linear: nn.Linear) -> Float8WeightOnlyLinear:
-        fp8_max = 448.0  # float8_e4m3fn max representable finite value
+    def from_linear(
+        cls, linear: nn.Linear, *, dynamic: bool = False
+    ) -> Float8WeightOnlyLinear:
+        fp8_max = cls._FP8_MAX
         with torch.no_grad():
             w = linear.weight.detach().to(torch.float32)
             scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / fp8_max
@@ -266,20 +391,54 @@ class Float8WeightOnlyLinear(nn.Module):
                 w_fp8.to(device=linear.weight.device),
                 scale_buf,
                 bias,
+                dynamic=dynamic,
             )
 
     def dequantize_weight(self, dtype: torch.dtype) -> Tensor:
         return self.weight_fp8.to(dtype) * self.weight_scale.to(dtype)
 
     def forward(self, x: Tensor) -> Tensor:
-        w = self.dequantize_weight(x.dtype)
-        bias = self.bias.to(x.dtype) if self.bias is not None else None
-        return F.linear(x, w, bias)
+        if (
+            self._scaled_mm_ok is not False
+            and x.is_cuda
+            and self.weight_fp8.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.numel() > 0
+        ):
+            try:
+                x2d = x.reshape(-1, self.in_features).contiguous()
+                x_scale = (
+                    x2d.abs().amax().to(torch.float32).clamp(min=1e-8)
+                    / self._FP8_MAX
+                )
+                x_fp8 = (x2d / x_scale).clamp(-self._FP8_MAX, self._FP8_MAX).to(
+                    torch.float8_e4m3fn
+                )
+                w_scale = self.weight_scale.to(torch.float32).view(1, -1)
+                bias = self.bias.to(x.dtype) if self.bias is not None else None
+                out = torch._scaled_mm(
+                    x_fp8,
+                    self.weight_fp8.t(),
+                    scale_a=x_scale,
+                    scale_b=w_scale,
+                    bias=bias,
+                    out_dtype=x.dtype,
+                )
+                self._scaled_mm_ok = True
+                return out.reshape(*x.shape[:-1], self.out_features)
+            except Exception:
+                self._scaled_mm_ok = False
+        out = F.linear(x, self.weight_fp8.to(x.dtype)) * self.weight_scale.to(
+            x.dtype
+        ).view(-1)
+        if self.bias is not None:
+            out = out + self.bias.to(x.dtype)
+        return out
 
     def extra_repr(self) -> str:
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, "
-            f"bias={self.bias is not None}, dtype=float8_e4m3fn"
+            f"bias={self.bias is not None}, dtype=float8_e4m3fn, dynamic={self.dynamic}"
         )
 
 
@@ -458,7 +617,9 @@ def quantize_policy(
         elif canonical == "int4":
             qmod = Int4WeightOnlyLinear.from_linear(linear, group_size=group_size)
         elif canonical in ("fp8", "fp8-dynamic"):
-            qmod = Float8WeightOnlyLinear.from_linear(linear)
+            qmod = Float8WeightOnlyLinear.from_linear(
+                linear, dynamic=(canonical == "fp8-dynamic")
+            )
         else:  # pragma: no cover - guarded by normalize_quantize_mode
             raise ValueError(f"Unsupported quantize mode {canonical!r}")
         _replace_child(policy, name, qmod)

@@ -22,7 +22,7 @@ fn print_help() {
          USAGE:\n\
          \tfreefall-client doctor\n\
          \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72] [--width W --height H] [--max-edge M]\n\
-         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--target-app APP] [--keep-awake] [--fps 4] [--text PROMPT]"
+         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT]"
     );
 }
 
@@ -196,6 +196,11 @@ fn run_bench_capture(args: &[String]) -> Result<()> {
 }
 
 async fn run_connect(args: &[String]) -> Result<()> {
+    let env_max_edge = std::env::var("FREEFALL_MAX_EDGE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|v| (v > 0).then_some(v))
+        .unwrap_or(Some(1366));
     let mut cfg = SessionRunConfig {
         url: "ws://127.0.0.1:8765/v1/session".into(),
         mode: "dry-run".into(),
@@ -203,6 +208,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
         target_app: None,
         keep_awake: false,
         fps: 4.0,
+        max_edge: env_max_edge,
         initial_text: None,
     };
 
@@ -230,6 +236,12 @@ async fn run_connect(args: &[String]) -> Result<()> {
             "--fps" => {
                 i += 1;
                 cfg.fps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(4.0);
+            }
+            "--max-edge" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    cfg.max_edge = (v > 0).then_some(v);
+                }
             }
             "--text" => {
                 i += 1;

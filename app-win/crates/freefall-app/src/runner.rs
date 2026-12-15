@@ -3,11 +3,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use bytes::Bytes;
 use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient};
 use freefall_core::commands::parse_command_line;
 use freefall_core::frame_gate::FrameGate;
 use freefall_core::mapping::DisplayMapping;
+use freefall_core::media::HEADER_LEN;
 use freefall_core::protocol::{
     AxResultData, BrainEvent, CommandResultItem, MediaFrameMetaData, SessionCreateData,
 };
@@ -16,7 +16,7 @@ use freefall_core::traits::{
     AxProvider, BackgroundActuator, Capturer, CredentialStore, InputActuator, KeepAwakeGuard,
     KeepAwakeProvider,
 };
-use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_into, WinCapturer};
+use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_append, WinCapturer};
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
 use freefall_win_sys::hooks::start_interrupt_hooks;
 use freefall_win_sys::input_bg::WinBackgroundActuator;
@@ -43,6 +43,7 @@ pub struct SessionRunConfig {
     pub target_app: Option<String>,
     pub keep_awake: bool,
     pub fps: f64,
+    pub max_edge: Option<u32>,
     pub initial_text: Option<String>,
 }
 
@@ -161,7 +162,7 @@ pub async fn run_client_session(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) -> Result<()> {
     let _ = ensure_per_monitor_dpi_aware();
-    let mut capturer = WinCapturer::new(72);
+    let mut capturer = WinCapturer::with_max_edge(72, config.max_edge);
     let displays = capturer.displays()?;
     let active_display = displays.first().cloned().ok_or_else(|| anyhow!("no display"))?;
 
@@ -197,7 +198,6 @@ pub async fn run_client_session(
         (active_display.width_pt * active_display.scale).round() as u32,
         (active_display.height_pt * active_display.scale).round() as u32,
     );
-    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(128 * 1024);
     let mut scale_buf: Vec<u8> = Vec::new();
     let (_hook_handle, mut interrupt_rx) = start_interrupt_hooks()?;
 
@@ -213,10 +213,12 @@ pub async fn run_client_session(
             (raw.pixels.as_slice(), raw.width, raw.height)
         };
         last_shot = (send_w, send_h);
-        if encode_jpeg_into(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut jpeg_buf).is_ok() {
+        let mut framed = Vec::with_capacity(HEADER_LEN + (send_w as usize * send_h as usize) / 4);
+        framed.resize(HEADER_LEN, 0);
+        if encode_jpeg_append(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut framed).is_ok() {
             let _ = handle
-                .send_jpeg_frame(
-                    Bytes::copy_from_slice(&jpeg_buf),
+                .send_jpeg_framed(
+                    framed,
                     Some(MediaFrameMetaData {
                         seq: 0,
                         display: Some(raw.display_id),
@@ -267,9 +269,11 @@ pub async fn run_client_session(
                                 ]
                             }
                         });
-                        if encode_jpeg_into(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut jpeg_buf).is_ok() {
-                            let _ = handle.send_jpeg_frame(
-                                Bytes::copy_from_slice(&jpeg_buf),
+                        let mut framed = Vec::with_capacity(HEADER_LEN + (send_w as usize * send_h as usize) / 4);
+                        framed.resize(HEADER_LEN, 0);
+                        if encode_jpeg_append(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut framed).is_ok() {
+                            let _ = handle.send_jpeg_framed(
+                                framed,
                                 Some(MediaFrameMetaData {
                                     seq: 0,
                                     display: Some(raw.display_id),

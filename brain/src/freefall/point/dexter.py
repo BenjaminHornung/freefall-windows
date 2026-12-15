@@ -156,8 +156,22 @@ def cleartext_remote(url: str) -> bool:
     return parts.scheme == "ws" and not is_loopback(parts.hostname)
 
 
+_LIT_LUT = [255 if v > LIT else 0 for v in range(256)]
+
+
+def _rgb_is_lit(px: tuple[int, ...]) -> bool:
+    return ((px[0] * 19595 + px[1] * 38470 + px[2] * 7471 + 32768) >> 16) > LIT
+
+
 def lit_bbox(img: Image.Image) -> tuple[int, int, int, int] | None:
-    return img.convert("L").point(lambda v: 255 if v > LIT else 0).getbbox()
+    if img.mode == "RGB" and img.width >= 2 and img.height >= 2:
+        w, h = img.size
+        if (
+            (_rgb_is_lit(img.getpixel((0, 0))) and _rgb_is_lit(img.getpixel((w - 1, h - 1))))
+            or (_rgb_is_lit(img.getpixel((w - 1, 0))) and _rgb_is_lit(img.getpixel((0, h - 1))))
+        ):
+            return (0, 0, w, h)
+    return img.convert("L").point(_LIT_LUT).getbbox()
 
 
 @dataclass
@@ -212,6 +226,7 @@ class DexterPointer:
         self._pool_capture: Rect | None = None
         self._pool_size: tuple[int, int] | None = None
         self._src_cache: OrderedDict[int, tuple[bytes, Image.Image]] = OrderedDict()
+        self._crop_cache: tuple[Image.Image, Rect, Image.Image] | None = None
         self._jpeg_buf = BytesIO()
 
     async def close(self) -> None:
@@ -219,6 +234,7 @@ class DexterPointer:
         self._pool_cfg = None
         self._pool_capture = None
         self._pool_size = None
+        self._crop_cache = None
         if ws is not None:
             try:
                 await ws.close()
@@ -248,10 +264,31 @@ class DexterPointer:
             self._src_cache.popitem(last=False)
         return rgb
 
-    def _encode(self, img: Image.Image, capture: Rect, cursor: tuple[int, int] | None) -> bytes:
+    def _encode_with_patch_restore(self, target: Image.Image, cursor: tuple[int, int] | None) -> bytes:
         buf = self._jpeg_buf
         buf.seek(0)
         buf.truncate(0)
+        if self.draw_cursor and cursor is not None:
+            cx, cy = cursor[0], cursor[1]
+            pts = [(cx + dx, cy + dy) for dx, dy in CURSOR]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            x0 = max(0, min(xs) - 2)
+            y0 = max(0, min(ys) - 2)
+            x1 = min(target.width, max(xs) + 3)
+            y1 = min(target.height, max(ys) + 3)
+            if x1 > x0 and y1 > y0:
+                patch = target.crop((x0, y0, x1, y1))
+                try:
+                    ImageDraw.Draw(target).polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
+                    target.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
+                    return buf.getvalue()
+                finally:
+                    target.paste(patch, (x0, y0))
+        target.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
+        return buf.getvalue()
+
+    def _encode(self, img: Image.Image, capture: Rect, cursor: tuple[int, int] | None) -> bytes:
         full = (
             capture.x == 0
             and capture.y == 0
@@ -259,33 +296,16 @@ class DexterPointer:
             and capture.h == img.height
         )
         if full:
-            if self.draw_cursor and cursor is not None:
-                cx, cy = cursor[0], cursor[1]
-                pts = [(cx + dx, cy + dy) for dx, dy in CURSOR]
-                xs = [p[0] for p in pts]
-                ys = [p[1] for p in pts]
-                x0 = max(0, min(xs) - 2)
-                y0 = max(0, min(ys) - 2)
-                x1 = min(img.width, max(xs) + 3)
-                y1 = min(img.height, max(ys) + 3)
-                if x1 > x0 and y1 > y0:
-                    patch = img.crop((x0, y0, x1, y1))
-                    try:
-                        ImageDraw.Draw(img).polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
-                        img.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
-                        return buf.getvalue()
-                    finally:
-                        img.paste(patch, (x0, y0))
-            img.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
-            return buf.getvalue()
+            return self._encode_with_patch_restore(img, cursor)
 
-        crop = img.crop((capture.x, capture.y, capture.x + capture.w, capture.y + capture.h))
-        if self.draw_cursor and cursor is not None:
-            cx, cy = cursor[0] - capture.x, cursor[1] - capture.y
-            pts = [(cx + dx, cy + dy) for dx, dy in CURSOR]
-            ImageDraw.Draw(crop).polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
-        crop.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
-        return buf.getvalue()
+        crop_cache = self._crop_cache
+        if crop_cache is not None and crop_cache[0] is img and crop_cache[1] == capture:
+            crop = crop_cache[2]
+        else:
+            crop = img.crop((capture.x, capture.y, capture.x + capture.w, capture.y + capture.h))
+            self._crop_cache = (img, capture, crop)
+        local_cursor = None if cursor is None else (cursor[0] - capture.x, cursor[1] - capture.y)
+        return self._encode_with_patch_restore(crop, local_cursor)
 
     # ------------------------------------------------------------ socket
     async def _open(self):

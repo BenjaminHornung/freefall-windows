@@ -325,3 +325,157 @@ def test_bench_synthetic_quantize_cli(qmode):
     assert payload["quantize"] == qmode
     assert payload["model_mem_after_mb"] < payload["model_mem_before_mb"]
 
+
+def _build_offline_vlm_dir(tmp_path: Path) -> Path:
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+
+    cfg = Qwen3_5Config(
+        text_config=dict(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            layer_types=["linear_attention", "full_attention"],
+        ),
+        vision_config=dict(
+            depth=2,
+            hidden_size=64,
+            intermediate_size=128,
+            num_heads=4,
+            out_hidden_size=64,
+            patch_size=16,
+            spatial_merge_size=2,
+            temporal_patch_size=2,
+            num_position_embeddings=256,
+        ),
+    )
+    vlm_dir = tmp_path / "offline_vlm"
+    vlm_dir.mkdir(parents=True, exist_ok=True)
+    cfg.save_pretrained(vlm_dir)
+    return vlm_dir
+
+
+@pytest.mark.parametrize("seq_len", [137, 256])
+def test_fast_chunk_gated_delta_rule_matches_upstream_and_wires_backbone(
+    seq_len, tmp_path, monkeypatch
+):
+    import torch.nn.functional as F
+    from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
+
+    torch.manual_seed(7)
+    q = torch.randn(1, seq_len, 4, 32, dtype=torch.bfloat16)
+    k = torch.randn(1, seq_len, 4, 32, dtype=torch.bfloat16)
+    v = torch.randn(1, seq_len, 4, 32, dtype=torch.bfloat16)
+    g = -F.softplus(torch.randn(1, seq_len, 4, dtype=torch.float32))
+    beta = torch.sigmoid(torch.randn(1, seq_len, 4, dtype=torch.bfloat16))
+
+    with torch.inference_mode():
+        ref_out, ref_state = torch_chunk_gated_delta_rule(
+            q, k, v, g, beta, output_final_state=True, use_qk_l2norm_in_kernel=True
+        )
+        fast_out, fast_state = prefix_mod.fast_chunk_gated_delta_rule(
+            q, k, v, g, beta, output_final_state=True, use_qk_l2norm_in_kernel=True
+        )
+    assert (ref_out.float() - fast_out.float()).abs().max().item() < 1e-3
+    assert ref_state is not None and fast_state is not None
+    assert (ref_state.float() - fast_state.float()).abs().max().item() < 1e-3
+
+    vlm_dir = _build_offline_vlm_dir(tmp_path)
+    monkeypatch.setattr(prefix_mod, "load_processor", lambda _path: None)
+    backbone = prefix_mod.Qwen3_5Backbone(str(vlm_dir), max_image_pixels=None)
+    linear_layers = [
+        layer
+        for layer in backbone.language_model.layers
+        if getattr(layer, "linear_attn", None) is not None
+    ]
+    assert linear_layers
+    for layer in linear_layers:
+        if layer.linear_attn.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule:
+            assert (
+                layer.linear_attn.chunk_gated_delta_rule
+                is prefix_mod.fast_chunk_gated_delta_rule
+            )
+
+
+def test_backbone_unpadded_causal_and_pointer_slice_match_masked_path(
+    tmp_path, monkeypatch
+):
+    from dexter_model.policy import PointerHead, make_att_2d_masks
+
+    vlm_dir = _build_offline_vlm_dir(tmp_path)
+    monkeypatch.setattr(prefix_mod, "load_processor", lambda _path: None)
+    backbone = prefix_mod.Qwen3_5Backbone(str(vlm_dir), max_image_pixels=None)
+    backbone.eval()
+    hdim = backbone.vlm_hidden_size
+    seq_len = 48
+    embs = torch.randn(1, seq_len, hdim)
+    pos = torch.arange(seq_len).view(1, 1, seq_len).expand(3, 1, seq_len)
+    pad = torch.ones(1, seq_len, dtype=torch.bool)
+    att = torch.ones(1, seq_len, dtype=torch.bool)
+    attn_2d = make_att_2d_masks(pad, att)
+
+    with torch.inference_mode():
+        ref = backbone(inputs_embeds=embs, position_ids=pos, attention_mask=attn_2d)
+        fast = backbone(inputs_embeds=embs, position_ids=pos, attention_mask=None)
+    assert (ref - fast).abs().max().item() < 1e-5
+
+    head = PointerHead(context_size=hdim, hidden_size=16)
+    prompt_len = 12
+    prompt_mask = torch.zeros(1, seq_len, dtype=torch.bool)
+    prompt_mask[:, :prompt_len] = True
+    key = torch.randn(1, seq_len, 16)
+    query = torch.randn(1, hdim)
+    with torch.inference_mode():
+        q_proj = head.query(head.query_norm(query))
+        slow_prefix = prefix_mod.PrefixBatch(
+            embs=embs,
+            pad_masks=pad,
+            att_masks=att,
+            position_ids=pos,
+            prompt_mask=prompt_mask,
+            token_counts=prefix_mod.TokenCounts(prompt=[prompt_len], image=[seq_len - prompt_len]),
+            is_unpadded_causal=False,
+        )
+        fast_prefix = prefix_mod.PrefixBatch(
+            embs=embs,
+            pad_masks=pad,
+            att_masks=att,
+            position_ids=pos,
+            prompt_mask=prompt_mask,
+            token_counts=prefix_mod.TokenCounts(prompt=[prompt_len], image=[seq_len - prompt_len]),
+            is_unpadded_causal=True,
+        )
+        s_slow = head.compute_scores(q_proj, key, ref, slow_prefix)
+        s_fast = head.compute_scores(q_proj, key, ref, fast_prefix)
+    assert (s_slow - s_fast).abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("mode", ["int8", "int4", "fp8"])
+@pytest.mark.parametrize("shape_in", [(2, 7, 128), (5, 128)])
+def test_aligned_quantized_kernels_2d_3d_bf16_and_fp32(mode, shape_in):
+    torch.manual_seed(3)
+    block_bf16 = nn.Sequential(nn.Linear(128, 64, bias=True)).to(dtype=torch.bfloat16)
+    x_bf16 = torch.randn(*shape_in, dtype=torch.bfloat16)
+    x_f32 = x_bf16.float()
+    with torch.inference_mode():
+        y_ref = block_bf16(x_bf16)
+
+    quantize_policy(block_bf16, mode, skip_modules=())
+    with torch.inference_mode():
+        y_bf16 = block_bf16(x_bf16)
+        y_f32 = block_bf16(x_f32)
+    tol = 0.65 if mode == "int4" else 0.2
+    assert y_bf16.shape == y_ref.shape
+    assert y_f32.shape == y_ref.shape
+    assert (y_bf16.float() - y_ref.float()).abs().max().item() < tol
+    assert (y_f32.float() - y_ref.float()).abs().max().item() < tol
+
+

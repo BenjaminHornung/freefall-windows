@@ -40,6 +40,19 @@ pub enum MediaError {
     InvalidTimestamp,
 }
 
+pub fn write_header_at(kind: MediaKind, ts: f64, seq: u32, dst: &mut [u8]) -> Result<(), MediaError> {
+    if !ts.is_finite() || ts < 0.0 {
+        return Err(MediaError::InvalidTimestamp);
+    }
+    if dst.len() < HEADER_LEN {
+        return Err(MediaError::TooShort(dst.len()));
+    }
+    dst[0] = kind as u8;
+    dst[1..9].copy_from_slice(&ts.to_be_bytes());
+    dst[9..13].copy_from_slice(&seq.to_be_bytes());
+    Ok(())
+}
+
 impl MediaFrame {
     pub fn encode(&self) -> Result<Vec<u8>, MediaError> {
         if !self.ts.is_finite() || self.ts < 0.0 {

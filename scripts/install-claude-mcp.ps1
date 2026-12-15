@@ -19,7 +19,11 @@ if (-not (Test-Path $FreefallExe)) {
     throw "brain\.venv\Scripts\freefall.exe not found. Run scripts\setup-windows.ps1 first."
 }
 
-$envPairs = @()
+$envPairs = @(
+    "-e", "FREEFALL_DECIDER=local",
+    "-e", "FREEFALL_POINTER=dexter",
+    "-e", "FREEFALL_DEXTER_URL=ws://127.0.0.1:8770/ws"
+)
 if ($AllowLive) {
     $envPairs += @("-e", "FREEFALL_MCP_ALLOW_LIVE=1")
 }
@@ -28,11 +32,11 @@ if ($TargetApp) {
 }
 
 if (Get-Command claude -ErrorAction SilentlyContinue) {
-    Write-Host "Registering 'freefall' MCP server in Claude Code (scope=$Scope)..." -ForegroundColor Cyan
+    Write-Host "Registering 'freefall' MCP server in Claude Code (scope=$Scope, Zero-API + Dexter)..." -ForegroundColor Cyan
     & claude mcp add --scope $Scope freefall @envPairs -- $FreefallExe mcp
     Write-Host "Done! Verify inside Claude Code using /mcp." -ForegroundColor Green
 } else {
-    Write-Warning "'claude' CLI not found on PATH. Add this block manually to ~/.claude.json:"
+    Write-Warning "'claude' CLI not found on PATH. Add this block manually to ~/.claude.json (or opencode.json / ~/.codex/config.toml):"
     $escapedExe = $FreefallExe -replace '\\', '\\'
     Write-Host @"
 {
@@ -41,8 +45,9 @@ if (Get-Command claude -ErrorAction SilentlyContinue) {
       "command": "$escapedExe",
       "args": ["mcp"],
       "env": {
-        "FREEFALL_PROVIDER": "deepseek:deepseek-chat",
-        "FREEFALL_DECIDER": "decisions:openrouter:qwen/qwen-2.5-vl-7b-instruct",
+        "FREEFALL_DECIDER": "local",
+        "FREEFALL_POINTER": "dexter",
+        "FREEFALL_DEXTER_URL": "ws://127.0.0.1:8770/ws",
         "FREEFALL_MCP_ALLOW_LIVE": "$(if ($AllowLive) { '1' } else { '0' })",
         "FREEFALL_TARGET_APP": "$TargetApp"
       }

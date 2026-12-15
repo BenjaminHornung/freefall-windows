@@ -331,11 +331,30 @@ class Session:
     def brain(self, provider=None, decider=None, planning=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`)."""
         cfg = self.cfg
-        decision = get_decider(decider or cfg.decider, cfg)
-        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
+        if decider is None and not planning:
+            try:
+                decision = get_decider(cfg.decider, cfg)
+            except Exception:
+                decision = get_decider("local", cfg)
+        else:
+            decision = get_decider(decider or cfg.decider, cfg)
+
+        chosen_provider_spec = provider or cfg.provider
+        is_scripted = planning and scripted(chosen_provider_spec)
+        if provider is None and not planning:
+            try:
+                chosen_provider = get_provider(chosen_provider_spec, cfg)
+            except Exception:
+                from ..providers.fake import FakeProvider
+
+                chosen_provider = FakeProvider()
+        else:
+            chosen_provider = get_provider(chosen_provider_spec, cfg)
+
+        sink = WireSink(self, scripted=is_scripted)
         sink.held.keys = list(self.state.get("held", []))
         b = SessionBrain(
-            provider=get_provider(provider or cfg.provider, cfg),
+            provider=chosen_provider,
             decider=decision,
             ring=self.ring,
             executor=sink,

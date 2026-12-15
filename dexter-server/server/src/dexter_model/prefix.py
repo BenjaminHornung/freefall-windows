@@ -1,4 +1,6 @@
 import functools
+import math
+import threading
 from dataclasses import dataclass, fields, replace
 from enum import Enum, IntEnum
 from collections.abc import Callable, Sequence
@@ -21,6 +23,8 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5VisionBlock,
     apply_rotary_pos_emb_vision,
     eager_attention_forward,
+    l2norm,
+    torch_chunk_gated_delta_rule,
 )
 from transformers.utils import is_flash_attn_2_available
 
@@ -138,11 +142,31 @@ def prepare_pixels_exact(img: Tensor, stats: PixelStats, size: int) -> Tensor:
     return normalize_pixels(img, stats)
 
 
+_PIXEL_NORM_LOCK = threading.RLock()
+_PIXEL_NORM_CACHE: dict[
+    tuple[tuple[float, ...], tuple[float, ...], torch.dtype, str], tuple[Tensor, Tensor]
+] = {}
+_PIXEL_NORM_CACHE_LIMIT = 32
+
+
 def normalize_pixels(img: Tensor, stats: PixelStats) -> Tensor:
-    mean, std = (
-        upload(torch.tensor(values, dtype=img.dtype).view(1, -1, 1, 1), img.device)
-        for values in (stats.mean, stats.std)
-    )
+    key = (stats.mean, stats.std, img.dtype, str(img.device))
+    with _PIXEL_NORM_LOCK:
+        cached = _PIXEL_NORM_CACHE.get(key)
+    if cached is None:
+        mean = upload(
+            torch.tensor(stats.mean, dtype=img.dtype).view(1, -1, 1, 1), img.device
+        )
+        std = upload(
+            torch.tensor(stats.std, dtype=img.dtype).view(1, -1, 1, 1), img.device
+        )
+        cached = (mean, std)
+        with _PIXEL_NORM_LOCK:
+            if len(_PIXEL_NORM_CACHE) >= _PIXEL_NORM_CACHE_LIMIT:
+                _PIXEL_NORM_CACHE.pop(next(iter(_PIXEL_NORM_CACHE)))
+            _PIXEL_NORM_CACHE[key] = cached
+    else:
+        mean, std = cached
     return (img - mean) / std
 
 
@@ -209,6 +233,7 @@ class PrefixBatch:
     head_tokens: int = 0
     image_is_crop: Tensor | None = None
     token_counts: TokenCounts | None = None
+    is_unpadded_causal: bool = False
 
     def count_prompt_tokens(self) -> list[int]:
         if self.token_counts is not None:
@@ -745,6 +770,9 @@ def build_native_prefix(
             0 if model.head_tokens is None else model.head_tokens.num_embeddings
         ),
     )
+    is_unpadded_causal = (not layout.pad_masks.is_cuda) and bool(
+        layout.pad_masks.all().item() and layout.att_masks.all().item()
+    )
     return fill_prefix(
         model,
         layout.to(model.vlm_with_expert.vlm.device),
@@ -755,6 +783,7 @@ def build_native_prefix(
         head_tokens=count_head_slots(layout),
         frame_cache_keys=frame_cache_keys,
         fovea_cache_keys=fovea_cache_keys,
+        is_unpadded_causal=is_unpadded_causal,
     )
 
 
@@ -822,6 +851,7 @@ def fill_prefix(
     head_tokens: int,
     frame_cache_keys: Sequence[Any] | None = None,
     fovea_cache_keys: Sequence[Any] | None = None,
+    is_unpadded_causal: bool = False,
 ) -> PrefixBatch:
     backbone = model.vlm_with_expert
     text = backbone.embed_language_tokens(layout.token_ids)
@@ -842,7 +872,11 @@ def fill_prefix(
         )
     sources[Segment.FRAME] = frames.to(text.dtype)
     return assemble_prefix_batch(
-        layout, gather_slots(layout, sources), token_counts, head_tokens
+        layout,
+        gather_slots(layout, sources),
+        token_counts,
+        head_tokens,
+        is_unpadded_causal=is_unpadded_causal,
     )
 
 
@@ -851,6 +885,8 @@ def assemble_prefix_batch(
     embs: Tensor,
     token_counts: TokenCounts,
     head_tokens: int,
+    *,
+    is_unpadded_causal: bool = False,
 ) -> PrefixBatch:
     return PrefixBatch(
         embs=embs,
@@ -867,6 +903,7 @@ def assemble_prefix_batch(
         image_sizes=layout.image_sizes,
         image_is_crop=layout.segment == Segment.FOVEA,
         token_counts=token_counts,
+        is_unpadded_causal=is_unpadded_causal,
     )
 
 
@@ -1045,6 +1082,138 @@ def flat_patchify_qwen_vision(
     return flat_patches, grid_thw
 
 
+_EYE_CACHE_LOCK = threading.RLock()
+_EYE_CACHE: dict[tuple[int, torch.dtype, torch.device], Tensor] = {}
+
+
+def _cached_eye(size: int, dtype: torch.dtype, device: torch.device) -> Tensor:
+    key = (size, dtype, device)
+    with _EYE_CACHE_LOCK:
+        cached = _EYE_CACHE.get(key)
+    if cached is None:
+        eye = torch.eye(size, dtype=dtype, device=device)
+        with _EYE_CACHE_LOCK:
+            _EYE_CACHE[key] = eye
+        return eye
+    return cached
+
+
+def fast_chunk_gated_delta_rule(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    chunk_size: int = 64,
+    initial_state: Tensor | None = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    """Vectorized drop-in replacement for upstream ``torch_chunk_gated_delta_rule``.
+
+    Replaces the 63-iteration sequential Python loop that solves ``(I + L) X = B``
+    with a single fused ``torch.linalg.solve_triangular`` call across all batches,
+    heads, and chunks, and uses L2-friendly 32-token chunks on CPU.
+    """
+    initial_dtype = query.dtype
+    if use_qk_l2norm_in_kernel:
+        query = l2norm(query, dim=-1, eps=1e-6)
+        key = l2norm(key, dim=-1, eps=1e-6)
+    query, key, value, beta, g = [
+        x.transpose(1, 2).contiguous().to(torch.float32)
+        for x in (query, key, value, beta, g)
+    ]
+
+    # CPU L1/L2 caches strongly prefer 32-token chunks when caller keeps default 64.
+    eff_chunk_size = 32 if (chunk_size == 64 and not query.is_cuda) else chunk_size
+
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    pad_size = (eff_chunk_size - sequence_length % eff_chunk_size) % eff_chunk_size
+    if pad_size:
+        query = F.pad(query, (0, 0, 0, pad_size))
+        key = F.pad(key, (0, 0, 0, pad_size))
+        value = F.pad(value, (0, 0, 0, pad_size))
+        beta = F.pad(beta, (0, pad_size))
+        g = F.pad(g, (0, pad_size))
+    total_sequence_length = sequence_length + pad_size
+    num_chunks = total_sequence_length // eff_chunk_size
+    query = query * (1.0 / math.sqrt(k_head_dim))
+
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
+    query = query.reshape(
+        batch_size, num_heads, num_chunks, eff_chunk_size, k_head_dim
+    )
+    key = key.reshape(batch_size, num_heads, num_chunks, eff_chunk_size, k_head_dim)
+    k_beta = k_beta.reshape(
+        batch_size, num_heads, num_chunks, eff_chunk_size, k_head_dim
+    )
+    v_beta = v_beta.reshape(
+        batch_size, num_heads, num_chunks, eff_chunk_size, v_head_dim
+    )
+    g = g.reshape(batch_size, num_heads, num_chunks, eff_chunk_size).cumsum(dim=-1)
+
+    g_exp = g.exp()
+    decay_mask = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().tril()
+
+    eye = _cached_eye(eff_chunk_size, query.dtype, query.device)
+    unit_lower = (
+        torch.tril((k_beta @ key.transpose(-1, -2)) * decay_mask, diagonal=-1) + eye
+    )
+
+    rhs = torch.cat((v_beta, k_beta * g_exp.unsqueeze(-1)), dim=-1)
+    flat_batches = batch_size * num_heads * num_chunks
+    solved = torch.linalg.solve_triangular(
+        unit_lower.reshape(flat_batches, eff_chunk_size, eff_chunk_size),
+        rhs.reshape(flat_batches, eff_chunk_size, v_head_dim + k_head_dim),
+        upper=False,
+        unitriangular=True,
+    ).reshape(
+        batch_size, num_heads, num_chunks, eff_chunk_size, v_head_dim + k_head_dim
+    )
+    value_solved, k_cumdecay = solved.split((v_head_dim, k_head_dim), dim=-1)
+
+    last_recurrent_state = (
+        torch.zeros(
+            batch_size,
+            num_heads,
+            k_head_dim,
+            v_head_dim,
+            dtype=value_solved.dtype,
+            device=value_solved.device,
+        )
+        if initial_state is None
+        else initial_state.to(value_solved)
+    )
+    core_attn_out = torch.empty_like(value_solved)
+
+    q_k_causal = ((query @ key.transpose(-1, -2)) * decay_mask).tril()
+    q_scaled = query * g_exp.unsqueeze(-1)
+    g_last = g[..., -1:]
+    k_decay_t = (key * (g_last - g).exp().unsqueeze(-1)).transpose(-1, -2)
+    g_last_exp = g_last.exp().unsqueeze(-1)
+
+    for i in range(num_chunks):
+        v_new = value_solved[:, :, i] - k_cumdecay[:, :, i] @ last_recurrent_state
+        core_attn_out[:, :, i] = (
+            q_scaled[:, :, i] @ last_recurrent_state + q_k_causal[:, :, i] @ v_new
+        )
+        last_recurrent_state = (
+            last_recurrent_state * g_last_exp[:, :, i] + k_decay_t[:, :, i] @ v_new
+        )
+
+    if not output_final_state:
+        last_recurrent_state = None
+    core_attn_out = core_attn_out.reshape(
+        batch_size, num_heads, total_sequence_length, v_head_dim
+    )
+    if pad_size:
+        core_attn_out = core_attn_out[:, :, :sequence_length]
+    core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
+    return core_attn_out, last_recurrent_state
+
+
 def bind_linear_attn_mask_shim(text_model) -> None:
 
     def shim(attention_mask, _cache_position):
@@ -1079,6 +1248,14 @@ class Qwen3_5Backbone(nn.Module):
         self.vlm = AutoModelForImageTextToText.from_config(config)
         self.processor = load_processor(vlm_model_name)
         bind_linear_attn_mask_shim(self.language_model)
+        for layer in self.language_model.layers:
+            linear_attn = getattr(layer, "linear_attn", None)
+            if (
+                linear_attn is not None
+                and getattr(linear_attn, "chunk_gated_delta_rule", None)
+                is torch_chunk_gated_delta_rule
+            ):
+                linear_attn.chunk_gated_delta_rule = fast_chunk_gated_delta_rule
         if hasattr(self.vlm.model, "mtp"):
             del self.vlm.model.mtp
         if supports_flash_attention():
@@ -1179,10 +1356,37 @@ class Qwen3_5Backbone(nn.Module):
         return cast(nn.Module, self.vlm.model.visual)
 
     def forward(
-        self, *, inputs_embeds: Tensor, position_ids: Tensor, attention_mask: Tensor
+        self,
+        *,
+        inputs_embeds: Tensor,
+        position_ids: Tensor,
+        attention_mask: Tensor | None = None,
     ) -> Tensor:
         text_model = self.language_model
         prefix_len = inputs_embeds.shape[1]
+        if attention_mask is None:
+            position_ids, cache_position, causal_mask, position_embeddings = (
+                self.prepare_decoder_pass(
+                    inputs_embeds, position_ids[..., :prefix_len], None
+                )
+            )
+            linear_attn_mask = text_model._update_linear_attn_mask(
+                None, cache_position
+            )
+            hidden = inputs_embeds
+            for layer in text_model.layers:
+                full = layer.layer_type == "full_attention"
+                hidden = layer(
+                    hidden,
+                    position_embeddings=position_embeddings,
+                    attention_mask=causal_mask if full else linear_attn_mask,
+                    position_ids=position_ids,
+                    past_key_values=None,
+                    use_cache=False,
+                    cache_position=cache_position,
+                )
+            return text_model.norm(hidden)
+
         prefix_attn_2d = attention_mask[:, :prefix_len, :prefix_len]
         attn_4d = additive_mask(prefix_attn_2d.unsqueeze(1), inputs_embeds.dtype)
         position_ids, cache_position, causal_mask, position_embeddings = (
@@ -1208,7 +1412,7 @@ class Qwen3_5Backbone(nn.Module):
         return text_model.norm(hidden)
 
     def prepare_decoder_pass(
-        self, embeds: Tensor, position_ids: Tensor, attention_mask: Tensor
+        self, embeds: Tensor, position_ids: Tensor, attention_mask: Tensor | None
     ) -> tuple[Tensor, Tensor, Tensor | None, tuple[Tensor, Tensor]]:
         text_model = self.language_model
         batch_size, seq_len = embeds.shape[0], embeds.shape[1]

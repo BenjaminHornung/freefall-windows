@@ -254,6 +254,11 @@ mod win_gui {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         state.cmd_tx = Some(cmd_tx);
         let ui_tx = state.ui_tx.clone();
+        let max_edge = std::env::var("FREEFALL_MAX_EDGE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| (v > 0).then_some(v))
+            .unwrap_or(Some(1366));
         let cfg = SessionRunConfig {
             url: "ws://127.0.0.1:8765/v1/session".into(),
             mode,
@@ -261,6 +266,7 @@ mod win_gui {
             target_app,
             keep_awake,
             fps: 4.0,
+            max_edge,
             initial_text: None,
         };
         state.rt.spawn(async move {

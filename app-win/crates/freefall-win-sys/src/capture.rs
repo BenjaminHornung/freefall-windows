@@ -8,7 +8,7 @@ use crate::displays::{enumerate_displays, virtual_desktop_bounds};
 #[cfg(windows)]
 use crate::window_find::{list_visible_windows, match_target_window};
 
-pub fn encode_jpeg_into(
+pub fn encode_jpeg_append(
     pixels: &[u8],
     width: u32,
     height: u32,
@@ -24,7 +24,6 @@ pub fn encode_jpeg_into(
         height,
         pixels.len()
     );
-    out.clear();
     out.reserve((width as usize * height as usize) / 4);
     let color = match format {
         PixelFormat::Rgba => ColorType::Rgba,
@@ -34,6 +33,18 @@ pub fn encode_jpeg_into(
     enc.set_sampling_factor(SamplingFactor::F_2_2);
     enc.encode(&pixels[..expected], width as u16, height as u16, color)?;
     Ok(())
+}
+
+pub fn encode_jpeg_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    quality: u8,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
+    encode_jpeg_append(pixels, width, height, format, quality, out)
 }
 
 pub fn encode_jpeg_pixels(
@@ -70,22 +81,51 @@ pub fn downscale_4ch_max_edge(
     let scale = (max_edge as f64) / (long_edge as f64);
     let new_w = ((width as f64 * scale).round() as u32).max(1);
     let new_h = ((height as f64 * scale).round() as u32).max(1);
-    let dst_len = (new_w as usize) * (new_h as usize) * 4;
+    let nw = new_w as usize;
+    let nh = new_h as usize;
+    let w = width as usize;
+    let h = height as usize;
+    let dst_px = nw * nh;
+    let dst_len = dst_px * 4;
     out.resize(dst_len, 0);
 
-    let x_map: Vec<usize> = (0..new_w as usize)
-        .map(|dx| ((dx * (width as usize)) / (new_w as usize)) * 4)
-        .collect();
-    let src_stride = (width as usize) * 4;
-    let dst_stride = (new_w as usize) * 4;
+    let mut stack_map = [0u32; 4096];
+    let mut heap_map: Vec<u32> = Vec::new();
+    let x_map: &mut [u32] = if nw <= stack_map.len() {
+        &mut stack_map[..nw]
+    } else {
+        heap_map.resize(nw, 0);
+        &mut heap_map
+    };
+    for (dx, slot) in x_map.iter_mut().enumerate() {
+        *slot = ((dx * w) / nw) as u32;
+    }
 
-    for dy in 0..new_h as usize {
-        let sy = (dy * (height as usize)) / (new_h as usize);
-        let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
-        let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
-        for (dx, &sx) in x_map.iter().enumerate() {
-            let d = dx * 4;
-            dst_row[d..d + 4].copy_from_slice(&src_row[sx..sx + 4]);
+    let src_px = w * h;
+    let (s_head, s_u32, _s_tail) = unsafe { pixels[..expected].align_to::<u32>() };
+    let (d_head, d_u32, _d_tail) = unsafe { out[..dst_len].align_to_mut::<u32>() };
+
+    if s_head.is_empty() && d_head.is_empty() && s_u32.len() >= src_px && d_u32.len() >= dst_px {
+        for dy in 0..nh {
+            let sy = (dy * h) / nh;
+            let src_row = &s_u32[sy * w..(sy + 1) * w];
+            let dst_row = &mut d_u32[dy * nw..(dy + 1) * nw];
+            for dx in 0..nw {
+                dst_row[dx] = src_row[x_map[dx] as usize];
+            }
+        }
+    } else {
+        let src_stride = w * 4;
+        let dst_stride = nw * 4;
+        for dy in 0..nh {
+            let sy = (dy * h) / nh;
+            let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+            let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+            for (dx, &sx) in x_map.iter().enumerate() {
+                let s = (sx as usize) * 4;
+                let d = dx * 4;
+                dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+            }
         }
     }
     Some((new_w, new_h))
@@ -336,8 +376,26 @@ impl DxgiState {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
-            match self.dupl.AcquireNextFrame(16, &mut info, &mut res) {
-                Ok(()) => {}
+            let timeout_ms = if self.last_bgra.is_empty() { 16 } else { 0 };
+            match self.dupl.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
+                Ok(()) => {
+                    if info.AccumulatedFrames == 0
+                        && info.TotalMetadataBufferSize == 0
+                        && !self.last_bgra.is_empty()
+                    {
+                        let _ = self.dupl.ReleaseFrame();
+                        return Ok(RawFrame {
+                            width: self.width,
+                            height: self.height,
+                            format: PixelFormat::Bgra,
+                            pixels: self.last_bgra.clone(),
+                            display_id: self.output_idx + 1,
+                            scale: 1.0,
+                            region: None,
+                            windows: None,
+                        });
+                    }
+                }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT && !self.last_bgra.is_empty() => {
                     return Ok(RawFrame {
                         width: self.width,
@@ -353,7 +411,7 @@ impl DxgiState {
                 Err(err) => return Err(err.into()),
             }
 
-            let copy_res = (|| -> Result<Vec<u8>> {
+            let copy_res = (|| -> Result<()> {
                 let res = res.ok_or_else(|| anyhow::anyhow!("empty DXGI resource"))?;
                 let gpu_tex: ID3D11Texture2D = res.cast()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -378,32 +436,32 @@ impl DxgiState {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let row_bytes = (self.width as usize) * 4;
-                let mut bgra = vec![0u8; row_bytes * (self.height as usize)];
+                let total_bytes = row_bytes * (self.height as usize);
+                self.last_bgra.resize(total_bytes, 0);
                 let base = mapped.pData as *const u8;
                 if mapped.RowPitch as usize == row_bytes {
-                    let src = std::slice::from_raw_parts(base, bgra.len());
-                    bgra.copy_from_slice(src);
+                    let src = std::slice::from_raw_parts(base, total_bytes);
+                    self.last_bgra.copy_from_slice(src);
                 } else {
                     for y in 0..self.height as usize {
                         let src = std::slice::from_raw_parts(
                             base.add(y * (mapped.RowPitch as usize)),
                             row_bytes,
                         );
-                        bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+                        self.last_bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
                     }
                 }
                 self.context.Unmap(&dst_res, 0);
-                Ok(bgra)
+                Ok(())
             })();
 
             let _ = self.dupl.ReleaseFrame();
-            let bgra = copy_res?;
-            self.last_bgra = bgra.clone();
+            copy_res?;
             Ok(RawFrame {
                 width: self.width,
                 height: self.height,
                 format: PixelFormat::Bgra,
-                pixels: bgra,
+                pixels: self.last_bgra.clone(),
                 display_id: self.output_idx + 1,
                 scale: 1.0,
                 region: None,

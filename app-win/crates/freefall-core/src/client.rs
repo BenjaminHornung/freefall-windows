@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-use crate::media::{MediaFrame, MediaKind};
+use crate::media::{write_header_at, MediaFrame, MediaKind, HEADER_LEN};
 use crate::protocol::{
     build_client_state, AxResultData, BrainEvent, CommandResultItem, Envelope, MediaFrameMetaData,
     SessionCreateData,
@@ -79,6 +79,33 @@ impl SessionHandle {
         let encoded = frame.encode()?;
         self.tx
             .send(OutboundWs::Binary(encoded))
+            .await
+            .map_err(|_| anyhow!("session websocket closed"))?;
+
+        let meta_payload = match meta {
+            Some(mut m) => {
+                m.seq = seq;
+                serde_json::to_value(m)?
+            }
+            None => json!({ "seq": seq }),
+        };
+        self.send_event("media.frame.meta", meta_payload).await?;
+        Ok(seq)
+    }
+
+    /// Zero-copy binary send where `framed[..HEADER_LEN]` is reserved for the 13-byte header
+    /// and `framed[HEADER_LEN..]` already holds the encoded JPEG payload.
+    pub async fn send_jpeg_framed(&self, mut framed: Vec<u8>, meta: Option<MediaFrameMetaData>) -> Result<u32> {
+        anyhow::ensure!(
+            framed.len() >= HEADER_LEN,
+            "framed JPEG buffer shorter than header ({} < {HEADER_LEN})",
+            framed.len()
+        );
+        let seq = self.next_seq();
+        let ts = self.ts();
+        write_header_at(MediaKind::Jpeg, ts, seq, &mut framed)?;
+        self.tx
+            .send(OutboundWs::Binary(framed))
             .await
             .map_err(|_| anyhow!("session websocket closed"))?;
 

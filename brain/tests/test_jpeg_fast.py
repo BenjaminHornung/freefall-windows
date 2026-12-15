@@ -127,3 +127,101 @@ def test_stale_skips_jpeg_decode_when_changed_rect_is_disjoint():
     )
     assert stale(cmd, f_real, l_skipped, 3.0) is True
 
+
+def test_lit_bbox_matches_pillow_across_full_dark_masked_and_threshold_frames():
+    from freefall.point.dexter import LIT, lit_bbox
+
+    def reference(img: Image.Image):
+        return img.convert("L").point(lambda v: 255 if v > LIT else 0).getbbox()
+
+    # Full bright frame -> hits corner fast path
+    full = Image.new("RGB", (120, 80), (100, 120, 140))
+    assert lit_bbox(full) == (0, 0, 120, 80) == reference(full)
+
+    # Completely dark / near-threshold frame
+    dark = Image.new("RGB", (120, 80), (24, 24, 24))
+    assert lit_bbox(dark) == reference(dark) is None
+
+    # Center masked window (corners black)
+    masked = Image.new("RGB", (120, 80), (0, 0, 0))
+    masked.paste((180, 180, 180), (20, 15, 90, 65))
+    assert lit_bbox(masked) == reference(masked) == (20, 15, 90, 65)
+
+    # Edge pixels (top-right and bottom-left lit only)
+    diag = Image.new("RGB", (120, 80), (0, 0, 0))
+    diag.putpixel((119, 0), (200, 200, 200))
+    diag.putpixel((0, 79), (200, 200, 200))
+    assert lit_bbox(diag) == reference(diag) == (0, 0, 120, 80)
+
+
+def test_dexter_cropped_encode_reuses_crop_and_restores_cursor_patch():
+    im = Image.new("RGB", (320, 240), (35, 75, 115))
+    ptr = DexterPointer("ws://127.0.0.1:8770/ws", draw_cursor=True)
+    cap = Rect(40, 30, 160, 120)
+
+    out1 = ptr._encode(im, cap, (100, 80))
+    assert ptr._crop_cache is not None
+    cached_crop = ptr._crop_cache[2]
+    snapshot = cached_crop.tobytes()
+
+    # Moving cursor on same base image reuses cached crop & restores pixels after encoding
+    out2 = ptr._encode(im, cap, (120, 90))
+    assert ptr._crop_cache[2] is cached_crop
+    assert cached_crop.tobytes() == snapshot
+    assert out1 != out2
+    assert jpeg_size(out1) == (160, 120)
+    assert jpeg_size(out2) == (160, 120)
+
+
+def test_session_act_works_with_zero_api_keys(monkeypatch):
+    import asyncio
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from freefall.capture.capturer import Capturer
+    from freefall.config import Config
+    from freefall.mcp import Bridge, build
+    from freefall.types import DisplayGeometry, Frame
+
+    for var in (
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENCODE_API_KEY",
+        "TYPESAFE_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    buf = BytesIO()
+    Image.new("RGB", (160, 120), (10, 20, 30)).save(buf, "JPEG", quality=80)
+    jpg = buf.getvalue()
+    display = DisplayGeometry(1, 0, 0, 160, 120, 1)
+
+    monkeypatch.setattr("freefall.mcp.socket_path", lambda _: "unused-zero-api")
+    monkeypatch.setattr(
+        "freefall.mcp.load_config",
+        lambda: Config(provider="deepseek:deepseek-chat", decider="openrouter:qwen/qwen-2.5-vl-7b-instruct"),
+    )
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: None)
+    monkeypatch.setattr(
+        Capturer,
+        "start",
+        lambda self: (self.ring.push(Frame(jpg, 160, 120, 0.1, display=display), seq=1), self)[1],
+    )
+
+    async def _run():
+        bridge = Bridge()
+        try:
+            async with create_connected_server_and_client_session(build(bridge)) as client:
+                obs = await client.call_tool("freefall_observe", {})
+                assert obs.content[1].mimeType == "image/jpeg"
+                res = await client.call_tool("freefall_act", {"lines": ["click 50 50"]})
+                assert not res.isError
+                assert "simulated" in res.content[0].text
+        finally:
+            await bridge.close()
+
+    asyncio.run(_run())
+
+
