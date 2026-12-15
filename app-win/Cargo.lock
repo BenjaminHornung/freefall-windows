@@ -127,6 +127,8 @@ dependencies = [
  "anyhow",
  "freefall-core",
  "jpeg-encoder",
+ "serde",
+ "serde_json",
  "tokio",
  "windows",
 ]

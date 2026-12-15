@@ -128,4 +128,3 @@ This specification intentionally contains no locally measured performance claims
 2. Warm fast-lane end-to-end latency from PTT release to first action dispatch, and cold reload latency after `--idle-unload-s` expires.
 3. Peak VRAM and host RAM for Dexter + Cohere Nano on RTX PRO 500 Blackwell (6 GB), Dexter + 2B on RX 7900 XTX (24 GB), and Dexter `fp16 + int8` + Nano on GTX 1080 (8 GB).
 4. Fast-lane routing accuracy (correct single-step parse vs. handoff to the Host MCP Main Brain) and safety-gate refusal behavior for high-risk utterances.
-

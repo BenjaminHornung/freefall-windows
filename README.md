@@ -300,6 +300,21 @@ From the repository root after `scripts/setup-windows.ps1`:
 | **Brain** `DexterPointer._encode` (`1366x768` cropped, cursor patch) | `9.36 ms` | `5.13 ms` | **`3.76 ms`** | **-59.8%** vs orig (**-26.7%** vs R1) |
 | **Brain** `downscale` & `thumbnail` (`1920x1080 -> 1366` / `96x60`) | `25.69 ms` / `6.82 ms` | — | **`19.67 ms`** / **`3.21 ms`** | **-23.4%** / **-52.9%** |
 
+### Measured on Windows 11 + NVIDIA RTX PRO 500 Blackwell Laptop (6 GB, CUDA 12.8)
+
+Fresh local measurements (`PyTorch 2.10.0+cu128`, `nvJPEG CUDA` enabled, without optional `torchao`/`fla` kernels; Rust MSVC `--release`):
+
+| Component / Benchmark | Mode / Config | Weights | Peak VRAM | Latency (p50 / p95) | Notes |
+|---|---|---:|---:|---:|---|
+| **Rust** `bench-capture` (`1920x1200 -> 1366x854`) | DXGI + D3D11 downscale | — | — | **`8.11 ms` / `9.20 ms`** | `-60.2%` vs legacy `20.37 ms`; idle gate `0.001 ms` |
+| **Rust** `bench-ocr-index` lookup | Spatial OCR index | — | — | **`0.147 ms`** | Sub-millisecond cached lookup |
+| **Brain** Live DWM PiP open (`DwmRegisterThumbnail`) | Zero-admin `pip` mode | — | — | **`15.8 ms`** | Hardware-composited thumbnail preview |
+| **Dexter** `doctor` synthetic probe (`cuda:0`) | `bf16` | — | — | **`0.53 ms` / `1.44 ms`** | `sm_120`, `nvjpeg_cuda=true` |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=none` | `2116.0 MB` | `2356.2 MB` | **`264.7 ms` / `284.6 ms`** | Fastest without `torchao` |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=int8` (PyTorch) | `1549.4 MB` (`-26.8%`) | `1792.8 MB` | **`310.8 ms` / `365.7 ms`** | `-23.9%` peak VRAM |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=int4` (PyTorch) | `1273.5 MB` (`-39.8%`) | `1511.5 MB` | **`340.3 ms` / `381.0 ms`** | `-35.8%` peak VRAM |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=nvfp4` (PyTorch E2M1) | `1300.1 MB` (`-38.6%`) | `1570.6 MB` | **`421.4 ms` / `434.9 ms`** | `-33.3%` peak VRAM; hardware FP4 speedup requires `torchao` |
+
 ---
 
 ## Architecture Specifications
@@ -317,8 +332,9 @@ cd brain && uv venv && uv pip install -e ".[dev]" && .venv/bin/pytest -q
 
 # 2. Dexter Server tests & synthetic benchmarks (CPU)
 cd dexter-server/server && uv venv && uv pip install --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision -e . pytest pytest-asyncio
-.venv/bin/pytest -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py
+.venv/bin/pytest -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py tests/test_quantize_nvfp4.py tests/test_gpu_turbo.py tests/test_autosleep_doctor.py
 .venv/bin/pytest -q ../interfaces/tests/test_protocol.py ../interfaces/tests/test_session.py
+.venv/bin/dexter-server doctor --device cpu --no-probe --json
 .venv/bin/dexter-server bench --synthetic --device cpu --dtype bf16 --quantize int8 --runs 10 --warmup 2 --json
 
 # 3. Rust Workspace + Live Rust<->Python WebSocket Interop + Windows .exe cross-build

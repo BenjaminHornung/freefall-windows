@@ -327,8 +327,11 @@ def run_model_bench(
         quantize_backend=q_sum.backend if q_sum is not None else "none",
         model_mem_before_mb=round(q_sum.before_mb if q_sum is not None else mem_now, 1),
         model_mem_after_mb=round(q_sum.after_mb if q_sum is not None else mem_now, 1),
-        compile_active=bool(compile_model),
-        nvjpeg_cuda=bool(target.type == "cuda" and _nvjpeg_cuda_available()),
+        compile_active=bool(getattr(runner.backend, "compile_active", compile_model)),
+        nvjpeg_cuda=bool(
+            getattr(runner.backend, "nvjpeg_active", False)
+            or (target.type == "cuda" and _nvjpeg_cuda_available())
+        ),
     )
 
 

@@ -267,12 +267,13 @@ def test_sdk_tools():
         ):
             tools = (await c.list_tools()).tools
             names = {t.name for t in tools}
-            assert len(tools) == 13 and all(
+            assert len(tools) == 14 and all(
                 t.description and t.inputSchema for t in tools
             )
             assert {
                 "freefall_ui",
                 "freefall_window",
+                "freefall_workspace",
                 "freefall_clipboard",
                 "freefall_browser",
             }.issubset(names)

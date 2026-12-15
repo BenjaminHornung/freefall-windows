@@ -194,4 +194,3 @@ Additional non-goals: installing unsigned or hidden kernel drivers, automating a
 ## 9. Verification Boundaries
 
 This specification defines the interface contract for the Phase 4 implementation. Documentation and protocol tests verify tool registration, op names, CLI commands, and absence of elevation in default PiP paths and the read-only `scripts/setup-vdd.ps1` checks. Live verification must cover: non-activating `launch` and `pip_open` on Windows Home/Pro/Enterprise; `DwmRegisterThumbnail` live preview on the target window; VDD `1366x768` DXGI/WGC capture when a driver is installed; and RDP child-session isolation only on an explicitly opted-in Pro/Enterprise machine.
-

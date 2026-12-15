@@ -66,8 +66,9 @@ jobs:
             PY=".venv/bin/pytest"
             DS=".venv/bin/dexter-server"
           fi
-          "$PY" -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py
+          "$PY" -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py tests/test_quantize_nvfp4.py tests/test_gpu_turbo.py tests/test_autosleep_doctor.py
           "$PY" -q ../interfaces/tests/test_protocol.py ../interfaces/tests/test_session.py
+          "$DS" doctor --device cpu --no-probe --json
           "$DS" bench --synthetic --device cpu --runs 3 --warmup 1 --json
 
   interop-and-cross:

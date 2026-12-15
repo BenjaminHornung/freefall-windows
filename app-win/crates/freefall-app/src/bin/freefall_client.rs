@@ -69,12 +69,7 @@ fn run_doctor() -> Result<()> {
 fn run_workspace() -> Result<()> {
     let _ = ensure_per_monitor_dpi_aware();
     let displays = enumerate_displays()?;
-    // MERGE_HOOK_W4: call freefall_win_sys::workspace::detect_workspace_status()
-    let workspace_status = json!({
-        "available": false,
-        "vdd_pip": false,
-        "reason": "standalone build; workspace backend not merged",
-    });
+    let workspace_status = freefall_win_sys::workspace::detect_workspace_status();
     let payload = json!({
         "displays": displays,
         "workspace": workspace_status,

@@ -173,22 +173,16 @@ fn dispatch_workspace_op(
     width: Option<i32>,
     height: Option<i32>,
 ) -> Result<serde_json::Value> {
-    // MERGE_HOOK_W4: delegate to freefall_win_sys::workspace::handle_workspace_op(...)
-    let _ = (mode, target, exe, args, display_id, width, height);
-    match op {
-        "status" => {
-            let displays = freefall_win_sys::displays::enumerate_displays()?;
-            Ok(json!({
-                "displays": displays,
-                "workspace": {
-                    "available": false,
-                    "vdd_pip": false,
-                    "reason": "standalone build; workspace backend not merged",
-                },
-            }))
-        }
-        other => Err(anyhow!("unknown workspace.op {other:?}")),
-    }
+    freefall_win_sys::workspace::handle_workspace_op(
+        op,
+        mode,
+        target,
+        exe,
+        args,
+        display_id,
+        width,
+        height,
+    )
 }
 
 struct CaptureControl {
