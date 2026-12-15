@@ -245,8 +245,9 @@ def test_rdp_child_status_new_fields_are_backward_compatible():
 @pytest.mark.parametrize(
     ("rdp_ready", "has_virtual", "dwm_supported", "expected"),
     [
-        (True, True, True, "rdp-child"),
-        (True, False, True, "rdp-child"),
+        (True, True, True, "vdd"),
+        (True, False, True, "pip"),
+        (True, False, False, "rdp-child"),
         (False, True, True, "vdd"),
         (False, False, True, "pip"),
         (False, False, False, "unsupported"),
@@ -357,54 +358,35 @@ def test_manager_auto_falls_back_to_pip_when_rdp_child_disabled(monkeypatch):
     assert manager.mode == "pip"
 
 
-def test_manager_auto_selects_rdp_child_when_ready(monkeypatch):
+def test_manager_auto_prefers_pip_even_when_rdp_ready_and_explicit_rdp_works(monkeypatch):
     manager, _backend, _preview, rdp_child = _make_manager(
         monkeypatch, [_display(1, primary=True)], rdp_ready=True
     )
-    created = manager.handle_op("create", mode="auto", width=800, height=500)
+    auto_created = manager.handle_op("create", mode="auto", width=800, height=500)
+    assert auto_created["ok"] is True
+    assert auto_created["mode"] == "pip"
+    assert auto_created["isolation"] == "offscreen_pip"
+    assert auto_created["rdp_open"] is False
+    assert rdp_child.open_calls == []
 
-    assert created["ok"] is True
-    assert created["mode"] == "rdp-child"
-    assert created["isolation"] == "rdp_child"
-    assert created["rdp_open"] is True
-    assert created["rdp_hwnd"] == 9100
-    assert created["rdp_child_session_id"] == 7
-    assert created["rdp_child_session"]["ready"] is True
-    assert "fallback_from" not in created
+    explicit = manager.handle_op("create", mode="rdp-child", width=800, height=500)
+    assert explicit["ok"] is True
+    assert explicit["mode"] == "rdp-child"
+    assert explicit["isolation"] == "rdp_child"
+    assert explicit["rdp_open"] is True
+    assert explicit["rdp_hwnd"] == 9100
+    assert explicit["rdp_child_session_id"] == 7
+    assert explicit["rdp_child_session"]["ready"] is True
+    assert "fallback_from" not in explicit
     assert rdp_child.open_calls == [
         (800, 500, "Freefall PiP \u00b7 RDP Child")
     ]
     assert manager.mode == "rdp-child"
     assert manager.workspace_rect == (0, 0, 1920, 1040)
-    json.dumps(created)
+    json.dumps(explicit)
 
 
-def test_manager_auto_rdp_open_failure_falls_back_to_pip(monkeypatch):
-    rdp_child = FakeRdpChild()
-    rdp_child.fail_open = True
-    manager, _backend, _preview, _rdp_child = _make_manager(
-        monkeypatch,
-        [_display(1, primary=True)],
-        rdp_ready=True,
-        rdp_child=rdp_child,
-    )
-    created = manager.handle_op("create", mode="auto")
-
-    assert created["ok"] is True
-    assert created["mode"] == "pip"
-    assert created["isolation"] == "offscreen_pip"
-    assert created["fallback_from"] == "rdp-child"
-    assert rdp_child.fail_message in created["fallback_reason"]
-    assert created["rdp_open"] is False
-    assert created["rdp_child_session"]["ready"] is True
-    assert rdp_child.open_calls
-    assert rdp_child.close_calls >= 1
-    assert manager.mode == "pip"
-
-
-def test_manager_auto_rdp_open_failure_falls_back_to_vdd(monkeypatch):
-    rdp_child = FakeRdpChild()
-    rdp_child.fail_open = True
+def test_manager_auto_prefers_vdd_over_rdp_when_both_ready(monkeypatch):
     physical = _display(1, primary=True)
     virtual = _display(
         2,
@@ -419,11 +401,10 @@ def test_manager_auto_rdp_open_failure_falls_back_to_vdd(monkeypatch):
         height=1024,
         work_height=1024,
     )
-    manager, _backend, _preview, _rdp_child = _make_manager(
+    manager, _backend, _preview, rdp_child = _make_manager(
         monkeypatch,
         [physical, virtual],
         rdp_ready=True,
-        rdp_child=rdp_child,
     )
     created = manager.handle_op("create", mode="auto")
 
@@ -432,8 +413,7 @@ def test_manager_auto_rdp_open_failure_falls_back_to_vdd(monkeypatch):
     assert created["isolation"] == "vdd"
     assert created["display_id"] == 2
     assert created["workspace_rect"] == (1920, 0, 1280, 1024)
-    assert created["fallback_from"] == "rdp-child"
-    assert rdp_child.fail_message in created["fallback_reason"]
+    assert rdp_child.open_calls == []
 
 
 def test_manager_explicit_rdp_child_disabled_returns_actionable_error(monkeypatch):
@@ -476,7 +456,7 @@ def test_manager_close_ops_close_rdp_child_window(monkeypatch):
     manager, _backend, _preview, rdp_child = _make_manager(
         monkeypatch, [_display(1, primary=True)], rdp_ready=True
     )
-    created = manager.handle_op("create", mode="auto")
+    created = manager.handle_op("create", mode="rdp-child")
     assert created["mode"] == "rdp-child"
     assert rdp_child.is_open is True
 
@@ -486,7 +466,7 @@ def test_manager_close_ops_close_rdp_child_window(monkeypatch):
     assert rdp_child.is_open is False
     assert rdp_child.close_calls == 1
 
-    created = manager.handle_op("create", mode="auto")
+    created = manager.handle_op("create", mode="rdp-child")
     assert created["mode"] == "rdp-child"
     closed = manager.handle_op("close")
     assert closed["ok"] is True
@@ -494,7 +474,7 @@ def test_manager_close_ops_close_rdp_child_window(monkeypatch):
     assert rdp_child.is_open is False
     assert rdp_child.close_calls == 2
 
-    created = manager.handle_op("create", mode="auto")
+    created = manager.handle_op("create", mode="rdp-child")
     assert created["mode"] == "rdp-child"
     manager.close()
     assert rdp_child.is_open is False

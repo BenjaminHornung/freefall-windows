@@ -359,7 +359,7 @@ def test_workspace_status_pip_mode_and_rdp_session_fields(monkeypatch):
 
     status = workspace_status()
 
-    assert status["recommended_mode"] == "rdp-child"
+    assert status["recommended_mode"] == "pip"
     assert status["vdd_available"] is False
     assert status["virtual_displays"] == []
     assert status["rdp_child_session"]["ready"] is True

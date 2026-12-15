@@ -494,12 +494,12 @@ fn recommend_workspace_mode(
     dwm_pip_supported: bool,
     rdp_child_session: &RdpChildSessionInfo,
 ) -> String {
-    if rdp_child_session.ready {
-        MODE_RDP_CHILD_SESSION.to_string()
-    } else if !virtual_displays.is_empty() {
+    if !virtual_displays.is_empty() {
         MODE_VIRTUAL_DISPLAY.to_string()
     } else if dwm_pip_supported {
         MODE_DWM_PIP.to_string()
+    } else if rdp_child_session.ready {
+        MODE_RDP_CHILD_SESSION.to_string()
     } else {
         MODE_UNAVAILABLE.to_string()
     }
@@ -1566,22 +1566,26 @@ mod tests {
     }
 
     #[test]
-    fn recommends_rdp_child_first_then_vdd_then_pip_then_unsupported() {
+    fn recommends_vdd_first_then_pip_then_rdp_child_then_unsupported() {
         let displays = vec![sample_display(2, true)];
         assert_eq!(
             recommend_workspace_mode(&displays, false, &rdp_info(true)),
-            "rdp-child"
+            "vdd"
         );
         assert_eq!(
             recommend_workspace_mode(&displays, true, &rdp_info(true)),
+            "vdd"
+        );
+        assert_eq!(
+            recommend_workspace_mode(&[], true, &rdp_info(true)),
+            "pip"
+        );
+        assert_eq!(
+            recommend_workspace_mode(&[], false, &rdp_info(true)),
             "rdp-child"
         );
         assert_eq!(
             recommend_workspace_mode(&displays, false, &rdp_info(false)),
-            "vdd"
-        );
-        assert_eq!(
-            recommend_workspace_mode(&displays, true, &rdp_info(false)),
             "vdd"
         );
         assert_eq!(recommend_workspace_mode(&[], true, &rdp_info(false)), "pip");

@@ -293,8 +293,8 @@ function Show-StatusReport {
     Write-Host ""
     if ($rdpChildReady) {
         Write-Host "  RDP child-session ready:       YES" -ForegroundColor Green
-        Write-Host "  Freefall workspace mode auto will prefer 'rdp-child' (local loopback"
-        Write-Host "  ConnectToChildSession PiP). Inbound network RDP does not need to be enabled."
+        Write-Host "  Explicit mode='rdp-child' is ready (local loopback ConnectToChildSession PiP)."
+        Write-Host "  mode='auto' stays on zero-login 'vdd' or DWM 'pip' to avoid login prompts."
         Write-Host "  Disable explicitly with: .\scripts\setup-rdp-pip.ps1 -Disable (Admin)."
     } else {
         Write-Host "  RDP child-session ready:       NO" -ForegroundColor Yellow

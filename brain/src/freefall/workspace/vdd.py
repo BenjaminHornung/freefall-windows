@@ -636,12 +636,12 @@ def workspace_status(active_state: dict | None = None) -> dict[str, Any]:
     rdp_status = detect_rdp_child_session_support()
     dwm_pip_supported = _dwm_composition_enabled()
 
-    if rdp_status.ready:
-        recommended_mode = "rdp-child"
-    elif vdd_available:
+    if vdd_available:
         recommended_mode = "vdd"
     elif dwm_pip_supported:
         recommended_mode = "pip"
+    elif rdp_status.ready:
+        recommended_mode = "rdp-child"
     else:
         recommended_mode = "unsupported"
 

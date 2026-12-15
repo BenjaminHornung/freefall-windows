@@ -2632,12 +2632,12 @@ class VirtualWorkspaceManager:
 
         if requested == "auto":
             rdp_status = vdd.detect_rdp_child_session_support()
-            if rdp_status.ready:
-                selected_mode = "rdp-child"
-            elif virtual_displays:
+            if virtual_displays:
                 selected_mode = "vdd"
             elif displays:
                 selected_mode = "pip"
+            elif rdp_status.ready:
+                selected_mode = "rdp-child"
             else:
                 return {
                     "ok": False,
@@ -3245,13 +3245,11 @@ class VirtualWorkspaceManager:
             if (
                 not target
                 and self.active_hwnd is None
-                and requested_mode in ("rdp-child", "rdp", "rdp_child", "auto")
+                and requested_mode in ("rdp-child", "rdp", "rdp_child")
             ):
-                if requested_mode != "auto" or vdd.detect_rdp_child_session_support().ready:
-                    created = self._create_workspace(mode, display_id, width, height)
-                    if created.get("mode") == "rdp-child" or not created.get("ok"):
-                        created["op"] = "pip_open"
-                        return created
+                created = self._create_workspace(mode, display_id, width, height)
+                created["op"] = "pip_open"
+                return created
             return self._handle_pip_open(
                 target=target,
                 source_hwnd=None,
