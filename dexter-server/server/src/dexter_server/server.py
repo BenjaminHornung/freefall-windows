@@ -332,6 +332,13 @@ def serve(
     default="none",
     show_default=True,
 )
+@click.option(
+    "--cuda-graphs",
+    "use_cuda_graphs",
+    is_flag=True,
+    default=False,
+    help="Capture static-shape CUDA graphs, falling back to eager on unsupported ops.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False)
 def bench(
     device: str,
@@ -342,6 +349,7 @@ def bench(
     model_dir: Path | None,
     compile_model: bool,
     quantize: str,
+    use_cuda_graphs: bool,
     as_json: bool,
 ) -> None:
     from dexter_server.bench import (  # noqa: PLC0415
@@ -358,6 +366,7 @@ def bench(
             warmup=warmup,
             compile_model=compile_model,
             quantize=quantize,
+            use_cuda_graphs=use_cuda_graphs,
         )
     else:
         try:
@@ -369,6 +378,7 @@ def bench(
                 warmup=warmup,
                 compile_model=compile_model,
                 quantize=quantize,
+                use_cuda_graphs=use_cuda_graphs,
             )
         except ModelDirError as error:
             raise click.ClickException(str(error)) from error

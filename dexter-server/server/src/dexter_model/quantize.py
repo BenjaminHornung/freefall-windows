@@ -13,14 +13,18 @@ Sensitive spatial/control heads (``pointer_head``, ``task_status_head``,
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import os
+import threading
 from typing import Iterable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+
+log = logging.getLogger(__name__)
 
 DEFAULT_SKIP_MODULES: tuple[str, ...] = (
     "pointer_head",
@@ -38,6 +42,7 @@ QUANTIZE_MODES: tuple[str, ...] = (
     "int8-dynamic",
     "fp8",
     "fp8-dynamic",
+    "fp8_w8a8",
     "int4",
     "nvfp4",
 )
@@ -48,7 +53,9 @@ _QUANTIZE_ALIASES: dict[str, str] = {
     "fp16": "none",
     "fp32": "none",
     "w8a16": "int8",
-    "w8a8": "int8-dynamic",
+    "w8a8": "fp8_w8a8",
+    "fp8_scaled": "fp8_w8a8",
+    "fp8-scaled": "fp8_w8a8",
     "w4a16": "int4",
     "float8": "fp8",
     "float8-dynamic": "fp8-dynamic",
@@ -446,6 +453,140 @@ class Float8WeightOnlyLinear(nn.Module):
         )
 
 
+class Fp8W8A8Linear(nn.Module):
+    """True W8A8 FP8 E4M3 linear backed by CUDA tensor-core torch._scaled_mm.
+
+    Weights are quantized per tensor to FP8 E4M3 and stored pre-transposed in
+    column-major layout. Activations are dynamically quantized per tensor on
+    every call, so both matrix operands are float8 and no bf16 dequantization
+    runs in the hot path. When CUDA or _scaled_mm is unavailable (CPU, older
+    GPUs, or dimension constraints), the layer falls back to an algebraically
+    equivalent dequantized F.linear.
+    """
+
+    _FP8_MAX: float = 448.0
+    # Keep dynamically scaled activations below the FP8 max after dtype rounding.
+    _ACTIVATION_SCALE_LIMIT: float = 440.0
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        weight_fp8_t: Tensor,
+        weight_scale: Tensor,
+        bias: Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.register_buffer("weight_fp8_t", weight_fp8_t)
+        self.register_buffer(
+            "weight_scale",
+            weight_scale.detach().to(dtype=torch.float32).reshape(()).contiguous(),
+        )
+        if bias is not None:
+            self.register_buffer("bias", bias)
+        else:
+            self.register_parameter("bias", None)
+        self._scaled_mm_ok: bool | None = None
+        self._features_resolved = False
+        self._bias_fused = False
+        self._fast_accum = True
+
+    @classmethod
+    def from_linear(cls, linear: nn.Linear) -> "Fp8W8A8Linear":
+        fp8_max = cls._FP8_MAX
+        with torch.no_grad():
+            w = linear.weight.detach().to(torch.float32)
+            scale = (w.abs().amax().clamp(min=1e-12) / fp8_max).to(torch.float32)
+            w_fp8 = (w / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+            bias = linear.bias.detach().clone() if linear.bias is not None else None
+            return cls(
+                linear.in_features,
+                linear.out_features,
+                w_fp8.t().to(device=linear.weight.device),
+                scale.to(device=linear.weight.device),
+                bias,
+            )
+
+    def dequantize_weight(self, dtype: torch.dtype) -> Tensor:
+        return self.weight_fp8_t.t().to(dtype) * self.weight_scale.to(dtype)
+
+    def _resolve_scaled_mm_features(self) -> bool:
+        if self._features_resolved:
+            return self._scaled_mm_ok is not False
+        if not (
+            torch.cuda.is_available()
+            and self.weight_fp8_t.is_cuda
+            and self.in_features % 16 == 0
+            and self.out_features % 16 == 0
+        ):
+            self._scaled_mm_ok = False
+            return False
+        self._features_resolved = True
+        ok, bias_ok, fast_accum = _fp8_scaled_mm_features(
+            self.weight_fp8_t.device
+        )
+        self._scaled_mm_ok = ok
+        self._bias_fused = bias_ok
+        self._fast_accum = fast_accum
+        return ok
+
+    def _scaled_mm_forward(self, x: Tensor) -> Tensor:
+        x2d = x.reshape(-1, self.in_features)
+        if not x2d.is_contiguous():
+            x2d = x2d.contiguous()
+        amax = x2d.abs().amax().to(torch.float32).clamp(min=1e-12)
+        inv_scale = (self._ACTIVATION_SCALE_LIMIT / amax).to(x2d.dtype)
+        x_fp8 = (x2d * inv_scale).to(torch.float8_e4m3fn)
+        activation_scale = (amax / self._ACTIVATION_SCALE_LIMIT).reshape(())
+        bias = (
+            self.bias.to(x.dtype)
+            if self.bias is not None and self.bias.dtype != x.dtype
+            else self.bias
+        )
+        fused_bias = bias if (bias is not None and self._bias_fused) else None
+        out = torch._scaled_mm(
+            x_fp8,
+            self.weight_fp8_t,
+            scale_a=activation_scale,
+            scale_b=self.weight_scale,
+            bias=fused_bias,
+            out_dtype=x.dtype,
+            use_fast_accum=self._fast_accum,
+        )
+        if bias is not None and fused_bias is None:
+            out = out + bias
+        return out.reshape(*x.shape[:-1], self.out_features)
+
+    def forward(self, x: Tensor) -> Tensor:
+        if (
+            self._scaled_mm_ok is not False
+            and x.is_cuda
+            and self.weight_fp8_t.is_cuda
+            and x.device == self.weight_fp8_t.device
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.numel() > 0
+            and self.in_features % 16 == 0
+            and self.out_features % 16 == 0
+        ):
+            try:
+                if self._resolve_scaled_mm_features():
+                    return self._scaled_mm_forward(x)
+            except Exception as exc:
+                self._scaled_mm_ok = False
+                _warn_fp8_scaled_mm_fallback(exc)
+        w = self.dequantize_weight(x.dtype)
+        bias = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, bias)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self.bias is not None}, format=fp8_w8a8"
+        )
+
+
 class Nvfp4WeightOnlyLinear(nn.Module):
     """NVFP4 E2M1 micro-block weight-only linear layer (2 weights/byte).
 
@@ -681,6 +822,7 @@ def estimate_model_memory_mb(model: nn.Module) -> dict[str, float]:
                 Int8WeightOnlyLinear,
                 Int4WeightOnlyLinear,
                 Float8WeightOnlyLinear,
+                Fp8W8A8Linear,
                 Nvfp4WeightOnlyLinear,
             ),
         ):
@@ -741,6 +883,129 @@ def _cuda_compute_capability(
 def _nvfp4_hardware_capable(device: torch.device | None = None) -> bool:
     capability = _cuda_compute_capability(device)
     return capability is not None and capability >= (10, 0)
+
+
+_FP8_SCALED_MM_CACHE: dict[
+    tuple[int, tuple[int, int]], tuple[bool, bool, bool]
+] = {}
+_FP8_SCALED_MM_CACHE_LOCK = threading.Lock()
+_FP8_SCALED_MM_WARNING_EMITTED = False
+
+
+def _resolve_cuda_device(
+    device: str | torch.device | None = None,
+) -> torch.device | None:
+    if not torch.cuda.is_available():
+        return None
+    try:
+        if device is None:
+            return torch.device("cuda", torch.cuda.current_device())
+        target = torch.device(device)
+        if target.type != "cuda":
+            return None
+        if target.index is None:
+            return torch.device("cuda", torch.cuda.current_device())
+        return target
+    except Exception:
+        return None
+
+
+def _probe_fp8_scaled_mm(
+    target: torch.device, capability: tuple[int, int]
+) -> tuple[bool, bool, bool]:
+    """One-time runtime probe for tensorwise W8A8 support on the active device."""
+    key = (int(target.index or 0), capability)
+    with _FP8_SCALED_MM_CACHE_LOCK:
+        cached = _FP8_SCALED_MM_CACHE.get(key)
+        if cached is not None:
+            return cached
+    result = (False, False, False)
+    try:
+        if hasattr(torch, "_scaled_mm") and hasattr(torch, "float8_e4m3fn"):
+            x = torch.zeros(
+                32, 32, device=target, dtype=torch.bfloat16
+            ).to(torch.float8_e4m3fn)
+            w = torch.zeros(
+                32, 32, device=target, dtype=torch.bfloat16
+            ).to(torch.float8_e4m3fn)
+            w_col = w.t()
+            scale = torch.tensor(1.0, device=target, dtype=torch.float32)
+            out_dtype = (
+                torch.bfloat16
+                if torch.cuda.is_bf16_supported()
+                else torch.float16
+            )
+            ok = False
+            fast_accum = False
+            for candidate in (True, False):
+                try:
+                    torch._scaled_mm(
+                        x,
+                        w_col,
+                        scale_a=scale,
+                        scale_b=scale,
+                        out_dtype=out_dtype,
+                        use_fast_accum=candidate,
+                    )
+                    ok = True
+                    fast_accum = candidate
+                    break
+                except Exception:
+                    continue
+            if ok:
+                torch.cuda.synchronize(target)
+                bias_ok = False
+                try:
+                    bias = torch.zeros(32, device=target, dtype=out_dtype)
+                    torch._scaled_mm(
+                        x,
+                        w_col,
+                        scale_a=scale,
+                        scale_b=scale,
+                        bias=bias,
+                        out_dtype=out_dtype,
+                        use_fast_accum=fast_accum,
+                    )
+                    torch.cuda.synchronize(target)
+                    bias_ok = True
+                except Exception:
+                    bias_ok = False
+                result = (True, bias_ok, fast_accum)
+    except Exception:
+        result = (False, False, False)
+    with _FP8_SCALED_MM_CACHE_LOCK:
+        _FP8_SCALED_MM_CACHE[key] = result
+    return result
+
+
+def _fp8_scaled_mm_features(
+    device: str | torch.device | None = None,
+) -> tuple[bool, bool, bool]:
+    """Return (scaled_mm_ok, fused_bias_ok, fast_accum_ok) for a CUDA device."""
+    target = _resolve_cuda_device(device)
+    if target is None:
+        return (False, False, False)
+    capability = _cuda_compute_capability(target)
+    if capability is None or capability < (8, 9):
+        return (False, False, False)
+    return _probe_fp8_scaled_mm(target, capability)
+
+
+def _fp8_scaled_mm_supported(
+    device: str | torch.device | None = None,
+) -> bool:
+    return _fp8_scaled_mm_features(device)[0]
+
+
+def _warn_fp8_scaled_mm_fallback(exc: Exception) -> None:
+    global _FP8_SCALED_MM_WARNING_EMITTED
+    if _FP8_SCALED_MM_WARNING_EMITTED:
+        return
+    _FP8_SCALED_MM_WARNING_EMITTED = True
+    log.warning(
+        "Fp8W8A8Linear scaled_mm failed, falling back to dequantized linear: %s",
+        exc,
+    )
 
 
 def _torchao_available() -> bool:
@@ -866,6 +1131,11 @@ def detect_quantize_capabilities(
         and nvfp4_hw_capable
         and _find_torchao_nvfp4_config() is not None
     )
+    fp8_scaled_mm_available = bool(
+        target.type == "cuda"
+        and cuda_available
+        and _fp8_scaled_mm_supported(target)
+    )
 
     recommended_mode = "none"
     if nvfp4_torchao_available:
@@ -886,6 +1156,7 @@ def detect_quantize_capabilities(
         "torchao_available": torchao_available,
         "nvfp4_hw_capable": nvfp4_hw_capable,
         "nvfp4_torchao_available": nvfp4_torchao_available,
+        "fp8_scaled_mm_available": fp8_scaled_mm_available,
         "supported_modes": list(QUANTIZE_MODES),
         "recommended_mode": recommended_mode,
     }
@@ -966,6 +1237,15 @@ def quantize_policy(
             qmod = Float8WeightOnlyLinear.from_linear(
                 linear, dynamic=(canonical == "fp8-dynamic")
             )
+        elif canonical == "fp8_w8a8":
+            if (
+                linear.in_features % 16 == 0
+                and linear.out_features % 16 == 0
+                and _fp8_scaled_mm_supported(linear.weight.device)
+            ):
+                qmod = Fp8W8A8Linear.from_linear(linear)
+            else:
+                qmod = Float8WeightOnlyLinear.from_linear(linear)
         elif canonical == "nvfp4":
             qmod = Nvfp4WeightOnlyLinear.from_linear(linear)
         else:  # pragma: no cover - guarded by normalize_quantize_mode
