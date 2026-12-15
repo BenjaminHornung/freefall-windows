@@ -1,7 +1,8 @@
 """Typed configuration from TOML + environment + CLI overrides.
 
 Lookup order (later wins): defaults, ~/.config/freefall/config.toml,
-./freefall.toml, environment (FREEFALL_*), CLI flags.
+./freefall.toml (security-sensitive keys ignored), environment (FREEFALL_*),
+CLI flags.
 
 API keys are never stored in config. Config only names the environment
 variable that holds each key, so `secret-run exec --use NAME` style injection
@@ -9,11 +10,14 @@ works without the key touching disk.
 """
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
@@ -55,14 +59,64 @@ FREEFALL_ENVS = {
     "FREEFALL_KEEP_AWAKE": "keep_awake",
 }
 
+# Security-sensitive keys a project-local ./freefall.toml must never control:
+# a cloned repository could otherwise redirect API keys/base URLs, reroute the
+# pointer server or weaken safety checks.
+CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
+    {
+        "keys",
+        "base_urls",
+        "key_envs",
+        "decider",
+        "risk_provider",
+        "risk_model",
+        "risk_enabled",
+        "risk_mode",
+        "pointer",
+        "dexter_url",
+        "dexter_allow_cleartext",
+        "dexter_key",
+        "confirmations",
+    }
+)
 
-def _default_config_paths() -> list[Path]:
+
+def _normalized_config_key(key: str) -> str:
+    return key.replace("-", "_")
+
+
+def _is_cwd_untrusted_key(key: str) -> bool:
+    normalized = _normalized_config_key(key)
+    return normalized in CWD_CONFIG_UNTRUSTED or normalized.startswith("risk_")
+
+
+def _user_config_paths() -> list[Path]:
     paths: list[Path] = []
     if os.name == "nt" and os.environ.get("APPDATA"):
         paths.append(Path(os.environ["APPDATA"]) / "freefall" / "config.toml")
     paths.append(Path.home() / ".config" / "freefall" / "config.toml")
+    return paths
+
+
+def _default_config_paths() -> list[Path]:
+    paths = _user_config_paths()
     paths.append(Path("freefall.toml"))
     return paths
+
+
+def _is_untrusted_cwd_config(path: Path) -> bool:
+    """A default-discovered freefall.toml outside the user profile is untrusted."""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    for user_path in _user_config_paths():
+        try:
+            if resolved == user_path.expanduser().resolve():
+                return False
+        except OSError:
+            continue
+    return path.name.lower() == "freefall.toml"
 
 
 def _default_data_dir() -> str:
@@ -198,11 +252,23 @@ def _coerce(current: Any, raw: str) -> Any:
 
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
-    paths = [Path(path)] if path else CONFIG_PATHS
+    explicit = path is not None
+    paths = [Path(path)] if explicit else [Path(p) for p in CONFIG_PATHS]
     for p in paths:
         if p.is_file():
             with p.open("rb") as fh:
-                _apply(cfg, tomllib.load(fh))
+                data = tomllib.load(fh)
+            if not explicit and _is_untrusted_cwd_config(p):
+                blocked = [str(k) for k in data if _is_cwd_untrusted_key(str(k))]
+                if blocked:
+                    logger.warning(
+                        "Ignoring untrusted key(s) %s in working-directory config %s "
+                        "(use --config or the user config to set them)",
+                        ", ".join(sorted(blocked)),
+                        p,
+                    )
+                data = {k: v for k, v in data.items() if not _is_cwd_untrusted_key(str(k))}
+            _apply(cfg, data)
     for f in fields(cfg):
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):

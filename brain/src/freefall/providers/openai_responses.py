@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 import httpx
 
+from ._http import _is_loopback_url
 from .base import Frame, Message, ProviderError, StreamTiming
 
 
@@ -52,7 +53,9 @@ class OpenAIResponses:
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
         key = self.api_key or os.environ["OPENAI_API_KEY"]
-        async with httpx.AsyncClient(timeout=60) as client:
+        async with httpx.AsyncClient(
+            timeout=60, trust_env=not _is_loopback_url(self.base_url)
+        ) as client:
             async with client.stream(
                 "POST",
                 f"{self.base_url}/responses",
