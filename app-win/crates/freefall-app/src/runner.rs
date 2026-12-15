@@ -41,6 +41,9 @@ pub const KNOWN_CREDENTIAL_KEYS: &[&str] = &[
     "FREEFALL_DEXTER_KEY",
 ];
 
+const GHOST_CURSOR_TTL_MS: u64 = 2600;
+const AX_INK_TTL_MS: u64 = 1200;
+
 #[derive(Debug, Clone)]
 pub struct SessionRunConfig {
     pub url: String,
@@ -60,11 +63,13 @@ pub enum UiBridgeEvent {
     Say(String),
     InkRect { rect: [i32; 4], ttl_ms: u64 },
     GhostCursor { x: i32, y: i32, ttl_ms: u64 },
+    GhostClick { x: i32, y: i32 },
     Metrics(String),
     Confirm(PendingConfirm),
     Log(String),
     Error(String),
     Disconnected,
+    WorkspaceStatus(serde_json::Value),
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +78,14 @@ pub enum UiCommand {
     StopTask,
     ConfirmReply { confirm_id: String, approved: bool },
     Disconnect,
+    WorkspaceOp {
+        op: String,
+        mode: Option<String>,
+        target: Option<String>,
+        offscreen: Option<bool>,
+        width: Option<i32>,
+        height: Option<i32>,
+    },
 }
 
 pub fn find_freefall_brain_executable() -> PathBuf {
@@ -185,6 +198,105 @@ fn dispatch_workspace_op(
         height,
         offscreen,
     )
+}
+
+fn workspace_status_value() -> serde_json::Value {
+    serde_json::to_value(freefall_win_sys::workspace::detect_workspace_status()).unwrap_or_default()
+}
+
+fn workspace_op_triggers_capture(op: &str) -> bool {
+    matches!(
+        op.trim().to_ascii_lowercase().as_str(),
+        "attach" | "launch" | "pip_open" | "pip_close" | "unpark" | "close"
+    )
+}
+
+fn format_workspace_op_summary(op: &str, result: &Result<serde_json::Value>) -> String {
+    match result {
+        Ok(value) => {
+            let mode = value
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let pip_open = value
+                .get("pip_open")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let parked = value
+                .get("parked_offscreen")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            format!(
+                "workspace.op {op} ok (mode={mode}, pip_open={pip_open}, parked_offscreen={parked})"
+            )
+        }
+        Err(err) => format!("workspace.op {op} failed: {err}"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScreenPoint {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PointerFeedback {
+    cursor: Option<ScreenPoint>,
+    click: Option<ScreenPoint>,
+}
+
+fn physical_point(mapping: &DisplayMapping, x: i32, y: i32) -> ScreenPoint {
+    let (px, py) = mapping.to_physical_px(x as f64, y as f64);
+    ScreenPoint { x: px, y: py }
+}
+
+fn pointer_feedback_for_command(
+    parsed: &ParsedCommand,
+    mapping: &DisplayMapping,
+) -> PointerFeedback {
+    match parsed {
+        ParsedCommand::Move { x, y } | ParsedCommand::Scroll { x, y, .. } => PointerFeedback {
+            cursor: Some(physical_point(mapping, *x, *y)),
+            click: None,
+        },
+        ParsedCommand::Click { x, y, .. } | ParsedCommand::Double { x, y } => {
+            let point = physical_point(mapping, *x, *y);
+            PointerFeedback {
+                cursor: Some(point),
+                click: Some(point),
+            }
+        }
+        ParsedCommand::Drag { x1, y1, x2, y2 } => PointerFeedback {
+            cursor: Some(physical_point(mapping, *x2, *y2)),
+            click: Some(physical_point(mapping, *x1, *y1)),
+        },
+        _ => PointerFeedback::default(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AxTargetBox {
+    rect: [i32; 4],
+}
+
+impl AxTargetBox {
+    fn new(window_origin: [i32; 4], x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            rect: [window_origin[0] + x, window_origin[1] + y, width, height],
+        }
+    }
+
+    fn center(&self) -> ScreenPoint {
+        ScreenPoint {
+            x: self.rect[0] + self.rect[2] / 2,
+            y: self.rect[1] + self.rect[3] / 2,
+        }
+    }
+
+    fn ink_rect(&self) -> Option<[i32; 4]> {
+        (self.rect[2] > 0 && self.rect[3] > 0).then_some(self.rect)
+    }
 }
 
 struct CaptureControl {
@@ -454,6 +566,7 @@ pub async fn run_client_session(
         session_id: handle.session_id.clone(),
         provider: handle.provider.clone(),
     });
+    let _ = ui_tx.send(UiBridgeEvent::WorkspaceStatus(workspace_status_value()));
     let _ = ui_tx.send(UiBridgeEvent::Log(format!(
         "Connected session {} (provider={}, decider={}, mode={})",
         handle.session_id, handle.provider, handle.decider, config.mode
@@ -469,7 +582,7 @@ pub async fn run_client_session(
         (active_display.width_pt * active_display.scale).round() as u32,
         (active_display.height_pt * active_display.scale).round() as u32,
     );
-    let mut last_ax_boxes: HashMap<String, [i32; 4]> = HashMap::new();
+    let mut last_ax_targets: HashMap<String, AxTargetBox> = HashMap::new();
     let mut scale_buf: Vec<u8> = Vec::new();
     let (_hook_handle, mut interrupt_rx) = start_interrupt_hooks()?;
 
@@ -595,6 +708,31 @@ pub async fn run_client_session(
                     UiCommand::ConfirmReply { confirm_id, approved } => {
                         handle.send_confirm_reply(&confirm_id, approved).await?;
                     }
+                    UiCommand::WorkspaceOp {
+                        op,
+                        mode,
+                        target,
+                        offscreen,
+                        width,
+                        height,
+                    } => {
+                        let res = dispatch_workspace_op(
+                            &op,
+                            mode.as_deref(),
+                            target.as_deref(),
+                            None,
+                            &[],
+                            None,
+                            width,
+                            height,
+                            offscreen,
+                        );
+                        let _ = ui_tx.send(UiBridgeEvent::Log(format_workspace_op_summary(&op, &res)));
+                        if workspace_op_triggers_capture(&op) {
+                            shared_cap.trigger_now();
+                        }
+                        let _ = ui_tx.send(UiBridgeEvent::WorkspaceStatus(workspace_status_value()));
+                    }
                     UiCommand::Disconnect => {
                         let _ = handle.close().await;
                         break;
@@ -604,6 +742,9 @@ pub async fn run_client_session(
             inbound = rx.recv() => {
                 match inbound {
                     Some(InboundEvent::Json(ev, _raw)) => match ev {
+                        BrainEvent::SessionCreated { .. } => {
+                            let _ = ui_tx.send(UiBridgeEvent::WorkspaceStatus(workspace_status_value()));
+                        }
                         BrainEvent::LabelUpdated { label, .. } => {
                             let is_work = label == "Working" || label == "Thinking";
                             working_flag.store(is_work, Ordering::Relaxed);
@@ -636,19 +777,19 @@ pub async fn run_client_session(
                                 let exec_res = match parse_command_line(&cmd.line) {
                                     Ok(parsed) => {
                                         held.observe(&parsed);
-                                        match &parsed {
-                                            ParsedCommand::Click { x, y, .. }
-                                            | ParsedCommand::Double { x, y }
-                                            | ParsedCommand::Move { x, y }
-                                            | ParsedCommand::Scroll { x, y, .. } => {
-                                                let (px, py) = mapping.to_physical_px(*x as f64, *y as f64);
-                                                let _ = ui_tx.send(UiBridgeEvent::GhostCursor { x: px, y: py, ttl_ms: 850 });
-                                            }
-                                            ParsedCommand::Drag { x2, y2, .. } => {
-                                                let (px, py) = mapping.to_physical_px(*x2 as f64, *y2 as f64);
-                                                let _ = ui_tx.send(UiBridgeEvent::GhostCursor { x: px, y: py, ttl_ms: 850 });
-                                            }
-                                            _ => {}
+                                        let feedback = pointer_feedback_for_command(&parsed, &mapping);
+                                        if let Some(point) = feedback.cursor {
+                                            let _ = ui_tx.send(UiBridgeEvent::GhostCursor {
+                                                x: point.x,
+                                                y: point.y,
+                                                ttl_ms: GHOST_CURSOR_TTL_MS,
+                                            });
+                                        }
+                                        if let Some(point) = feedback.click {
+                                            let _ = ui_tx.send(UiBridgeEvent::GhostClick {
+                                                x: point.x,
+                                                y: point.y,
+                                            });
                                         }
                                         match &parsed {
                                             ParsedCommand::WaitChange { ms } => {
@@ -749,18 +890,13 @@ pub async fn run_client_session(
                                     elements: Vec::new(),
                                 }
                             });
-                            last_ax_boxes.clear();
+                            last_ax_targets.clear();
                             let win_origin = snap.windows.first().copied().unwrap_or([0, 0, 0, 0]);
                             for el in &snap.elements {
                                 if !el.id.is_empty() {
-                                    last_ax_boxes.insert(
+                                    last_ax_targets.insert(
                                         el.id.clone(),
-                                        [
-                                            win_origin[0] + el.x + el.w / 2,
-                                            win_origin[1] + el.y + el.h / 2,
-                                            el.w,
-                                            el.h,
-                                        ],
+                                        AxTargetBox::new(win_origin, el.x, el.y, el.w, el.h),
                                     );
                                 }
                             }
@@ -776,12 +912,23 @@ pub async fn run_client_session(
                             let res = bg_act.act_element(&id, &action, value.as_deref());
                             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                             if res.is_ok() {
-                                if let Some(pt) = last_ax_boxes.get(&id) {
+                                if let Some(target) = last_ax_targets.get(&id) {
+                                    let point = target.center();
                                     let _ = ui_tx.send(UiBridgeEvent::GhostCursor {
-                                        x: pt[0],
-                                        y: pt[1],
-                                        ttl_ms: 850,
+                                        x: point.x,
+                                        y: point.y,
+                                        ttl_ms: GHOST_CURSOR_TTL_MS,
                                     });
+                                    let _ = ui_tx.send(UiBridgeEvent::GhostClick {
+                                        x: point.x,
+                                        y: point.y,
+                                    });
+                                    if let Some(rect) = target.ink_rect() {
+                                        let _ = ui_tx.send(UiBridgeEvent::InkRect {
+                                            rect,
+                                            ttl_ms: AX_INK_TTL_MS,
+                                        });
+                                    }
                                 }
                                 shared_cap.trigger_now();
                             }
@@ -925,11 +1072,7 @@ pub async fn run_client_session(
                                 height,
                                 offscreen,
                             );
-                            let normalized_op = op.trim().to_ascii_lowercase();
-                            if matches!(
-                                normalized_op.as_str(),
-                                "attach" | "launch" | "pip_open" | "pip_close" | "unpark" | "close"
-                            ) {
+                            if workspace_op_triggers_capture(&op) {
                                 shared_cap.trigger_now();
                             }
                             let (ok, error, data) = match res {
@@ -947,6 +1090,7 @@ pub async fn run_client_session(
                                     })?,
                                 )
                                 .await?;
+                            let _ = ui_tx.send(UiBridgeEvent::WorkspaceStatus(workspace_status_value()));
                         }
                         BrainEvent::ClockReport { obs, inf, app, .. } => {
                             let mut parts = Vec::new();
@@ -1010,4 +1154,117 @@ pub async fn run_client_session(
     drop(awake_guard);
     let _ = handle.send_event("client.state", json!({ "held": [] })).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefall_core::commands::MouseButton;
+
+    fn test_mapping() -> DisplayMapping {
+        DisplayMapping {
+            display_id: 1,
+            origin_x: 100.0,
+            origin_y: 50.0,
+            width_pt: 100.0,
+            height_pt: 100.0,
+            scale: 2.0,
+            shot_w: 100,
+            shot_h: 100,
+        }
+    }
+
+    #[test]
+    fn pointer_feedback_maps_move_click_and_drag_to_physical_points() {
+        let mapping = test_mapping();
+        let move_point = ScreenPoint { x: 221, y: 141 };
+        let drag_end = ScreenPoint { x: 261, y: 181 };
+
+        assert_eq!(
+            pointer_feedback_for_command(&ParsedCommand::Move { x: 10, y: 20 }, &mapping),
+            PointerFeedback {
+                cursor: Some(move_point),
+                click: None,
+            }
+        );
+        assert_eq!(
+            pointer_feedback_for_command(
+                &ParsedCommand::Click {
+                    x: 10,
+                    y: 20,
+                    button: MouseButton::Right,
+                    count: 2,
+                },
+                &mapping,
+            ),
+            PointerFeedback {
+                cursor: Some(move_point),
+                click: Some(move_point),
+            }
+        );
+        assert_eq!(
+            pointer_feedback_for_command(&ParsedCommand::Double { x: 10, y: 20 }, &mapping),
+            PointerFeedback {
+                cursor: Some(move_point),
+                click: Some(move_point),
+            }
+        );
+        assert_eq!(
+            pointer_feedback_for_command(
+                &ParsedCommand::Drag {
+                    x1: 10,
+                    y1: 20,
+                    x2: 30,
+                    y2: 40,
+                },
+                &mapping,
+            ),
+            PointerFeedback {
+                cursor: Some(drag_end),
+                click: Some(move_point),
+            }
+        );
+        assert_eq!(
+            pointer_feedback_for_command(
+                &ParsedCommand::TypeText {
+                    text: "hello".into()
+                },
+                &mapping,
+            ),
+            PointerFeedback::default()
+        );
+    }
+
+    #[test]
+    fn ax_target_box_derives_center_and_ink_rect_for_non_empty_bounds() {
+        let target = AxTargetBox::new([100, 200, 1280, 720], 10, 20, 40, 30);
+        assert_eq!(target.center(), ScreenPoint { x: 130, y: 235 });
+        assert_eq!(target.ink_rect(), Some([110, 220, 40, 30]));
+
+        let point = AxTargetBox::new([0, 0, 0, 0], 5, 6, 0, 0);
+        assert_eq!(point.center(), ScreenPoint { x: 5, y: 6 });
+        assert_eq!(point.ink_rect(), None);
+    }
+
+    #[test]
+    fn workspace_helpers_classify_capture_ops_and_summarize_results() {
+        assert!(workspace_op_triggers_capture(" PiP_Open "));
+        assert!(!workspace_op_triggers_capture("status"));
+
+        let ok = Ok(json!({
+            "mode": "pip",
+            "pip_open": true,
+            "parked_offscreen": false
+        }));
+        assert_eq!(
+            format_workspace_op_summary("pip_open", &ok),
+            "workspace.op pip_open ok (mode=pip, pip_open=true, parked_offscreen=false)"
+        );
+
+        let err: Result<serde_json::Value> = Err(anyhow!("boom"));
+        assert_eq!(
+            format_workspace_op_summary("close", &err),
+            "workspace.op close failed: boom"
+        );
+    }
 }
