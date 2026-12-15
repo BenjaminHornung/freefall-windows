@@ -7,6 +7,7 @@ pub mod input_drive;
 pub mod keep_awake_and_credman;
 pub mod ocr;
 pub mod pip_window;
+pub mod rdp_child;
 pub mod window_find;
 pub mod workspace;
 
