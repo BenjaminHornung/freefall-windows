@@ -6,6 +6,7 @@ from .pip import (
     VirtualWorkspaceManager,
     compute_aspect_fit_rect,
     compute_offscreen_origin,
+    compute_pip_layout,
     format_pip_window_title,
 )
 from .vdd import (
@@ -36,6 +37,7 @@ __all__ = [
     "VirtualWorkspaceManager",
     "compute_aspect_fit_rect",
     "compute_offscreen_origin",
+    "compute_pip_layout",
     "format_pip_window_title",
     "classify_virtual_adapter",
     "detect_displays",
