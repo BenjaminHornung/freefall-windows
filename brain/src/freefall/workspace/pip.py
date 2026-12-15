@@ -63,6 +63,48 @@ DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010
 PIP_CLASS_NAME = "FreefallBrainPiPClass"
 
 
+def format_pip_window_title(source_title: str | None) -> str:
+    """Return the clean caption used for the PiP preview window."""
+    title = " ".join(str(source_title or "").split())
+    if not title:
+        return "Freefall PiP"
+    if title.startswith("Freefall PiP · "):
+        return title
+    return f"Freefall PiP · {title}"
+
+
+def compute_aspect_fit_rect(
+    client_w: int, client_h: int, src_w: int, src_h: int
+) -> tuple[int, int, int, int]:
+    """Fit a source aspect ratio centered inside a client rect (letterboxing)."""
+    try:
+        cw = int(client_w)
+        ch = int(client_h)
+    except (TypeError, ValueError):
+        return (0, 0, 0, 0)
+    if cw <= 0 or ch <= 0:
+        return (0, 0, 0, 0)
+    try:
+        sw = int(src_w)
+        sh = int(src_h)
+    except (TypeError, ValueError):
+        sw = sh = 0
+    if sw <= 0 or sh <= 0:
+        return (0, 0, cw, ch)
+    scale = min(cw / sw, ch / sh)
+    dest_w = max(1, min(cw, int(round(sw * scale))))
+    dest_h = max(1, min(ch, int(round(sh * scale))))
+    left = (cw - dest_w) // 2
+    top = (ch - dest_h) // 2
+    return (left, top, left + dest_w, top + dest_h)
+
+
+def compute_offscreen_origin(displays: list[vdd.DisplayDeviceInfo]) -> tuple[int, int]:
+    """Compute an off-screen parking origin outside every physical display."""
+    max_right = max((int(d.left) + int(d.width) for d in displays), default=1920)
+    return (max(max_right + 200, 12000), 0)
+
+
 class _RECT(ctypes.Structure):
     _fields_ = [
         ("left", ctypes.c_int32),
@@ -408,6 +450,11 @@ class PipPreviewWindow:
             return self._source_hwnd
 
     @property
+    def title(self) -> str:
+        with self._lock:
+            return self._title
+
+    @property
     def last_error(self) -> str | None:
         with self._lock:
             return self._last_error
@@ -430,6 +477,11 @@ class PipPreviewWindow:
         if width <= 0 or height <= 0:
             raise ValueError("width and height must be positive")
         title_text = str(title) if title else "Freefall PiP Preview"
+        try:
+            runtime = _get_win32()
+            title_text = self._window_caption(runtime, source, title_text)
+        except Exception:
+            title_text = format_pip_window_title("")
 
         with self._lock:
             thread = self._thread
@@ -505,6 +557,11 @@ class PipPreviewWindow:
             if not (self._open and self._hwnd and self._thread and self._thread.is_alive()):
                 return False
             new_title = self._title if title is None else str(title)
+        try:
+            runtime = _get_win32()
+            new_title = self._window_caption(runtime, source, new_title)
+        except Exception:
+            new_title = format_pip_window_title("")
         return self._retarget_and_wait(source, new_title)
 
     def _retarget_and_wait(self, source: int, title: str) -> bool:
@@ -540,13 +597,33 @@ class PipPreviewWindow:
             thumb = self._thumbnail
             if not self._open or not thumb:
                 return None
-            size = _SIZE()
-            hr = runtime.dwmapi.DwmQueryThumbnailSourceSize(
-                _hwnd_arg(thumb), ctypes.byref(size)
-            )
-            if hr != 0 or size.cx <= 0 or size.cy <= 0:
-                return None
-            return (int(size.cx), int(size.cy))
+        return self._query_thumbnail_source_size(runtime, thumb)
+
+    def _query_thumbnail_source_size(
+        self, runtime: _Win32Runtime, thumb: int
+    ) -> tuple[int, int] | None:
+        size = _SIZE()
+        hr = runtime.dwmapi.DwmQueryThumbnailSourceSize(
+            _hwnd_arg(thumb), ctypes.byref(size)
+        )
+        if hr != 0 or size.cx <= 0 or size.cy <= 0:
+            return None
+        return (int(size.cx), int(size.cy))
+
+    def _read_source_title(self, runtime: _Win32Runtime, source: int) -> str:
+        handle = _hwnd_arg(source)
+        length = int(runtime.user32.GetWindowTextLengthW(handle) or 0)
+        buffer = ctypes.create_unicode_buffer(max(length + 1, 512))
+        runtime.user32.GetWindowTextW(handle, buffer, len(buffer))
+        return buffer.value.strip()
+
+    def _window_caption(
+        self, runtime: _Win32Runtime, source: int, title_hint: str | None = None
+    ) -> str:
+        real_title = self._read_source_title(runtime, source)
+        if real_title:
+            return format_pip_window_title(real_title)
+        return format_pip_window_title("")
 
     def close(self) -> None:
         """Close the preview and its DWM thumbnail; safe to call repeatedly."""
@@ -622,10 +699,11 @@ class PipPreviewWindow:
             y = max(work_top + margin, work_bottom - margin - outer_h)
 
             module = runtime.kernel32.GetModuleHandleW(None)
+            caption = format_pip_window_title(title)
             hwnd = runtime.user32.CreateWindowExW(
                 exstyle,
                 PIP_CLASS_NAME,
-                title,
+                caption,
                 style,
                 x,
                 y,
@@ -646,7 +724,7 @@ class PipPreviewWindow:
                     raise RuntimeError("PiP preview closed while opening")
                 self._hwnd = hwnd_int
                 self._source_hwnd = source
-                self._title = title
+                self._title = caption
 
             self._apply_source_on_thread(hwnd_int, source, title)
 
@@ -761,29 +839,31 @@ class PipPreviewWindow:
             )
         thumb = int(new_thumb.value)
         try:
-            props = self._build_thumbnail_properties(runtime, hwnd, full=True)
-            update_hr = runtime.dwmapi.DwmUpdateThumbnailProperties(
-                _hwnd_arg(thumb), ctypes.byref(props)
-            )
-            if update_hr != 0:
-                raise RuntimeError(
-                    f"DwmUpdateThumbnailProperties failed (HRESULT 0x{update_hr & 0xFFFFFFFF:08X})"
-                )
+            if not self._update_thumbnail_dest(hwnd, thumb, full=True):
+                with self._lock:
+                    message = self._last_error
+                raise RuntimeError(message or "unable to size DWM thumbnail")
         except Exception:
             runtime.dwmapi.DwmUnregisterThumbnail(_hwnd_arg(thumb))
             raise
 
+        caption = format_pip_window_title(title)
         with self._lock:
             old_thumb = self._thumbnail
             self._thumbnail = thumb
             self._source_hwnd = int(source)
-            self._title = title
+            self._title = caption
         if old_thumb and old_thumb != thumb:
             runtime.dwmapi.DwmUnregisterThumbnail(_hwnd_arg(old_thumb))
-        runtime.user32.SetWindowTextW(_hwnd_arg(hwnd), title)
+        runtime.user32.SetWindowTextW(_hwnd_arg(hwnd), caption)
 
     def _build_thumbnail_properties(
-        self, runtime: _Win32Runtime, hwnd: int, *, full: bool
+        self,
+        runtime: _Win32Runtime,
+        hwnd: int,
+        *,
+        full: bool,
+        thumb: int | None = None,
     ) -> _DWM_THUMBNAIL_PROPERTIES:
         client = _RECT()
         if runtime.user32.GetClientRect(_hwnd_arg(hwnd), ctypes.byref(client)):
@@ -792,12 +872,27 @@ class PipPreviewWindow:
         else:
             width = 0
             height = 0
+        source_thumb = thumb
+        if source_thumb is None:
+            with self._lock:
+                source_thumb = self._thumbnail
+        source_size = (
+            self._query_thumbnail_source_size(runtime, int(source_thumb))
+            if source_thumb
+            else None
+        )
+        if source_size is not None:
+            left, top, right, bottom = compute_aspect_fit_rect(
+                width, height, source_size[0], source_size[1]
+            )
+        else:
+            left, top, right, bottom = compute_aspect_fit_rect(width, height, 0, 0)
         props = _DWM_THUMBNAIL_PROPERTIES()
         props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE
-        props.rcDestination.left = 0
-        props.rcDestination.top = 0
-        props.rcDestination.right = width
-        props.rcDestination.bottom = height
+        props.rcDestination.left = left
+        props.rcDestination.top = top
+        props.rcDestination.right = right
+        props.rcDestination.bottom = bottom
         props.fVisible = 1
         if full:
             props.dwFlags |= DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY
@@ -805,23 +900,37 @@ class PipPreviewWindow:
             props.fSourceClientAreaOnly = 0
         return props
 
-    def _refresh_thumbnail_destination(self, hwnd: int) -> None:
+    def _update_thumbnail_dest(
+        self, hwnd: int, thumb: int | None = None, *, full: bool = False
+    ) -> bool:
         runtime = _get_win32()
-        with self._lock:
-            thumb = self._thumbnail
-        if not thumb:
-            return
-        props = self._build_thumbnail_properties(runtime, hwnd, full=False)
-        if props.rcDestination.right <= 0 or props.rcDestination.bottom <= 0:
-            return
+        active_thumb = int(thumb) if thumb is not None else None
+        if active_thumb is None:
+            with self._lock:
+                active_thumb = self._thumbnail
+        if not active_thumb:
+            return False
+        props = self._build_thumbnail_properties(
+            runtime, hwnd, full=full, thumb=active_thumb
+        )
+        if (
+            props.rcDestination.right <= props.rcDestination.left
+            or props.rcDestination.bottom <= props.rcDestination.top
+        ):
+            return False
         hr = runtime.dwmapi.DwmUpdateThumbnailProperties(
-            _hwnd_arg(thumb), ctypes.byref(props)
+            _hwnd_arg(active_thumb), ctypes.byref(props)
         )
         if hr != 0:
             with self._lock:
                 self._last_error = (
                     f"DwmUpdateThumbnailProperties failed (HRESULT 0x{hr & 0xFFFFFFFF:08X})"
                 )
+            return False
+        return True
+
+    def _refresh_thumbnail_destination(self, hwnd: int) -> None:
+        self._update_thumbnail_dest(hwnd)
 
     def _cleanup_thumbnail(self) -> None:
         if sys.platform != "win32":
@@ -1128,6 +1237,86 @@ class _WindowsWorkspaceBackend:
                     stack.append(child_pid)
         return result
 
+    def _snapshot_visible_hwnds(self, runtime: _Win32Runtime) -> set[int]:
+        found: set[int] = set()
+
+        def callback(hwnd, _lparam):
+            if not hwnd:
+                return 1
+            key = int(hwnd)
+            handle = _hwnd_arg(key)
+            if not runtime.user32.IsWindowVisible(handle):
+                return 1
+            found.add(key)
+            return 1
+
+        proc = runtime.ENUMWINDOWSPROC(callback)
+        runtime.user32.EnumWindows(proc, 0)
+        return found
+
+    def _launch_match_hints(self, exe_text: str) -> tuple[str, ...]:
+        name = exe_text.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        if name.endswith(".exe"):
+            name = name[:-4]
+        hints: list[str] = [name] if name else []
+        if name.startswith("ms") and len(name) > 2:
+            hints.append(name[2:])
+        if name.endswith("app") and len(name) > 3:
+            hints.append(name[:-3])
+        return tuple(dict.fromkeys(hint for hint in hints if hint))
+
+    def _find_launched_window(
+        self,
+        runtime: _Win32Runtime,
+        pid: int,
+        exe_text: str,
+        before_hwnds: set[int],
+    ) -> int | None:
+        if pid > 0:
+            try:
+                allowed_pids = self._descendant_pids(runtime, pid)
+            except Exception:
+                allowed_pids = {int(pid)}
+        else:
+            allowed_pids = set()
+        hints = self._launch_match_hints(exe_text)
+        exe_name = exe_text.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        exe_stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
+        best_key: tuple[int, int] | None = None
+        best_hwnd: int | None = None
+        for index, entry in enumerate(self._enumerate_windows(runtime)):
+            hwnd = int(entry["hwnd"])
+            if hwnd in before_hwnds:
+                continue
+            score: int | None = None
+            if int(entry["pid"]) in allowed_pids:
+                score = 100
+            else:
+                window_exe = str(entry["exe"]).lower()
+                window_stem = (
+                    window_exe[:-4] if window_exe.endswith(".exe") else window_exe
+                )
+                title = str(entry["title"]).lower()
+                if exe_stem and window_stem and window_stem == exe_stem:
+                    score = 90
+                elif window_stem and any(
+                    hint in window_stem or window_stem in hint for hint in hints
+                ):
+                    score = 75
+                elif any(hint in title for hint in hints):
+                    score = 60
+            if score is None:
+                continue
+            if not entry["owned"]:
+                score += 4
+            if entry["title"]:
+                score += 2
+            key = (score, -index)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_hwnd = hwnd
+        return best_hwnd
+
     def launch_app(
         self,
         exe: str,
@@ -1142,21 +1331,20 @@ class _WindowsWorkspaceBackend:
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = SW_SHOWNOACTIVATE
+        runtime = self._runtime
+        before_hwnds = self._snapshot_visible_hwnds(runtime)
         process = subprocess.Popen(command, startupinfo=startupinfo)
 
-        runtime = self._runtime
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         hwnd: int | None = None
         while True:
-            hwnd = self._find_window_for_pid(runtime, process.pid)
+            hwnd = self._find_launched_window(
+                runtime, int(process.pid), exe_text, before_hwnds
+            )
             if hwnd is not None:
                 break
             if time.monotonic() >= deadline:
                 break
-            if process.poll() is not None:
-                descendants = self._descendant_pids(runtime, process.pid) - {int(process.pid)}
-                if not descendants:
-                    break
             time.sleep(0.05)
 
         if hwnd is None:
@@ -1223,6 +1411,48 @@ def _dedicated_primary_region(
     )
 
 
+def _rect_visible_on_displays(
+    rect: tuple[int, int, int, int], displays: list[vdd.DisplayDeviceInfo]
+) -> bool:
+    if not displays:
+        return True
+    x, y, width, height = (int(value) for value in rect)
+    right = x + max(1, width)
+    bottom = y + max(1, height)
+    for display in displays:
+        display_right = int(display.left) + max(0, int(display.width))
+        display_bottom = int(display.top) + max(0, int(display.height))
+        if (
+            x < display_right
+            and right > int(display.left)
+            and y < display_bottom
+            and bottom > int(display.top)
+        ):
+            return True
+    return False
+
+
+def _restore_rect_on_displays(
+    saved: tuple[int, int, int, int] | None,
+    displays: list[vdd.DisplayDeviceInfo],
+) -> tuple[int, int, int, int]:
+    width = int(saved[2]) if saved and int(saved[2]) > 0 else 640
+    height = int(saved[3]) if saved and int(saved[3]) > 0 else 400
+    if saved is not None and _rect_visible_on_displays(saved, displays):
+        return (int(saved[0]), int(saved[1]), width, height)
+    primary = next((item for item in displays if item.primary), displays[0] if displays else None)
+    if primary is not None:
+        left = int(primary.left)
+        top = int(primary.top)
+        monitor_width = int(primary.width) if primary.width > 0 else int(primary.work_width)
+        monitor_height = int(primary.height) if primary.height > 0 else int(primary.work_height)
+    else:
+        left, top, monitor_width, monitor_height = 0, 0, 1920, 1080
+    x = left + max(0, (max(1, monitor_width) - width) // 2)
+    y = top + max(0, (max(1, monitor_height) - height) // 2)
+    return (x, y, width, height)
+
+
 class VirtualWorkspaceManager:
     """Manage a VDD / PiP / RDP-child workspace with non-activating placement."""
 
@@ -1243,6 +1473,8 @@ class VirtualWorkspaceManager:
         self.attached_hwnds: list[int] = []
         self.active_hwnd: int | None = None
         self.display_id: int | None = None
+        self._saved_rects: dict[int, tuple[int, int, int, int]] = {}
+        self._parked_hwnds: set[int] = set()
 
     @property
     def is_created(self) -> bool:
@@ -1257,15 +1489,22 @@ class VirtualWorkspaceManager:
 
     def _active_state(self) -> dict[str, Any]:
         with self._lock:
+            source_hwnd = getattr(self.pip, "source_hwnd", None)
+            active_hwnd = self.active_hwnd
             return {
                 "mode": self.mode,
                 "display_id": self.display_id,
                 "workspace_rect": self.workspace_rect,
                 "attached_hwnds": list(self.attached_hwnds),
-                "active_hwnd": self.active_hwnd,
+                "active_hwnd": active_hwnd,
                 "pip_open": bool(getattr(self.pip, "is_open", False)),
                 "pip_hwnd": getattr(self.pip, "hwnd", None),
-                "source_hwnd": getattr(self.pip, "source_hwnd", None),
+                "source_hwnd": source_hwnd,
+                "parked_offscreen": bool(
+                    (active_hwnd is not None and int(active_hwnd) in self._parked_hwnds)
+                    or (source_hwnd is not None and int(source_hwnd) in self._parked_hwnds)
+                    or bool(self._parked_hwnds)
+                ),
             }
 
     def find_window_by_target(self, target: str) -> int | None:
@@ -1309,6 +1548,107 @@ class VirtualWorkspaceManager:
             except Exception:
                 pass
         return None
+
+    def _is_hwnd_parked(self, hwnd: int | None) -> bool:
+        if hwnd is None:
+            return False
+        with self._lock:
+            return int(hwnd) in self._parked_hwnds
+
+    def _clear_parked_state(self, hwnd: int) -> None:
+        key = int(hwnd)
+        with self._lock:
+            self._parked_hwnds.discard(key)
+            self._saved_rects.pop(key, None)
+
+    def _should_park_offscreen(self, offscreen: bool) -> bool:
+        return bool(offscreen) and self.mode == "pip"
+
+    def park_window_offscreen(
+        self,
+        hwnd: int,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> tuple[int, int, int, int]:
+        """Move a window outside all physical displays while keeping DWM live."""
+        if not hwnd:
+            return (0, 0, 0, 0)
+        hwnd_int = int(hwnd)
+        displays = list(vdd.detect_displays() or [])
+        origin_x, origin_y = compute_offscreen_origin(displays)
+        with self._lock:
+            already_parked = hwnd_int in self._parked_hwnds
+            saved = self._saved_rects.get(hwnd_int)
+        current_rect = self._backend_window_rect(hwnd_int)
+        if saved is None and current_rect is not None:
+            with self._lock:
+                self._saved_rects[hwnd_int] = (int(current_rect[0]), int(current_rect[1]), int(current_rect[2]), int(current_rect[3]))
+                saved = self._saved_rects[hwnd_int]
+        if (
+            already_parked
+            and (width is None or int(width) <= 0)
+            and (height is None or int(height) <= 0)
+            and current_rect is not None
+            and int(current_rect[0]) == origin_x
+            and int(current_rect[1]) == origin_y
+        ):
+            return tuple(int(value) for value in current_rect)  # type: ignore[return-value]
+        base = saved or current_rect
+        requested_w = int(width) if width is not None else 0
+        requested_h = int(height) if height is not None else 0
+        park_w = requested_w if requested_w > 0 else (int(base[2]) if base else 640)
+        park_h = requested_h if requested_h > 0 else (int(base[3]) if base else 400)
+        target_rect = (origin_x, origin_y, max(1, park_w), max(1, park_h))
+        moved = self.place_window_in_workspace(hwnd_int, target_rect, no_activate=True)
+        if not moved:
+            return base if base is not None else target_rect
+        with self._lock:
+            self._parked_hwnds.add(hwnd_int)
+        actual = self._backend_window_rect(hwnd_int)
+        return actual if actual is not None else target_rect
+
+    def unpark_window(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Restore one parked window to its saved (or primary-center) rect."""
+        if not hwnd:
+            return None
+        hwnd_int = int(hwnd)
+        with self._lock:
+            if hwnd_int not in self._parked_hwnds:
+                return None
+            saved = self._saved_rects.get(hwnd_int)
+        displays = list(vdd.detect_displays() or [])
+        restore_rect = _restore_rect_on_displays(saved, displays)
+        moved = self.place_window_in_workspace(hwnd_int, restore_rect, no_activate=True)
+        with self._lock:
+            self._parked_hwnds.discard(hwnd_int)
+            self._saved_rects.pop(hwnd_int, None)
+        if not moved:
+            return None
+        actual = self._backend_window_rect(hwnd_int)
+        return actual if actual is not None else restore_rect
+
+    def unpark_all(self) -> int:
+        """Restore every parked window; returns the number moved back."""
+        with self._lock:
+            hwnds = list(self._parked_hwnds)
+        restored = 0
+        for hwnd in hwnds:
+            try:
+                if self.unpark_window(hwnd) is not None:
+                    restored += 1
+            except Exception:
+                continue
+        with self._lock:
+            self._parked_hwnds.clear()
+            self._saved_rects.clear()
+        return restored
+
+    def _reset_workspace_state(self) -> None:
+        with self._lock:
+            self.workspace_rect = None
+            self.attached_hwnds = []
+            self.active_hwnd = None
+            self.display_id = None
 
     def _select_display_and_rect(
         self,
@@ -1416,6 +1756,10 @@ class VirtualWorkspaceManager:
             }
 
         try:
+            self.unpark_all()
+        except Exception:
+            pass
+        try:
             self.pip.close()
         except Exception:
             pass
@@ -1429,9 +1773,17 @@ class VirtualWorkspaceManager:
 
         result: dict[str, Any] = {
             "ok": True,
+            "op": "create",
             "mode": selected_mode,
             "display_id": display.id,
             "workspace_rect": self.workspace_rect,
+            "rect": self.workspace_rect,
+            "pip_open": False,
+            "pip_hwnd": None,
+            "source_hwnd": None,
+            "source_size": None,
+            "title": None,
+            "parked_offscreen": False,
             "display": display.to_dict(),
             "active": active,
         }
@@ -1517,38 +1869,63 @@ class VirtualWorkspaceManager:
         width: int = 640,
         height: int = 400,
         resolved_title: str | None = None,
+        offscreen: bool = True,
     ) -> dict[str, Any]:
-        source, error = self._resolve_pip_source(target, source_hwnd)
-        if error or source is None:
+        def failure(
+            message: str, *, resolved_source: int | None, title: str | None
+        ) -> dict[str, Any]:
+            rect = (
+                self._backend_window_rect(resolved_source)
+                if resolved_source is not None
+                else None
+            )
             return {
                 "ok": False,
+                "op": "pip_open",
+                "mode": self.mode,
+                "display_id": self.display_id,
+                "workspace_rect": self.workspace_rect,
                 "pip_open": bool(getattr(self.pip, "is_open", False)),
                 "pip_hwnd": getattr(self.pip, "hwnd", None),
-                "source_hwnd": None,
+                "source_hwnd": resolved_source,
                 "source_size": None,
-                "title": resolved_title,
-                "error": error or "unable to resolve PiP source window",
+                "title": title,
+                "parked_offscreen": self._is_hwnd_parked(resolved_source),
+                "rect": rect,
+                "error": message,
             }
+
+        source, error = self._resolve_pip_source(target, source_hwnd)
+        if error or source is None:
+            return failure(
+                error or "unable to resolve PiP source window",
+                resolved_source=None,
+                title=resolved_title,
+            )
 
         is_window_fn = getattr(self._backend, "is_window", None)
         if callable(is_window_fn):
             try:
                 if not is_window_fn(source):
-                    return {
-                        "ok": False,
-                        "pip_open": bool(getattr(self.pip, "is_open", False)),
-                        "pip_hwnd": getattr(self.pip, "hwnd", None),
-                        "source_hwnd": source,
-                        "source_size": None,
-                        "title": resolved_title,
-                        "error": f"source HWND {source} is not a valid window",
-                    }
+                    return failure(
+                        f"source HWND {source} is not a valid window",
+                        resolved_source=source,
+                        title=resolved_title,
+                    )
             except Exception:
                 pass
 
-        title = resolved_title or self._backend_window_title(source)
+        title = (
+            (resolved_title or "").strip()
+            or self._backend_window_title(source).strip()
+        )
         if not title:
-            title = target or f"Freefall PiP - HWND {source}"
+            title = "Freefall PiP"
+
+        if self._should_park_offscreen(offscreen):
+            self.park_window_offscreen(source)
+        elif not offscreen and self._is_hwnd_parked(source):
+            self.unpark_window(source)
 
         try:
             if bool(getattr(self.pip, "is_open", False)):
@@ -1561,15 +1938,7 @@ class VirtualWorkspaceManager:
             else:
                 self.pip.open(source, title, width=width, height=height)
         except Exception as exc:
-            return {
-                "ok": False,
-                "pip_open": bool(getattr(self.pip, "is_open", False)),
-                "pip_hwnd": getattr(self.pip, "hwnd", None),
-                "source_hwnd": source,
-                "source_size": None,
-                "title": title,
-                "error": str(exc),
-            }
+            return failure(str(exc), resolved_source=source, title=title)
 
         source_size = None
         query_fn = getattr(self.pip, "query_source_size", None)
@@ -1579,13 +1948,20 @@ class VirtualWorkspaceManager:
             except Exception:
                 source_size = None
         actual_source = getattr(self.pip, "source_hwnd", None)
+        final_source = int(actual_source) if actual_source is not None else source
         return {
             "ok": bool(getattr(self.pip, "is_open", True)),
+            "op": "pip_open",
+            "mode": self.mode,
+            "display_id": self.display_id,
+            "workspace_rect": self.workspace_rect,
             "pip_open": bool(getattr(self.pip, "is_open", False)),
             "pip_hwnd": getattr(self.pip, "hwnd", None),
-            "source_hwnd": int(actual_source) if actual_source is not None else source,
+            "source_hwnd": final_source,
             "source_size": source_size,
             "title": title,
+            "parked_offscreen": self._is_hwnd_parked(final_source),
+            "rect": self._backend_window_rect(final_source),
         }
 
     def handle_op(
@@ -1599,22 +1975,59 @@ class VirtualWorkspaceManager:
         display_id: int | None = None,
         width: int = 640,
         height: int = 400,
+        offscreen: bool = True,
     ) -> dict[str, Any]:
         name = (op or "").strip().lower()
+        try:
+            raw = self._dispatch_op(
+                name,
+                mode=mode,
+                target=target,
+                exe=exe,
+                args=args,
+                display_id=display_id,
+                width=width,
+                height=height,
+                offscreen=offscreen,
+            )
+        except Exception as exc:
+            raw = {"ok": False, "error": str(exc)}
+        if not isinstance(raw, dict):
+            raw = {"ok": True, "result": raw}
+        return self._finalize_response(name, raw, offscreen=offscreen)
+
+    def _dispatch_op(
+        self,
+        name: str,
+        *,
+        mode: str,
+        target: str | None,
+        exe: str | None,
+        args: list[str] | None,
+        display_id: int | None,
+        width: int,
+        height: int,
+        offscreen: bool,
+    ) -> dict[str, Any]:
         if name == "status":
             active = self._active_state()
             status = vdd.workspace_status(active)
             status.update(
                 {
                     "ok": True,
+                    "op": "status",
                     "mode": active["mode"],
                     "display_id": active["display_id"],
                     "workspace_rect": active["workspace_rect"],
+                    "rect": active["workspace_rect"],
                     "attached_hwnds": active["attached_hwnds"],
                     "active_hwnd": active["active_hwnd"],
                     "pip_open": active["pip_open"],
                     "pip_hwnd": active["pip_hwnd"],
                     "source_hwnd": active["source_hwnd"],
+                    "source_size": None,
+                    "title": getattr(self.pip, "title", None) or None,
+                    "parked_offscreen": active["parked_offscreen"],
                 }
             )
             return status
@@ -1623,21 +2036,45 @@ class VirtualWorkspaceManager:
             return self._create_workspace(mode, display_id, width, height)
 
         if name == "close":
-            self.close()
+            restored = 0
+            try:
+                restored = self.unpark_all()
+            except Exception:
+                restored = 0
+            try:
+                self.pip.close()
+            except Exception:
+                pass
+            self._reset_workspace_state()
             return {
                 "ok": True,
+                "op": "close",
                 "closed": True,
                 "mode": self.mode,
+                "display_id": None,
                 "workspace_rect": None,
+                "rect": None,
                 "attached_hwnds": [],
                 "active_hwnd": None,
                 "pip_open": bool(getattr(self.pip, "is_open", False)),
                 "pip_hwnd": getattr(self.pip, "hwnd", None),
+                "source_hwnd": None,
+                "source_size": None,
+                "title": None,
+                "parked_offscreen": False,
+                "restored": restored,
             }
 
         if name == "launch":
             if not exe:
-                return {"ok": False, "error": "exe is required for launch"}
+                return {
+                    "ok": False,
+                    "op": "launch",
+                    "error": "exe is required for launch",
+                    "mode": self.mode,
+                    "display_id": self.display_id,
+                    "workspace_rect": self.workspace_rect,
+                }
             failure = self._ensure_workspace(mode, display_id, width, height)
             if failure is not None:
                 return failure
@@ -1646,96 +2083,168 @@ class VirtualWorkspaceManager:
             except Exception as exc:
                 return {
                     "ok": False,
+                    "op": "launch",
                     "error": str(exc),
                     "mode": self.mode,
+                    "display_id": self.display_id,
                     "workspace_rect": self.workspace_rect,
                 }
             hwnd = launched.get("hwnd")
             pip_result: dict[str, Any] | None = None
+            parked_rect: tuple[int, int, int, int] | None = None
             if hwnd:
                 hwnd_int = int(hwnd)
                 with self._lock:
                     if hwnd_int not in self.attached_hwnds:
                         self.attached_hwnds.append(hwnd_int)
                     self.active_hwnd = hwnd_int
+                if self._should_park_offscreen(offscreen):
+                    parked_rect = self.park_window_offscreen(hwnd_int)
                 if width > 0:
                     pip_result = self._handle_pip_open(
                         source_hwnd=hwnd_int,
                         width=width,
                         height=height,
                         resolved_title=launched.get("title") or None,
+                        offscreen=offscreen,
                     )
             with self._lock:
-                result: dict[str, Any] = {
-                    "ok": True,
-                    "mode": self.mode,
-                    "display_id": self.display_id,
-                    "workspace_rect": self.workspace_rect,
-                    "pid": launched.get("pid", 0),
-                    "hwnd": hwnd,
-                    "title": launched.get("title", ""),
-                    "rect": launched.get("rect"),
-                    "active_hwnd": self.active_hwnd,
-                    "attached_hwnds": list(self.attached_hwnds),
-                    "pip_open": bool(pip_result and pip_result.get("pip_open")),
-                    "pip_hwnd": (
-                        pip_result.get("pip_hwnd")
-                        if pip_result is not None
-                        else getattr(self.pip, "hwnd", None)
-                    ),
-                    "source_hwnd": (
-                        pip_result.get("source_hwnd")
-                        if pip_result is not None
-                        else getattr(self.pip, "source_hwnd", None)
-                    ),
-                }
-            if pip_result is not None:
-                result["source_size"] = pip_result.get("source_size")
-                if not pip_result.get("ok"):
-                    result["pip_error"] = pip_result.get("error")
+                active_hwnd = self.active_hwnd
+                attached = list(self.attached_hwnds)
+                mode_value = self.mode
+                display_id_value = self.display_id
+                workspace_rect = self.workspace_rect
+            title = str(launched.get("title") or "").strip()
+            if not title and hwnd:
+                title = self._backend_window_title(int(hwnd)).strip()
+            if not title:
+                title = "Freefall PiP"
+            final_rect = parked_rect or launched.get("rect")
+            if pip_result is not None and pip_result.get("rect") is not None:
+                final_rect = pip_result.get("rect")
+            result: dict[str, Any] = {
+                "ok": True,
+                "op": "launch",
+                "mode": mode_value,
+                "display_id": display_id_value,
+                "workspace_rect": workspace_rect,
+                "pid": launched.get("pid", 0),
+                "hwnd": hwnd,
+                "title": title,
+                "rect": final_rect,
+                "active_hwnd": active_hwnd,
+                "attached_hwnds": attached,
+                "pip_open": bool(pip_result and pip_result.get("pip_open")),
+                "pip_hwnd": (
+                    pip_result.get("pip_hwnd")
+                    if pip_result is not None
+                    else getattr(self.pip, "hwnd", None)
+                ),
+                "source_hwnd": (
+                    pip_result.get("source_hwnd")
+                    if pip_result is not None
+                    else getattr(self.pip, "source_hwnd", None)
+                ),
+                "source_size": (
+                    pip_result.get("source_size") if pip_result is not None else None
+                ),
+                "parked_offscreen": self._is_hwnd_parked(hwnd),
+            }
+            if pip_result is not None and not pip_result.get("ok"):
+                result["pip_error"] = pip_result.get("error")
             return result
 
         if name == "attach":
             if not target:
-                return {"ok": False, "error": "target is required for attach"}
+                return {
+                    "ok": False,
+                    "op": "attach",
+                    "error": "target is required for attach",
+                    "mode": self.mode,
+                    "display_id": self.display_id,
+                    "workspace_rect": self.workspace_rect,
+                }
             failure = self._ensure_workspace(mode, display_id, width, height)
             if failure is not None:
                 return failure
             try:
                 hwnd = self.find_window_by_target(target)
             except Exception as exc:
-                return {"ok": False, "error": str(exc)}
+                return {
+                    "ok": False,
+                    "op": "attach",
+                    "error": str(exc),
+                    "mode": self.mode,
+                    "display_id": self.display_id,
+                }
             if hwnd is None:
-                return {"ok": False, "error": f"no window matched target: {target}"}
+                return {
+                    "ok": False,
+                    "op": "attach",
+                    "error": f"no window matched target: {target}",
+                    "mode": self.mode,
+                    "display_id": self.display_id,
+                }
             hwnd_int = int(hwnd)
             with self._lock:
                 rect = self.workspace_rect
             if rect is None:
-                return {"ok": False, "error": "workspace has no rectangle"}
+                return {
+                    "ok": False,
+                    "op": "attach",
+                    "error": "workspace has no rectangle",
+                    "mode": self.mode,
+                    "display_id": self.display_id,
+                }
             if not self.place_window_in_workspace(hwnd_int, rect, no_activate=True):
                 return {
                     "ok": False,
+                    "op": "attach",
                     "hwnd": hwnd_int,
                     "error": "unable to place target window in workspace",
+                    "mode": self.mode,
+                    "display_id": self.display_id,
                 }
-            title = self._backend_window_title(hwnd_int)
-            actual_rect = self._backend_window_rect(hwnd_int) or rect
+            parked_rect: tuple[int, int, int, int] | None = None
+            if self._should_park_offscreen(offscreen):
+                parked_rect = self.park_window_offscreen(hwnd_int)
+            elif self._is_hwnd_parked(hwnd_int):
+                self._clear_parked_state(hwnd_int)
+            title = self._backend_window_title(hwnd_int).strip() or "Freefall PiP"
+            actual_rect = (
+                parked_rect or self._backend_window_rect(hwnd_int) or rect
+            )
             with self._lock:
                 if hwnd_int not in self.attached_hwnds:
                     self.attached_hwnds.append(hwnd_int)
                 self.active_hwnd = hwnd_int
                 attached = list(self.attached_hwnds)
-                return {
-                    "ok": True,
-                    "mode": self.mode,
-                    "display_id": self.display_id,
-                    "hwnd": hwnd_int,
-                    "title": title,
-                    "rect": actual_rect,
-                    "workspace_rect": rect,
-                    "active_hwnd": self.active_hwnd,
-                    "attached_hwnds": attached,
-                }
+                mode_value = self.mode
+                display_id_value = self.display_id
+            source_size = None
+            query_fn = getattr(self.pip, "query_source_size", None)
+            if callable(query_fn) and bool(getattr(self.pip, "is_open", False)):
+                try:
+                    source_size = query_fn()
+                except Exception:
+                    source_size = None
+            return {
+                "ok": True,
+                "op": "attach",
+                "mode": mode_value,
+                "display_id": display_id_value,
+                "hwnd": hwnd_int,
+                "title": title,
+                "rect": actual_rect,
+                "workspace_rect": rect,
+                "active_hwnd": self.active_hwnd,
+                "attached_hwnds": attached,
+                "pip_open": bool(getattr(self.pip, "is_open", False)),
+                "pip_hwnd": getattr(self.pip, "hwnd", None),
+                "source_hwnd": getattr(self.pip, "source_hwnd", None),
+                "source_size": source_size,
+                "parked_offscreen": self._is_hwnd_parked(hwnd_int),
+            }
 
         if name == "pip_open":
             return self._handle_pip_open(
@@ -1743,6 +2252,7 @@ class VirtualWorkspaceManager:
                 source_hwnd=None,
                 width=width,
                 height=height,
+                offscreen=offscreen,
             )
 
         if name == "pip_close":
@@ -1751,25 +2261,151 @@ class VirtualWorkspaceManager:
                 self.pip.close()
             except Exception as exc:
                 error = str(exc)
+            with self._lock:
+                parked_any = bool(self._parked_hwnds)
             result = {
                 "ok": error is None,
+                "op": "pip_close",
+                "mode": self.mode,
+                "display_id": self.display_id,
+                "workspace_rect": self.workspace_rect,
                 "pip_open": bool(getattr(self.pip, "is_open", False)),
                 "pip_hwnd": getattr(self.pip, "hwnd", None),
+                "source_hwnd": getattr(self.pip, "source_hwnd", None),
+                "source_size": None,
+                "title": getattr(self.pip, "title", None) or None,
+                "parked_offscreen": parked_any,
+                "rect": None,
             }
             if error:
                 result["error"] = error
             return result
 
-        return {"ok": False, "error": f"unknown workspace op: {op}"}
+        if name == "unpark":
+            if target:
+                try:
+                    hwnd = self.find_window_by_target(target)
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "op": "unpark",
+                        "error": str(exc),
+                        "mode": self.mode,
+                        "display_id": self.display_id,
+                    }
+                if hwnd is None:
+                    return {
+                        "ok": False,
+                        "op": "unpark",
+                        "error": f"no window matched target: {target}",
+                        "mode": self.mode,
+                        "display_id": self.display_id,
+                    }
+                hwnd_int = int(hwnd)
+                was_parked = self._is_hwnd_parked(hwnd_int)
+                restored_rect = self.unpark_window(hwnd_int)
+                if restored_rect is None:
+                    restored_rect = self._backend_window_rect(hwnd_int)
+                title = self._backend_window_title(hwnd_int).strip() or "Freefall PiP"
+                ok = (not was_parked) or (restored_rect is not None)
+                result = {
+                    "ok": ok,
+                    "op": "unpark",
+                    "mode": self.mode,
+                    "display_id": self.display_id,
+                    "workspace_rect": self.workspace_rect,
+                    "hwnd": hwnd_int,
+                    "title": title,
+                    "rect": restored_rect,
+                    "restored": bool(was_parked and restored_rect is not None),
+                    "parked_offscreen": self._is_hwnd_parked(hwnd_int),
+                }
+                if not ok:
+                    result["error"] = "unable to restore parked window"
+                return result
+            restored_count = self.unpark_all()
+            return {
+                "ok": True,
+                "op": "unpark",
+                "mode": self.mode,
+                "display_id": self.display_id,
+                "workspace_rect": self.workspace_rect,
+                "rect": None,
+                "restored": restored_count,
+                "parked_offscreen": False,
+            }
+
+        return {
+            "ok": False,
+            "op": name,
+            "error": f"unknown workspace op: {op}",
+            "mode": self.mode,
+            "display_id": self.display_id,
+        }
+
+    def _finalize_response(
+        self, op: str, raw: dict[str, Any], *, offscreen: bool
+    ) -> dict[str, Any]:
+        result = dict(raw)
+        result["ok"] = bool(result.get("ok", False))
+        result["op"] = op
+        mode = result.get("mode")
+        if mode is None:
+            mode = self.mode
+        result["mode"] = mode
+        if "display_id" not in result:
+            result["display_id"] = self.display_id
+        if "workspace_rect" not in result:
+            result["workspace_rect"] = self.workspace_rect
+        if "pip_open" not in result:
+            result["pip_open"] = bool(getattr(self.pip, "is_open", False))
+        if "pip_hwnd" not in result:
+            result["pip_hwnd"] = getattr(self.pip, "hwnd", None)
+        if "source_hwnd" not in result:
+            result["source_hwnd"] = getattr(self.pip, "source_hwnd", None)
+        result.setdefault("source_size", None)
+        if "title" not in result:
+            result["title"] = getattr(self.pip, "title", None) or None
+        if "rect" not in result:
+            result["rect"] = None
+        if result.get("parked_offscreen") is None:
+            candidate = result.get("source_hwnd")
+            if candidate is None:
+                candidate = result.get("hwnd")
+            if candidate is None:
+                candidate = result.get("active_hwnd")
+            if candidate is not None:
+                result["parked_offscreen"] = self._is_hwnd_parked(candidate)
+            else:
+                with self._lock:
+                    result["parked_offscreen"] = bool(self._parked_hwnds)
+        else:
+            result["parked_offscreen"] = bool(result["parked_offscreen"])
+        result["isolation"] = self._isolation_label(
+            str(mode or ""), bool(result["parked_offscreen"]), offscreen, op
+        )
+        return result
+
+    @staticmethod
+    def _isolation_label(mode: str, parked: bool, offscreen: bool, op: str) -> str:
+        if mode == "vdd":
+            return "vdd"
+        if mode == "rdp-child":
+            return "rdp_child"
+        if mode == "pip":
+            if parked or (op == "create" and offscreen):
+                return "offscreen_pip"
+            return "visible_pip"
+        return "visible_pip"
 
     def close(self) -> None:
-        """Close PiP and clear workspace geometry/targets; does not kill apps."""
+        """Restore parked windows, close PiP, and clear workspace state; does not kill apps."""
+        try:
+            self.unpark_all()
+        except Exception:
+            pass
         try:
             self.pip.close()
         except Exception:
             pass
-        with self._lock:
-            self.workspace_rect = None
-            self.attached_hwnds = []
-            self.active_hwnd = None
-            self.display_id = None
+        self._reset_workspace_state()

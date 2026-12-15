@@ -77,6 +77,7 @@ def test_freefall_workspace_tool_registers_and_passes_subop():
             "display_id": None,
             "width": 800,
             "height": 500,
+            "offscreen": True,
         }
 
         await fn()
@@ -84,6 +85,12 @@ def test_freefall_workspace_tool_registers_and_passes_subop():
         assert op == "workspace"
         assert kwargs["subop"] == "status"
         assert kwargs["mode"] == "auto" and kwargs["width"] == 640 and kwargs["height"] == 400
+        assert kwargs["offscreen"] is True
+
+        await fn(op="unpark", target="notepad.exe", offscreen=False)
+        op, kwargs = bridge.calls[2]
+        assert op == "workspace" and kwargs["subop"] == "unpark"
+        assert kwargs["target"] == "notepad.exe" and kwargs["offscreen"] is False
 
     asyncio.run(run())
 
@@ -121,6 +128,13 @@ def test_session_workspace_dispatches_to_local_manager_and_closes(monkeypatch):
                 width=640,
                 height=400,
             )
+            await session.call(
+                "workspace",
+                subop="attach",
+                mode="pip",
+                target="notepad.exe",
+                offscreen=False,
+            )
         finally:
             await session.close()
         assert calls[0][0] == "status"
@@ -135,8 +149,11 @@ def test_session_workspace_dispatches_to_local_manager_and_closes(monkeypatch):
                 "display_id": None,
                 "width": 640,
                 "height": 400,
+                "offscreen": True,
             },
         )
+        assert calls[2][0] == "attach"
+        assert calls[2][1]["offscreen"] is False
         assert manager.closed is True
 
     asyncio.run(run())
@@ -207,7 +224,99 @@ def test_session_workspace_forwards_over_ws_when_capability_advertised():
             data = sent[0]["data"]
             assert data["op"] == "pip_open" and data["mode"] == "pip"
             assert data["target"] == "notepad.exe" and data["width"] == 800 and data["height"] == 450
+            assert data["offscreen"] is True
             assert data["req_id"]
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_session_workspace_unwraps_rust_result_data_and_merges_errors():
+    class MockWs:
+        def __init__(self, session):
+            self.session = session
+            self.sent = []
+            self.count = 0
+
+        async def send(self, payload):
+            envelope = json.loads(payload)
+            self.sent.append(envelope)
+            if envelope["type"] != "workspace.op":
+                return
+            data = envelope["data"]
+            self.count += 1
+            if self.count == 1:
+                reply = {
+                    "req_id": data["req_id"],
+                    "ok": True,
+                    "error": "",
+                    "data": {
+                        "op": data["op"],
+                        "mode": data["mode"],
+                        "isolation": "offscreen_pip",
+                        "pip_open": True,
+                        "pip_hwnd": 9001,
+                        "source_hwnd": 111,
+                        "source_size": [1280, 720],
+                        "title": "Freefall PiP · Notepad",
+                        "parked_offscreen": True,
+                        "display_id": 2,
+                        "rect": [12000, 0, 640, 400],
+                    },
+                }
+            else:
+                reply = {
+                    "req_id": data["req_id"],
+                    "ok": False,
+                    "error": "no window matched target",
+                    "data": {},
+                }
+            await self.session.receive(
+                json.dumps(
+                    {
+                        "type": "workspace.result",
+                        "id": "wres",
+                        "session": self.session.id,
+                        "ts": 1.0,
+                        "data": reply,
+                    }
+                )
+            )
+
+    async def run():
+        session = Session(Config(decider="local"))
+        session.ws = MockWs(session)
+        session.local = False
+        session.capabilities = {"workspace.vdd_pip"}
+        try:
+            result = await session.call(
+                "workspace",
+                subop="pip_open",
+                mode="pip",
+                target="notepad.exe",
+                width=640,
+                height=400,
+                offscreen=False,
+            )
+            assert result["ok"] is True
+            assert result["op"] == "pip_open"
+            assert result["isolation"] == "offscreen_pip"
+            assert result["title"] == "Freefall PiP · Notepad"
+            assert result["source_hwnd"] == 111 and result["rect"] == [12000, 0, 640, 400]
+            assert "data" not in result and "req_id" not in result
+            assert "error" not in result
+
+            failure = await session.call("workspace", subop="status")
+            assert failure == {
+                "ok": False,
+                "op": "status",
+                "error": "no window matched target",
+            }
+
+            sent = [e["data"] for e in session.ws.sent if e["type"] == "workspace.op"]
+            assert sent[0]["offscreen"] is False
+            assert sent[1]["offscreen"] is True
         finally:
             await session.close()
 
@@ -358,12 +467,28 @@ def test_workspace_cli_status_json_and_delegation(monkeypatch, capsys):
     capsys.readouterr()
     assert calls[-1] == (
         "pip_open",
-        {"mode": "pip", "target": "notepad.exe", "display_id": None, "width": 640, "height": 400},
+        {
+            "mode": "pip",
+            "target": "notepad.exe",
+            "display_id": None,
+            "width": 640,
+            "height": 400,
+            "offscreen": True,
+        },
     )
+
+    assert main(["workspace", "pip-open", "--target", "notepad.exe", "--visible"]) == 0
+    capsys.readouterr()
+    assert calls[-1][0] == "pip_open"
+    assert calls[-1][1]["offscreen"] is False
 
     assert main(["workspace", "pip-close"]) == 0
     capsys.readouterr()
     assert calls[-1] == ("pip_close", {})
+
+    assert main(["workspace", "unpark", "--target", "notepad.exe"]) == 0
+    capsys.readouterr()
+    assert calls[-1] == ("unpark", {"target": "notepad.exe"})
 
     assert main(["workspace", "vdd"]) == 0
     capsys.readouterr()
