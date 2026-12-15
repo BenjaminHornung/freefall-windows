@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .._win32 import ensure_dpi_aware
 from . import vdd
@@ -32,12 +32,18 @@ WS_EX_NOACTIVATE = 0x08000000
 
 WM_DESTROY = 0x0002
 WM_SIZE = 0x0005
+WM_PAINT = 0x000F
 WM_CLOSE = 0x0010
+WM_ERASEBKGND = 0x0014
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONUP = 0x0202
+WM_MOUSELEAVE = 0x02A3
 WM_APP = 0x8000
 WM_APP_RETARGET = WM_APP + 1
 
 SW_SHOWNORMAL = 1
 SW_SHOWNOACTIVATE = 4
+SW_RESTORE = 9
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
@@ -48,6 +54,49 @@ GW_OWNER = 4
 SPI_GETWORKAREA = 0x0030
 IDC_ARROW = 32512
 COLOR_WINDOW = 5
+
+# Windows 11 DWM window attributes.
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_ROUND = 2
+DWMWA_BORDER_COLOR = 34
+DWMWA_CAPTION_COLOR = 35
+DWMWA_TEXT_COLOR = 36
+
+# Freefall design tokens (Win32 COLORREF is 0x00BBGGRR).
+PIP_COLOR_CANVAS = 0x001C1715       # #15171C deep canvas / letterbox backdrop
+PIP_COLOR_FOOTER = 0x00261F1D       # #1D1F26 dark chrome footer surface
+PIP_COLOR_HAIRLINE = 0x00382E2B     # #2B2E38 hairline / pill fill
+PIP_COLOR_HOVER = 0x004A3C38        # #383C4A hover pill fill
+PIP_COLOR_ACCENT = 0x004672FF       # #FF7246 Freefall canopy orange
+PIP_COLOR_LIVE_DOT = 0x008BC938     # #38C98B landed green live dot
+PIP_COLOR_TEXT_PRIMARY = 0x00F7F4F3  # #F3F4F7 primary text
+PIP_COLOR_TEXT_SECONDARY = 0x00B5A9A4  # #A4A9B5 secondary text
+PIP_COLOR_CLOSE_HOVER = 0x005A36E3  # #E3365A cutaway red close hover
+
+# Bottom control strip layout.
+PIP_FOOTER_HEIGHT = 38
+PIP_LAYOUT_PAD = 6
+PIP_BUTTON_GAP = 6
+PIP_BUTTON_WIDTHS = (54, 46, 44)  # Unpark, Focus, Close
+PIP_BUTTON_LABELS = {
+    "unpark": "Unpark",
+    "focus": "Focus",
+    "close": "Close",
+}
+
+# GDI constants used by the custom footer painting.
+GDI_NULL_PEN = 8
+GDI_TRANSPARENT = 1
+GDI_FW_NORMAL = 400
+GDI_DEFAULT_CHARSET = 1
+GDI_CLEARTYPE_QUALITY = 5
+DT_CENTER = 0x00000001
+DT_VCENTER = 0x00000004
+DT_SINGLELINE = 0x00000020
+DT_NOPREFIX = 0x00000800
+DT_END_ELLIPSIS = 0x00008000
+TME_LEAVE = 0x00000002
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 ERROR_CLASS_ALREADY_EXISTS = 1410
@@ -99,6 +148,102 @@ def compute_aspect_fit_rect(
     return (left, top, left + dest_w, top + dest_h)
 
 
+def compute_pip_layout(
+    client_w: int,
+    client_h: int,
+    src_w: int,
+    src_h: int,
+    *,
+    footer_height: int = PIP_FOOTER_HEIGHT,
+    pad: int = PIP_LAYOUT_PAD,
+) -> dict[str, tuple[int, int, int, int]]:
+    """Compute the PiP client layout: thumbnail above the control footer.
+
+    Rectangles are ``(left, top, right, bottom)`` in client coordinates. The
+    thumbnail is aspect-fit inside the area above the footer with ``pad``
+    letterbox inset; footer buttons are anchored to the right edge and shrink
+    proportionally for small windows.
+    """
+    try:
+        cw = max(0, int(client_w))
+        ch = max(0, int(client_h))
+    except (TypeError, ValueError):
+        cw = ch = 0
+    try:
+        footer_h = max(0, int(footer_height))
+    except (TypeError, ValueError):
+        footer_h = 0
+    try:
+        preferred_pad = max(0, int(pad))
+    except (TypeError, ValueError):
+        preferred_pad = 0
+
+    actual_footer_h = min(footer_h, ch)
+    footer_top = ch - actual_footer_h
+    footer = (0, footer_top, cw, ch)
+
+    def inset_for(total: int) -> int:
+        if total <= 0 or preferred_pad <= 0:
+            return 0
+        if total <= 2 * preferred_pad + 1:
+            return max(0, (total - 1) // 2)
+        return preferred_pad
+
+    area_left = inset_for(cw)
+    area_top = inset_for(footer_top)
+    area_w = max(0, cw - 2 * area_left)
+    area_h = max(0, footer_top - 2 * area_top)
+    fit_left, fit_top, fit_right, fit_bottom = compute_aspect_fit_rect(
+        area_w, area_h, src_w, src_h
+    )
+    thumb = (
+        area_left + fit_left,
+        area_top + fit_top,
+        area_left + fit_right,
+        area_top + fit_bottom,
+    )
+
+    button_top = footer_top
+    button_bottom = ch
+    if actual_footer_h > 0:
+        vertical_pad = min(6, actual_footer_h // 3)
+        button_top = footer_top + vertical_pad
+        button_bottom = ch - vertical_pad
+
+    side_pad = min(6, cw // 8)
+    available = max(0, cw - 2 * side_pad)
+    gap = min(PIP_BUTTON_GAP, available // 12)
+    space_for_buttons = max(0, available - 2 * gap)
+    natural_total = sum(PIP_BUTTON_WIDTHS)
+    if space_for_buttons >= natural_total:
+        widths = list(PIP_BUTTON_WIDTHS)
+    elif space_for_buttons > 0:
+        widths = [
+            max(0, (width * space_for_buttons) // natural_total)
+            for width in PIP_BUTTON_WIDTHS
+        ]
+        remainder = space_for_buttons - sum(widths)
+        for index in range(remainder):
+            widths[index % len(widths)] += 1
+    else:
+        widths = [0, 0, 0]
+
+    cursor = cw - side_pad
+    btn_close = (cursor - widths[2], button_top, cursor, button_bottom)
+    cursor = btn_close[0] - gap
+    btn_focus = (cursor - widths[1], button_top, cursor, button_bottom)
+    cursor = btn_focus[0] - gap
+    btn_unpark = (cursor - widths[0], button_top, cursor, button_bottom)
+
+    return {
+        "thumb": thumb,
+        "footer": footer,
+        "btn_unpark": btn_unpark,
+        "btn_focus": btn_focus,
+        "btn_close": btn_close,
+    }
+
+
 def compute_offscreen_origin(displays: list[vdd.DisplayDeviceInfo]) -> tuple[int, int]:
     """Compute an off-screen parking origin outside every physical display."""
     max_right = max((int(d.left) + int(d.width) for d in displays), default=1920)
@@ -145,6 +290,26 @@ class _DWM_THUMBNAIL_PROPERTIES(ctypes.Structure):
     ]
 
 
+class _PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("hdc", ctypes.c_void_p),
+        ("fErase", ctypes.c_int32),
+        ("rcPaint", _RECT),
+        ("fRestore", ctypes.c_int32),
+        ("fIncUpdate", ctypes.c_int32),
+        ("rgbReserved", ctypes.c_byte * 32),
+    ]
+
+
+class _TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("hwndTrack", ctypes.c_void_p),
+        ("dwHoverTime", ctypes.c_uint32),
+    ]
+
+
 class _PROCESSENTRY32W(ctypes.Structure):
     _fields_ = [
         ("dwSize", ctypes.c_uint32),
@@ -171,6 +336,7 @@ class _Win32Runtime:
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self.dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
         self.WNDPROC = ctypes.WINFUNCTYPE(
             ctypes.c_ssize_t,
@@ -207,6 +373,7 @@ class _Win32Runtime:
         u = self.user32
         k = self.kernel32
         d = self.dwmapi
+        g = self.gdi32
 
         u.EnumWindows.argtypes = [self.ENUMWINDOWSPROC, ctypes.c_ssize_t]
         u.EnumWindows.restype = ctypes.c_int
@@ -301,6 +468,26 @@ class _Win32Runtime:
         u.TranslateMessage.restype = ctypes.c_int
         u.DispatchMessageW.argtypes = [ctypes.POINTER(_MSG)]
         u.DispatchMessageW.restype = ctypes.c_ssize_t
+        u.BeginPaint.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PAINTSTRUCT)]
+        u.BeginPaint.restype = ctypes.c_void_p
+        u.EndPaint.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PAINTSTRUCT)]
+        u.EndPaint.restype = ctypes.c_int
+        u.InvalidateRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_int]
+        u.InvalidateRect.restype = ctypes.c_int
+        u.FillRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_void_p]
+        u.FillRect.restype = ctypes.c_int
+        u.DrawTextW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+            ctypes.POINTER(_RECT),
+            ctypes.c_uint32,
+        ]
+        u.DrawTextW.restype = ctypes.c_int
+        u.TrackMouseEvent.argtypes = [ctypes.POINTER(_TRACKMOUSEEVENT)]
+        u.TrackMouseEvent.restype = ctypes.c_int
+        u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u.SetForegroundWindow.restype = ctypes.c_int
 
         k.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
         k.GetModuleHandleW.restype = ctypes.c_void_p
@@ -333,6 +520,70 @@ class _Win32Runtime:
         d.DwmUpdateThumbnailProperties.restype = ctypes.c_int32
         d.DwmQueryThumbnailSourceSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SIZE)]
         d.DwmQueryThumbnailSourceSize.restype = ctypes.c_int32
+        set_dwm_attribute = getattr(d, "DwmSetWindowAttribute", None)
+        if set_dwm_attribute is not None:
+            set_dwm_attribute.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            set_dwm_attribute.restype = ctypes.c_int32
+
+        g.CreateSolidBrush.argtypes = [ctypes.c_uint32]
+        g.CreateSolidBrush.restype = ctypes.c_void_p
+        g.CreateFontW.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+        ]
+        g.CreateFontW.restype = ctypes.c_void_p
+        g.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        g.SelectObject.restype = ctypes.c_void_p
+        g.DeleteObject.argtypes = [ctypes.c_void_p]
+        g.DeleteObject.restype = ctypes.c_int
+        g.GetStockObject.argtypes = [ctypes.c_int]
+        g.GetStockObject.restype = ctypes.c_void_p
+        g.RoundRect.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        g.RoundRect.restype = ctypes.c_int
+        g.Ellipse.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        g.Ellipse.restype = ctypes.c_int
+        g.SetBkMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        g.SetBkMode.restype = ctypes.c_int
+        g.SetTextColor.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        g.SetTextColor.restype = ctypes.c_uint32
+        g.GetTextExtentPoint32W.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+            ctypes.POINTER(_SIZE),
+        ]
+        g.GetTextExtentPoint32W.restype = ctypes.c_int
 
 
 _RUNTIME_LOCK = threading.Lock()
@@ -348,6 +599,58 @@ def _get_win32() -> _Win32Runtime:
                 ensure_dpi_aware()
                 _RUNTIME = runtime
     return _RUNTIME
+
+
+def _apply_dwm_window_attributes(runtime: _Win32Runtime, hwnd: int) -> None:
+    """Apply Windows 11 dark chrome and rounded-corner styling safely."""
+    dwmapi = getattr(runtime, "dwmapi", None)
+    setter = getattr(dwmapi, "DwmSetWindowAttribute", None) if dwmapi is not None else None
+    if not callable(setter):
+        return
+    attributes: tuple[tuple[int, Any], ...] = (
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.c_int(1)),
+        (DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.c_int(DWMWCP_ROUND)),
+        (DWMWA_BORDER_COLOR, ctypes.c_uint32(PIP_COLOR_ACCENT)),
+        (DWMWA_CAPTION_COLOR, ctypes.c_uint32(PIP_COLOR_FOOTER)),
+        (DWMWA_TEXT_COLOR, ctypes.c_uint32(PIP_COLOR_TEXT_PRIMARY)),
+    )
+    handle = _hwnd_arg(hwnd)
+    for attribute, value in attributes:
+        try:
+            setter(
+                handle,
+                attribute,
+                ctypes.byref(value),
+                ctypes.sizeof(value),
+            )
+        except Exception:
+            # Older Windows builds reject unknown DWMWA values; styling is optional.
+            continue
+
+
+def _client_point_from_lparam(lparam: int) -> tuple[int, int]:
+    x = int(lparam) & 0xFFFF
+    y = (int(lparam) >> 16) & 0xFFFF
+    if x >= 0x8000:
+        x -= 0x10000
+    if y >= 0x8000:
+        y -= 0x10000
+    return x, y
+
+
+def _point_in_rect(x: int, y: int, rect: tuple[int, int, int, int]) -> bool:
+    left, top, right, bottom = rect
+    return left <= x < right and top <= y < bottom
+
+
+def _hit_test_pip_button(
+    layout: dict[str, tuple[int, int, int, int]], x: int, y: int
+) -> str | None:
+    for name in ("close", "focus", "unpark"):
+        rect = layout.get(f"btn_{name}")
+        if rect is not None and _point_in_rect(x, y, rect):
+            return name
+    return None
 
 
 _WINDOW_CLASS_LOCK = threading.Lock()
@@ -428,6 +731,13 @@ class PipPreviewWindow:
         self._retarget_event = threading.Event()
         self._retarget_result = False
         self._retarget_error: str | None = None
+        self._badge = "PiP"
+        self._hover_button: str | None = None
+        self._mouse_tracking = False
+        self._close_callback_invoked = False
+        self._on_unpark: Callable[[], Any] | None = None
+        self._on_focus: Callable[[], Any] | None = None
+        self._on_close: Callable[[], Any] | None = None
 
     @property
     def is_open(self) -> bool:
@@ -459,12 +769,65 @@ class PipPreviewWindow:
         with self._lock:
             return self._last_error
 
+    @property
+    def badge(self) -> str:
+        with self._lock:
+            return self._badge
+
+    @badge.setter
+    def badge(self, value: str) -> None:
+        self.set_badge(value)
+
+    def set_badge(self, value: str) -> None:
+        text = str(value or "PiP")
+        with self._lock:
+            changed = text != self._badge
+            self._badge = text
+            hwnd = self._hwnd
+        if changed and hwnd and sys.platform == "win32":
+            self._invalidate_client(hwnd)
+
+    @property
+    def on_unpark(self) -> Callable[[], Any] | None:
+        with self._lock:
+            return self._on_unpark
+
+    @on_unpark.setter
+    def on_unpark(self, callback: Callable[[], Any] | None) -> None:
+        with self._lock:
+            self._on_unpark = callback
+
+    @property
+    def on_focus(self) -> Callable[[], Any] | None:
+        with self._lock:
+            return self._on_focus
+
+    @on_focus.setter
+    def on_focus(self, callback: Callable[[], Any] | None) -> None:
+        with self._lock:
+            self._on_focus = callback
+
+    @property
+    def on_close(self) -> Callable[[], Any] | None:
+        with self._lock:
+            return self._on_close
+
+    @on_close.setter
+    def on_close(self, callback: Callable[[], Any] | None) -> None:
+        with self._lock:
+            self._on_close = callback
+
     def open(
         self,
         source_hwnd: int,
         title: str,
         width: int = 640,
         height: int = 400,
+        *,
+        badge: str = "PiP",
+        on_unpark: Callable[[], Any] | None = None,
+        on_focus: Callable[[], Any] | None = None,
+        on_close: Callable[[], Any] | None = None,
     ) -> bool:
         """Open the preview, or retarget it if already open."""
         if sys.platform != "win32":
@@ -484,6 +847,15 @@ class PipPreviewWindow:
             title_text = format_pip_window_title("")
 
         with self._lock:
+            self._badge = str(badge or "PiP")
+            if on_unpark is not None:
+                self._on_unpark = on_unpark
+            if on_focus is not None:
+                self._on_focus = on_focus
+            if on_close is not None:
+                self._on_close = on_close
+
+        with self._lock:
             thread = self._thread
             if thread is not None and thread.is_alive():
                 if self._open and self._hwnd:
@@ -493,6 +865,7 @@ class PipPreviewWindow:
             else:
                 existing = None
         if existing is not None:
+            self._invalidate_client(existing)
             return self._retarget_and_wait(source, title_text)
         if thread is not None and thread.is_alive():
             # Another open is still completing; wait for it before retargeting.
@@ -516,6 +889,9 @@ class PipPreviewWindow:
             self._title = title_text
             self._pending_source = source
             self._pending_title = title_text
+            self._hover_button = None
+            self._mouse_tracking = False
+            self._close_callback_invoked = False
             thread = threading.Thread(
                 target=self._thread_main,
                 args=(source, title_text, width, height),
@@ -546,7 +922,13 @@ class PipPreviewWindow:
             raise RuntimeError(error or "failed to create PiP preview window")
         return True
 
-    def retarget(self, source_hwnd: int, title: str | None = None) -> bool:
+    def retarget(
+        self,
+        source_hwnd: int,
+        title: str | None = None,
+        *,
+        badge: str | None = None,
+    ) -> bool:
         """Point an open preview at a different top-level window."""
         if sys.platform != "win32":
             return False
@@ -557,12 +939,20 @@ class PipPreviewWindow:
             if not (self._open and self._hwnd and self._thread and self._thread.is_alive()):
                 return False
             new_title = self._title if title is None else str(title)
+            if badge is not None:
+                self._badge = str(badge or "PiP")
         try:
             runtime = _get_win32()
             new_title = self._window_caption(runtime, source, new_title)
         except Exception:
             new_title = format_pip_window_title("")
-        return self._retarget_and_wait(source, new_title)
+        result = self._retarget_and_wait(source, new_title)
+        if result:
+            with self._lock:
+                hwnd = self._hwnd
+            if hwnd:
+                self._invalidate_client(hwnd)
+        return result
 
     def _retarget_and_wait(self, source: int, title: str) -> bool:
         with self._lock:
@@ -634,7 +1024,11 @@ class PipPreviewWindow:
             already_closed = thread is None and hwnd is None and not self._open
         if already_closed:
             return
-        if hwnd and sys.platform == "win32":
+        # When called from the PiP UI thread (for example from a close control
+        # callback), the window procedure destroys the window itself; posting
+        # WM_CLOSE here would queue a duplicate close message.
+        on_ui_thread = thread is not None and thread is threading.current_thread()
+        if hwnd and sys.platform == "win32" and not on_ui_thread:
             try:
                 _get_win32().user32.PostMessageW(_hwnd_arg(hwnd), WM_CLOSE, 0, 0)
             except Exception:
@@ -666,7 +1060,7 @@ class PipPreviewWindow:
             _ensure_pip_window_class(runtime)
 
             style = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
-            exstyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE
+            exstyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
 
             frame = _RECT(0, 0, int(width), int(height))
             if not runtime.user32.AdjustWindowRectEx(
@@ -717,6 +1111,7 @@ class PipPreviewWindow:
             if not hwnd:
                 raise OSError(ctypes.get_last_error(), "CreateWindowExW failed")
             hwnd_int = int(hwnd)
+            _apply_dwm_window_attributes(runtime, hwnd_int)
             with _HWND_INSTANCES_LOCK:
                 _HWND_INSTANCES[hwnd_int] = self
             with self._lock:
@@ -785,7 +1180,21 @@ class PipPreviewWindow:
         if msg == WM_SIZE:
             self._refresh_thumbnail_destination(hwnd)
             return True, 0
+        if msg == WM_ERASEBKGND:
+            return True, self._erase_background(hwnd, wparam)
+        if msg == WM_PAINT:
+            self._paint_window(hwnd)
+            return True, 0
+        if msg == WM_MOUSEMOVE:
+            self._handle_mouse_move(hwnd, lparam)
+            return True, 0
+        if msg == WM_MOUSELEAVE:
+            self._handle_mouse_leave(hwnd)
+            return True, 0
+        if msg == WM_LBUTTONUP:
+            return True, self._handle_left_button_up(hwnd, lparam)
         if msg == WM_CLOSE:
+            self._invoke_close_callback()
             _get_win32().user32.DestroyWindow(_hwnd_arg(hwnd))
             return True, 0
         if msg == WM_DESTROY:
@@ -796,12 +1205,351 @@ class PipPreviewWindow:
                 self._open = False
                 self._source_hwnd = None
                 self._hwnd = None
+                self._hover_button = None
+                self._mouse_tracking = False
             _get_win32().user32.PostQuitMessage(0)
             return True, 0
         if msg == WM_APP_RETARGET:
             self._handle_retarget_message(hwnd)
             return True, 0
         return False, 0
+
+    def _client_size(self, hwnd: int) -> tuple[int, int]:
+        try:
+            runtime = _get_win32()
+            client = _RECT()
+            if runtime.user32.GetClientRect(_hwnd_arg(hwnd), ctypes.byref(client)):
+                return (
+                    max(0, int(client.right - client.left)),
+                    max(0, int(client.bottom - client.top)),
+                )
+        except Exception:
+            pass
+        return (0, 0)
+
+    def _invalidate_client(self, hwnd: int) -> None:
+        try:
+            _get_win32().user32.InvalidateRect(_hwnd_arg(hwnd), None, 0)
+        except Exception:
+            pass
+
+    def _layout_for_client(self, hwnd: int) -> dict[str, tuple[int, int, int, int]]:
+        cw, ch = self._client_size(hwnd)
+        return compute_pip_layout(cw, ch, 0, 0)
+
+    def _handle_mouse_move(self, hwnd: int, lparam: int) -> None:
+        layout = self._layout_for_client(hwnd)
+        x, y = _client_point_from_lparam(lparam)
+        hover = _hit_test_pip_button(layout, x, y)
+        with self._lock:
+            changed = hover != self._hover_button
+            self._hover_button = hover
+            should_track = hover is not None and not self._mouse_tracking
+        if should_track:
+            try:
+                runtime = _get_win32()
+                track = _TRACKMOUSEEVENT()
+                track.cbSize = ctypes.sizeof(_TRACKMOUSEEVENT)
+                track.dwFlags = TME_LEAVE
+                track.hwndTrack = _hwnd_arg(hwnd)
+                track.dwHoverTime = 0
+                if runtime.user32.TrackMouseEvent(ctypes.byref(track)):
+                    with self._lock:
+                        self._mouse_tracking = True
+            except Exception:
+                pass
+        if changed:
+            self._invalidate_client(hwnd)
+
+    def _handle_mouse_leave(self, hwnd: int) -> None:
+        with self._lock:
+            had_hover = self._hover_button is not None
+            self._hover_button = None
+            self._mouse_tracking = False
+        if had_hover:
+            self._invalidate_client(hwnd)
+
+    def _invoke_close_callback(self) -> None:
+        with self._lock:
+            if self._close_callback_invoked:
+                return
+            self._close_callback_invoked = True
+            callback = self._on_close
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _invoke_button_callback(self, button: str) -> None:
+        if button == "close":
+            self._invoke_close_callback()
+            return
+        with self._lock:
+            callback = self._on_unpark if button == "unpark" else self._on_focus
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _handle_left_button_up(self, hwnd: int, lparam: int) -> int:
+        layout = self._layout_for_client(hwnd)
+        x, y = _client_point_from_lparam(lparam)
+        button = _hit_test_pip_button(layout, x, y)
+        if button is None:
+            return 0
+        self._invoke_button_callback(button)
+        if button == "close":
+            try:
+                _get_win32().user32.DestroyWindow(_hwnd_arg(hwnd))
+            except Exception:
+                pass
+            return 1
+        with self._lock:
+            self._hover_button = None
+            self._mouse_tracking = False
+        self._invalidate_client(hwnd)
+        return 1
+
+    def _display_title(self) -> str:
+        with self._lock:
+            title = self._title
+        prefix = "Freefall PiP \u00b7 "
+        if title.startswith(prefix):
+            title = title[len(prefix) :].strip()
+        return title or "Freefall PiP"
+
+    def _erase_background(self, hwnd: int, wparam: int) -> int:
+        if sys.platform != "win32":
+            return 0
+        try:
+            runtime = _get_win32()
+            gdi = getattr(runtime, "gdi32", None)
+            if gdi is None or not wparam:
+                return 0
+            hdc = ctypes.c_void_p(int(wparam))
+            client = _RECT()
+            if not runtime.user32.GetClientRect(_hwnd_arg(hwnd), ctypes.byref(client)):
+                return 0
+            brush = gdi.CreateSolidBrush(PIP_COLOR_CANVAS)
+            if not brush:
+                return 0
+            try:
+                runtime.user32.FillRect(hdc, ctypes.byref(client), brush)
+            finally:
+                gdi.DeleteObject(brush)
+            return 1
+        except Exception:
+            return 0
+
+    def _paint_window(self, hwnd: int) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            runtime = _get_win32()
+        except Exception:
+            return
+        gdi = getattr(runtime, "gdi32", None)
+        if gdi is None:
+            return
+        u = runtime.user32
+        paint = _PAINTSTRUCT()
+        hdc = u.BeginPaint(_hwnd_arg(hwnd), ctypes.byref(paint))
+        if not hdc:
+            return
+        created: list[Any] = []
+        old_font: Any = None
+        try:
+            client = _RECT()
+            if not u.GetClientRect(_hwnd_arg(hwnd), ctypes.byref(client)):
+                return
+            cw = max(0, int(client.right - client.left))
+            ch = max(0, int(client.bottom - client.top))
+            if cw <= 0 or ch <= 0:
+                return
+            layout = compute_pip_layout(cw, ch, 0, 0)
+            footer = layout["footer"]
+            footer_top = footer[1]
+            footer_bottom = footer[3]
+            footer_h = max(0, footer_bottom - footer_top)
+
+            def make_brush(color: int) -> Any:
+                handle = gdi.CreateSolidBrush(color)
+                created.append(handle)
+                return handle
+
+            canvas_brush = make_brush(PIP_COLOR_CANVAS)
+            footer_brush = make_brush(PIP_COLOR_FOOTER)
+            hairline_brush = make_brush(PIP_COLOR_HAIRLINE)
+            hover_brush = make_brush(PIP_COLOR_HOVER)
+            close_brush = make_brush(PIP_COLOR_CLOSE_HOVER)
+            dot_brush = make_brush(PIP_COLOR_LIVE_DOT)
+            null_pen = gdi.GetStockObject(GDI_NULL_PEN)
+
+            u.FillRect(hdc, ctypes.byref(_RECT(0, 0, cw, ch)), canvas_brush)
+            if footer[2] > footer[0] and footer[3] > footer[1]:
+                u.FillRect(hdc, ctypes.byref(_RECT(*footer)), footer_brush)
+            if cw > 0 and footer_top < ch:
+                u.FillRect(
+                    hdc,
+                    ctypes.byref(_RECT(0, footer_top, cw, footer_top + 1)),
+                    hairline_brush,
+                )
+
+            if footer_h <= 0:
+                return
+
+            ui_font = gdi.CreateFontW(
+                -12,
+                0,
+                0,
+                0,
+                GDI_FW_NORMAL,
+                0,
+                0,
+                0,
+                GDI_DEFAULT_CHARSET,
+                0,
+                0,
+                GDI_CLEARTYPE_QUALITY,
+                0,
+                "Segoe UI",
+            )
+            if ui_font:
+                created.append(ui_font)
+                old_font = gdi.SelectObject(hdc, ui_font)
+            gdi.SetBkMode(hdc, GDI_TRANSPARENT)
+
+            def draw_round_rect(rect: tuple[int, int, int, int], fill: Any, ellipse: int) -> None:
+                left, top, right, bottom = rect
+                if right <= left or bottom <= top:
+                    return
+                if right - left <= 2 or bottom - top <= 2:
+                    u.FillRect(hdc, ctypes.byref(_RECT(left, top, right, bottom)), fill)
+                    return
+                old_brush = gdi.SelectObject(hdc, fill)
+                old_pen = gdi.SelectObject(hdc, null_pen)
+                try:
+                    gdi.RoundRect(hdc, left, top, right, bottom, ellipse, ellipse)
+                finally:
+                    gdi.SelectObject(hdc, old_pen)
+                    gdi.SelectObject(hdc, old_brush)
+
+            def measure_text(text: str) -> int:
+                if not text:
+                    return 0
+                size = _SIZE()
+                if gdi.GetTextExtentPoint32W(hdc, text, len(text), ctypes.byref(size)):
+                    return max(0, int(size.cx))
+                return len(text) * 7
+
+            def draw_text(
+                rect: tuple[int, int, int, int], text: str, color: int, flags: int
+            ) -> None:
+                left, top, right, bottom = rect
+                if right <= left or bottom <= top or not text:
+                    return
+                text_rect = _RECT(left, top, right, bottom)
+                gdi.SetTextColor(hdc, color)
+                u.DrawTextW(hdc, text, len(text), ctypes.byref(text_rect), flags)
+
+            with self._lock:
+                badge = self._badge or "PiP"
+                hover = self._hover_button
+            title_text = self._display_title()
+
+            content_left = footer[0]
+            content_limit = max(content_left, layout["btn_unpark"][0] - 6)
+            cursor_x = content_left
+
+            dot_size = min(8, max(2, footer_h - 8)) if footer_h >= 12 else 0
+            if dot_size:
+                dot_left = content_left + min(
+                    10, max(0, (content_limit - content_left - dot_size) // 2)
+                )
+                dot_top = footer_top + (footer_h - dot_size) // 2
+                dot_rect = (dot_left, dot_top, dot_left + dot_size, dot_top + dot_size)
+                if dot_rect[2] <= content_limit and dot_rect[2] > dot_rect[0]:
+                    old_brush = gdi.SelectObject(hdc, dot_brush)
+                    old_pen = gdi.SelectObject(hdc, null_pen)
+                    try:
+                        gdi.Ellipse(
+                            hdc, dot_rect[0], dot_rect[1], dot_rect[2], dot_rect[3]
+                        )
+                    finally:
+                        gdi.SelectObject(hdc, old_pen)
+                        gdi.SelectObject(hdc, old_brush)
+                    cursor_x = dot_rect[2] + 6
+
+            pill_h = min(22, max(0, footer_h - 12))
+            if pill_h >= 12 and content_limit - cursor_x >= 28:
+                text_width = measure_text(badge)
+                pill_w = max(20, min(text_width + 14, content_limit - cursor_x))
+                if pill_w >= 20:
+                    pill_left = cursor_x
+                    pill_right = pill_left + pill_w
+                    pill_top = footer_top + (footer_h - pill_h) // 2
+                    pill_rect = (pill_left, pill_top, pill_right, pill_top + pill_h)
+                    draw_round_rect(pill_rect, hairline_brush, min(12, pill_h))
+                    draw_text(
+                        pill_rect,
+                        badge,
+                        PIP_COLOR_TEXT_SECONDARY,
+                        DT_CENTER
+                        | DT_VCENTER
+                        | DT_SINGLELINE
+                        | DT_END_ELLIPSIS
+                        | DT_NOPREFIX,
+                    )
+                    cursor_x = pill_right + 8
+
+            if content_limit - cursor_x >= 16:
+                title_rect = (cursor_x, footer_top + 4, content_limit, footer_bottom - 4)
+                draw_text(
+                    title_rect,
+                    title_text,
+                    PIP_COLOR_TEXT_PRIMARY,
+                    DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                )
+
+            for name in ("unpark", "focus", "close"):
+                rect = layout[f"btn_{name}"]
+                if rect[2] <= rect[0] or rect[3] <= rect[1]:
+                    continue
+                if hover == name:
+                    fill = close_brush if name == "close" else hover_brush
+                else:
+                    fill = hairline_brush
+                ellipse = max(2, min(12, min(rect[2] - rect[0], rect[3] - rect[1])))
+                draw_round_rect(rect, fill, ellipse)
+                draw_text(
+                    rect,
+                    PIP_BUTTON_LABELS[name],
+                    PIP_COLOR_TEXT_PRIMARY,
+                    DT_CENTER
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_END_ELLIPSIS
+                    | DT_NOPREFIX,
+                )
+        except Exception:
+            pass
+        finally:
+            if old_font:
+                try:
+                    gdi.SelectObject(hdc, old_font)
+                except Exception:
+                    pass
+            for handle in reversed(created):
+                try:
+                    gdi.DeleteObject(handle)
+                except Exception:
+                    pass
+            try:
+                u.EndPaint(_hwnd_arg(hwnd), ctypes.byref(paint))
+            except Exception:
+                pass
 
     def _handle_retarget_message(self, hwnd: int) -> None:
         with self._lock:
@@ -881,12 +1629,10 @@ class PipPreviewWindow:
             if source_thumb
             else None
         )
-        if source_size is not None:
-            left, top, right, bottom = compute_aspect_fit_rect(
-                width, height, source_size[0], source_size[1]
-            )
-        else:
-            left, top, right, bottom = compute_aspect_fit_rect(width, height, 0, 0)
+        src_w = source_size[0] if source_size is not None else 0
+        src_h = source_size[1] if source_size is not None else 0
+        layout = compute_pip_layout(width, height, src_w, src_h)
+        left, top, right, bottom = layout["thumb"]
         props = _DWM_THUMBNAIL_PROPERTIES()
         props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE
         props.rcDestination.left = left
@@ -961,6 +1707,9 @@ class _UnsupportedBackend:
         return None
 
     def is_window(self, hwnd: int) -> bool:
+        return False
+
+    def focus_window(self, hwnd: int) -> bool:
         return False
 
     def place_window(
@@ -1142,6 +1891,21 @@ class _WindowsWorkspaceBackend:
         if not hwnd:
             return False
         return bool(self._runtime.user32.IsWindow(_hwnd_arg(hwnd)))
+
+    def focus_window(self, hwnd: int) -> bool:
+        """Restore and foreground a window without changing its workspace rect."""
+        if not hwnd:
+            return False
+        runtime = self._runtime
+        handle = _hwnd_arg(int(hwnd))
+        try:
+            if not runtime.user32.IsWindow(handle):
+                return False
+            runtime.user32.ShowWindow(handle, SW_RESTORE)
+            runtime.user32.SetForegroundWindow(handle)
+            return True
+        except Exception:
+            return False
 
     def place_window(
         self,
@@ -1475,6 +2239,7 @@ class VirtualWorkspaceManager:
         self.display_id: int | None = None
         self._saved_rects: dict[int, tuple[int, int, int, int]] = {}
         self._parked_hwnds: set[int] = set()
+        self._wire_preview_controls()
 
     @property
     def is_created(self) -> bool:
@@ -1486,6 +2251,115 @@ class VirtualWorkspaceManager:
 
     def __exit__(self, *_exc: Any) -> None:
         self.close()
+
+    def _wire_preview_controls(self) -> None:
+        try:
+            self.pip.on_unpark = self._handle_pip_unpark
+            self.pip.on_focus = self._handle_pip_focus
+            self.pip.on_close = self._handle_pip_close
+        except Exception:
+            pass
+
+    def _pip_source_hwnd(self) -> int | None:
+        source = getattr(self.pip, "source_hwnd", None)
+        if source is not None:
+            try:
+                return int(source)
+            except (TypeError, ValueError):
+                pass
+        with self._lock:
+            if self.active_hwnd is not None:
+                return int(self.active_hwnd)
+        return None
+
+    def _pip_mode_badge(self, source_hwnd: int | None = None) -> str:
+        with self._lock:
+            mode = self.mode
+        if mode == "vdd":
+            return "PiP \u00b7 VDD"
+        hwnd = source_hwnd
+        if hwnd is None:
+            hwnd = self._pip_source_hwnd()
+        if mode == "pip" and hwnd is not None and self._is_hwnd_parked(int(hwnd)):
+            return "PiP \u00b7 Offscreen"
+        return "PiP \u00b7 Visible"
+
+    def _apply_preview_badge(self, badge: str) -> None:
+        setter = getattr(self.pip, "set_badge", None)
+        if callable(setter):
+            try:
+                setter(badge)
+                return
+            except Exception:
+                pass
+        try:
+            setattr(self.pip, "badge", badge)
+        except Exception:
+            pass
+
+    def _preview_open(
+        self, source: int, title: str, width: int, height: int, badge: str
+    ) -> Any:
+        if isinstance(self.pip, PipPreviewWindow):
+            return self.pip.open(
+                source,
+                title,
+                width=width,
+                height=height,
+                badge=badge,
+                on_unpark=self._handle_pip_unpark,
+                on_focus=self._handle_pip_focus,
+                on_close=self._handle_pip_close,
+            )
+        return self.pip.open(source, title, width=width, height=height)
+
+    def _preview_retarget(self, source: int, title: str, badge: str) -> bool:
+        retarget_fn = getattr(self.pip, "retarget", None)
+        if not callable(retarget_fn):
+            return False
+        if isinstance(self.pip, PipPreviewWindow):
+            return retarget_fn(source, title, badge=badge) is not False
+        return retarget_fn(source, title) is not False
+
+    def focus_window(self, hwnd: int) -> bool:
+        """Unpark, restore, and foreground a window on request from the PiP bar."""
+        if not hwnd:
+            return False
+        hwnd_int = int(hwnd)
+        if self._is_hwnd_parked(hwnd_int):
+            self.unpark_window(hwnd_int)
+        focus_fn = getattr(self._backend, "focus_window", None)
+        if callable(focus_fn):
+            try:
+                return bool(focus_fn(hwnd_int))
+            except Exception:
+                return False
+        return False
+
+    def _handle_pip_unpark(self) -> None:
+        hwnd = self._pip_source_hwnd()
+        if hwnd is not None:
+            self.unpark_window(hwnd)
+        self._apply_preview_badge(self._pip_mode_badge(hwnd))
+
+    def _handle_pip_focus(self) -> None:
+        hwnd = self._pip_source_hwnd()
+        if hwnd is not None:
+            self.focus_window(hwnd)
+        self._apply_preview_badge(self._pip_mode_badge(hwnd))
+
+    def _handle_pip_close(self) -> None:
+        try:
+            self.unpark_all()
+        except Exception:
+            pass
+        self._reset_workspace_state()
+        close_fn = getattr(self.pip, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
     def _active_state(self) -> dict[str, Any]:
         with self._lock:
@@ -1927,16 +2801,15 @@ class VirtualWorkspaceManager:
         elif not offscreen and self._is_hwnd_parked(source):
             self.unpark_window(source)
 
+        badge = self._pip_mode_badge(source)
         try:
             if bool(getattr(self.pip, "is_open", False)):
-                retarget_fn = getattr(self.pip, "retarget", None)
-                retargeted = False
-                if callable(retarget_fn):
-                    retargeted = retarget_fn(source, title) is not False
+                retargeted = self._preview_retarget(source, title, badge)
                 if not retargeted:
-                    self.pip.open(source, title, width=width, height=height)
+                    self._preview_open(source, title, width, height, badge)
             else:
-                self.pip.open(source, title, width=width, height=height)
+                self._preview_open(source, title, width, height, badge)
+            self._apply_preview_badge(badge)
         except Exception as exc:
             return failure(str(exc), resolved_source=source, title=title)
 

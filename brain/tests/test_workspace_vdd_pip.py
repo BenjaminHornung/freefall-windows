@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import json
 import sys
 import time
@@ -19,6 +20,7 @@ from freefall.workspace import (
     classify_virtual_adapter,
     compute_aspect_fit_rect,
     compute_offscreen_origin,
+    compute_pip_layout,
     detect_displays,
     detect_rdp_child_session_support,
     detect_vdd_displays,
@@ -78,6 +80,7 @@ class FakeBackend:
         self.windows: dict[int, dict[str, object]] = {}
         self.placed: list[tuple[int, tuple[int, int, int, int], bool]] = []
         self.launched: list[tuple[str, list[str], float]] = []
+        self.focused: list[int] = []
         self._next_hwnd = 500
 
     def add_window(
@@ -122,6 +125,12 @@ class FakeBackend:
 
     def is_window(self, hwnd: int) -> bool:
         return int(hwnd) in self.windows
+
+    def focus_window(self, hwnd: int) -> bool:
+        if int(hwnd) not in self.windows:
+            return False
+        self.focused.append(int(hwnd))
+        return True
 
     def place_window(
         self,
@@ -793,8 +802,275 @@ def test_pip_preview_update_thumbnail_dest_letterboxes_with_source_size(monkeypa
     assert preview._update_thumbnail_dest(1234) is True
     assert captured["queried_thumb"] == 77
     assert captured["updated_thumb"] == 77
-    assert captured["dest"] == (0, 75, 800, 525)
+    expected_thumb = compute_pip_layout(800, 600, 1280, 720)["thumb"]
+    assert expected_thumb == (6, 59, 794, 502)
+    assert captured["dest"] == expected_thumb
+    assert expected_thumb[3] <= compute_pip_layout(800, 600, 1280, 720)["footer"][1]
     assert int(captured["flags"]) & pip_module.DWM_TNP_RECTDESTINATION
+
+
+def test_compute_pip_layout_places_thumb_above_footer_and_buttons_inside():
+    layout = compute_pip_layout(800, 600, 1280, 720)
+    assert set(layout) == {"thumb", "footer", "btn_unpark", "btn_focus", "btn_close"}
+
+    footer = layout["footer"]
+    assert footer == (0, 562, 800, 600)
+    thumb = layout["thumb"]
+    assert thumb == (6, 59, 794, 502)
+    assert thumb[3] <= footer[1]
+    thumb_w = thumb[2] - thumb[0]
+    thumb_h = thumb[3] - thumb[1]
+    assert thumb_w > 0 and thumb_h > 0
+    assert abs(thumb_w * 720 - thumb_h * 1280) <= 1280
+    assert thumb[0] >= 6 and thumb[1] >= 6
+    assert thumb[2] <= 800 - 6 and thumb[3] <= footer[1] - 6
+
+    buttons = [layout["btn_unpark"], layout["btn_focus"], layout["btn_close"]]
+    for rect in buttons:
+        assert rect[2] > rect[0] and rect[3] > rect[1]
+        assert footer[0] <= rect[0] and rect[2] <= footer[2]
+        assert footer[1] <= rect[1] and rect[3] <= footer[3]
+    assert buttons[0][2] < buttons[1][0]
+    assert buttons[1][2] < buttons[2][0]
+
+
+def test_compute_pip_layout_honors_footer_height_and_pad():
+    layout = compute_pip_layout(400, 300, 100, 100, footer_height=50, pad=0)
+    assert layout["footer"] == (0, 250, 400, 300)
+    assert layout["thumb"] == (75, 0, 325, 250)
+    assert layout["thumb"][3] <= layout["footer"][1]
+
+
+@pytest.mark.parametrize(
+    ("client_w", "client_h"),
+    [
+        (0, 0),
+        (1, 1),
+        (10, 5),
+        (40, 20),
+        (60, 38),
+        (120, 40),
+        (0, 100),
+        (100, 0),
+        (-10, -20),
+    ],
+)
+def test_compute_pip_layout_small_dimensions_are_resilient(client_w, client_h):
+    layout = compute_pip_layout(client_w, client_h, 1280, 720)
+    max_w = max(0, client_w)
+    max_h = max(0, client_h)
+    for name, (left, top, right, bottom) in layout.items():
+        assert 0 <= left <= right <= max_w, name
+        assert 0 <= top <= bottom <= max_h, name
+
+    thumb = layout["thumb"]
+    footer = layout["footer"]
+    assert thumb[3] <= footer[1]
+    assert footer[1] >= 0 and footer[3] == max_h
+
+    unpark = layout["btn_unpark"]
+    focus = layout["btn_focus"]
+    close = layout["btn_close"]
+    assert unpark[2] <= focus[0]
+    assert focus[2] <= close[0]
+    for rect in (unpark, focus, close):
+        assert footer[1] <= rect[1] <= rect[3] <= footer[3]
+
+
+def test_pip_layout_button_hit_testing_and_point_decoding():
+    layout = compute_pip_layout(640, 400, 1280, 720)
+    for name in ("unpark", "focus", "close"):
+        left, top, right, bottom = layout[f"btn_{name}"]
+        center_x = (left + right) // 2
+        center_y = (top + bottom) // 2
+        assert pip_module._hit_test_pip_button(layout, center_x, center_y) == name
+    assert pip_module._hit_test_pip_button(layout, 2, 2) is None
+    assert pip_module._hit_test_pip_button(layout, 639, 399) is None
+    assert pip_module._hit_test_pip_button(compute_pip_layout(0, 0, 0, 0), 0, 0) is None
+
+    lparam = (123 << 16) | (456 & 0xFFFF)
+    assert pip_module._client_point_from_lparam(lparam) == (456, 123)
+    negative = ((-5) & 0xFFFF) | (((-9) & 0xFFFF) << 16)
+    assert pip_module._client_point_from_lparam(negative) == (-5, -9)
+
+
+def test_pip_preview_footer_controls_dispatch_callbacks_and_hover(monkeypatch):
+    class FakeUser32:
+        def __init__(self) -> None:
+            self.invalidated: list[int] = []
+            self.destroyed: list[int] = []
+            self.tracked = 0
+
+        @staticmethod
+        def _int(value):
+            return int(value.value or 0) if hasattr(value, "value") else int(value or 0)
+
+        def GetClientRect(self, _hwnd, rect_ptr):
+            rect = rect_ptr._obj
+            rect.left = 0
+            rect.top = 0
+            rect.right = 640
+            rect.bottom = 400
+            return 1
+
+        def InvalidateRect(self, hwnd, _rect, _erase):
+            self.invalidated.append(self._int(hwnd))
+            return 1
+
+        def TrackMouseEvent(self, _track_ptr):
+            self.tracked += 1
+            return 1
+
+        def DestroyWindow(self, hwnd):
+            self.destroyed.append(self._int(hwnd))
+            return 1
+
+    fake_user32 = FakeUser32()
+    fake_runtime = types.SimpleNamespace(user32=fake_user32)
+    monkeypatch.setattr(pip_module, "_get_win32", lambda: fake_runtime)
+
+    preview = PipPreviewWindow()
+    calls: list[str] = []
+    preview.on_unpark = lambda: calls.append("unpark")
+    preview.on_focus = lambda: calls.append("focus")
+    preview.on_close = lambda: calls.append("close")
+    hwnd = 4321
+    layout = compute_pip_layout(640, 400, 0, 0)
+
+    def click_lparam(name: str) -> int:
+        left, top, right, bottom = layout[f"btn_{name}"]
+        x = (left + right) // 2
+        y = (top + bottom) // 2
+        return ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+
+    handled, result = preview._handle_window_message(
+        hwnd, pip_module.WM_MOUSEMOVE, 0, click_lparam("unpark")
+    )
+    assert handled is True and result == 0
+    assert preview._hover_button == "unpark"
+    assert fake_user32.tracked == 1
+    assert fake_user32.invalidated == [hwnd]
+
+    preview._handle_window_message(hwnd, pip_module.WM_MOUSEMOVE, 0, click_lparam("close"))
+    assert preview._hover_button == "close"
+    preview._handle_window_message(hwnd, pip_module.WM_MOUSELEAVE, 0, 0)
+    assert preview._hover_button is None
+
+    preview._handle_window_message(hwnd, pip_module.WM_LBUTTONUP, 0, click_lparam("unpark"))
+    preview._handle_window_message(hwnd, pip_module.WM_LBUTTONUP, 0, click_lparam("focus"))
+    assert calls == ["unpark", "focus"]
+    assert fake_user32.destroyed == []
+
+    preview._handle_window_message(hwnd, pip_module.WM_LBUTTONUP, 0, click_lparam("close"))
+    assert calls == ["unpark", "focus", "close"]
+    assert fake_user32.destroyed == [hwnd]
+
+    other = PipPreviewWindow()
+    close_calls: list[str] = []
+    other.on_close = lambda: close_calls.append("close")
+    other._handle_window_message(hwnd, pip_module.WM_CLOSE, 0, 0)
+    other._handle_window_message(hwnd, pip_module.WM_CLOSE, 0, 0)
+    assert close_calls == ["close"]
+    assert fake_user32.destroyed == [hwnd, hwnd, hwnd]
+
+
+def test_apply_dwm_window_attributes_uses_win11_tokens_and_ignores_failures():
+    class FakeDwm:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, int, int]] = []
+
+        def DwmSetWindowAttribute(self, _hwnd, attribute, ptr, size):
+            value = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value
+            self.calls.append((int(attribute), int(value), int(size)))
+            return 0
+
+    dwm = FakeDwm()
+    pip_module._apply_dwm_window_attributes(types.SimpleNamespace(dwmapi=dwm), 99)
+    assert dwm.calls == [
+        (20, 1, 4),
+        (33, 2, 4),
+        (34, 0x004672FF, 4),
+        (35, 0x00261F1D, 4),
+        (36, 0x00F7F4F3, 4),
+    ]
+
+    class FailingDwm:
+        def DwmSetWindowAttribute(self, *_args):
+            raise OSError("unsupported")
+
+    pip_module._apply_dwm_window_attributes(types.SimpleNamespace(dwmapi=FailingDwm()), 99)
+    pip_module._apply_dwm_window_attributes(types.SimpleNamespace(dwmapi=object()), 99)
+
+    assert pip_module.PIP_COLOR_CANVAS == 0x001C1715
+    assert pip_module.PIP_COLOR_FOOTER == 0x00261F1D
+    assert pip_module.PIP_COLOR_HAIRLINE == 0x00382E2B
+    assert pip_module.PIP_COLOR_HOVER == 0x004A3C38
+    assert pip_module.PIP_COLOR_ACCENT == 0x004672FF
+    assert pip_module.PIP_COLOR_LIVE_DOT == 0x008BC938
+    assert pip_module.PIP_COLOR_TEXT_PRIMARY == 0x00F7F4F3
+    assert pip_module.PIP_COLOR_TEXT_SECONDARY == 0x00B5A9A4
+    assert pip_module.PIP_COLOR_CLOSE_HOVER == 0x005A36E3
+
+
+def test_pip_preview_open_signature_is_backward_compatible():
+    parameters = inspect.signature(PipPreviewWindow.open).parameters
+    assert list(parameters)[:5] == ["self", "source_hwnd", "title", "width", "height"]
+    assert parameters["width"].default == 640
+    assert parameters["height"].default == 400
+    assert parameters["badge"].default == "PiP"
+    assert parameters["on_unpark"].default is None
+    assert parameters["on_focus"].default is None
+    assert parameters["on_close"].default is None
+
+
+def test_manager_wires_pip_footer_controls_and_mode_badges(monkeypatch):
+    display = _display(
+        1, primary=True, width=1920, height=1080, work_width=1920, work_height=1040
+    )
+    manager, backend, preview = _make_manager(monkeypatch, [display])
+    backend.add_window(111, "Notes - Notepad", rect=(20, 30, 800, 600))
+
+    assert manager.handle_op("create", mode="pip")["ok"] is True
+    assert manager.handle_op("attach", target="notepad")["parked_offscreen"] is True
+    restored_rect = manager.workspace_rect
+    assert restored_rect is not None
+    popped = manager.handle_op("pip_open", width=640, height=400)
+    assert popped["ok"] is True
+    assert popped["parked_offscreen"] is True
+    assert preview.badge == "PiP \u00b7 Offscreen"
+    assert callable(preview.on_unpark)
+    assert callable(preview.on_focus)
+    assert callable(preview.on_close)
+    assert manager._parked_hwnds == {111}
+
+    preview.on_unpark()
+    assert manager._parked_hwnds == set()
+    assert backend.windows[111]["rect"] == restored_rect
+    assert preview.badge == "PiP \u00b7 Visible"
+
+    manager.park_window_offscreen(111)
+    assert manager._parked_hwnds == {111}
+    preview.on_focus()
+    assert manager._parked_hwnds == set()
+    assert backend.focused == [111]
+    assert backend.windows[111]["rect"] == restored_rect
+    assert preview.badge == "PiP \u00b7 Visible"
+
+    manager.park_window_offscreen(111)
+    assert preview.is_open is True
+    preview.on_close()
+    assert manager._parked_hwnds == set()
+    assert backend.windows[111]["rect"] == restored_rect
+    assert preview.close_calls >= 1
+    assert preview.is_open is False
+    assert manager.workspace_rect is None
+    assert manager.attached_hwnds == []
+    assert manager.active_hwnd is None
+
+    manager.mode = "vdd"
+    assert manager._pip_mode_badge() == "PiP \u00b7 VDD"
+    manager.mode = "pip"
+    assert manager._pip_mode_badge() == "PiP \u00b7 Visible"
 
 
 @pytest.mark.parametrize(
