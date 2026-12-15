@@ -161,8 +161,8 @@ impl WinDriveActuator {
         up: bool,
     ) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-            VIRTUAL_KEY,
+            MapVirtualKeyW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
         };
         let mut flags = windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0);
         if ext {
@@ -171,12 +171,13 @@ impl WinDriveActuator {
         if up {
             flags |= KEYEVENTF_KEYUP;
         }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: OUR_TAG,
@@ -220,6 +221,86 @@ impl WinDriveActuator {
     }
 }
 
+pub fn read_clipboard_text() -> Result<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        const CF_UNICODETEXT_U32: u32 = 13;
+
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                anyhow::bail!("OpenClipboard failed");
+            }
+            let res = (|| -> Result<String> {
+                let handle = GetClipboardData(CF_UNICODETEXT_U32)?;
+                let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                let ptr = GlobalLock(hmem) as *const u16;
+                if ptr.is_null() {
+                    return Ok(String::new());
+                }
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice);
+                let _ = GlobalUnlock(hmem);
+                Ok(text)
+            })();
+            let _ = CloseClipboard();
+            let _ = HANDLE::default();
+            res
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("Win32 clipboard only runs on Windows")
+    }
+}
+
+pub fn write_clipboard_text(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        const CF_UNICODETEXT_U32: u32 = 13;
+
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * 2;
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                anyhow::bail!("OpenClipboard failed");
+            }
+            let res = (|| -> Result<()> {
+                let _ = EmptyClipboard();
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)?;
+                let dst = GlobalLock(hmem) as *mut u16;
+                if dst.is_null() {
+                    anyhow::bail!("GlobalLock returned null");
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hmem);
+                SetClipboardData(CF_UNICODETEXT_U32, HANDLE(hmem.0))?;
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            res
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        anyhow::bail!("Win32 clipboard only runs on Windows")
+    }
+}
+
 impl InputActuator for WinDriveActuator {
     fn execute_drive(
         &mut self,
@@ -229,11 +310,27 @@ impl InputActuator for WinDriveActuator {
     ) -> Result<()> {
         #[cfg(windows)]
         {
+            use windows::Win32::Foundation::POINT;
             use windows::Win32::UI::Input::KeyboardAndMouse::{
                 MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
                 MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
                 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
                 MOUSEEVENTF_WHEEL,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+
+            let ghost_return = std::env::var("FREEFALL_GHOST_RETURN").as_deref() == Ok("1");
+            let saved_cursor = if ghost_return
+                && matches!(
+                    cmd,
+                    ParsedCommand::Click { .. }
+                        | ParsedCommand::Double { .. }
+                        | ParsedCommand::Scroll { .. }
+                ) {
+                let mut pt = POINT::default();
+                unsafe { GetCursorPos(&mut pt).ok().map(|_| pt) }
+            } else {
+                None
             };
 
             let abs_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
@@ -281,12 +378,12 @@ impl InputActuator for WinDriveActuator {
                         Self::mouse_event(a1, b1, 0, abs_flags),
                         Self::mouse_event(a1, b1, 0, abs_flags | MOUSEEVENTF_LEFTDOWN),
                     ])?;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    for step in 1..=8 {
-                        let ix = a1 + ((a2 - a1) * step) / 8;
-                        let iy = b1 + ((b2 - b1) * step) / 8;
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    for step in 1..=6 {
+                        let ix = a1 + ((a2 - a1) * step) / 6;
+                        let iy = b1 + ((b2 - b1) * step) / 6;
                         Self::dispatch_inputs(&[Self::mouse_event(ix, iy, 0, abs_flags)])?;
-                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        std::thread::sleep(std::time::Duration::from_millis(4));
                     }
                     Self::dispatch_inputs(&[Self::mouse_event(
                         a2,
@@ -299,7 +396,6 @@ impl InputActuator for WinDriveActuator {
                     let (ax, ay) = map_xy(*x, *y);
                     let mut seq = vec![Self::mouse_event(ax, ay, 0, abs_flags)];
                     if *dy != 0 {
-                        // Positive dy scrolls down in Freefall/Quartz convention; Win32 WHEEL_DELTA (+120) is up.
                         let delta = ((-*dy) * 120) as i32 as u32;
                         seq.push(Self::mouse_event(ax, ay, delta, MOUSEEVENTF_WHEEL));
                     }
@@ -310,11 +406,36 @@ impl InputActuator for WinDriveActuator {
                     Self::dispatch_inputs(&seq)?;
                 }
                 ParsedCommand::TypeText { text } => {
-                    let mut seq = Vec::with_capacity(text.len() * 2);
-                    for unit in text.encode_utf16() {
-                        seq.extend_from_slice(&Self::key_unicode_pair(unit));
+                    let use_fast_paste = text.chars().count() >= 32
+                        && !text.contains('\t')
+                        && std::env::var("FREEFALL_FAST_PASTE").as_deref() != Ok("0");
+                    let pasted = if use_fast_paste {
+                        let prev = read_clipboard_text().ok();
+                        if write_clipboard_text(text).is_ok() {
+                            let paste_res = Self::dispatch_inputs(&[
+                                Self::key_vk_event(0xA2, false, false), // VK_LCONTROL
+                                Self::key_vk_event(0x56, false, false), // 'V'
+                                Self::key_vk_event(0x56, false, true),
+                                Self::key_vk_event(0xA2, false, true),
+                            ]);
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                            if let Some(old_clip) = prev {
+                                let _ = write_clipboard_text(&old_clip);
+                            }
+                            paste_res.is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !pasted {
+                        let mut seq = Vec::with_capacity(text.len() * 2);
+                        for unit in text.encode_utf16() {
+                            seq.extend_from_slice(&Self::key_unicode_pair(unit));
+                        }
+                        Self::dispatch_inputs(&seq)?;
                     }
-                    Self::dispatch_inputs(&seq)?;
                 }
                 ParsedCommand::Press { keys } => {
                     let mut vks = Vec::with_capacity(keys.len());
@@ -353,7 +474,16 @@ impl InputActuator for WinDriveActuator {
                 ParsedCommand::Wait { ms } => {
                     std::thread::sleep(std::time::Duration::from_millis(*ms as u64));
                 }
-                ParsedCommand::Inspect { .. } | ParsedCommand::NonInput { .. } => {}
+                ParsedCommand::WaitChange { .. }
+                | ParsedCommand::WaitUi { .. }
+                | ParsedCommand::Inspect { .. }
+                | ParsedCommand::NonInput { .. } => {}
+            }
+
+            if let Some(pt) = saved_cursor {
+                unsafe {
+                    let _ = SetCursorPos(pt.x, pt.y);
+                }
             }
             Ok(())
         }

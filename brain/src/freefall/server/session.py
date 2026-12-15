@@ -1,10 +1,15 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import base64
 import json
 import math
+import os
 import struct
+import subprocess
+import sys
 import uuid
+from collections import deque
 from dataclasses import asdict
 from io import BytesIO
 
@@ -14,6 +19,7 @@ from .._jpeg import jpeg_size
 from .._win32 import KeepAwake
 from ..audio.stt import make_stt
 from ..brain import BrainConfig
+from ..capture.annotate import crop_zoom_jpeg, draw_set_of_mark, format_ui_tree_compact
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..decide import Question, get_decider
@@ -67,6 +73,8 @@ class Session:
         self.guard_refresh = None
         self.guard_stopped = False
         self._pointer = None
+        self._cdp = None
+        self.recent_events = deque(maxlen=16)
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -282,6 +290,16 @@ class Session:
                 await self.live_stop()
             case "ax.result":
                 self.resolve(d["query_id"], d)
+            case "ax.act.result":
+                self.resolve(d["req_id"], d)
+            case "ocr.result":
+                self.resolve(d["query_id"], d)
+            case "window.op.result":
+                self.resolve(d["req_id"], d)
+            case "clipboard.result":
+                self.resolve(d["req_id"], d)
+            case "window.event":
+                self.recent_events.append(dict(d))
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
@@ -474,6 +492,8 @@ class Session:
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
         one is set; the frontmost app only without a target), in frame px."""
+        if self.local or "ax.query" not in self.capabilities:
+            return []
         key = "ax_" + uuid.uuid4().hex
         reply = await self.request(key, "ax.query", 2.0, query_id=key)
         if not reply:
@@ -484,6 +504,137 @@ class Session:
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+
+    async def ax_act(self, id: str, action: str = "invoke", value: str | None = None):
+        if "ax.act" not in self.capabilities:
+            raise ValueError("connected client does not support ax.act")
+        key = "axact_" + uuid.uuid4().hex
+        payload = {"req_id": key, "id": id, "action": action}
+        if value is not None:
+            payload["value"] = value
+        reply = await self.request(key, "ax.act", 5.0, **payload)
+        return reply or {"ok": False, "error": "ax.act timed out"}
+
+    async def ocr_query(self, query: str | None = None, rect=None):
+        if "ocr.query" not in self.capabilities:
+            return {"lines": [], "frame": None, "elapsed_ms": 0.0}
+        key = "ocr_" + uuid.uuid4().hex
+        payload = {"query_id": key}
+        if query is not None:
+            payload["query"] = query
+        if rect is not None:
+            payload["rect"] = list(rect)
+        reply = await self.request(key, "ocr.query", 5.0, **payload)
+        return reply or {"lines": [], "frame": None, "elapsed_ms": 0.0}
+
+    def _get_cdp(self, cdp_url: str | None = None):
+        if self._cdp is None:
+            from ..browser import CdpBrowser
+
+            self._cdp = CdpBrowser(cdp_url)
+        elif cdp_url:
+            self._cdp.base_url = cdp_url.rstrip("/")
+        return self._cdp
+
+    async def _local_window_op(self, op: str, **args):
+        if op == "set_target":
+            target = (args.get("target") or "").strip() or None
+            self.target_app = target
+            return {"ok": True, "target_app": target}
+        if op == "set_display":
+            did = int(args.get("display_id") or 1)
+            self.display = did
+            return {"ok": True, "display_id": did}
+        if op == "launch":
+            exe = (args.get("exe") or "").strip()
+            if not exe:
+                raise ValueError("launch requires exe")
+            cmd = [exe, *[str(a) for a in (args.get("args") or [])]]
+            kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            if sys.platform == "win32" and args.get("background", True):
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 4  # SW_SHOWNOACTIVATE
+                kw["startupinfo"] = si
+            proc = subprocess.Popen(cmd, **kw)
+            return {"ok": True, "pid": proc.pid}
+        if op in ("list", "focus"):
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                wins = []
+
+                def _cb(hwnd, _lp):
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    n = user32.GetWindowTextLengthW(hwnd)
+                    if n <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    user32.GetWindowTextW(hwnd, buf, n + 1)
+                    rc = wintypes.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                    if rc.right > rc.left and rc.bottom > rc.top:
+                        wins.append(
+                            {
+                                "id": int(hwnd),
+                                "title": buf.value,
+                                "exe": "",
+                                "rect": [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top],
+                            }
+                        )
+                    return True
+
+                enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)(_cb)
+                user32.EnumWindows(enum_proc, 0)
+                if op == "list":
+                    return {"ok": True, "windows": wins}
+                needle = (args.get("target") or "").lower()
+                match = next((w for w in wins if needle in w["title"].lower()), None)
+                if not match:
+                    raise ValueError(f"window {args.get('target')!r} not found")
+                user32.SetForegroundWindow(match["id"])
+                return {"ok": True, **match}
+            return {"ok": True, "windows": []}
+        raise ValueError(f"unknown window op {op!r}")
+
+    async def _local_clipboard_op(self, op: str, text: str | None = None):
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            CF_UNICODETEXT = 13
+            if not user32.OpenClipboard(0):
+                raise RuntimeError("OpenClipboard failed")
+            try:
+                if op == "read":
+                    handle = user32.GetClipboardData(CF_UNICODETEXT)
+                    if not handle:
+                        return {"ok": True, "text": ""}
+                    ptr = kernel32.GlobalLock(handle)
+                    if not ptr:
+                        return {"ok": True, "text": ""}
+                    try:
+                        return {"ok": True, "text": ctypes.wstring_at(ptr)}
+                    finally:
+                        kernel32.GlobalUnlock(handle)
+                if op == "write":
+                    val = "" if text is None else str(text)
+                    data = (val + "\0").encode("utf-16-le")
+                    user32.EmptyClipboard()
+                    hmem = kernel32.GlobalAlloc(0x0002, len(data))
+                    ptr = kernel32.GlobalLock(hmem)
+                    ctypes.memmove(ptr, data, len(data))
+                    kernel32.GlobalUnlock(hmem)
+                    user32.SetClipboardData(CF_UNICODETEXT, hmem)
+                    return {"ok": True}
+            finally:
+                user32.CloseClipboard()
+        raise ValueError("clipboard requires connected Windows client or Windows host")
 
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard
@@ -535,6 +686,9 @@ class Session:
     async def close(self):
         await self.stop(False)
         await self.live_stop()
+        if self._cdp is not None:
+            await self._cdp.close()
+            self._cdp = None
         if self._pointer is not None and hasattr(self._pointer, "close"):
             await self._pointer.close()
             self._pointer = None
@@ -574,13 +728,57 @@ class Session:
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 f = self.ring.newest()
-                return dict(
-                    jpeg=f.b64(),
+                crop = args.get("crop")
+                zoom = float(args.get("zoom") or 1.0)
+                max_edge = args.get("max_edge")
+                quality = int(args.get("quality") or 78)
+                annotate_ui = bool(args.get("annotate_ui"))
+                include_ui_tree = bool(args.get("include_ui_tree"))
+                include_ocr = bool(args.get("include_ocr"))
+
+                raw_elements = None
+                if (annotate_ui or include_ui_tree) and "ax.query" in self.capabilities:
+                    raw_elements = await self.ax_query()
+
+                jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+                    f.jpeg,
+                    crop=crop,
+                    zoom=zoom,
+                    max_edge=int(max_edge) if max_edge else None,
+                    quality=quality,
+                )
+                if annotate_ui and raw_elements:
+                    jpeg_bytes = draw_set_of_mark(
+                        jpeg_bytes,
+                        raw_elements,
+                        crop=crop,
+                        zoom=zoom,
+                        quality=quality,
+                    )
+
+                b64 = (
+                    f.b64()
+                    if jpeg_bytes is f.jpeg
+                    else base64.b64encode(jpeg_bytes).decode()
+                )
+                out = dict(
+                    jpeg=b64,
+                    width=out_w,
+                    height=out_h,
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                if include_ui_tree:
+                    out["ui_tree"] = format_ui_tree_compact(raw_elements or [])
+                if include_ocr:
+                    ocr_res = await self.ocr_query()
+                    out["ocr"] = ocr_res.get("lines", []) if ocr_res else []
+                if self.recent_events:
+                    out["events"] = list(self.recent_events)
+                    self.recent_events.clear()
+                return out
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
             case "task_status":
@@ -598,6 +796,10 @@ class Session:
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)
+                return_frame = bool(args.get("return_frame", False))
+                wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
+                annotate_ui = bool(args.get("annotate_ui", False))
+                before_seq = self.ring.newest().seq if self.ring.newest() else 0
 
                 async def act():
                     await self.fresh()
@@ -605,13 +807,162 @@ class Session:
 
                 self.job = asyncio.create_task(act())
                 try:
-                    return await self.job
+                    results = await self.job
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
                     raise ValueError("interrupted")
                 finally:
                     await self.label("Listening")
+
+                if not return_frame:
+                    return results
+                if wait_change_ms > 0:
+                    await self.ring.wait_for(
+                        lambda f: f.seq > before_seq,
+                        min(10.0, wait_change_ms / 1000.0),
+                    )
+                return dict(
+                    results=results,
+                    frame=await self.call("observe", annotate_ui=annotate_ui),
+                )
+            case "ui":
+                sub = str(args.get("subop") or "tree")
+                if sub == "tree":
+                    elements = await self.ax_query()
+                    return dict(
+                        elements=format_ui_tree_compact(elements or []),
+                        windows=self.ax_windows,
+                        frame=self.ax_frame,
+                    )
+                if sub == "act":
+                    el_id = args.get("id")
+                    if not el_id:
+                        raise ValueError("ui act requires id")
+                    action = str(args.get("action") or "invoke")
+                    val = args.get("value")
+                    before_seq = self.ring.newest().seq if self.ring.newest() else 0
+                    if self.mode == "dry-run":
+                        res = {
+                            "ok": True,
+                            "dry_run": True,
+                            "id": el_id,
+                            "action": action,
+                            "value": val,
+                        }
+                    else:
+                        res = await self.ax_act(el_id, action, val)
+                    if args.get("return_frame"):
+                        wait_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 600)
+                        if wait_ms > 0:
+                            await self.ring.wait_for(
+                                lambda f: f.seq > before_seq,
+                                min(10.0, wait_ms / 1000.0),
+                            )
+                        res = dict(res)
+                        res["frame"] = await self.call("observe")
+                    return res
+                if sub == "find_text":
+                    return await self.ocr_query(
+                        query=args.get("query"), rect=args.get("rect")
+                    )
+                raise ValueError(f"unknown ui op {sub!r}")
+            case "window":
+                sub = str(args.get("subop") or "list")
+                if "window.op" in self.capabilities and not self.local:
+                    key = "win_" + uuid.uuid4().hex
+                    reply = await self.request(
+                        key,
+                        "window.op",
+                        5.0,
+                        req_id=key,
+                        op=sub,
+                        target=args.get("target"),
+                        exe=args.get("exe"),
+                        args=list(args.get("args") or []),
+                        background=bool(args.get("background", True)),
+                        display_id=args.get("display_id"),
+                    )
+                    if reply and reply.get("ok"):
+                        if sub == "set_target":
+                            self.target_app = reply.get("data", {}).get("target_app")
+                        elif sub == "set_display":
+                            did = reply.get("data", {}).get("display_id")
+                            if did is not None:
+                                self.display = did
+                    return reply or {"ok": False, "error": "window.op timed out"}
+                return await self._local_window_op(sub, **args)
+            case "clipboard":
+                sub = str(args.get("subop") or "read")
+                if "clipboard.op" in self.capabilities and not self.local:
+                    key = "clip_" + uuid.uuid4().hex
+                    reply = await self.request(
+                        key,
+                        "clipboard.op",
+                        3.0,
+                        req_id=key,
+                        op=sub,
+                        text=args.get("text"),
+                    )
+                    return reply or {"ok": False, "error": "clipboard.op timed out"}
+                return await self._local_clipboard_op(sub, text=args.get("text"))
+            case "browser":
+                cdp = self._get_cdp(args.get("cdp_url"))
+                sub = str(args.get("subop") or "snapshot")
+                if sub == "tabs":
+                    return {"tabs": await cdp.list_tabs(args.get("cdp_url"))}
+                if sub == "launch":
+                    return await cdp.launch(
+                        browser=str(args.get("browser") or "auto"),
+                        port=int(args.get("port") or 9222),
+                        headless=bool(args.get("headless", False)),
+                        url=args.get("url"),
+                    )
+                if sub == "navigate":
+                    return await cdp.navigate(
+                        str(args.get("url") or "about:blank"),
+                        tab_id=args.get("tab_id"),
+                        cdp_url=args.get("cdp_url"),
+                    )
+                if sub == "snapshot":
+                    return await cdp.snapshot(
+                        tab_id=args.get("tab_id"),
+                        cdp_url=args.get("cdp_url"),
+                    )
+                if sub == "click":
+                    return await cdp.click(
+                        str(args.get("ref") or ""),
+                        tab_id=args.get("tab_id"),
+                        cdp_url=args.get("cdp_url"),
+                    )
+                if sub == "fill":
+                    return await cdp.fill(
+                        str(args.get("ref") or ""),
+                        str(args.get("text") or ""),
+                        tab_id=args.get("tab_id"),
+                        cdp_url=args.get("cdp_url"),
+                    )
+                if sub == "press":
+                    return await cdp.press(
+                        str(args.get("key") or "Enter"),
+                        tab_id=args.get("tab_id"),
+                        cdp_url=args.get("cdp_url"),
+                    )
+                if sub == "eval":
+                    return {
+                        "value": await cdp.eval(
+                            str(args.get("script") or ""),
+                            tab_id=args.get("tab_id"),
+                            cdp_url=args.get("cdp_url"),
+                        )
+                    }
+                if sub == "screenshot":
+                    b64 = await cdp.screenshot(
+                        tab_id=args.get("tab_id"),
+                        cdp_url=args.get("cdp_url"),
+                    )
+                    return {"jpeg": b64}
+                raise ValueError(f"unknown browser op {sub!r}")
             case "decide":
                 answers = await get_decider(self.cfg.decider, self.cfg).decide(
                     [Question(**q) for q in args["questions"]],

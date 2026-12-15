@@ -13,8 +13,9 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::media::{write_header_at, MediaFrame, MediaKind, HEADER_LEN};
 use crate::protocol::{
-    build_client_state, AxResultData, BrainEvent, CommandResultItem, Envelope, MediaFrameMetaData,
-    SessionCreateData,
+    build_client_state, AxActResultData, AxResultData, BrainEvent, ClipboardResultData,
+    CommandResultItem, Envelope, MediaFrameMetaData, OcrResultData, SessionCreateData,
+    WindowOpResultData,
 };
 
 pub fn unix_ts_now() -> f64 {
@@ -164,6 +165,30 @@ impl SessionHandle {
 
     pub async fn send_ax_result(&self, result: AxResultData) -> Result<()> {
         self.send_event("ax.result", serde_json::to_value(result)?).await
+    }
+
+    pub async fn send_ax_act_result(&self, result: AxActResultData) -> Result<()> {
+        self.send_event("ax.act.result", serde_json::to_value(result)?).await
+    }
+
+    pub async fn send_ocr_result(&self, result: OcrResultData) -> Result<()> {
+        self.send_event("ocr.result", serde_json::to_value(result)?).await
+    }
+
+    pub async fn send_window_op_result(&self, result: WindowOpResultData) -> Result<()> {
+        self.send_event("window.op.result", serde_json::to_value(result)?).await
+    }
+
+    pub async fn send_clipboard_result(&self, result: ClipboardResultData) -> Result<()> {
+        self.send_event("clipboard.result", serde_json::to_value(result)?).await
+    }
+
+    pub async fn send_window_event(&self, kind: &str, title: &str, exe: &str) -> Result<()> {
+        self.send_event(
+            "window.event",
+            json!({ "kind": kind, "title": title, "exe": exe }),
+        )
+        .await
     }
 
     pub async fn close(&self) -> Result<()> {

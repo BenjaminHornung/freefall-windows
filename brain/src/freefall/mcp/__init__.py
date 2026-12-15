@@ -112,9 +112,24 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     )
 
     @m.tool()
-    async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
-        data = await bridge.call("observe")
+    async def freefall_observe(
+        crop: list[int] | None = None,
+        zoom: float = 1.0,
+        annotate_ui: bool = False,
+        include_ui_tree: bool = False,
+        include_ocr: bool = False,
+        max_edge: int | None = None,
+    ):
+        """Return the latest JPEG (optionally cropped/zoomed/SoM-annotated), frame metadata, and optional UI/OCR tree."""
+        data = await bridge.call(
+            "observe",
+            crop=crop,
+            zoom=zoom,
+            annotate_ui=annotate_ui,
+            include_ui_tree=include_ui_tree,
+            include_ocr=include_ocr,
+            max_edge=max_edge,
+        )
         jpeg = data.pop("jpeg")
         return [
             TextContent(type="text", text=json.dumps(data)),
@@ -144,17 +159,149 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
-        return await bridge.call("act", lines=lines)
+    async def freefall_act(
+        lines: list[str],
+        return_frame: bool = False,
+        wait_change_ms: int = 800,
+        annotate_ui: bool = False,
+    ):
+        """Run validated command lines in order through safety in the current mode. Set return_frame=True to auto-observe in one turn."""
+        res = await bridge.call(
+            "act",
+            lines=lines,
+            return_frame=return_frame,
+            wait_change_ms=wait_change_ms,
+            annotate_ui=annotate_ui,
+        )
+        if not return_frame:
+            return res
+        frame = res.pop("frame")
+        jpeg = frame.pop("jpeg")
+        return [
+            TextContent(type="text", text=json.dumps({"results": res["results"], "frame": frame})),
+            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+        ]
 
     @m.tool()
-    async def freefall_point(instruction: str) -> list[str]:
+    async def freefall_point(
+        instruction: str,
+        return_frame: bool = False,
+        wait_change_ms: int = 800,
+    ):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
-        Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
-        and a client capturing one target app."""
+        Its clicks, moves and scrolls run through safety in the current mode. Set return_frame=True to auto-observe."""
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
-        return await bridge.call("act", lines=[f'point "{quoted}"'])
+        res = await bridge.call(
+            "act",
+            lines=[f'point "{quoted}"'],
+            return_frame=return_frame,
+            wait_change_ms=wait_change_ms,
+        )
+        if not return_frame:
+            return res
+        frame = res.pop("frame")
+        jpeg = frame.pop("jpeg")
+        return [
+            TextContent(type="text", text=json.dumps({"results": res["results"], "frame": frame})),
+            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+        ]
+
+    @m.tool()
+    async def freefall_ui(
+        op: Literal["tree", "act", "find_text"] = "tree",
+        id: str | None = None,
+        action: Literal["invoke", "click", "set_value", "toggle", "expand", "collapse", "select", "scroll", "focus"] = "invoke",
+        value: str | None = None,
+        query: str | None = None,
+        rect: list[int] | None = None,
+        return_frame: bool = False,
+        wait_change_ms: int = 600,
+    ):
+        """Zero-GPU X-Ray UI Automation + instant Windows offline OCR (find_text). Prefer before pixel clicks for standard Windows apps."""
+        res = await bridge.call(
+            "ui",
+            subop=op,
+            id=id,
+            action=action,
+            value=value,
+            query=query,
+            rect=rect,
+            return_frame=return_frame,
+            wait_change_ms=wait_change_ms,
+        )
+        if return_frame and isinstance(res, dict) and "frame" in res:
+            frame = res.pop("frame")
+            jpeg = frame.pop("jpeg")
+            return [
+                TextContent(type="text", text=json.dumps({**res, "frame": frame})),
+                ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+            ]
+        return res
+
+    @m.tool()
+    async def freefall_window(
+        op: Literal["list", "launch", "focus", "set_target", "set_display"] = "list",
+        target: str | None = None,
+        exe: str | None = None,
+        args: list[str] | None = None,
+        background: bool = True,
+        display_id: int | None = None,
+    ) -> dict:
+        """List windows, launch apps without stealing focus (background=True), focus windows, or switch target app / monitor."""
+        return await bridge.call(
+            "window",
+            subop=op,
+            target=target,
+            exe=exe,
+            args=args,
+            background=background,
+            display_id=display_id,
+        )
+
+    @m.tool()
+    async def freefall_clipboard(
+        op: Literal["read", "write"] = "read",
+        text: str | None = None,
+    ) -> dict:
+        """Read or write plain text in the Windows clipboard without extra roundtrips."""
+        return await bridge.call("clipboard", subop=op, text=text)
+
+    @m.tool()
+    async def freefall_browser(
+        op: Literal["tabs", "launch", "navigate", "snapshot", "click", "fill", "press", "eval", "screenshot"] = "snapshot",
+        url: str | None = None,
+        ref: str | None = None,
+        text: str | None = None,
+        key: str | None = None,
+        script: str | None = None,
+        tab_id: str | None = None,
+        cdp_url: str | None = None,
+        browser: str = "auto",
+        port: int = 9222,
+        headless: bool = False,
+    ):
+        """Fast CDP DOM/AX lane for Chrome, Edge, or Lightpanda (10x fewer tokens than screenshots). Use snapshot -> @eN refs -> click/fill."""
+        res = await bridge.call(
+            "browser",
+            subop=op,
+            url=url,
+            ref=ref,
+            text=text,
+            key=key,
+            script=script,
+            tab_id=tab_id,
+            cdp_url=cdp_url,
+            browser=browser,
+            port=port,
+            headless=headless,
+        )
+        if op == "screenshot" and isinstance(res, dict) and res.get("jpeg"):
+            jpeg = res.pop("jpeg")
+            return [
+                TextContent(type="text", text=json.dumps({"ok": True})),
+                ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+            ]
+        return res
 
     @m.tool()
     async def freefall_decide(questions: list[Decision]) -> list[dict]:

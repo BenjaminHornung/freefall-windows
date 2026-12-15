@@ -94,6 +94,8 @@ pub struct CommandResultItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AxElement {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub role: String,
     pub title: String,
     pub description: String,
@@ -102,6 +104,10 @@ pub struct AxElement {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -111,6 +117,49 @@ pub struct AxResultData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[i32; 2]>,
     pub elements: Vec<AxElement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AxActResultData {
+    pub req_id: String,
+    pub ok: bool,
+    pub error: String,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OcrLine {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrResultData {
+    pub query_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[i32; 2]>,
+    pub lines: Vec<OcrLine>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowOpResultData {
+    pub req_id: String,
+    pub ok: bool,
+    pub error: String,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClipboardResultData {
+    pub req_id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +202,38 @@ pub enum BrainEvent {
     },
     AxQuery {
         query_id: String,
+    },
+    AxAct {
+        req_id: String,
+        id: String,
+        action: String,
+        value: Option<String>,
+    },
+    OcrQuery {
+        query_id: String,
+        query: Option<String>,
+        rect: Option<[i32; 4]>,
+    },
+    WindowOp {
+        req_id: String,
+        op: String,
+        target: Option<String>,
+        exe: Option<String>,
+        args: Vec<String>,
+        background: bool,
+        display_id: Option<u32>,
+    },
+    ClipboardOp {
+        req_id: String,
+        op: String,
+        text: Option<String>,
+    },
+    ClockReport {
+        cmd_id: String,
+        obs: Option<f64>,
+        inf: Option<f64>,
+        disp: Option<f64>,
+        app: Option<f64>,
     },
     SafetyStarted {
         cmd_id: String,
@@ -224,6 +305,41 @@ impl BrainEvent {
             },
             "ax.query" => Self::AxQuery {
                 query_id: d.get("query_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            "ax.act" => Self::AxAct {
+                req_id: d.get("req_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                id: d.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                action: d.get("action").and_then(Value::as_str).unwrap_or("invoke").to_string(),
+                value: d.get("value").and_then(Value::as_str).map(ToString::to_string),
+            },
+            "ocr.query" => Self::OcrQuery {
+                query_id: d.get("query_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                query: d.get("query").and_then(Value::as_str).map(ToString::to_string),
+                rect: d.get("rect").and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok()),
+            },
+            "window.op" => Self::WindowOp {
+                req_id: d.get("req_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                op: d.get("op").and_then(Value::as_str).unwrap_or_default().to_string(),
+                target: d.get("target").and_then(Value::as_str).map(ToString::to_string),
+                exe: d.get("exe").and_then(Value::as_str).map(ToString::to_string),
+                args: d
+                    .get("args")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                    .unwrap_or_default(),
+                background: d.get("background").and_then(Value::as_bool).unwrap_or(true),
+                display_id: d.get("display_id").and_then(Value::as_u64).map(|v| v as u32),
+            },
+            "clipboard.op" => Self::ClipboardOp {
+                req_id: d.get("req_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                op: d.get("op").and_then(Value::as_str).unwrap_or("read").to_string(),
+                text: d.get("text").and_then(Value::as_str).map(ToString::to_string),
+            },
+            "clock.report" => Self::ClockReport {
+                cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                obs: d.get("obs").and_then(Value::as_f64),
+                inf: d.get("inf").and_then(Value::as_f64),
+                disp: d.get("disp").and_then(Value::as_f64),
+                app: d.get("app").and_then(Value::as_f64),
             },
             "computer.safety.started" => Self::SafetyStarted {
                 cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),

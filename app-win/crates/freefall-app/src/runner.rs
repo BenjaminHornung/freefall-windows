@@ -1,29 +1,35 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient};
-use freefall_core::commands::parse_command_line;
+use freefall_core::commands::{parse_command_line, ParsedCommand};
 use freefall_core::frame_gate::FrameGate;
 use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
 use freefall_core::protocol::{
-    AxResultData, BrainEvent, CommandResultItem, MediaFrameMetaData, SessionCreateData,
+    AxActResultData, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem, DisplayInfo,
+    MediaFrameMetaData, OcrResultData, SessionCreateData, WindowOpResultData,
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
-    AxProvider, BackgroundActuator, Capturer, CredentialStore, InputActuator, KeepAwakeGuard,
-    KeepAwakeProvider,
+    AxProvider, BackgroundActuator, CaptureTick, Capturer, CredentialStore, InputActuator,
+    KeepAwakeGuard, KeepAwakeProvider, PixelFormat,
 };
 use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_append, WinCapturer};
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
 use freefall_win_sys::hooks::start_interrupt_hooks;
-use freefall_win_sys::input_bg::WinBackgroundActuator;
-use freefall_win_sys::input_drive::WinDriveActuator;
+use freefall_win_sys::input_bg::{WinBackgroundActuator, WindowEventWatcher};
+use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, WinDriveActuator};
+use freefall_win_sys::ocr::OcrWorker;
+use freefall_win_sys::window_find::{focus_window, launch_app, list_visible_windows};
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 pub const KNOWN_CREDENTIAL_KEYS: &[&str] = &[
     "OPENROUTER_API_KEY",
@@ -53,6 +59,8 @@ pub enum UiBridgeEvent {
     Label(String),
     Say(String),
     InkRect { rect: [i32; 4], ttl_ms: u64 },
+    GhostCursor { x: i32, y: i32, ttl_ms: u64 },
+    Metrics(String),
     Confirm(PendingConfirm),
     Log(String),
     Error(String),
@@ -125,7 +133,6 @@ pub fn spawn_brain_process(
             cmd.env("FREEFALL_DEXTER_URL", u.trim());
         }
     }
-    // Inject secrets strictly into the child process environment (never CLI args or files).
     for &key in KNOWN_CREDENTIAL_KEYS {
         if let Ok(Some(val)) = creds.read_secret(key) {
             if !val.trim().is_empty() {
@@ -156,25 +163,250 @@ pub fn read_all_credential_statuses() -> Vec<(&'static str, bool)> {
         .collect()
 }
 
+struct CaptureControl {
+    display_id: u32,
+    target_app: Option<String>,
+    working: bool,
+    trigger: bool,
+    stop: bool,
+}
+
+struct CapturedWireFrame {
+    framed: Vec<u8>,
+    meta: MediaFrameMetaData,
+    shot_dims: (u32, u32),
+    capture_ms: f64,
+}
+
+struct LastFrameForOcr {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+}
+
+struct SharedCapture {
+    ctrl: (Mutex<CaptureControl>, Condvar),
+    latest_wire: Mutex<Option<CapturedWireFrame>>,
+    latest_event: Mutex<Option<(String, String, String)>>,
+    latest_raw_for_ocr: Mutex<Option<LastFrameForOcr>>,
+    wire_notify: Notify,
+    changed_seq: std::sync::atomic::AtomicU64,
+    start_instant: Instant,
+}
+
+impl SharedCapture {
+    fn trigger_now(&self) {
+        let (lock, cv) = &self.ctrl;
+        if let Ok(mut guard) = lock.lock() {
+            guard.trigger = true;
+            cv.notify_all();
+        }
+    }
+
+    fn set_working(&self, working: bool) {
+        let (lock, cv) = &self.ctrl;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.working != working {
+                guard.working = working;
+                cv.notify_all();
+            }
+        }
+    }
+
+    fn set_target_app(&self, target: Option<String>) {
+        let (lock, cv) = &self.ctrl;
+        if let Ok(mut guard) = lock.lock() {
+            guard.target_app = target;
+            guard.trigger = true;
+            cv.notify_all();
+        }
+    }
+
+    fn set_display_id(&self, display_id: u32) {
+        let (lock, cv) = &self.ctrl;
+        if let Ok(mut guard) = lock.lock() {
+            guard.display_id = display_id;
+            guard.trigger = true;
+            cv.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        let (lock, cv) = &self.ctrl;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stop = true;
+            cv.notify_all();
+        }
+    }
+}
+
+fn spawn_capture_thread(
+    mut capturer: WinCapturer,
+    shared: Arc<SharedCapture>,
+    ocr: Arc<OcrWorker>,
+    fps: f64,
+    ocr_bg_enabled: bool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("freefall-capture".into())
+        .spawn(move || {
+            let mut gate = FrameGate::new(fps.max(1.0), 1.0);
+            let mut watcher = WindowEventWatcher::default();
+            let mut scale_buf: Vec<u8> = Vec::new();
+            let period = Duration::from_millis((1000.0 / fps.clamp(1.0, 15.0)).round() as u64);
+            let mut first = true;
+
+            loop {
+                let (display_id, target_app, working, triggered) = {
+                    let (lock, cv) = &shared.ctrl;
+                    let mut guard = lock.lock().unwrap();
+                    if !first && !guard.trigger && !guard.stop {
+                        let (g, _) = cv.wait_timeout(guard, period).unwrap();
+                        guard = g;
+                    }
+                    if guard.stop {
+                        return;
+                    }
+                    let trig = guard.trigger;
+                    guard.trigger = false;
+                    (
+                        guard.display_id,
+                        guard.target_app.clone(),
+                        guard.working,
+                        trig,
+                    )
+                };
+                first = false;
+
+                if let Some(ev) = watcher.poll(target_app.as_deref()) {
+                    *shared.latest_event.lock().unwrap() = Some(ev);
+                    shared.wire_notify.notify_one();
+                }
+
+                let t_cap = Instant::now();
+                let tick = capturer.capture_raw_tick(display_id, target_app.as_deref());
+                let raw = match tick {
+                    Ok(CaptureTick::Unchanged) => continue,
+                    Ok(CaptureTick::Frame(raw)) => raw,
+                    Err(_) => continue,
+                };
+
+                let ts = shared.start_instant.elapsed().as_secs_f64();
+                let os_rect = raw.os_changed_rect;
+                let changed_rect = if let Some(rect) = os_rect {
+                    Some(Some(rect))
+                } else {
+                    gate.evaluate(&raw.pixels, raw.width, raw.height, ts, working || triggered)
+                };
+
+                if let Some(gate_rect) = changed_rect {
+                    let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
+                        .max_edge()
+                        .and_then(|m| downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, &mut scale_buf))
+                    {
+                        (scale_buf.as_slice(), nw, nh)
+                    } else {
+                        (raw.pixels.as_slice(), raw.width, raw.height)
+                    };
+
+                    let scaled_changed = gate_rect.map(|[cx, cy, cw, ch]| {
+                        // DXGI GPU downscaler already emitted scaled dirty rects in output space.
+                        if (send_w, send_h) == (raw.width, raw.height) {
+                            [cx, cy, cw, ch]
+                        } else {
+                            let sx = send_w as f64 / raw.width.max(1) as f64;
+                            let sy = send_h as f64 / raw.height.max(1) as f64;
+                            [
+                                (cx as f64 * sx).floor() as i32,
+                                (cy as f64 * sy).floor() as i32,
+                                ((cw as f64 * sx).ceil() as i32).max(1),
+                                ((ch as f64 * sy).ceil() as i32).max(1),
+                            ]
+                        }
+                    });
+
+                    let is_bgra = raw.format == PixelFormat::Bgra;
+                    if ocr_bg_enabled {
+                        ocr.submit_frame(send_pixels, send_w, send_h, is_bgra, scaled_changed);
+                    }
+                    {
+                        let mut slot = shared.latest_raw_for_ocr.lock().unwrap();
+                        *slot = Some(LastFrameForOcr {
+                            pixels: send_pixels.to_vec(),
+                            width: send_w,
+                            height: send_h,
+                            is_bgra,
+                        });
+                    }
+
+                    let mut framed = Vec::with_capacity(
+                        HEADER_LEN + (send_w as usize * send_h as usize) / 4,
+                    );
+                    framed.resize(HEADER_LEN, 0);
+                    if encode_jpeg_append(
+                        send_pixels,
+                        send_w,
+                        send_h,
+                        raw.format,
+                        capturer.quality(),
+                        &mut framed,
+                    )
+                    .is_ok()
+                    {
+                        let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+                        let wire = CapturedWireFrame {
+                            framed,
+                            meta: MediaFrameMetaData {
+                                seq: 0,
+                                display: Some(raw.display_id),
+                                scale: Some(raw.scale),
+                                changed_rect: scaled_changed,
+                                region: raw.region,
+                                windows: raw.windows,
+                            },
+                            shot_dims: (send_w, send_h),
+                            capture_ms,
+                        };
+                        *shared.latest_wire.lock().unwrap() = Some(wire);
+                        shared.changed_seq.fetch_add(1, Ordering::Release);
+                        shared.wire_notify.notify_one();
+                    }
+                }
+            }
+        })
+        .expect("spawn capture thread")
+}
+
 pub async fn run_client_session(
-    config: SessionRunConfig,
+    mut config: SessionRunConfig,
     ui_tx: mpsc::UnboundedSender<UiBridgeEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) -> Result<()> {
     let _ = ensure_per_monitor_dpi_aware();
     let mut capturer = WinCapturer::with_max_edge(72, config.max_edge);
     let displays = capturer.displays()?;
-    let active_display = displays.first().cloned().ok_or_else(|| anyhow!("no display"))?;
+    let desktop = capturer.virtual_desktop()?;
+    let mut active_display: DisplayInfo = displays
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow!("no display"))?;
 
     let create = SessionCreateData {
-        client: "freefall-win/0.1".into(),
+        client: "freefall-win/0.2".into(),
         displays: displays.clone(),
         modes: vec!["dry-run".into(), "background".into(), "drive".into()],
         mode: config.mode.clone(),
         input_backend: "windows".into(),
         drive_consent: config.drive_consent,
         target_app: config.target_app.clone(),
-        capabilities: Some(vec!["ax.query".into()]),
+        capabilities: Some(vec![
+            "ax.query".into(),
+            "ax.act".into(),
+            "ocr.query".into(),
+            "window.op".into(),
+            "clipboard.op".into(),
+        ]),
     };
 
     let (handle, mut rx) = SessionClient::connect(&config.url, create).await?;
@@ -187,23 +419,25 @@ pub async fn run_client_session(
         handle.session_id, handle.provider, handle.decider, config.mode
     )));
 
-    let mut gate = FrameGate::new(config.fps.max(1.0), 1.0);
     let mut drive_act = WinDriveActuator;
     let mut bg_act = WinBackgroundActuator::new();
     let keep_awake_provider = WinKeepAwake;
     let mut awake_guard: Option<Box<dyn KeepAwakeGuard>> = None;
     let mut held = HeldTracker::default();
-    let mut working = false;
+    let working_flag = Arc::new(AtomicBool::new(false));
     let mut last_shot = (
         (active_display.width_pt * active_display.scale).round() as u32,
         (active_display.height_pt * active_display.scale).round() as u32,
     );
+    let mut last_ax_boxes: HashMap<String, [i32; 4]> = HashMap::new();
     let mut scale_buf: Vec<u8> = Vec::new();
     let (_hook_handle, mut interrupt_rx) = start_interrupt_hooks()?;
 
-    // Send initial frame immediately so Brain has visual context before any prompt.
+    let ocr_worker = Arc::new(OcrWorker::new());
+    let ocr_bg_enabled = std::env::var("FREEFALL_OCR_BG").as_deref() != Ok("0");
+
+    // Send initial frame immediately before handing WinCapturer to the dedicated capture thread.
     if let Ok(raw) = capturer.capture_raw(active_display.id, config.target_app.as_deref()) {
-        let _ = gate.evaluate(&raw.pixels, raw.width, raw.height, handle.ts(), false);
         let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
             .max_edge()
             .and_then(|m| downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, &mut scale_buf))
@@ -213,9 +447,27 @@ pub async fn run_client_session(
             (raw.pixels.as_slice(), raw.width, raw.height)
         };
         last_shot = (send_w, send_h);
+        if ocr_bg_enabled {
+            ocr_worker.submit_frame(
+                send_pixels,
+                send_w,
+                send_h,
+                raw.format == PixelFormat::Bgra,
+                None,
+            );
+        }
         let mut framed = Vec::with_capacity(HEADER_LEN + (send_w as usize * send_h as usize) / 4);
         framed.resize(HEADER_LEN, 0);
-        if encode_jpeg_append(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut framed).is_ok() {
+        if encode_jpeg_append(
+            send_pixels,
+            send_w,
+            send_h,
+            raw.format,
+            capturer.quality(),
+            &mut framed,
+        )
+        .is_ok()
+        {
             let _ = handle
                 .send_jpeg_framed(
                     framed,
@@ -232,63 +484,57 @@ pub async fn run_client_session(
         }
     }
 
+    let shared_cap = Arc::new(SharedCapture {
+        ctrl: (
+            Mutex::new(CaptureControl {
+                display_id: active_display.id,
+                target_app: config.target_app.clone(),
+                working: false,
+                trigger: false,
+                stop: false,
+            }),
+            Condvar::new(),
+        ),
+        latest_wire: Mutex::new(None),
+        latest_event: Mutex::new(None),
+        latest_raw_for_ocr: Mutex::new(None),
+        wire_notify: Notify::new(),
+        changed_seq: std::sync::atomic::AtomicU64::new(0),
+        start_instant: Instant::now(),
+    });
+    let _cap_thread = spawn_capture_thread(
+        capturer,
+        Arc::clone(&shared_cap),
+        Arc::clone(&ocr_worker),
+        config.fps,
+        ocr_bg_enabled,
+    );
+
     if let Some(prompt) = config.initial_text.as_deref() {
         if !prompt.trim().is_empty() {
             handle.send_text_task(prompt).await?;
         }
     }
 
-    let period = Duration::from_millis((1000.0 / config.fps.clamp(1.0, 15.0)).round() as u64);
-    let mut tick = tokio::time::interval(period);
+    let mut last_cap_ms = 0.0f64;
 
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                if let Ok(raw) = capturer.capture_raw(active_display.id, config.target_app.as_deref()) {
-                    if let Some(changed) = gate.evaluate(&raw.pixels, raw.width, raw.height, handle.ts(), working) {
-                        let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
-                            .max_edge()
-                            .and_then(|m| downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, &mut scale_buf))
-                        {
-                            (scale_buf.as_slice(), nw, nh)
-                        } else {
-                            (raw.pixels.as_slice(), raw.width, raw.height)
-                        };
-                        last_shot = (send_w, send_h);
-                        let scaled_changed = changed.map(|[cx, cy, cw, ch]| {
-                            if (send_w, send_h) == (raw.width, raw.height) {
-                                [cx, cy, cw, ch]
-                            } else {
-                                let sx = send_w as f64 / raw.width.max(1) as f64;
-                                let sy = send_h as f64 / raw.height.max(1) as f64;
-                                [
-                                    (cx as f64 * sx).floor() as i32,
-                                    (cy as f64 * sy).floor() as i32,
-                                    ((cw as f64 * sx).ceil() as i32).max(1),
-                                    ((ch as f64 * sy).ceil() as i32).max(1),
-                                ]
-                            }
-                        });
-                        let mut framed = Vec::with_capacity(HEADER_LEN + (send_w as usize * send_h as usize) / 4);
-                        framed.resize(HEADER_LEN, 0);
-                        if encode_jpeg_append(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut framed).is_ok() {
-                            let _ = handle.send_jpeg_framed(
-                                framed,
-                                Some(MediaFrameMetaData {
-                                    seq: 0,
-                                    display: Some(raw.display_id),
-                                    scale: Some(raw.scale),
-                                    changed_rect: scaled_changed,
-                                    region: raw.region,
-                                    windows: raw.windows,
-                                }),
-                            ).await;
-                        }
-                    }
+            _ = shared_cap.wire_notify.notified() => {
+                let win_ev = shared_cap.latest_event.lock().unwrap().take();
+                if let Some((kind, title, exe)) = win_ev {
+                    let _ = handle.send_window_event(&kind, &title, &exe).await;
+                }
+                let wire_ev = shared_cap.latest_wire.lock().unwrap().take();
+                if let Some(wire) = wire_ev {
+                    last_shot = wire.shot_dims;
+                    last_cap_ms = wire.capture_ms;
+                    let _ = ui_tx.send(UiBridgeEvent::Metrics(format!("cap {:.1}ms", last_cap_ms)));
+                    let _ = handle.send_jpeg_framed(wire.framed, Some(wire.meta)).await;
                 }
             }
             Some(intr) = interrupt_rx.recv() => {
-                if working || matches!(intr, InputInterrupt::Escape) {
+                if working_flag.load(Ordering::Relaxed) || matches!(intr, InputInterrupt::Escape) {
                     let (keys, btns) = held.drain_all();
                     let _ = drive_act.release_all(&keys, &btns);
                     let _ = handle.send_client_state(&held.snapshot(), None).await;
@@ -319,8 +565,10 @@ pub async fn run_client_session(
                 match inbound {
                     Some(InboundEvent::Json(ev, _raw)) => match ev {
                         BrainEvent::LabelUpdated { label, .. } => {
-                            working = label == "Working" || label == "Thinking";
-                            if config.keep_awake && working {
+                            let is_work = label == "Working" || label == "Thinking";
+                            working_flag.store(is_work, Ordering::Relaxed);
+                            shared_cap.set_working(is_work);
+                            if config.keep_awake && is_work {
                                 if awake_guard.is_none() {
                                     awake_guard = Some(keep_awake_provider.acquire());
                                 }
@@ -330,7 +578,6 @@ pub async fn run_client_session(
                             let _ = ui_tx.send(UiBridgeEvent::Label(label));
                         }
                         BrainEvent::Commands { cmds, .. } => {
-                            let desktop = capturer.virtual_desktop()?;
                             let mapping = DisplayMapping {
                                 display_id: active_display.id,
                                 origin_x: active_display.origin[0],
@@ -342,29 +589,101 @@ pub async fn run_client_session(
                                 shot_h: last_shot.1.max(1),
                             };
                             let mut results = Vec::with_capacity(cmds.len());
+                            let mut any_input = false;
                             for cmd in cmds {
                                 let mode = cmd.mode.as_deref().unwrap_or(&config.mode);
                                 let _ = ui_tx.send(UiBridgeEvent::Log(format!("[{mode}] {}", cmd.line)));
                                 let exec_res = match parse_command_line(&cmd.line) {
                                     Ok(parsed) => {
                                         held.observe(&parsed);
-                                        match mode {
-                                            "dry-run" => Ok(()),
-                                            "background" => {
-                                                if let Some(target) = config.target_app.as_deref() {
-                                                    bg_act.execute_background(&parsed, target, &mapping)
+                                        match &parsed {
+                                            ParsedCommand::Click { x, y, .. }
+                                            | ParsedCommand::Double { x, y }
+                                            | ParsedCommand::Move { x, y }
+                                            | ParsedCommand::Scroll { x, y, .. } => {
+                                                let (px, py) = mapping.to_physical_px(*x as f64, *y as f64);
+                                                let _ = ui_tx.send(UiBridgeEvent::GhostCursor { x: px, y: py, ttl_ms: 850 });
+                                            }
+                                            ParsedCommand::Drag { x2, y2, .. } => {
+                                                let (px, py) = mapping.to_physical_px(*x2 as f64, *y2 as f64);
+                                                let _ = ui_tx.send(UiBridgeEvent::GhostCursor { x: px, y: py, ttl_ms: 850 });
+                                            }
+                                            _ => {}
+                                        }
+                                        match &parsed {
+                                            ParsedCommand::WaitChange { ms } => {
+                                                let before = shared_cap.changed_seq.load(Ordering::Acquire);
+                                                shared_cap.trigger_now();
+                                                let deadline = Instant::now() + Duration::from_millis(*ms as u64);
+                                                while shared_cap.changed_seq.load(Ordering::Acquire) == before
+                                                    && Instant::now() < deadline
+                                                {
+                                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                                    let _ = tokio::time::timeout(
+                                                        rem.min(Duration::from_millis(60)),
+                                                        shared_cap.wire_notify.notified(),
+                                                    )
+                                                    .await;
+                                                }
+                                                let wire_ev = shared_cap.latest_wire.lock().unwrap().take();
+                                                if let Some(wire) = wire_ev {
+                                                    last_shot = wire.shot_dims;
+                                                    last_cap_ms = wire.capture_ms;
+                                                    let _ = ui_tx.send(UiBridgeEvent::Metrics(format!(
+                                                        "cap {:.1}ms",
+                                                        last_cap_ms
+                                                    )));
+                                                    let _ = handle.send_jpeg_framed(wire.framed, Some(wire.meta)).await;
+                                                }
+                                                Ok(())
+                                            }
+                                            ParsedCommand::WaitUi { text, ms } => {
+                                                let deadline = Instant::now() + Duration::from_millis(*ms as u64);
+                                                let mut matched = false;
+                                                while Instant::now() < deadline {
+                                                    if ocr_worker.contains_text(text) {
+                                                        matched = true;
+                                                        break;
+                                                    }
+                                                    if let Ok(snap) = bg_act.query(config.target_app.as_deref()) {
+                                                        let q_low = text.to_ascii_lowercase();
+                                                        if snap.elements.iter().any(|e| {
+                                                            e.title.to_ascii_lowercase().contains(&q_low)
+                                                                || e.value.to_ascii_lowercase().contains(&q_low)
+                                                        }) {
+                                                            matched = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                                }
+                                                if matched {
+                                                    Ok(())
                                                 } else {
-                                                    Err(anyhow!("background mode requires target_app"))
+                                                    Err(anyhow!("wait_ui timed out waiting for {:?}", text))
                                                 }
                                             }
-                                            "drive" => {
-                                                if config.drive_consent {
-                                                    drive_act.execute_drive(&parsed, &mapping, desktop)
-                                                } else {
-                                                    Err(anyhow!("drive mode without explicit consent"))
+                                            _ => {
+                                                any_input = true;
+                                                match mode {
+                                                    "dry-run" => Ok(()),
+                                                    "background" => {
+                                                        if let Some(target) = config.target_app.as_deref() {
+                                                            bg_act.execute_background(&parsed, target, &mapping)
+                                                        } else {
+                                                            Err(anyhow!("background mode requires target_app"))
+                                                        }
+                                                    }
+                                                    "drive" => {
+                                                        if config.drive_consent {
+                                                            drive_act.execute_drive(&parsed, &mapping, desktop)
+                                                        } else {
+                                                            Err(anyhow!("drive mode without explicit consent"))
+                                                        }
+                                                    }
+                                                    other => Err(anyhow!("unknown mode {other:?}")),
                                                 }
                                             }
-                                            other => Err(anyhow!("unknown mode {other:?}")),
                                         }
                                     }
                                     Err(e) => Err(anyhow!("{e}")),
@@ -378,6 +697,9 @@ pub async fn run_client_session(
                             }
                             let _ = handle.send_client_state(&held.snapshot(), None).await;
                             handle.send_command_results(results).await?;
+                            if any_input {
+                                shared_cap.trigger_now();
+                            }
                         }
                         BrainEvent::AxQuery { query_id } => {
                             let snap = bg_act.query(config.target_app.as_deref()).unwrap_or_else(|_| {
@@ -387,12 +709,175 @@ pub async fn run_client_session(
                                     elements: Vec::new(),
                                 }
                             });
+                            last_ax_boxes.clear();
+                            let win_origin = snap.windows.first().copied().unwrap_or([0, 0, 0, 0]);
+                            for el in &snap.elements {
+                                if !el.id.is_empty() {
+                                    last_ax_boxes.insert(
+                                        el.id.clone(),
+                                        [
+                                            win_origin[0] + el.x + el.w / 2,
+                                            win_origin[1] + el.y + el.h / 2,
+                                            el.w,
+                                            el.h,
+                                        ],
+                                    );
+                                }
+                            }
                             handle.send_ax_result(AxResultData {
                                 query_id,
                                 windows: snap.windows,
                                 frame: snap.frame,
                                 elements: snap.elements,
                             }).await?;
+                        }
+                        BrainEvent::AxAct { req_id, id, action, value } => {
+                            let t0 = Instant::now();
+                            let res = bg_act.act_element(&id, &action, value.as_deref());
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            if res.is_ok() {
+                                if let Some(pt) = last_ax_boxes.get(&id) {
+                                    let _ = ui_tx.send(UiBridgeEvent::GhostCursor {
+                                        x: pt[0],
+                                        y: pt[1],
+                                        ttl_ms: 850,
+                                    });
+                                }
+                                shared_cap.trigger_now();
+                            }
+                            let _ = ui_tx.send(UiBridgeEvent::Metrics(format!("uia {:.1}ms", elapsed_ms)));
+                            handle
+                                .send_ax_act_result(AxActResultData {
+                                    req_id,
+                                    ok: res.is_ok(),
+                                    error: res.err().map(|e| e.to_string()).unwrap_or_default(),
+                                    elapsed_ms,
+                                })
+                                .await?;
+                        }
+                        BrainEvent::OcrQuery { query_id, query, rect } => {
+                            let (frame, lines, elapsed_ms) = {
+                                let fallback_guard = shared_cap.latest_raw_for_ocr.lock().unwrap();
+                                let fallback_ref = fallback_guard
+                                    .as_ref()
+                                    .map(|f| (f.pixels.as_slice(), f.width, f.height, f.is_bgra));
+                                ocr_worker
+                                    .query(query.as_deref(), rect, fallback_ref)
+                                    .unwrap_or((None, Vec::new(), 0.0))
+                            };
+                            handle
+                                .send_ocr_result(OcrResultData {
+                                    query_id,
+                                    frame,
+                                    lines,
+                                    elapsed_ms,
+                                })
+                                .await?;
+                        }
+                        BrainEvent::WindowOp {
+                            req_id,
+                            op,
+                            target,
+                            exe,
+                            args,
+                            background,
+                            display_id,
+                        } => {
+                            let res: Result<serde_json::Value> = match op.as_str() {
+                                "list" => list_visible_windows().map(|wins| {
+                                    json!({
+                                        "windows": wins.into_iter().map(|w| json!({
+                                            "id": w.id,
+                                            "pid": w.pid,
+                                            "exe": w.exe,
+                                            "title": w.title,
+                                            "rect": w.rect,
+                                        })).collect::<Vec<_>>()
+                                    })
+                                }),
+                                "launch" => {
+                                    let exe_str = exe.as_deref().unwrap_or_default();
+                                    launch_app(exe_str, &args, background).map(|pid| json!({ "pid": pid }))
+                                }
+                                "focus" => {
+                                    let t = target.as_deref().unwrap_or_default();
+                                    focus_window(t).map(|w| json!({
+                                        "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect
+                                    }))
+                                }
+                                "set_target" => {
+                                    let next = target
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    config.target_app = next.clone();
+                                    shared_cap.set_target_app(next.clone());
+                                    Ok(json!({ "target_app": next }))
+                                }
+                                "set_display" => {
+                                    let did = display_id.unwrap_or(1);
+                                    if let Some(found) = displays.iter().find(|d| d.id == did).cloned() {
+                                        active_display = found;
+                                        shared_cap.set_display_id(did);
+                                        Ok(json!({ "display_id": did }))
+                                    } else {
+                                        Err(anyhow!("unknown display id {did}"))
+                                    }
+                                }
+                                other => Err(anyhow!("unknown window.op {other:?}")),
+                            };
+                            let (ok, error, data) = match res {
+                                Ok(v) => (true, String::new(), v),
+                                Err(e) => (false, e.to_string(), json!({})),
+                            };
+                            handle
+                                .send_window_op_result(WindowOpResultData {
+                                    req_id,
+                                    ok,
+                                    error,
+                                    data,
+                                })
+                                .await?;
+                        }
+                        BrainEvent::ClipboardOp { req_id, op, text } => {
+                            let res = match op.as_str() {
+                                "read" => read_clipboard_text().map(|t| (true, Some(t), String::new())),
+                                "write" => {
+                                    let txt = text.as_deref().unwrap_or("");
+                                    write_clipboard_text(txt).map(|()| (true, None, String::new()))
+                                }
+                                other => Err(anyhow!("unknown clipboard.op {other:?}")),
+                            };
+                            let (ok, out_text, error) = match res {
+                                Ok(v) => v,
+                                Err(e) => (false, None, e.to_string()),
+                            };
+                            handle
+                                .send_clipboard_result(ClipboardResultData {
+                                    req_id,
+                                    ok,
+                                    text: out_text,
+                                    error,
+                                })
+                                .await?;
+                        }
+                        BrainEvent::ClockReport { obs, inf, app, .. } => {
+                            let mut parts = Vec::new();
+                            if last_cap_ms > 0.0 {
+                                parts.push(format!("cap {:.0}ms", last_cap_ms));
+                            } else if let Some(o) = obs {
+                                parts.push(format!("obs {:.0}ms", o * 1000.0));
+                            }
+                            if let Some(i) = inf {
+                                parts.push(format!("inf {:.0}ms", i * 1000.0));
+                            }
+                            if let Some(a) = app {
+                                parts.push(format!("app {:.0}ms", a * 1000.0));
+                            }
+                            if !parts.is_empty() {
+                                let _ = ui_tx.send(UiBridgeEvent::Metrics(parts.join(" | ")));
+                            }
                         }
                         BrainEvent::ConfirmRequest { confirm_id, cmd_id, summary, countdown_s } => {
                             let _ = ui_tx.send(UiBridgeEvent::Confirm(PendingConfirm {
@@ -435,6 +920,7 @@ pub async fn run_client_session(
         }
     }
 
+    shared_cap.stop();
     drop(awake_guard);
     let _ = handle.send_event("client.state", json!({ "held": [] })).await;
     Ok(())

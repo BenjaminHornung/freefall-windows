@@ -288,7 +288,14 @@ class DexterPointer:
         target.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
         return buf.getvalue()
 
-    def _encode(self, img: Image.Image, capture: Rect, cursor: tuple[int, int] | None) -> bytes:
+    def _encode(
+        self,
+        img: Image.Image,
+        capture: Rect,
+        cursor: tuple[int, int] | None,
+        *,
+        raw_jpeg: bytes | None = None,
+    ) -> bytes:
         full = (
             capture.x == 0
             and capture.y == 0
@@ -296,6 +303,8 @@ class DexterPointer:
             and capture.h == img.height
         )
         if full:
+            if raw_jpeg is not None and (not self.draw_cursor or cursor is None):
+                return raw_jpeg
             return self._encode_with_patch_restore(img, cursor)
 
         crop_cache = self._crop_cache
@@ -440,7 +449,7 @@ class DexterPointer:
             if capture.x < 0 or capture.y < 0 or capture.x + capture.w > size[0] or capture.y + capture.h > size[1]:
                 raise PointerError(f"dexter-server set a view {capture} outside the {size[0]}x{size[1]} frame")
             lane_init = Lane(capture, cursor=(capture.x + capture.w // 2, capture.y + capture.h // 2))
-            await ws.send(wire.warmup(self._encode(img, capture, lane_init.cursor)))
+            await ws.send(wire.warmup(self._encode(img, capture, lane_init.cursor, raw_jpeg=frame.jpeg)))
             await self._expect(ws, {"warmup_done"}, WARMUP_TIMEOUT_S)
             if self.persistent:
                 self._pool_cfg = cfg
@@ -541,6 +550,7 @@ class DexterPointer:
         send_task = asyncio.create_task(sender())
         recv_task = asyncio.create_task(receiver())
         seq = frame.seq
+        cur_raw_jpeg = frame.jpeg
         cached: tuple = (None, b"")
         last_frame_id = -1
         try:
@@ -580,6 +590,7 @@ class DexterPointer:
                         drop(f"frame guard refused a frame mid-run: {str(exc)[:200]}")
                         break
                     seq = newest.seq
+                    cur_raw_jpeg = newest.jpeg
                 while steps.rows and steps.rows[0][0] <= fid:
                     _, row = steps.rows.popleft()
                     state = [row[0], row[1], float(row[2] > cfg.button_threshold),
@@ -591,7 +602,7 @@ class DexterPointer:
                     requested_at[fid] = time.perf_counter()
                 key = (seq, _cursor_px(state, lane.capture))
                 if key != cached[0]:
-                    cached = (key, self._encode(img, lane.capture, key[1]))
+                    cached = (key, self._encode(img, lane.capture, key[1], raw_jpeg=cur_raw_jpeg))
                 jpeg = cached[1]
                 await ws.send(wire.obs(sid, jpeg, tuple(state), fid, fid / hz, request))
                 state[4] = 0.0  # a scroll is reported once

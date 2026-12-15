@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import sys
 import uuid
 from io import BytesIO
@@ -148,6 +149,20 @@ class WireSink(Executor):
         if cmd.verb in ("task", "note"):
             await s.publish_tasks()
         if s.local:
+            if cmd.verb == "wait_change":
+                await s.ring.wait_for(
+                    lambda f: f.seq > frame.seq, max(0.05, cmd.args["ms"] / 1000.0)
+                )
+                return ExecResult(cmd, posted_t=s.clock.now())
+            if cmd.verb == "wait_ui":
+                needle = cmd.args["text"].lower()
+                deadline = s.clock.now() + cmd.args["ms"] / 1000.0
+                while s.clock.now() < deadline:
+                    hits = await s.ocr_query(query=needle)
+                    if hits and hits.get("lines"):
+                        return ExecResult(cmd, posted_t=s.clock.now())
+                    await asyncio.sleep(0.08)
+                return ExecResult(cmd, error=f"wait_ui timed out waiting for {cmd.args['text']!r}")
             return await super().execute(cmd, frame)
         s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):

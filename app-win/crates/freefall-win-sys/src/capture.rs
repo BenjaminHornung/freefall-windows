@@ -1,7 +1,7 @@
 use anyhow::Result;
 use freefall_core::mapping::VirtualDesktopBounds;
 use freefall_core::protocol::DisplayInfo;
-use freefall_core::traits::{CapturedFrame, Capturer, PixelFormat, RawFrame};
+use freefall_core::traits::{CaptureTick, CapturedFrame, Capturer, PixelFormat, RawFrame};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
 use crate::displays::{enumerate_displays, virtual_desktop_bounds};
@@ -16,7 +16,9 @@ pub fn encode_jpeg_append(
     quality: u8,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
     anyhow::ensure!(
         pixels.len() >= expected && width > 0 && height > 0,
         "invalid pixel buffer for {}x{}: {} bytes",
@@ -63,6 +65,17 @@ pub fn encode_jpeg_rgba(rgba: &[u8], width: u32, height: u32, quality: u8) -> Re
     encode_jpeg_pixels(rgba, width, height, PixelFormat::Rgba, quality)
 }
 
+pub fn compute_scaled_dims(width: u32, height: u32, max_edge: u32) -> Option<(u32, u32)> {
+    let long_edge = width.max(height);
+    if max_edge == 0 || width == 0 || height == 0 || long_edge <= max_edge {
+        return None;
+    }
+    let scale = (max_edge as f64) / (long_edge as f64);
+    let new_w = ((width as f64 * scale).round() as u32).max(1);
+    let new_h = ((height as f64 * scale).round() as u32).max(1);
+    Some((new_w, new_h))
+}
+
 pub fn downscale_4ch_max_edge(
     pixels: &[u8],
     width: u32,
@@ -70,17 +83,13 @@ pub fn downscale_4ch_max_edge(
     max_edge: u32,
     out: &mut Vec<u8>,
 ) -> Option<(u32, u32)> {
-    let long_edge = width.max(height);
-    if max_edge == 0 || width == 0 || height == 0 || long_edge <= max_edge {
-        return None;
-    }
-    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    let (new_w, new_h) = compute_scaled_dims(width, height, max_edge)?;
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
     if pixels.len() < expected {
         return None;
     }
-    let scale = (max_edge as f64) / (long_edge as f64);
-    let new_w = ((width as f64 * scale).round() as u32).max(1);
-    let new_h = ((height as f64 * scale).round() as u32).max(1);
     let nw = new_w as usize;
     let nh = new_h as usize;
     let w = width as usize;
@@ -144,6 +153,10 @@ pub struct WinCapturer {
     max_edge: Option<u32>,
     #[cfg(windows)]
     dxgi: Option<DxgiState>,
+    #[cfg(windows)]
+    print_cache: PrintWindowCache,
+    #[cfg(windows)]
+    last_raw_sync: Option<RawFrame>,
     #[cfg(not(windows))]
     mock_size: (u32, u32),
 }
@@ -165,6 +178,10 @@ impl WinCapturer {
             max_edge,
             #[cfg(windows)]
             dxgi: None,
+            #[cfg(windows)]
+            print_cache: PrintWindowCache::default(),
+            #[cfg(windows)]
+            last_raw_sync: None,
             #[cfg(not(windows))]
             mock_size: (320, 240),
         }
@@ -194,15 +211,17 @@ impl Capturer for WinCapturer {
         Ok(virtual_desktop_bounds())
     }
 
-    fn capture_raw(&mut self, display_id: u32, target_app: Option<&str>) -> Result<RawFrame> {
+    fn capture_raw_tick(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CaptureTick> {
         #[cfg(windows)]
         {
             if let Some(target) = target_app {
                 let windows = list_visible_windows()?;
                 if let Some(win) = match_target_window(&windows, target) {
-                    if let Ok(mut frame) = capture_hwnd_print_window_raw(win.id, win.rect) {
+                    if let Ok(mut frame) =
+                        capture_hwnd_print_window_cached(&mut self.print_cache, win.id, win.rect)
+                    {
                         frame.display_id = display_id;
-                        return Ok(frame);
+                        return Ok(CaptureTick::Frame(frame));
                     }
                 }
             }
@@ -217,17 +236,22 @@ impl Capturer for WinCapturer {
                 }
             }
             if let Some(dxgi) = self.dxgi.as_mut() {
-                match dxgi.capture_raw_bgra() {
-                    Ok(mut frame) => {
+                match dxgi.capture_tick(self.max_edge) {
+                    Ok(CaptureTick::Unchanged) => return Ok(CaptureTick::Unchanged),
+                    Ok(CaptureTick::Frame(mut frame)) => {
                         frame.display_id = display_id;
-                        return Ok(frame);
+                        return Ok(CaptureTick::Frame(frame));
                     }
                     Err(_) => {
                         self.dxgi = DxgiState::init(output_idx).ok();
                         if let Some(reinit) = self.dxgi.as_mut() {
-                            if let Ok(mut frame) = reinit.capture_raw_bgra() {
-                                frame.display_id = display_id;
-                                return Ok(frame);
+                            match reinit.capture_tick(self.max_edge) {
+                                Ok(CaptureTick::Unchanged) => return Ok(CaptureTick::Unchanged),
+                                Ok(CaptureTick::Frame(mut frame)) => {
+                                    frame.display_id = display_id;
+                                    return Ok(CaptureTick::Frame(frame));
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -251,7 +275,51 @@ impl Capturer for WinCapturer {
             let top = (d.origin[1] * d.scale).round() as i32;
             let width = (d.width_pt * d.scale).round().max(1.0) as u32;
             let height = (d.height_pt * d.scale).round().max(1.0) as u32;
-            return capture_gdi_region_raw(display_id, d.scale, left, top, width, height);
+            Ok(CaptureTick::Frame(capture_gdi_region_raw(
+                display_id, d.scale, left, top, width, height,
+            )?))
+        }
+
+        #[cfg(not(windows))]
+        {
+            Ok(CaptureTick::Frame(self.capture_raw(display_id, target_app)?))
+        }
+    }
+
+    fn capture_raw(&mut self, display_id: u32, target_app: Option<&str>) -> Result<RawFrame> {
+        #[cfg(windows)]
+        {
+            match self.capture_raw_tick(display_id, target_app)? {
+                CaptureTick::Frame(f) => {
+                    self.last_raw_sync = Some(f.clone());
+                    Ok(f)
+                }
+                CaptureTick::Unchanged => {
+                    if let Some(cached) = self.last_raw_sync.as_ref() {
+                        return Ok(cached.clone());
+                    }
+                    let displays = enumerate_displays()?;
+                    let d = displays
+                        .iter()
+                        .find(|d| d.id == display_id)
+                        .or_else(|| displays.first())
+                        .cloned()
+                        .unwrap_or(DisplayInfo {
+                            id: display_id,
+                            width_pt: 1920.0,
+                            height_pt: 1080.0,
+                            scale: 1.0,
+                            origin: [0.0, 0.0],
+                        });
+                    let left = (d.origin[0] * d.scale).round() as i32;
+                    let top = (d.origin[1] * d.scale).round() as i32;
+                    let width = (d.width_pt * d.scale).round().max(1.0) as u32;
+                    let height = (d.height_pt * d.scale).round().max(1.0) as u32;
+                    let f = capture_gdi_region_raw(display_id, d.scale, left, top, width, height)?;
+                    self.last_raw_sync = Some(f.clone());
+                    Ok(f)
+                }
+            }
         }
 
         #[cfg(not(windows))]
@@ -268,6 +336,7 @@ impl Capturer for WinCapturer {
                 scale: 1.0,
                 region: None,
                 windows: None,
+                os_changed_rect: None,
             })
         }
     }
@@ -302,15 +371,217 @@ impl Capturer for WinCapturer {
 }
 
 #[cfg(windows)]
+#[derive(Default)]
+struct PrintWindowCache {
+    mem_dc: isize,
+    hbmp: isize,
+    bits: *mut core::ffi::c_void,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(windows)]
+unsafe impl Send for PrintWindowCache {}
+#[cfg(windows)]
+unsafe impl Sync for PrintWindowCache {}
+
+#[cfg(windows)]
+impl Drop for PrintWindowCache {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, HDC, HGDIOBJ};
+        unsafe {
+            if self.hbmp != 0 {
+                let _ = DeleteObject(HGDIOBJ(self.hbmp as *mut core::ffi::c_void));
+            }
+            if self.mem_dc != 0 {
+                let _ = DeleteDC(HDC(self.mem_dc as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct VideoDownscaler {
+    video_dev: windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
+    video_ctx: windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
+    enumerator: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorEnumerator,
+    processor: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
+    rt_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    staging_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    out_view: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+#[cfg(windows)]
+impl VideoDownscaler {
+    unsafe fn create(
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Self> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET,
+            D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            D3D11_VPOV_DIMENSION_TEXTURE2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        };
+
+        let video_dev: ID3D11VideoDevice = device.cast()?;
+        let video_ctx: ID3D11VideoContext = context.cast()?;
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            InputWidth: src_w,
+            InputHeight: src_h,
+            OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            OutputWidth: dst_w,
+            OutputHeight: dst_h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = video_dev.CreateVideoProcessorEnumerator(&content_desc)?;
+        let processor = video_dev.CreateVideoProcessor(&enumerator, 0)?;
+
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: dst_w,
+            Height: dst_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_tex: Option<ID3D11Texture2D> = None;
+        device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))?;
+        let rt_tex = rt_tex.ok_or_else(|| anyhow::anyhow!("missing video rt texture"))?;
+
+        let st_desc = D3D11_TEXTURE2D_DESC {
+            Width: dst_w,
+            Height: dst_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging_tex: Option<ID3D11Texture2D> = None;
+        device.CreateTexture2D(&st_desc, None, Some(&mut staging_tex))?;
+        let staging_tex = staging_tex.ok_or_else(|| anyhow::anyhow!("missing video staging texture"))?;
+
+        let vp_out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let rt_res: windows::Win32::Graphics::Direct3D11::ID3D11Resource = rt_tex.cast()?;
+        let mut out_view = None;
+        video_dev.CreateVideoProcessorOutputView(&rt_res, &enumerator, &vp_out_desc, Some(&mut out_view))?;
+        let out_view = out_view.ok_or_else(|| anyhow::anyhow!("missing video output view"))?;
+
+        Ok(Self {
+            video_dev,
+            video_ctx,
+            enumerator,
+            processor,
+            rt_tex,
+            staging_tex,
+            out_view,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+        })
+    }
+
+    unsafe fn scale_and_copy(
+        &self,
+        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        src_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Result<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+        use windows::core::Interface;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+            D3D11_VPIV_DIMENSION_TEXTURE2D,
+        };
+
+        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let src_res: ID3D11Resource = src_tex.cast()?;
+        let mut in_view = None;
+        self.video_dev.CreateVideoProcessorInputView(&src_res, &self.enumerator, &in_desc, Some(&mut in_view))?;
+        let in_view = in_view.ok_or_else(|| anyhow::anyhow!("missing video input view"))?;
+
+        let src_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.src_w as i32,
+            bottom: self.src_h as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.dst_w as i32,
+            bottom: self.dst_h as i32,
+        };
+        self.video_ctx
+            .VideoProcessorSetStreamFrameFormat(&self.processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        self.video_ctx
+            .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
+        self.video_ctx
+            .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst_rect));
+
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
+            ..Default::default()
+        };
+        self.video_ctx
+            .VideoProcessorBlt(&self.processor, &self.out_view, 0, std::slice::from_ref(&stream))?;
+        let _ = std::mem::ManuallyDrop::into_inner(stream.pInputSurface);
+
+        let dst_res: ID3D11Resource = self.staging_tex.cast()?;
+        let rt_res: ID3D11Resource = self.rt_tex.cast()?;
+        context.CopyResource(&dst_res, &rt_res);
+        Ok(&self.staging_tex)
+    }
+}
+
+#[cfg(windows)]
 struct DxgiState {
     output_idx: u32,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     dupl: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    staging_dims: (u32, u32),
+    downscaler: Option<VideoDownscaler>,
+    downscaler_failed: bool,
     width: u32,
     height: u32,
-    last_bgra: Vec<u8>,
+    has_first_frame: bool,
+    dirty_buf: Vec<windows::Win32::Foundation::RECT>,
+    move_buf: Vec<windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT>,
 }
 
 #[cfg(windows)]
@@ -328,12 +599,32 @@ impl DxgiState {
 
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-            let adapter1 = factory.EnumAdapters1(0)?;
+            // Discover outputs across all adapters so multi-GPU Optimus laptops always match the owning GPU.
+            let mut global_idx = 0u32;
+            let mut found = None;
+            let mut a_idx = 0u32;
+            while let Ok(adapter1) = factory.EnumAdapters1(a_idx) {
+                let mut o_idx = 0u32;
+                while let Ok(output) = adapter1.EnumOutputs(o_idx) {
+                    if global_idx == output_idx {
+                        found = Some((adapter1, output));
+                        break;
+                    }
+                    global_idx += 1;
+                    o_idx += 1;
+                }
+                if found.is_some() {
+                    break;
+                }
+                a_idx += 1;
+            }
+            let (adapter1, output) =
+                found.ok_or_else(|| anyhow::anyhow!("DXGI output {output_idx} not found"))?;
             let adapter: IDXGIAdapter = adapter1.cast()?;
-            let output = adapter1.EnumOutputs(output_idx)?;
             let desc = output.GetDesc()?;
             let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
-            let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
+            let height =
+                (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
 
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
@@ -358,14 +649,88 @@ impl DxgiState {
                 context,
                 dupl,
                 staging: None,
+                staging_dims: (0, 0),
+                downscaler: None,
+                downscaler_failed: false,
                 width,
                 height,
-                last_bgra: Vec::new(),
+                has_first_frame: false,
+                dirty_buf: Vec::with_capacity(16),
+                move_buf: Vec::with_capacity(8),
             })
         }
     }
 
-    fn capture_raw_bgra(&mut self) -> Result<RawFrame> {
+    unsafe fn read_dirty_union(
+        &mut self,
+        meta_bytes: u32,
+        src_w: u32,
+        src_h: u32,
+    ) -> Option<[i32; 4]> {
+        use std::mem::size_of;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT;
+
+        if meta_bytes == 0 {
+            return None;
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut push_rc = |r: &RECT| {
+            if r.right > r.left && r.bottom > r.top {
+                min_x = min_x.min(r.left.max(0));
+                min_y = min_y.min(r.top.max(0));
+                max_x = max_x.max(r.right.min(src_w as i32));
+                max_y = max_y.max(r.bottom.min(src_h as i32));
+            }
+        };
+
+        let max_moves = (meta_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>().max(1) + 1;
+        self.move_buf.resize(max_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+        let mut req_bytes = 0u32;
+        if self
+            .dupl
+            .GetFrameMoveRects(
+                (self.move_buf.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                self.move_buf.as_mut_ptr(),
+                &mut req_bytes,
+            )
+            .is_ok()
+        {
+            let count = (req_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>().max(1);
+            for m in self.move_buf.iter().take(count) {
+                push_rc(&m.DestinationRect);
+            }
+        }
+
+        let max_dirty = (meta_bytes as usize) / size_of::<RECT>().max(1) + 1;
+        self.dirty_buf.resize(max_dirty, RECT::default());
+        let mut dirty_req = 0u32;
+        if self
+            .dupl
+            .GetFrameDirtyRects(
+                (self.dirty_buf.len() * size_of::<RECT>()) as u32,
+                self.dirty_buf.as_mut_ptr(),
+                &mut dirty_req,
+            )
+            .is_ok()
+        {
+            let count = (dirty_req as usize) / size_of::<RECT>().max(1);
+            for d in self.dirty_buf.iter().take(count) {
+                push_rc(d);
+            }
+        }
+
+        if min_x < max_x && min_y < max_y {
+            Some([min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1)])
+        } else {
+            None
+        }
+    }
+
+    fn capture_tick(&mut self, max_edge: Option<u32>) -> Result<CaptureTick> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
             ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -376,108 +741,182 @@ impl DxgiState {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
-            let timeout_ms = if self.last_bgra.is_empty() { 16 } else { 0 };
+            let timeout_ms = if self.has_first_frame { 0 } else { 24 };
             match self.dupl.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
                 Ok(()) => {
-                    if info.AccumulatedFrames == 0
+                    if self.has_first_frame
+                        && info.AccumulatedFrames == 0
                         && info.TotalMetadataBufferSize == 0
-                        && !self.last_bgra.is_empty()
                     {
                         let _ = self.dupl.ReleaseFrame();
-                        return Ok(RawFrame {
-                            width: self.width,
-                            height: self.height,
-                            format: PixelFormat::Bgra,
-                            pixels: self.last_bgra.clone(),
-                            display_id: self.output_idx + 1,
-                            scale: 1.0,
-                            region: None,
-                            windows: None,
-                        });
+                        return Ok(CaptureTick::Unchanged);
                     }
                 }
-                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT && !self.last_bgra.is_empty() => {
-                    return Ok(RawFrame {
-                        width: self.width,
-                        height: self.height,
-                        format: PixelFormat::Bgra,
-                        pixels: self.last_bgra.clone(),
-                        display_id: self.output_idx + 1,
-                        scale: 1.0,
-                        region: None,
-                        windows: None,
-                    });
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT && self.has_first_frame => {
+                    return Ok(CaptureTick::Unchanged);
                 }
                 Err(err) => return Err(err.into()),
             }
 
-            let copy_res = (|| -> Result<()> {
+            let copy_res = (|| -> Result<(Vec<u8>, u32, u32, Option<[i32; 4]>)> {
                 let res = res.ok_or_else(|| anyhow::anyhow!("empty DXGI resource"))?;
                 let gpu_tex: ID3D11Texture2D = res.cast()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 gpu_tex.GetDesc(&mut desc);
-                if self.staging.is_none() || self.width != desc.Width || self.height != desc.Height {
-                    let mut sdesc = desc;
-                    sdesc.Usage = D3D11_USAGE_STAGING;
-                    sdesc.BindFlags = 0;
-                    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                    sdesc.MiscFlags = 0;
-                    let mut st = None;
-                    self.device.CreateTexture2D(&sdesc, None, Some(&mut st))?;
-                    self.staging = st;
-                    self.width = desc.Width;
-                    self.height = desc.Height;
-                }
-                let staging = self.staging.as_ref().unwrap();
-                let dst_res: ID3D11Resource = staging.cast()?;
-                let src_res: ID3D11Resource = gpu_tex.cast()?;
-                self.context.CopyResource(&dst_res, &src_res);
+                self.width = desc.Width;
+                self.height = desc.Height;
 
+                let raw_dirty =
+                    self.read_dirty_union(info.TotalMetadataBufferSize, desc.Width, desc.Height);
+
+                // Prefer D3D11 GPU VideoProcessorBlt downscale when max_edge shrinks desktop.
+                let mut out_w = desc.Width;
+                let mut out_h = desc.Height;
+                let mut mapped_tex: Option<ID3D11Texture2D> = None;
+
+                if let Some((dw, dh)) = max_edge.and_then(|m| compute_scaled_dims(desc.Width, desc.Height, m)) {
+                    if !self.downscaler_failed {
+                        let need_new = self
+                            .downscaler
+                            .as_ref()
+                            .is_none_or(|d| d.src_w != desc.Width || d.src_h != desc.Height || d.dst_w != dw || d.dst_h != dh);
+                        if need_new {
+                            match VideoDownscaler::create(
+                                &self.device,
+                                &self.context,
+                                desc.Width,
+                                desc.Height,
+                                dw,
+                                dh,
+                            ) {
+                                Ok(ds) => self.downscaler = Some(ds),
+                                Err(_) => self.downscaler_failed = true,
+                            }
+                        }
+                        if let Some(ds) = self.downscaler.as_ref() {
+                            if let Ok(st) = ds.scale_and_copy(&self.context, &gpu_tex) {
+                                out_w = dw;
+                                out_h = dh;
+                                mapped_tex = Some(st.clone());
+                            }
+                        }
+                    }
+                }
+
+                let read_tex = if let Some(t) = mapped_tex {
+                    t
+                } else {
+                    if self.staging.is_none() || self.staging_dims != (desc.Width, desc.Height) {
+                        let mut sdesc = desc;
+                        sdesc.Usage = D3D11_USAGE_STAGING;
+                        sdesc.BindFlags = 0;
+                        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                        sdesc.MiscFlags = 0;
+                        let mut st = None;
+                        self.device.CreateTexture2D(&sdesc, None, Some(&mut st))?;
+                        self.staging = st;
+                        self.staging_dims = (desc.Width, desc.Height);
+                    }
+                    let staging = self.staging.as_ref().unwrap().clone();
+                    let dst_res: ID3D11Resource = staging.cast()?;
+                    let src_res: ID3D11Resource = gpu_tex.cast()?;
+                    self.context.CopyResource(&dst_res, &src_res);
+                    out_w = desc.Width;
+                    out_h = desc.Height;
+                    staging
+                };
+
+                let dst_res: ID3D11Resource = read_tex.cast()?;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-                let row_bytes = (self.width as usize) * 4;
-                let total_bytes = row_bytes * (self.height as usize);
-                self.last_bgra.resize(total_bytes, 0);
+                let row_bytes = (out_w as usize) * 4;
+                let total_bytes = row_bytes * (out_h as usize);
+                let mut bgra = Vec::with_capacity(total_bytes);
+                bgra.resize(total_bytes, 0);
                 let base = mapped.pData as *const u8;
                 if mapped.RowPitch as usize == row_bytes {
                     let src = std::slice::from_raw_parts(base, total_bytes);
-                    self.last_bgra.copy_from_slice(src);
+                    bgra.copy_from_slice(src);
                 } else {
-                    for y in 0..self.height as usize {
+                    for y in 0..out_h as usize {
                         let src = std::slice::from_raw_parts(
                             base.add(y * (mapped.RowPitch as usize)),
                             row_bytes,
                         );
-                        self.last_bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+                        bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
                     }
                 }
                 self.context.Unmap(&dst_res, 0);
-                Ok(())
+
+                let scaled_dirty = raw_dirty.map(|[dx, dy, dw, dh]| {
+                    if (out_w, out_h) == (desc.Width, desc.Height) {
+                        [dx, dy, dw, dh]
+                    } else {
+                        let sx = out_w as f64 / desc.Width.max(1) as f64;
+                        let sy = out_h as f64 / desc.Height.max(1) as f64;
+                        [
+                            (dx as f64 * sx).floor() as i32,
+                            (dy as f64 * sy).floor() as i32,
+                            ((dw as f64 * sx).ceil() as i32).max(1),
+                            ((dh as f64 * sy).ceil() as i32).max(1),
+                        ]
+                    }
+                });
+                Ok((bgra, out_w, out_h, scaled_dirty))
             })();
 
             let _ = self.dupl.ReleaseFrame();
-            copy_res?;
-            Ok(RawFrame {
-                width: self.width,
-                height: self.height,
+            let (pixels, out_w, out_h, os_changed_rect) = copy_res?;
+            self.has_first_frame = true;
+            Ok(CaptureTick::Frame(RawFrame {
+                width: out_w,
+                height: out_h,
                 format: PixelFormat::Bgra,
-                pixels: self.last_bgra.clone(),
+                pixels,
                 display_id: self.output_idx + 1,
                 scale: 1.0,
                 region: None,
                 windows: None,
-            })
+                os_changed_rect,
+            }))
         }
     }
 }
 
 #[cfg(windows)]
-pub fn capture_hwnd_print_window_raw(hwnd_id: u64, rect: [i32; 4]) -> Result<RawFrame> {
+fn is_sampled_black_or_transparent(bgra: &[u8], width: u32, height: u32) -> bool {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || bgra.len() < w * h * 4 {
+        return true;
+    }
+    let pts = [
+        (w / 4, h / 4),
+        (w / 2, h / 2),
+        ((w * 3) / 4, h / 4),
+        (w / 4, (h * 3) / 4),
+        ((w * 3) / 4, (h * 3) / 4),
+    ];
+    for (x, y) in pts {
+        let off = (y * w + x) * 4;
+        if bgra[off] != 0 || bgra[off + 1] != 0 || bgra[off + 2] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn capture_hwnd_print_window_cached(
+    cache: &mut PrintWindowCache,
+    hwnd_id: u64,
+    rect: [i32; 4],
+) -> Result<RawFrame> {
     use std::mem::size_of;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     };
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 
@@ -486,35 +925,60 @@ pub fn capture_hwnd_print_window_raw(hwnd_id: u64, rect: [i32; 4]) -> Result<Raw
     let hwnd = HWND(hwnd_id as usize as *mut core::ffi::c_void);
 
     unsafe {
-        let screen_dc = GetDC(HWND::default());
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+        if cache.mem_dc == 0 {
+            let screen_dc = GetDC(HWND::default());
+            let mdc = CreateCompatibleDC(screen_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            anyhow::ensure!(!mdc.0.is_null(), "CreateCompatibleDC failed");
+            cache.mem_dc = mdc.0 as isize;
+        }
+        let mem_dc = HDC(cache.mem_dc as *mut core::ffi::c_void);
+
+        if cache.hbmp == 0 || cache.width != width || cache.height != height || cache.bits.is_null() {
+            if cache.hbmp != 0 {
+                let _ = DeleteObject(HGDIOBJ(cache.hbmp as *mut core::ffi::c_void));
+                cache.hbmp = 0;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            cache.hbmp = hbmp.0 as isize;
+            cache.bits = bits;
+            cache.width = width;
+            cache.height = height;
+        }
+
+        let hbmp = HBITMAP(cache.hbmp as *mut core::ffi::c_void);
         let old = SelectObject(mem_dc, hbmp);
-        // PW_RENDERFULLCONTENT = 2 captures DirectComposition / Chromium / Electron / Edge
-        let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+        let mut ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
         let byte_len = (width as usize) * (height as usize) * 4;
         let mut bgra = Vec::new();
-        if ok && !bits.is_null() {
-            let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
+        if ok && !cache.bits.is_null() {
+            let slice = std::slice::from_raw_parts(cache.bits as *const u8, byte_len);
             bgra = slice.to_vec();
+            if is_sampled_black_or_transparent(&bgra, width, height) {
+                let ok_legacy = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+                if ok_legacy {
+                    let retry_slice = std::slice::from_raw_parts(cache.bits as *const u8, byte_len);
+                    if !is_sampled_black_or_transparent(retry_slice, width, height) {
+                        bgra.copy_from_slice(retry_slice);
+                        ok = true;
+                    }
+                }
+            }
         }
         SelectObject(mem_dc, old);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND::default(), screen_dc);
         anyhow::ensure!(ok && !bgra.is_empty(), "PrintWindow failed for HWND {hwnd_id}");
 
         Ok(RawFrame {
@@ -526,8 +990,15 @@ pub fn capture_hwnd_print_window_raw(hwnd_id: u64, rect: [i32; 4]) -> Result<Raw
             scale: 1.0,
             region: Some(rect),
             windows: Some(vec![rect]),
+            os_changed_rect: None,
         })
     }
+}
+
+#[cfg(windows)]
+pub fn capture_hwnd_print_window_raw(hwnd_id: u64, rect: [i32; 4]) -> Result<RawFrame> {
+    let mut cache = PrintWindowCache::default();
+    capture_hwnd_print_window_cached(&mut cache, hwnd_id, rect)
 }
 
 #[cfg(windows)]
@@ -618,6 +1089,7 @@ pub fn capture_gdi_region_raw(
             scale,
             region: None,
             windows: None,
+            os_changed_rect: None,
         })
     }
 }

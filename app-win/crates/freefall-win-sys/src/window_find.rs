@@ -139,6 +139,96 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
     }
 }
 
+pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
+    let trimmed = exe.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "exe must not be empty");
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+            STARTUPINFOW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
+
+        fn quote_arg(s: &str) -> String {
+            if s.is_empty() || s.contains([' ', '\t', '"']) {
+                format!("\"{}\"", s.replace('"', "\\\""))
+            } else {
+                s.to_string()
+            }
+        }
+        let mut cmdline = quote_arg(trimmed);
+        for a in args {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_arg(a));
+        }
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(&cmdline)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut si = STARTUPINFOW::default();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = if background {
+            SW_SHOWNOACTIVATE.0 as u16
+        } else {
+            SW_SHOWNORMAL.0 as u16
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                None,
+                PWSTR(wide.as_mut_ptr()),
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(0),
+                None,
+                None,
+                &si,
+                &mut pi,
+            )?;
+            if !pi.hThread.is_invalid() {
+                let _ = CloseHandle(pi.hThread);
+            }
+            if !pi.hProcess.is_invalid() {
+                let _ = CloseHandle(pi.hProcess);
+            }
+        }
+        Ok(pi.dwProcessId)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (args, background);
+        anyhow::bail!("launch_app only runs on Windows")
+    }
+}
+
+pub fn focus_window(target: &str) -> Result<WindowSummary> {
+    let wins = list_visible_windows()?;
+    let win = match_target_window(&wins, target)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let hwnd = HWND(win.id as usize as *mut core::ffi::c_void);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    Ok(win)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

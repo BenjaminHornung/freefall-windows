@@ -21,6 +21,8 @@ pub enum ParsedCommand {
     HoldMouse { button: MouseButton },
     ReleaseMouse { button: MouseButton },
     Wait { ms: u32 },
+    WaitChange { ms: u32 },
+    WaitUi { text: String, ms: u32 },
     Inspect { x: i32, y: i32, w: i32, h: i32 },
     NonInput { verb: String },
 }
@@ -336,6 +338,64 @@ pub fn parse_command_line(line: &str) -> Result<ParsedCommand, CommandParseError
             }
             Ok(ParsedCommand::Wait { ms: ms as u32 })
         }
+        "wait_change" => {
+            let toks = split_args(rest);
+            let ms = if let Some(tok) = toks.first() {
+                parse_i32_token(tok)?
+            } else {
+                1_000
+            };
+            if ms < 1 || ms > 10_000 {
+                return Err(CommandParseError::Invalid(
+                    "wait_change MS out of range (1..10000)".into(),
+                ));
+            }
+            Ok(ParsedCommand::WaitChange { ms: ms as u32 })
+        }
+        "wait_ui" => {
+            let body = rest.trim();
+            if body.is_empty() {
+                return Err(CommandParseError::Invalid("wait_ui needs needle text".into()));
+            }
+            let (text, ms) = if let Some(q) = body.chars().next().filter(|&c| c == '"' || c == '\'') {
+                if let Some(end_idx) = body[1..].find(q) {
+                    let quoted = &body[..end_idx + 2];
+                    let tail = body[end_idx + 2..].trim();
+                    let ms = if tail.is_empty() {
+                        2_000
+                    } else {
+                        let toks = split_args(tail);
+                        parse_i32_token(toks[0])?
+                    };
+                    (unquote(quoted), ms)
+                } else {
+                    (unquote(body), 2_000)
+                }
+            } else {
+                let parts: Vec<&str> = body.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    if let Ok(ms_val) = parse_i32_token(parts[parts.len() - 1]) {
+                        (parts[..parts.len() - 1].join(" "), ms_val)
+                    } else {
+                        (body.to_string(), 2_000)
+                    }
+                } else {
+                    (body.to_string(), 2_000)
+                }
+            };
+            if text.trim().is_empty() {
+                return Err(CommandParseError::Invalid("wait_ui needs non-empty needle".into()));
+            }
+            if ms < 1 || ms > 10_000 {
+                return Err(CommandParseError::Invalid(
+                    "wait_ui MS out of range (1..10000)".into(),
+                ));
+            }
+            Ok(ParsedCommand::WaitUi {
+                text,
+                ms: ms as u32,
+            })
+        }
         "say" | "done" | "task" | "note" => Ok(ParsedCommand::NonInput {
             verb: verb.to_string(),
         }),
@@ -382,6 +442,21 @@ mod tests {
         assert_eq!(
             parse_command_line("hold mouse left").unwrap(),
             ParsedCommand::HoldMouse { button: MouseButton::Left }
+        );
+        assert_eq!(
+            parse_command_line("wait_change 650").unwrap(),
+            ParsedCommand::WaitChange { ms: 650 }
+        );
+        assert_eq!(
+            parse_command_line("wait_change").unwrap(),
+            ParsedCommand::WaitChange { ms: 1000 }
+        );
+        assert_eq!(
+            parse_command_line("wait_ui \"Save As\" 1500").unwrap(),
+            ParsedCommand::WaitUi {
+                text: "Save As".into(),
+                ms: 1500
+            }
         );
     }
 }

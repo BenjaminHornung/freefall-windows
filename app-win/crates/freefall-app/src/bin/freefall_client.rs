@@ -192,6 +192,24 @@ fn run_bench_capture(args: &[String]) -> Result<()> {
         "bench-capture {} frames ({}x{} -> {}x{}, {} bytes JPEG): opt_p50={:.2}ms p95={:.2}ms max={:.2}ms (idle_gate p50={:.3}ms) | legacy p50={:.2}ms p95={:.2}ms ({:.1}% faster)",
         n, raw_dim.0, raw_dim.1, last_dim.0, last_dim.1, last_bytes, p50, p95, max, idle_p50, leg_p50, leg_p95, speedup_pct
     );
+
+    let t_ocr = Instant::now();
+    let mut idx = freefall_core::ocr_index::OcrIndex::new();
+    idx.update_full(
+        [last_dim.0 as i32, last_dim.1 as i32],
+        vec![freefall_core::protocol::OcrLine {
+            text: "Apply Changes".into(),
+            x: 100,
+            y: 200,
+            w: 90,
+            h: 22,
+        }],
+    );
+    let _ = std::hint::black_box(idx.find("apply"));
+    println!(
+        "bench-ocr-index lookup: {:.3}ms",
+        t_ocr.elapsed().as_secs_f64() * 1000.0
+    );
     Ok(())
 }
 
@@ -266,6 +284,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 UiBridgeEvent::InkRect { rect, ttl_ms } => {
                     println!("ink.draw: rect={rect:?} ttl={ttl_ms}ms");
                 }
+                UiBridgeEvent::GhostCursor { .. } | UiBridgeEvent::Metrics(_) => {}
                 UiBridgeEvent::Confirm(c) => {
                     println!("confirm.request ({}): {} -> auto-denying in headless mode", c.confirm_id, c.summary);
                     let _ = cmd_tx.send(UiCommand::ConfirmReply {

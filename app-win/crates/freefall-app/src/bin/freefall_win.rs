@@ -7,7 +7,7 @@ mod win_gui {
     use std::net::TcpStream;
     use std::os::windows::ffi::OsStringExt;
     use std::process::Child;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use freefall_app::{
         read_all_credential_statuses, run_client_session, spawn_brain_process, SessionRunConfig,
@@ -22,8 +22,9 @@ mod win_gui {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DrawTextW, EndPaint, FillRect, InvalidateRect, SetBkMode,
-        SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+        InvalidateRect, Polygon, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE,
+        DT_VCENTER, HBRUSH, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -36,15 +37,16 @@ mod win_gui {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextLengthW,
         GetWindowTextW, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassExW, SendMessageW,
-        SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowTextW, ShowWindow,
-        TrackPopupMenu, TranslateMessage, BS_AUTOCHECKBOX, CBS_DROPDOWNLIST, CREATESTRUCTW,
-        CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY,
-        HMENU, IDC_ARROW, IDI_APPLICATION, LWA_ALPHA, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW,
+        ShowWindow, TrackPopupMenu, TranslateMessage, BS_AUTOCHECKBOX, CBS_DROPDOWNLIST,
+        CREATESTRUCTW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD,
+        ES_READONLY, HMENU, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY,
+        MF_STRING, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
         SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_STYLE, WM_APP,
         WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
         WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+        WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -89,7 +91,8 @@ mod win_gui {
     struct PanelControls {
         #[allow(dead_code)]
         panel: HWND,
-        hud: HWND,
+        hud: Option<HWND>,
+        ghost: Option<HWND>,
         confirm_win: HWND,
         confirm_label: HWND,
         creds_win: Option<HWND>,
@@ -112,6 +115,8 @@ mod win_gui {
         brain_child: Option<Child>,
         target_choices: Vec<Option<String>>,
         hud_label: String,
+        hud_metrics: String,
+        ghost_hide_at: Option<Instant>,
         pending_confirm: Option<PendingConfirm>,
         logs: String,
         cred_edits: Vec<HWND>,
@@ -201,7 +206,13 @@ mod win_gui {
             }
             set_window_string(state.controls.connect_btn, "Start Brain + Connect");
             state.hud_label = "Paused".into();
-            let _ = InvalidateRect(state.controls.hud, None, true);
+            state.hud_metrics.clear();
+            if let Some(hud) = state.controls.hud {
+                let _ = InvalidateRect(hud, None, true);
+            }
+            if let Some(ghost) = state.controls.ghost {
+                let _ = ShowWindow(ghost, SW_HIDE);
+            }
             append_log(state, "Disconnected session and stopped Brain.");
             return;
         }
@@ -227,7 +238,7 @@ mod win_gui {
         let target_app = state.target_choices.get(target_idx).cloned().flatten();
         let provider = get_window_string(state.controls.provider_edit);
         let provider = if provider.trim().is_empty() {
-            "openrouter:google/gemini-3.1-flash-lite".to_string()
+            "fake:demo".to_string()
         } else {
             provider.trim().to_string()
         };
@@ -398,6 +409,20 @@ mod win_gui {
                         }
                     }
                 });
+                STATE.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(state) = guard.as_mut() {
+                            if let Some(hide_at) = state.ghost_hide_at {
+                                if Instant::now() >= hide_at {
+                                    state.ghost_hide_at = None;
+                                    if let Some(ghost) = state.controls.ghost {
+                                        let _ = ShowWindow(ghost, SW_HIDE);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
                 if !events.is_empty() {
                     STATE.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -406,12 +431,42 @@ mod win_gui {
                                     match ev {
                                         UiBridgeEvent::Connected { session_id, provider } => {
                                             state.hud_label = "Listening".into();
-                                            let _ = InvalidateRect(state.controls.hud, None, true);
+                                            if let Some(hud) = state.controls.hud {
+                                                let _ = InvalidateRect(hud, None, true);
+                                            }
                                             append_log(state, &format!("Connected ({session_id}, {provider})"));
                                         }
                                         UiBridgeEvent::Label(lbl) => {
-                                            state.hud_label = lbl;
-                                            let _ = InvalidateRect(state.controls.hud, None, true);
+                                            if state.hud_label != lbl {
+                                                state.hud_label = lbl;
+                                                if let Some(hud) = state.controls.hud {
+                                                    let _ = InvalidateRect(hud, None, true);
+                                                }
+                                            }
+                                        }
+                                        UiBridgeEvent::Metrics(m) => {
+                                            if state.hud_metrics != m {
+                                                state.hud_metrics = m;
+                                                if let Some(hud) = state.controls.hud {
+                                                    let _ = InvalidateRect(hud, None, true);
+                                                }
+                                            }
+                                        }
+                                        UiBridgeEvent::GhostCursor { x, y, ttl_ms } => {
+                                            if let Some(ghost) = state.controls.ghost {
+                                                let _ = SetWindowPos(
+                                                    ghost,
+                                                    HWND_TOPMOST,
+                                                    x - 2,
+                                                    y - 2,
+                                                    32,
+                                                    32,
+                                                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                                                );
+                                                state.ghost_hide_at = Some(
+                                                    Instant::now() + Duration::from_millis(ttl_ms.max(150)),
+                                                );
+                                            }
                                         }
                                         UiBridgeEvent::Say(txt) => append_log(state, &format!("Agent: {txt}")),
                                         UiBridgeEvent::InkRect { rect, ttl_ms } => {
@@ -429,7 +484,14 @@ mod win_gui {
                                         UiBridgeEvent::Disconnected => {
                                             state.cmd_tx = None;
                                             state.hud_label = "Paused".into();
-                                            let _ = InvalidateRect(state.controls.hud, None, true);
+                                            state.hud_metrics.clear();
+                                            state.ghost_hide_at = None;
+                                            if let Some(hud) = state.controls.hud {
+                                                let _ = InvalidateRect(hud, None, true);
+                                            }
+                                            if let Some(ghost) = state.controls.ghost {
+                                                let _ = ShowWindow(ghost, SW_HIDE);
+                                            }
                                             set_window_string(state.controls.connect_btn, "Start Brain + Connect");
                                             append_log(state, "Session disconnected.");
                                         }
@@ -561,11 +623,11 @@ mod win_gui {
         if msg == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let label = STATE.with(|c| {
+            let (label, metrics) = STATE.with(|c| {
                 c.borrow()
                     .as_ref()
-                    .map(|s| s.hud_label.clone())
-                    .unwrap_or_else(|| "Paused".into())
+                    .map(|s| (s.hud_label.clone(), s.hud_metrics.clone()))
+                    .unwrap_or_else(|| ("Paused".into(), String::new()))
             });
             let bg_color = match label.as_str() {
                 "Working" => COLORREF(0x00408816),
@@ -578,17 +640,65 @@ mod win_gui {
             let rect = RECT {
                 left: 0,
                 top: 0,
-                right: 220,
+                right: 272,
                 bottom: 42,
             };
             let _ = FillRect(hdc, &rect, brush);
-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(brush);
+            let _ = DeleteObject(brush);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, COLORREF(0x00FFFFFF));
-            let text = format!("Freefall: {label}");
+            let text = if metrics.is_empty() {
+                format!("Freefall: {label}")
+            } else {
+                format!("Freefall: {label} | {metrics}")
+            };
             let mut wtext = to_wide(&text);
             let mut tr = rect;
             let _ = DrawTextW(hdc, &mut wtext[..text.encode_utf16().count()], &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn ghost_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let bg = CreateSolidBrush(COLORREF(0x00000000));
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32,
+            };
+            let _ = FillRect(hdc, &rect, bg);
+            let _ = DeleteObject(bg);
+
+            // Crisp glowing cyan cursor arrow (RGB(0, 230, 255) -> COLORREF BGR 0x00FFE600)
+            let fill = CreateSolidBrush(COLORREF(0x00FFE600));
+            let border = CreatePen(PS_SOLID, 2, COLORREF(0x00FFFFFF));
+            let old_b = SelectObject(hdc, HGDIOBJ(fill.0));
+            let old_p = SelectObject(hdc, HGDIOBJ(border.0));
+            let pts = [
+                POINT { x: 2, y: 2 },
+                POINT { x: 2, y: 24 },
+                POINT { x: 8, y: 19 },
+                POINT { x: 13, y: 29 },
+                POINT { x: 17, y: 27 },
+                POINT { x: 12, y: 17 },
+                POINT { x: 20, y: 17 },
+            ];
+            let _ = Polygon(hdc, &pts);
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(fill);
+            let _ = DeleteObject(border);
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
@@ -698,8 +808,12 @@ mod win_gui {
             };
             register(w!("FreefallPanelClass"), panel_wnd_proc);
             register(w!("FreefallHudClass"), hud_wnd_proc);
+            register(w!("FreefallGhostClass"), ghost_wnd_proc);
             register(w!("FreefallConfirmClass"), confirm_wnd_proc);
             register(w!("FreefallCredsClass"), creds_wnd_proc);
+
+            let no_hud = std::env::args().any(|a| a == "--no-hud")
+                || std::env::var("FREEFALL_NO_HUD").as_deref() == Ok("1");
 
             let panel = CreateWindowExW(
                 Default::default(),
@@ -798,7 +912,7 @@ mod win_gui {
             let provider_edit = CreateWindowExW(
                 Default::default(),
                 w!("EDIT"),
-                w!("openrouter:google/gemini-3.1-flash-lite"),
+                w!("fake:demo"),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 16,
                 88,
@@ -897,22 +1011,47 @@ mod win_gui {
             )?;
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN).max(640);
-            let hud = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("FreefallHudClass"),
-                w!("Freefall HUD"),
-                WS_OVERLAPPED | WS_VISIBLE,
-                screen_w - 240,
-                18,
-                220,
-                42,
-                None,
-                None,
-                hinstance,
-                None,
-            )?;
-            let _ = SetLayeredWindowAttributes(hud, COLORREF(0), 228, LWA_ALPHA);
-            let _ = ShowWindow(hud, SW_SHOWNOACTIVATE);
+            let hud = if no_hud {
+                None
+            } else {
+                let h = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("FreefallHudClass"),
+                    w!("Freefall HUD"),
+                    WS_POPUP | WS_VISIBLE,
+                    screen_w - 290,
+                    18,
+                    272,
+                    42,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )?;
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 228, LWA_ALPHA);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                Some(h)
+            };
+            let ghost = if no_hud {
+                None
+            } else {
+                let g = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("FreefallGhostClass"),
+                    w!("Freefall Ghost Cursor"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    32,
+                    32,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )?;
+                let _ = SetLayeredWindowAttributes(g, COLORREF(0), 0, LWA_COLORKEY);
+                Some(g)
+            };
 
             let confirm_win = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -998,6 +1137,7 @@ mod win_gui {
                     controls: PanelControls {
                         panel,
                         hud,
+                        ghost,
                         confirm_win,
                         confirm_label,
                         creds_win: None,
@@ -1017,6 +1157,8 @@ mod win_gui {
                     brain_child: None,
                     target_choices: Vec::new(),
                     hud_label: "Paused".into(),
+                    hud_metrics: String::new(),
+                    ghost_hide_at: None,
                     pending_confirm: None,
                     logs: "Freefall Windows ready. Hotkey: Ctrl+Space.".into(),
                     cred_edits: Vec::new(),

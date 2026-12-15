@@ -266,9 +266,16 @@ def test_sdk_tools():
             create_connected_server_and_client_session(build(s)) as c,
         ):
             tools = (await c.list_tools()).tools
-            assert len(tools) == 9 and all(
+            names = {t.name for t in tools}
+            assert len(tools) == 13 and all(
                 t.description and t.inputSchema for t in tools
             )
+            assert {
+                "freefall_ui",
+                "freefall_window",
+                "freefall_clipboard",
+                "freefall_browser",
+            }.issubset(names)
             assert (await c.call_tool("freefall_observe", {})).content[
                 1
             ].mimeType == "image/jpeg"

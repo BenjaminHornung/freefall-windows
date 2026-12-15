@@ -23,6 +23,13 @@ pub struct RawFrame {
     pub scale: f64,
     pub region: Option<[i32; 4]>,
     pub windows: Option<Vec<[i32; 4]>>,
+    pub os_changed_rect: Option<[i32; 4]>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureTick {
+    Frame(RawFrame),
+    Unchanged,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +75,11 @@ pub trait Capturer: Send + Sync {
             scale: frame.scale,
             region: frame.region,
             windows: frame.windows,
+            os_changed_rect: None,
         })
+    }
+    fn capture_raw_tick(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CaptureTick> {
+        Ok(CaptureTick::Frame(self.capture_raw(display_id, target_app)?))
     }
 }
 
@@ -83,6 +94,9 @@ pub trait BackgroundActuator: Send + Sync {
 
 pub trait AxProvider: Send + Sync {
     fn query(&self, target_app: Option<&str>) -> Result<AxSnapshot>;
+    fn act_element(&self, _id: &str, _action: &str, _value: Option<&str>) -> Result<()> {
+        anyhow::bail!("act_element not supported on this AxProvider")
+    }
 }
 
 pub trait KeepAwakeGuard: Send {}

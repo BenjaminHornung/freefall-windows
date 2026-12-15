@@ -25,7 +25,7 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "wait", "inspect", "say", "done", "task", "note", "point",
+    "wait", "wait_change", "wait_ui", "inspect", "say", "done", "task", "note", "point",
 }
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -242,6 +242,46 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if not 0 <= v[0] <= MAX_WAIT_MS:
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
         return Command("wait", {"ms": v[0]}, raw, index)
+
+    if verb == "wait_change":
+        if tokens:
+            v = _nums(tokens, 1)
+            if v is None:
+                return bad("wait_change needs MS")
+            ms = v[0]
+        else:
+            ms = 1000
+        if not 1 <= ms <= MAX_WAIT_MS:
+            return bad(f"wait_change must be 1-{MAX_WAIT_MS} ms")
+        return Command("wait_change", {"ms": ms}, raw, index)
+
+    if verb == "wait_ui":
+        if not rest:
+            return bad("wait_ui needs needle text")
+        ms = 2000
+        needle = rest
+        if rest[0] in "\"'":
+            m_q = re.match(r"""^(['"])(.*?)\1(.*)$""", rest)
+            if m_q:
+                needle = _unquote(m_q.group(1) + m_q.group(2) + m_q.group(1))
+                tail = [t for t in re.split(r"[\s,]+", m_q.group(3).strip()) if t]
+                if tail:
+                    v = _nums(tail, 1)
+                    if v is None:
+                        return bad("wait_ui trailing timeout must be MS")
+                    ms = v[0]
+            else:
+                needle = _unquote(rest)
+        elif len(tokens) >= 2 and re.fullmatch(_NUM, tokens[-1]):
+            ms = round(float(tokens[-1]))
+            needle = " ".join(tokens[:-1])
+        else:
+            needle = _unquote(rest)
+        if not needle.strip():
+            return bad("wait_ui needs non-empty needle")
+        if not 1 <= ms <= MAX_WAIT_MS:
+            return bad(f"wait_ui must be 1-{MAX_WAIT_MS} ms")
+        return Command("wait_ui", {"text": needle, "ms": ms}, raw, index)
 
     if verb == "task":
         sub, _, tail = rest.partition(" ")
