@@ -8,6 +8,20 @@ pub enum MouseButton {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticTarget {
+    UiName(String),
+    UiId(String),
+    OcrText(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectTarget {
+    Ui(String),
+    Text(String),
+    Window(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand {
     Move { x: i32, y: i32 },
     Click { x: i32, y: i32, button: MouseButton, count: u8 },
@@ -23,6 +37,10 @@ pub enum ParsedCommand {
     Wait { ms: u32 },
     WaitChange { ms: u32 },
     WaitUi { text: String, ms: u32 },
+    WaitSettle { quiet_ms: u64, max_ms: u64 },
+    ClickSemantic { target: SemanticTarget },
+    TypeSemantic { target: SemanticTarget, text: String },
+    Expect { target: ExpectTarget, timeout_ms: u64 },
     Inspect { x: i32, y: i32, w: i32, h: i32 },
     NonInput { verb: String },
 }
@@ -176,6 +194,112 @@ fn split_args(rest: &str) -> Vec<&str> {
         .collect()
 }
 
+fn tokenize_args(input: &str) -> Result<Vec<String>, CommandParseError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(delimiter) => {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('n') => current.push('\n'),
+                        Some('t') => current.push('\t'),
+                        Some('"') => current.push('"'),
+                        Some('\'') => current.push('\''),
+                        Some('\\') => current.push('\\'),
+                        Some(other) => {
+                            current.push('\\');
+                            current.push(other);
+                        }
+                        None => current.push('\\'),
+                    }
+                } else if ch == delimiter {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    has_token = true;
+                } else if ch.is_whitespace() {
+                    if has_token {
+                        tokens.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(CommandParseError::Invalid("unterminated quoted string".into()));
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn parse_u64_token(tok: &str, label: &str) -> Result<u64, CommandParseError> {
+    if tok.starts_with('-') {
+        return Err(CommandParseError::Invalid(format!(
+            "{label} must be non-negative (got {tok:?})"
+        )));
+    }
+    tok.parse::<u64>()
+        .map_err(|_| CommandParseError::Invalid(format!("invalid {label} {tok:?}")))
+}
+
+fn is_semantic_target_token(raw: &str) -> bool {
+    raw.starts_with("ui:") || raw.starts_with("ui#") || raw.starts_with("text:")
+}
+
+fn non_empty_target_value(value: &str, kind: &str) -> Result<String, CommandParseError> {
+    if value.trim().is_empty() {
+        return Err(CommandParseError::Invalid(format!(
+            "{kind} target needs a non-empty value"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_semantic_target(raw: &str) -> Result<SemanticTarget, CommandParseError> {
+    if let Some(value) = raw.strip_prefix("ui:") {
+        return Ok(SemanticTarget::UiName(non_empty_target_value(value, "ui")?));
+    }
+    if let Some(value) = raw.strip_prefix("ui#") {
+        return Ok(SemanticTarget::UiId(non_empty_target_value(value, "ui")?));
+    }
+    if let Some(value) = raw.strip_prefix("text:") {
+        return Ok(SemanticTarget::OcrText(non_empty_target_value(value, "text")?));
+    }
+    Err(CommandParseError::Invalid(format!(
+        "expected semantic target ui:\"...\", ui#id, or text:\"...\" (got {raw:?})"
+    )))
+}
+
+fn parse_expect_target(raw: &str) -> Result<ExpectTarget, CommandParseError> {
+    if let Some(value) = raw.strip_prefix("ui:") {
+        return Ok(ExpectTarget::Ui(non_empty_target_value(value, "ui")?));
+    }
+    if let Some(value) = raw.strip_prefix("text:") {
+        return Ok(ExpectTarget::Text(non_empty_target_value(value, "text")?));
+    }
+    if let Some(value) = raw.strip_prefix("window:") {
+        return Ok(ExpectTarget::Window(non_empty_target_value(value, "window")?));
+    }
+    Err(CommandParseError::Invalid(format!(
+        "expected expect target ui:\"...\", text:\"...\", or window:\"...\" (got {raw:?})"
+    )))
+}
+
 pub fn parse_command_line(line: &str) -> Result<ParsedCommand, CommandParseError> {
     let cleaned = clean_prefix(line);
     if cleaned.is_empty() || cleaned.starts_with('#') || cleaned.starts_with("//") {
@@ -222,6 +346,16 @@ pub fn parse_command_line(line: &str) -> Result<ParsedCommand, CommandParseError
             })
         }
         "click" => {
+            if is_semantic_target_token(rest) {
+                let toks = tokenize_args(rest)?;
+                if toks.len() != 1 {
+                    return Err(CommandParseError::Invalid(
+                        "click semantic target takes a single target".into(),
+                    ));
+                }
+                let target = parse_semantic_target(&toks[0])?;
+                return Ok(ParsedCommand::ClickSemantic { target });
+            }
             let toks = split_args(rest);
             if toks.len() < 2 {
                 return Err(CommandParseError::Invalid("click needs X Y".into()));
@@ -287,6 +421,17 @@ pub fn parse_command_line(line: &str) -> Result<ParsedCommand, CommandParseError
         }
         "type" => {
             let body = rest.strip_prefix(':').unwrap_or(rest).trim();
+            if is_semantic_target_token(body) {
+                let toks = tokenize_args(body)?;
+                let target = parse_semantic_target(&toks[0])?;
+                let text = toks[1..].join(" ");
+                if text.is_empty() {
+                    return Err(CommandParseError::Invalid(
+                        "type semantic target needs non-empty text".into(),
+                    ));
+                }
+                return Ok(ParsedCommand::TypeSemantic { target, text });
+            }
             let text = unquote(body);
             if text.is_empty() {
                 return Err(CommandParseError::Invalid("type needs non-empty text".into()));
@@ -396,6 +541,40 @@ pub fn parse_command_line(line: &str) -> Result<ParsedCommand, CommandParseError
                 ms: ms as u32,
             })
         }
+        "wait_settle" => {
+            let toks = tokenize_args(rest)?;
+            if toks.len() > 2 {
+                return Err(CommandParseError::Invalid(
+                    "wait_settle takes at most quiet_ms and max_ms".into(),
+                ));
+            }
+            let quiet_ms = match toks.first() {
+                Some(tok) => parse_u64_token(tok, "wait_settle quiet_ms")?,
+                None => 120,
+            };
+            let max_ms = match toks.get(1) {
+                Some(tok) => parse_u64_token(tok, "wait_settle max_ms")?,
+                None => 1_200,
+            };
+            Ok(ParsedCommand::WaitSettle { quiet_ms, max_ms })
+        }
+        "expect" => {
+            let toks = tokenize_args(rest)?;
+            if toks.is_empty() {
+                return Err(CommandParseError::Invalid("expect needs a target".into()));
+            }
+            if toks.len() > 2 {
+                return Err(CommandParseError::Invalid(
+                    "expect takes a target and optional timeout_ms".into(),
+                ));
+            }
+            let target = parse_expect_target(&toks[0])?;
+            let timeout_ms = match toks.get(1) {
+                Some(tok) => parse_u64_token(tok, "expect timeout_ms")?,
+                None => 0,
+            };
+            Ok(ParsedCommand::Expect { target, timeout_ms })
+        }
         "say" | "done" | "task" | "note" => Ok(ParsedCommand::NonInput {
             verb: verb.to_string(),
         }),
@@ -458,5 +637,186 @@ mod tests {
                 ms: 1500
             }
         );
+    }
+
+    fn assert_invalid(line: &str) {
+        match parse_command_line(line) {
+            Err(CommandParseError::Invalid(_)) => {}
+            other => panic!("expected Invalid for {line:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_wait_settle_defaults_and_custom_timings() {
+        assert_eq!(
+            parse_command_line("wait_settle").unwrap(),
+            ParsedCommand::WaitSettle {
+                quiet_ms: 120,
+                max_ms: 1_200,
+            }
+        );
+        assert_eq!(
+            parse_command_line("wait_settle 100 900").unwrap(),
+            ParsedCommand::WaitSettle {
+                quiet_ms: 100,
+                max_ms: 900,
+            }
+        );
+        assert_eq!(
+            parse_command_line("wait_settle 250").unwrap(),
+            ParsedCommand::WaitSettle {
+                quiet_ms: 250,
+                max_ms: 1_200,
+            }
+        );
+        assert_invalid("wait_settle -1");
+        assert_invalid("wait_settle 100 900 1200");
+    }
+
+    #[test]
+    fn parses_semantic_click_targets() {
+        assert_eq!(
+            parse_command_line("click ui:\"Speichern\"").unwrap(),
+            ParsedCommand::ClickSemantic {
+                target: SemanticTarget::UiName("Speichern".into()),
+            }
+        );
+        assert_eq!(
+            parse_command_line("click ui:Speichern").unwrap(),
+            ParsedCommand::ClickSemantic {
+                target: SemanticTarget::UiName("Speichern".into()),
+            }
+        );
+        assert_eq!(
+            parse_command_line("click ui:'Save As'").unwrap(),
+            ParsedCommand::ClickSemantic {
+                target: SemanticTarget::UiName("Save As".into()),
+            }
+        );
+        assert_eq!(
+            parse_command_line(r#"click ui:"Say \"Hi\"""#).unwrap(),
+            ParsedCommand::ClickSemantic {
+                target: SemanticTarget::UiName("Say \"Hi\"".into()),
+            }
+        );
+        assert_eq!(
+            parse_command_line("click ui#e12").unwrap(),
+            ParsedCommand::ClickSemantic {
+                target: SemanticTarget::UiId("e12".into()),
+            }
+        );
+        assert_eq!(
+            parse_command_line("click text:\"OK\"").unwrap(),
+            ParsedCommand::ClickSemantic {
+                target: SemanticTarget::OcrText("OK".into()),
+            }
+        );
+        assert_eq!(
+            parse_command_line("click text:OK").unwrap(),
+            ParsedCommand::ClickSemantic {
+                target: SemanticTarget::OcrText("OK".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_semantic_type_targets_and_text() {
+        assert_eq!(
+            parse_command_line("type ui:\"Name\" \"Hello World\"").unwrap(),
+            ParsedCommand::TypeSemantic {
+                target: SemanticTarget::UiName("Name".into()),
+                text: "Hello World".into(),
+            }
+        );
+        assert_eq!(
+            parse_command_line("type ui#e3 \"Hello\"").unwrap(),
+            ParsedCommand::TypeSemantic {
+                target: SemanticTarget::UiId("e3".into()),
+                text: "Hello".into(),
+            }
+        );
+        assert_eq!(
+            parse_command_line(r#"type ui:'Name' 'It\'s fine'"#).unwrap(),
+            ParsedCommand::TypeSemantic {
+                target: SemanticTarget::UiName("Name".into()),
+                text: "It's fine".into(),
+            }
+        );
+        assert_eq!(
+            parse_command_line(r#"type ui:"Name" "Hello \"World\"""#).unwrap(),
+            ParsedCommand::TypeSemantic {
+                target: SemanticTarget::UiName("Name".into()),
+                text: "Hello \"World\"".into(),
+            }
+        );
+        assert_eq!(
+            parse_command_line("type ui:Name unquoted text").unwrap(),
+            ParsedCommand::TypeSemantic {
+                target: SemanticTarget::UiName("Name".into()),
+                text: "unquoted text".into(),
+            }
+        );
+        assert_invalid("type ui:Name");
+        assert_invalid("type ui:Name \"\"");
+    }
+
+    #[test]
+    fn parses_expect_targets_and_optional_timeout() {
+        assert_eq!(
+            parse_command_line("expect ui:\"Saved\"").unwrap(),
+            ParsedCommand::Expect {
+                target: ExpectTarget::Ui("Saved".into()),
+                timeout_ms: 0,
+            }
+        );
+        assert_eq!(
+            parse_command_line("expect text:\"Done\" 500").unwrap(),
+            ParsedCommand::Expect {
+                target: ExpectTarget::Text("Done".into()),
+                timeout_ms: 500,
+            }
+        );
+        assert_eq!(
+            parse_command_line("expect window:\"Notepad\"").unwrap(),
+            ParsedCommand::Expect {
+                target: ExpectTarget::Window("Notepad".into()),
+                timeout_ms: 0,
+            }
+        );
+        assert_eq!(
+            parse_command_line("expect window:'Untitled - Notepad' 1500").unwrap(),
+            ParsedCommand::Expect {
+                target: ExpectTarget::Window("Untitled - Notepad".into()),
+                timeout_ms: 1_500,
+            }
+        );
+        assert_eq!(
+            parse_command_line("expect text:Done 250").unwrap(),
+            ParsedCommand::Expect {
+                target: ExpectTarget::Text("Done".into()),
+                timeout_ms: 250,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_and_empty_semantic_targets() {
+        for line in [
+            "click ui:\"\"",
+            "click ui#",
+            "click text:",
+            "click ui:\"Save",
+            "click ui:\"Save\" extra",
+            "expect",
+            "expect ui:\"\"",
+            "expect text:",
+            "expect window:",
+            "expect bogus:\"value\"",
+            "expect text:\"Done\" -5",
+            "expect text:\"Done\" later",
+            "expect text:\"Done\" 500 600",
+        ] {
+            assert_invalid(line);
+        }
     }
 }
