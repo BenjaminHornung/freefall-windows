@@ -162,6 +162,14 @@ pub struct ClipboardResultData {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkspaceResultData {
+    pub req_id: String,
+    pub ok: bool,
+    pub error: String,
+    pub data: Value,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
     SessionCreated {
@@ -227,6 +235,17 @@ pub enum BrainEvent {
         req_id: String,
         op: String,
         text: Option<String>,
+    },
+    WorkspaceOp {
+        req_id: String,
+        op: String,
+        mode: Option<String>,
+        target: Option<String>,
+        exe: Option<String>,
+        args: Vec<String>,
+        display_id: Option<u32>,
+        width: Option<i32>,
+        height: Option<i32>,
     },
     ClockReport {
         cmd_id: String,
@@ -334,6 +353,20 @@ impl BrainEvent {
                 op: d.get("op").and_then(Value::as_str).unwrap_or("read").to_string(),
                 text: d.get("text").and_then(Value::as_str).map(ToString::to_string),
             },
+            "workspace.op" => Self::WorkspaceOp {
+                req_id: d.get("req_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                op: d.get("op").and_then(Value::as_str).unwrap_or_default().to_string(),
+                mode: d.get("mode").and_then(Value::as_str).map(ToString::to_string),
+                target: d.get("target").and_then(Value::as_str).map(ToString::to_string),
+                exe: d.get("exe").and_then(Value::as_str).map(ToString::to_string),
+                args: d
+                    .get("args")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                    .unwrap_or_default(),
+                display_id: d.get("display_id").and_then(Value::as_u64).map(|v| v as u32),
+                width: d.get("width").and_then(Value::as_i64).map(|v| v as i32),
+                height: d.get("height").and_then(Value::as_i64).map(|v| v as i32),
+            },
             "clock.report" => Self::ClockReport {
                 cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),
                 obs: d.get("obs").and_then(Value::as_f64),
@@ -399,5 +432,73 @@ mod tests {
             }
             _ => panic!("expected Commands variant"),
         }
+    }
+
+    #[test]
+    fn parses_workspace_op_and_roundtrips_result() {
+        let env = Envelope {
+            kind: "workspace.op".to_string(),
+            id: "evt_ws_1".to_string(),
+            session: Some("s_abc".to_string()),
+            ts: 2.5,
+            data: json!({
+                "req_id": "ws_1",
+                "op": "status",
+                "mode": "vdd_pip",
+                "target": "desktop",
+                "exe": "notepad.exe",
+                "args": ["--new-window"],
+                "display_id": 2,
+                "width": 1920,
+                "height": 1080
+            }),
+        };
+        let wire = serde_json::to_string(&env).unwrap();
+        let decoded: Envelope = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, env);
+
+        match BrainEvent::from_envelope(&decoded).unwrap() {
+            BrainEvent::WorkspaceOp {
+                req_id,
+                op,
+                mode,
+                target,
+                exe,
+                args,
+                display_id,
+                width,
+                height,
+            } => {
+                assert_eq!(req_id, "ws_1");
+                assert_eq!(op, "status");
+                assert_eq!(mode.as_deref(), Some("vdd_pip"));
+                assert_eq!(target.as_deref(), Some("desktop"));
+                assert_eq!(exe.as_deref(), Some("notepad.exe"));
+                assert_eq!(args, vec!["--new-window".to_string()]);
+                assert_eq!(display_id, Some(2));
+                assert_eq!(width, Some(1920));
+                assert_eq!(height, Some(1080));
+            }
+            other => panic!("expected WorkspaceOp variant, got {other:?}"),
+        }
+
+        let result = WorkspaceResultData {
+            req_id: "ws_1".to_string(),
+            ok: true,
+            error: String::new(),
+            data: json!({ "available": true, "displays": [] }),
+        };
+        let encoded = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "req_id": "ws_1",
+                "ok": true,
+                "error": "",
+                "data": { "available": true, "displays": [] }
+            })
+        );
+        let roundtrip: WorkspaceResultData = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtrip, result);
     }
 }
