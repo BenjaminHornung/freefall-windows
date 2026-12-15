@@ -200,6 +200,40 @@ impl WinCapturer {
     pub fn max_edge(&self) -> Option<u32> {
         self.max_edge
     }
+
+    /// Captures a specific window handle directly with PrintWindow, reusing
+    /// this capturer's cached DIB section. Used for off-screen parked PiP sources.
+    pub fn capture_hwnd_raw(&mut self, hwnd: isize) -> Result<RawFrame> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{HWND, RECT};
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+
+            if hwnd == 0 {
+                anyhow::bail!("invalid window handle");
+            }
+            let target = HWND(hwnd as usize as *mut core::ffi::c_void);
+            let rect = unsafe {
+                if !IsWindow(target).as_bool() {
+                    anyhow::bail!("window handle is not valid");
+                }
+                let mut rect = RECT::default();
+                GetWindowRect(target, &mut rect)?;
+                [
+                    rect.left,
+                    rect.top,
+                    (rect.right - rect.left).max(1),
+                    (rect.bottom - rect.top).max(1),
+                ]
+            };
+            capture_hwnd_print_window_cached(&mut self.print_cache, hwnd as u64, rect)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hwnd;
+            anyhow::bail!("capture_hwnd_raw is only supported on Windows")
+        }
+    }
 }
 
 impl Capturer for WinCapturer {

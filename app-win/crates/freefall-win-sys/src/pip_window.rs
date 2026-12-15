@@ -60,6 +60,46 @@ impl PipStubState {
     }
 }
 
+/// Computes the largest centered rectangle with the source aspect ratio that
+/// fits inside `client_w` x `client_h`.
+///
+/// Returns `(left, top, right, bottom)` in client coordinates. Invalid client
+/// or source dimensions fall back to the full client rect.
+pub fn compute_aspect_fit_rect(
+    client_w: i32,
+    client_h: i32,
+    src_w: i32,
+    src_h: i32,
+) -> (i32, i32, i32, i32) {
+    let client_w = client_w.max(0);
+    let client_h = client_h.max(0);
+    if client_w == 0 || client_h == 0 || src_w <= 0 || src_h <= 0 {
+        return (0, 0, client_w, client_h);
+    }
+
+    let cw = client_w as i64;
+    let ch = client_h as i64;
+    let sw = src_w as i64;
+    let sh = src_h as i64;
+    let (dest_w, dest_h) = if sw * ch >= cw * sh {
+        let dest_w = cw;
+        let dest_h = ((cw * sh) / sw).clamp(1, ch);
+        (dest_w, dest_h)
+    } else {
+        let dest_h = ch;
+        let dest_w = ((ch * sw) / sh).clamp(1, cw);
+        (dest_w, dest_h)
+    };
+    let left = (cw - dest_w) / 2;
+    let top = (ch - dest_h) / 2;
+    (
+        left as i32,
+        top as i32,
+        (left + dest_w) as i32,
+        (top + dest_h) as i32,
+    )
+}
+
 #[cfg(not(windows))]
 mod stub_impl {
     use super::PipStubState;
@@ -99,6 +139,14 @@ mod stub_impl {
         lock_stub().active_source_hwnd()
     }
 
+    pub fn active_pip_hwnd() -> Option<isize> {
+        None
+    }
+
+    pub fn query_source_size() -> Option<(i32, i32)> {
+        None
+    }
+
     pub fn dwm_pip_supported() -> bool {
         false
     }
@@ -106,6 +154,7 @@ mod stub_impl {
 
 #[cfg(windows)]
 mod win_impl {
+    use super::compute_aspect_fit_rect;
     use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::mem::size_of;
@@ -122,19 +171,20 @@ mod win_impl {
         WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
-        DwmIsCompositionEnabled, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-        DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-        DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+        DwmIsCompositionEnabled, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
+        DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES,
+        DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY,
+        DWM_TNP_VISIBLE,
     };
     use windows::Win32::Graphics::Gdi::HBRUSH;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, HWND_TOPMOST,
-        IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_OVERLAPPEDWINDOW,
+        GetMessageW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
+        TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_PIP_RETARGET: u32 = WM_APP + 10;
@@ -153,6 +203,7 @@ mod win_impl {
         open: bool,
         source_hwnd: Option<isize>,
         window_hwnd: Option<isize>,
+        thumbnail: Option<isize>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -224,16 +275,21 @@ mod win_impl {
         GetClientRect(hwnd, &mut client)?;
         let width = (client.right - client.left).max(1);
         let height = (client.bottom - client.top).max(1);
+        let (src_w, src_h) = match DwmQueryThumbnailSourceSize(thumbnail) {
+            Ok(size) if size.cx > 0 && size.cy > 0 => (size.cx, size.cy),
+            _ => (0, 0),
+        };
+        let (left, top, right, bottom) = compute_aspect_fit_rect(width, height, src_w, src_h);
         let properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION
                 | DWM_TNP_VISIBLE
                 | DWM_TNP_OPACITY
                 | DWM_TNP_SOURCECLIENTAREAONLY,
             rcDestination: RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
+                left,
+                top,
+                right,
+                bottom,
             },
             rcSource: RECT::default(),
             opacity: 255,
@@ -246,6 +302,7 @@ mod win_impl {
 
     struct RetargetRequest {
         source_hwnd: isize,
+        thumbnail: isize,
         ok: bool,
         error: Option<String>,
     }
@@ -286,6 +343,7 @@ mod win_impl {
                     if context.source_hwnd == request.source_hwnd {
                         update_thumbnail_destination(hwnd, context.thumbnail)
                             .map_err(|err| format!("failed to update PiP thumbnail: {err}"))?;
+                        request.thumbnail = context.thumbnail;
                         return Ok(());
                     }
                     let thumbnail = DwmRegisterThumbnail(hwnd, source)
@@ -298,6 +356,7 @@ mod win_impl {
                     context.thumbnail = thumbnail;
                     context.source_hwnd = request.source_hwnd;
                     let _ = DwmUnregisterThumbnail(previous_thumbnail);
+                    request.thumbnail = context.thumbnail;
                     Ok(())
                 });
                 match result {
@@ -338,6 +397,31 @@ mod win_impl {
         Ok(())
     }
 
+    fn read_window_title_text(hwnd: isize) -> Option<String> {
+        if hwnd == 0 {
+            return None;
+        }
+        let target = hwnd_from_isize(hwnd);
+        unsafe {
+            if !IsWindow(target).as_bool() {
+                return None;
+            }
+            let len = GetWindowTextLengthW(target);
+            let mut buffer = vec![0u16; len.max(0) as usize + 1];
+            let copied = GetWindowTextW(target, &mut buffer);
+            if copied <= 0 {
+                return None;
+            }
+            let title = String::from_utf16_lossy(&buffer[..copied as usize]);
+            let trimmed = title.trim();
+            if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+
     fn place_pip_window(hwnd: HWND, width: i32, height: i32) {
         let (x, y, w, h) = compute_pip_rect(width, height);
         unsafe {
@@ -353,7 +437,12 @@ mod win_impl {
         }
     }
 
-    fn create_pip_window(source_hwnd: isize, title: &str, width: i32, height: i32) -> Result<HWND> {
+    fn create_pip_window(
+        source_hwnd: isize,
+        title: &str,
+        width: i32,
+        height: i32,
+    ) -> Result<(HWND, isize)> {
         let source = hwnd_from_isize(source_hwnd);
         unsafe {
             if !IsWindow(source).as_bool() {
@@ -427,7 +516,7 @@ mod win_impl {
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            Ok(hwnd)
+            Ok((hwnd, thumbnail))
         }
     }
 
@@ -436,11 +525,11 @@ mod win_impl {
         title: String,
         width: i32,
         height: i32,
-        init_tx: SyncSender<Result<isize>>,
+        init_tx: SyncSender<Result<(isize, isize)>>,
     ) {
         match create_pip_window(source_hwnd, &title, width, height) {
-            Ok(hwnd) => {
-                if init_tx.send(Ok(hwnd.0 as isize)).is_err() {
+            Ok((hwnd, thumbnail)) => {
+                if init_tx.send(Ok((hwnd.0 as isize, thumbnail))).is_err() {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -462,6 +551,7 @@ mod win_impl {
                 runtime.open = false;
                 runtime.window_hwnd = None;
                 runtime.source_hwnd = None;
+                runtime.thumbnail = None;
             }
             Err(err) => {
                 let _ = init_tx.send(Err(err));
@@ -507,13 +597,14 @@ mod win_impl {
             runtime.open = false;
             runtime.window_hwnd = None;
             runtime.source_hwnd = None;
+            runtime.thumbnail = None;
             runtime.thread.take()
         };
         if let Some(handle) = stale_thread {
             let _ = handle.join();
         }
 
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<isize>>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(isize, isize)>>(1);
         let thread_title = title.clone();
         let handle = thread::Builder::new()
             .name("freefall-pip-window".to_string())
@@ -530,11 +621,12 @@ mod win_impl {
             }
         };
         match init {
-            Ok(hwnd) => {
+            Ok((hwnd, thumbnail)) => {
                 let mut runtime = lock_runtime();
                 runtime.open = true;
                 runtime.source_hwnd = Some(source_hwnd);
                 runtime.window_hwnd = Some(hwnd);
+                runtime.thumbnail = Some(thumbnail);
                 runtime.thread = Some(handle);
                 Ok(())
             }
@@ -570,6 +662,7 @@ mod win_impl {
 
         let mut request = RetargetRequest {
             source_hwnd,
+            thumbnail: 0,
             ok: false,
             error: None,
         };
@@ -590,7 +683,15 @@ mod win_impl {
         let mut runtime = lock_runtime();
         if runtime.open && runtime.window_hwnd == Some(hwnd) {
             runtime.source_hwnd = Some(source_hwnd);
+            if request.thumbnail != 0 {
+                runtime.thumbnail = Some(request.thumbnail);
+            }
         }
+        drop(runtime);
+        let title = read_window_title_text(source_hwnd)
+            .map(|title| format!("Freefall PiP · {title}"))
+            .unwrap_or_else(|| "Freefall PiP".to_string());
+        let _ = set_pip_title(target, &title);
         Ok(())
     }
 
@@ -607,6 +708,7 @@ mod win_impl {
             let handle = runtime.thread.take();
             runtime.open = false;
             runtime.source_hwnd = None;
+            runtime.thumbnail = None;
             (hwnd, handle)
         };
         if let Some(hwnd) = window_hwnd {
@@ -650,6 +752,35 @@ mod win_impl {
         runtime.source_hwnd
     }
 
+    pub fn active_pip_hwnd() -> Option<isize> {
+        let runtime = lock_runtime();
+        if !runtime.open {
+            return None;
+        }
+        let hwnd = runtime.window_hwnd?;
+        if unsafe { IsWindow(hwnd_from_isize(hwnd)).as_bool() } {
+            Some(hwnd)
+        } else {
+            None
+        }
+    }
+
+    pub fn query_source_size() -> Option<(i32, i32)> {
+        let thumbnail = {
+            let runtime = lock_runtime();
+            if !runtime.open {
+                return None;
+            }
+            runtime.thumbnail?
+        };
+        unsafe {
+            DwmQueryThumbnailSourceSize(thumbnail)
+                .ok()
+                .map(|size| (size.cx, size.cy))
+                .filter(|(width, height)| *width > 0 && *height > 0)
+        }
+    }
+
     pub fn dwm_pip_supported() -> bool {
         unsafe {
             DwmIsCompositionEnabled()
@@ -661,10 +792,78 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    active_source_hwnd, close_pip, dwm_pip_supported, is_pip_open, open_pip, retarget_pip,
+    active_pip_hwnd, active_source_hwnd, close_pip, dwm_pip_supported, is_pip_open, open_pip,
+    query_source_size, retarget_pip,
 };
 
 #[cfg(not(windows))]
 pub use stub_impl::{
-    active_source_hwnd, close_pip, dwm_pip_supported, is_pip_open, open_pip, retarget_pip,
+    active_pip_hwnd, active_source_hwnd, close_pip, dwm_pip_supported, is_pip_open, open_pip,
+    query_source_size, retarget_pip,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_fit_letterboxes_landscape_source_in_square_client() {
+        assert_eq!(
+            compute_aspect_fit_rect(100, 100, 200, 100),
+            (0, 25, 100, 75)
+        );
+    }
+
+    #[test]
+    fn aspect_fit_pillarboxes_portrait_source_in_landscape_client() {
+        assert_eq!(
+            compute_aspect_fit_rect(200, 100, 50, 100),
+            (75, 0, 125, 100)
+        );
+    }
+
+    #[test]
+    fn aspect_fit_exact_match_uses_full_client() {
+        assert_eq!(
+            compute_aspect_fit_rect(1920, 1080, 1920, 1080),
+            (0, 0, 1920, 1080)
+        );
+        assert_eq!(
+            compute_aspect_fit_rect(480, 270, 1920, 1080),
+            (0, 0, 480, 270)
+        );
+    }
+
+    #[test]
+    fn aspect_fit_falls_back_to_full_client_for_invalid_source_size() {
+        assert_eq!(
+            compute_aspect_fit_rect(640, 480, 0, 0),
+            (0, 0, 640, 480)
+        );
+        assert_eq!(
+            compute_aspect_fit_rect(640, 480, 1280, 0),
+            (0, 0, 640, 480)
+        );
+        assert_eq!(
+            compute_aspect_fit_rect(640, 480, -1, 720),
+            (0, 0, 640, 480)
+        );
+    }
+
+    #[test]
+    fn aspect_fit_keeps_odd_centers_within_client_bounds() {
+        let (left, top, right, bottom) = compute_aspect_fit_rect(301, 200, 1000, 500);
+        assert!(left >= 0 && top >= 0);
+        assert!(right <= 301 && bottom <= 200);
+        assert!(right - left > 0 && bottom - top > 0);
+        assert!((left - (301 - right)).abs() <= 1);
+        assert!((top - (200 - bottom)).abs() <= 1);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_pip_queries_return_none() {
+        assert_eq!(active_pip_hwnd(), None);
+        assert_eq!(query_source_size(), None);
+    }
+}

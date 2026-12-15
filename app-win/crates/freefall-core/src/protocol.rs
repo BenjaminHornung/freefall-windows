@@ -170,7 +170,7 @@ pub struct WorkspaceResultData {
     pub data: Value,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BrainEvent {
     SessionCreated {
         session: String,
@@ -246,6 +246,8 @@ pub enum BrainEvent {
         display_id: Option<u32>,
         width: Option<i32>,
         height: Option<i32>,
+        #[serde(default)]
+        offscreen: Option<bool>,
     },
     ClockReport {
         cmd_id: String,
@@ -366,6 +368,7 @@ impl BrainEvent {
                 display_id: d.get("display_id").and_then(Value::as_u64).map(|v| v as u32),
                 width: d.get("width").and_then(Value::as_i64).map(|v| v as i32),
                 height: d.get("height").and_then(Value::as_i64).map(|v| v as i32),
+                offscreen: d.get("offscreen").and_then(Value::as_bool),
             },
             "clock.report" => Self::ClockReport {
                 cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -468,6 +471,7 @@ mod tests {
                 display_id,
                 width,
                 height,
+                offscreen,
             } => {
                 assert_eq!(req_id, "ws_1");
                 assert_eq!(op, "status");
@@ -478,6 +482,7 @@ mod tests {
                 assert_eq!(display_id, Some(2));
                 assert_eq!(width, Some(1920));
                 assert_eq!(height, Some(1080));
+                assert_eq!(offscreen, None);
             }
             other => panic!("expected WorkspaceOp variant, got {other:?}"),
         }
@@ -500,5 +505,58 @@ mod tests {
         );
         let roundtrip: WorkspaceResultData = serde_json::from_value(encoded).unwrap();
         assert_eq!(roundtrip, result);
+    }
+
+    #[test]
+    fn parses_workspace_op_offscreen_flag_and_defaults_to_none() {
+        let make_envelope = |data: Value| Envelope {
+            kind: "workspace.op".to_string(),
+            id: "evt_ws_offscreen".to_string(),
+            session: Some("s_abc".to_string()),
+            ts: 3.0,
+            data,
+        };
+
+        let with_true = make_envelope(json!({
+            "req_id": "ws_true",
+            "op": "pip_open",
+            "mode": "pip",
+            "target": "notepad",
+            "offscreen": true
+        }));
+        match BrainEvent::from_envelope(&with_true).unwrap() {
+            BrainEvent::WorkspaceOp { req_id, offscreen, .. } => {
+                assert_eq!(req_id, "ws_true");
+                assert_eq!(offscreen, Some(true));
+            }
+            other => panic!("expected WorkspaceOp variant, got {other:?}"),
+        }
+
+        let with_false = make_envelope(json!({
+            "req_id": "ws_false",
+            "op": "attach",
+            "mode": "pip",
+            "offscreen": false
+        }));
+        match BrainEvent::from_envelope(&with_false).unwrap() {
+            BrainEvent::WorkspaceOp { req_id, offscreen, .. } => {
+                assert_eq!(req_id, "ws_false");
+                assert_eq!(offscreen, Some(false));
+            }
+            other => panic!("expected WorkspaceOp variant, got {other:?}"),
+        }
+
+        let without = make_envelope(json!({
+            "req_id": "ws_missing",
+            "op": "status",
+            "mode": "auto"
+        }));
+        match BrainEvent::from_envelope(&without).unwrap() {
+            BrainEvent::WorkspaceOp { req_id, offscreen, .. } => {
+                assert_eq!(req_id, "ws_missing");
+                assert_eq!(offscreen, None);
+            }
+            other => panic!("expected WorkspaceOp variant, got {other:?}"),
+        }
     }
 }

@@ -172,8 +172,9 @@ fn dispatch_workspace_op(
     display_id: Option<u32>,
     width: Option<i32>,
     height: Option<i32>,
+    offscreen: Option<bool>,
 ) -> Result<serde_json::Value> {
-    freefall_win_sys::workspace::handle_workspace_op(
+    freefall_win_sys::workspace::handle_workspace_op_ex(
         op,
         mode,
         target,
@@ -182,6 +183,7 @@ fn dispatch_workspace_op(
         display_id,
         width,
         height,
+        offscreen,
     )
 }
 
@@ -307,7 +309,22 @@ fn spawn_capture_thread(
                 }
 
                 let t_cap = Instant::now();
-                let tick = capturer.capture_raw_tick(display_id, target_app.as_deref());
+                let offscreen_hwnd = if target_app.is_none() {
+                    freefall_win_sys::workspace::active_offscreen_target_hwnd()
+                } else {
+                    None
+                };
+                let tick = if let Some(hwnd) = offscreen_hwnd {
+                    match capturer.capture_hwnd_raw(hwnd) {
+                        Ok(mut raw) => {
+                            raw.display_id = display_id;
+                            Ok(CaptureTick::Frame(raw))
+                        }
+                        Err(_) => Ok(CaptureTick::Unchanged),
+                    }
+                } else {
+                    capturer.capture_raw_tick(display_id, target_app.as_deref())
+                };
                 let raw = match tick {
                     Ok(CaptureTick::Unchanged) => continue,
                     Ok(CaptureTick::Frame(raw)) => raw,
@@ -895,6 +912,7 @@ pub async fn run_client_session(
                             display_id,
                             width,
                             height,
+                            offscreen,
                         } => {
                             let res = dispatch_workspace_op(
                                 &op,
@@ -905,7 +923,15 @@ pub async fn run_client_session(
                                 display_id,
                                 width,
                                 height,
+                                offscreen,
                             );
+                            let normalized_op = op.trim().to_ascii_lowercase();
+                            if matches!(
+                                normalized_op.as_str(),
+                                "attach" | "launch" | "pip_open" | "pip_close" | "unpark" | "close"
+                            ) {
+                                shared_cap.trigger_now();
+                            }
                             let (ok, error, data) = match res {
                                 Ok(v) => (true, String::new(), v),
                                 Err(e) => (false, e.to_string(), json!({})),

@@ -1,6 +1,8 @@
 //! Workspace orchestration for isolated virtual-display windows, read-only
 //! RDP child-session readiness inspection, and DWM PiP preview lifecycle.
 
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -44,6 +46,9 @@ pub struct WorkspaceStatus {
 struct WorkspaceRuntime {
     active_target_hwnd: Option<isize>,
     active_display_id: Option<u32>,
+    saved_rects: HashMap<isize, [i32; 4]>,
+    parked_hwnds: HashSet<isize>,
+    active_mode: Option<String>,
 }
 
 fn runtime() -> &'static Mutex<WorkspaceRuntime> {
@@ -55,6 +60,398 @@ fn lock_runtime() -> MutexGuard<'static, WorkspaceRuntime> {
     runtime()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Returns the off-screen parking origin used to make a DWM PiP source window
+/// invisible on every physical monitor while remaining thumbnail/capturable.
+pub fn compute_offscreen_origin(bounds: VirtualDesktopBounds) -> (i32, i32) {
+    (
+        bounds
+            .left
+            .saturating_add(bounds.width)
+            .saturating_add(200)
+            .max(12_000),
+        0,
+    )
+}
+
+#[cfg(windows)]
+fn rect_intersects_virtual_desktop(rect: [i32; 4], bounds: VirtualDesktopBounds) -> bool {
+    if rect[2] <= 0 || rect[3] <= 0 {
+        return false;
+    }
+    let right = rect[0].saturating_add(rect[2]);
+    let bottom = rect[1].saturating_add(rect[3]);
+    let bounds_right = bounds.left.saturating_add(bounds.width);
+    let bounds_bottom = bounds.top.saturating_add(bounds.height);
+    rect[0] < bounds_right
+        && right > bounds.left
+        && rect[1] < bounds_bottom
+        && bottom > bounds.top
+}
+
+#[cfg(windows)]
+fn primary_center_rect(width: i32, height: i32) -> [i32; 4] {
+    let (left, top, right, bottom) = displays::primary_work_area();
+    let work_w = (right - left).max(1);
+    let work_h = (bottom - top).max(1);
+    let w = width.max(1).min(work_w);
+    let h = height.max(1).min(work_h);
+    [
+        left + (work_w - w) / 2,
+        top + (work_h - h) / 2,
+        w,
+        h,
+    ]
+}
+
+/// Parks a window far outside the virtual desktop without clamping to display
+/// bounds. The saved pre-park rect is preserved across repeated parks.
+#[cfg(windows)]
+pub fn park_window_offscreen(
+    hwnd: isize,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<[i32; 4]> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    if hwnd == 0 {
+        bail!("invalid window handle");
+    }
+    let target = HWND(hwnd as usize as *mut core::ffi::c_void);
+    let current = unsafe {
+        if !IsWindow(target).as_bool() {
+            bail!("window handle is not valid");
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(target, &mut rect)?;
+        [
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(1),
+            (rect.bottom - rect.top).max(1),
+        ]
+    };
+    let (off_x, off_y) = compute_offscreen_origin(displays::virtual_desktop_bounds());
+    let w = width.map(|value| value.max(1)).unwrap_or(current[2]);
+    let h = height.map(|value| value.max(1)).unwrap_or(current[3]);
+    unsafe {
+        SetWindowPos(
+            target,
+            HWND::default(),
+            off_x,
+            off_y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    {
+        let mut runtime = lock_runtime();
+        if !runtime.parked_hwnds.contains(&hwnd) {
+            runtime.saved_rects.insert(hwnd, current);
+        }
+        runtime.parked_hwnds.insert(hwnd);
+    }
+    Ok([off_x, off_y, w, h])
+}
+
+#[cfg(not(windows))]
+pub fn park_window_offscreen(
+    _hwnd: isize,
+    _width: Option<i32>,
+    _height: Option<i32>,
+) -> Result<[i32; 4]> {
+    bail!("park_window_offscreen is only supported on Windows")
+}
+
+/// Restores one parked window to its saved rect (or primary-monitor center if
+/// that saved rect was itself off-screen).
+#[cfg(windows)]
+pub fn unpark_window(hwnd: isize) -> Result<Option<[i32; 4]>> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    if hwnd == 0 {
+        bail!("invalid window handle");
+    }
+    let (is_parked, saved) = {
+        let runtime = lock_runtime();
+        (
+            runtime.parked_hwnds.contains(&hwnd),
+            runtime.saved_rects.get(&hwnd).copied(),
+        )
+    };
+    if !is_parked {
+        return Ok(None);
+    }
+    let target = HWND(hwnd as usize as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(target).as_bool() } {
+        let mut runtime = lock_runtime();
+        runtime.parked_hwnds.remove(&hwnd);
+        runtime.saved_rects.remove(&hwnd);
+        return Ok(None);
+    }
+    let bounds = displays::virtual_desktop_bounds();
+    let restored_rect = match saved {
+        Some(rect) if rect_intersects_virtual_desktop(rect, bounds) => {
+            [rect[0], rect[1], rect[2].max(1), rect[3].max(1)]
+        }
+        Some(rect) => primary_center_rect(rect[2], rect[3]),
+        None => primary_center_rect(800, 600),
+    };
+    unsafe {
+        SetWindowPos(
+            target,
+            HWND::default(),
+            restored_rect[0],
+            restored_rect[1],
+            restored_rect[2],
+            restored_rect[3],
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    let mut runtime = lock_runtime();
+    runtime.parked_hwnds.remove(&hwnd);
+    runtime.saved_rects.remove(&hwnd);
+    Ok(Some(restored_rect))
+}
+
+#[cfg(not(windows))]
+pub fn unpark_window(hwnd: isize) -> Result<Option<[i32; 4]>> {
+    if hwnd == 0 {
+        bail!("invalid window handle");
+    }
+    let mut runtime = lock_runtime();
+    let was_parked = runtime.parked_hwnds.remove(&hwnd);
+    let saved = runtime.saved_rects.remove(&hwnd);
+    if was_parked {
+        Ok(saved)
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn unpark_all() -> usize {
+    let parked: Vec<isize> = {
+        let runtime = lock_runtime();
+        runtime.parked_hwnds.iter().copied().collect()
+    };
+    let mut restored = 0;
+    for hwnd in parked {
+        if let Ok(Some(_)) = unpark_window(hwnd) {
+            restored += 1;
+        }
+    }
+    restored
+}
+
+/// Returns the active workspace target only while it is parked off-screen so
+/// the capture thread can stream it with `PrintWindow`.
+pub fn active_offscreen_target_hwnd() -> Option<isize> {
+    #[cfg(not(windows))]
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        let mut runtime = lock_runtime();
+        let hwnd = runtime.active_target_hwnd?;
+        if !runtime.parked_hwnds.contains(&hwnd) {
+            return None;
+        }
+        let target = HWND(hwnd as usize as *mut core::ffi::c_void);
+        if !unsafe { IsWindow(target).as_bool() } {
+            runtime.parked_hwnds.remove(&hwnd);
+            runtime.saved_rects.remove(&hwnd);
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
+#[cfg(windows)]
+pub fn read_window_title(hwnd: isize) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowTextLengthW, GetWindowTextW, IsWindow,
+    };
+
+    if hwnd == 0 {
+        return None;
+    }
+    let target = HWND(hwnd as usize as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(target).as_bool() {
+            return None;
+        }
+        let len = GetWindowTextLengthW(target);
+        let mut buffer = vec![0u16; len.max(0) as usize + 1];
+        let copied = GetWindowTextW(target, &mut buffer);
+        if copied <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buffer[..copied as usize]);
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_window_title(_hwnd: isize) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn read_window_rect(hwnd: isize) -> Option<[i32; 4]> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+
+    if hwnd == 0 {
+        return None;
+    }
+    let target = HWND(hwnd as usize as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(target).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(target, &mut rect).ok()?;
+        Some([
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(1),
+            (rect.bottom - rect.top).max(1),
+        ])
+    }
+}
+
+#[cfg(not(windows))]
+fn read_window_rect(_hwnd: isize) -> Option<[i32; 4]> {
+    None
+}
+
+fn clean_window_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn format_pip_title(source_title: &str) -> String {
+    match clean_window_title(source_title) {
+        Some(title) => format!("Freefall PiP · {title}"),
+        None => "Freefall PiP".to_string(),
+    }
+}
+
+fn resolve_window_title(window: Option<&WindowSummary>, hwnd: isize) -> String {
+    window
+        .and_then(|found| clean_window_title(&found.title))
+        .or_else(|| read_window_title(hwnd).and_then(|title| clean_window_title(&title)))
+        .unwrap_or_default()
+}
+
+fn isolation_for(mode: &str, parked_offscreen: bool) -> &'static str {
+    match mode {
+        MODE_VIRTUAL_DISPLAY => "vdd",
+        MODE_RDP_CHILD_SESSION => "rdp_child",
+        MODE_DWM_PIP => {
+            if parked_offscreen {
+                "offscreen_pip"
+            } else {
+                "visible_pip"
+            }
+        }
+        _ => "visible_pip",
+    }
+}
+
+fn should_park_offscreen(mode: &str, offscreen: Option<bool>) -> bool {
+    mode == MODE_DWM_PIP && offscreen.unwrap_or(true)
+}
+
+fn resolve_effective_mode(
+    mode_hint: Option<String>,
+    active_mode: Option<String>,
+    status: &WorkspaceStatus,
+) -> String {
+    mode_hint
+        .or(active_mode)
+        .unwrap_or_else(|| status.recommended_mode.clone())
+}
+
+fn is_hwnd_parked(hwnd: isize) -> bool {
+    lock_runtime().parked_hwnds.contains(&hwnd)
+}
+
+fn workspace_response(
+    op: &str,
+    mode: &str,
+    source_hwnd: Option<isize>,
+    title: &str,
+    parked_offscreen: bool,
+    display_id: Option<u32>,
+    rect: Option<[i32; 4]>,
+) -> Value {
+    let pip_open = pip_window::is_pip_open();
+    let pip_hwnd = pip_window::active_pip_hwnd();
+    let source_size = pip_window::query_source_size();
+    json!({
+        "ok": true,
+        "op": op,
+        "mode": mode,
+        "isolation": isolation_for(mode, parked_offscreen),
+        "pip_open": pip_open,
+        "pip_hwnd": pip_hwnd,
+        "source_hwnd": source_hwnd,
+        "source_size": source_size,
+        "title": title,
+        "parked_offscreen": parked_offscreen,
+        "display_id": display_id,
+        "rect": rect,
+    })
+}
+
+fn response_with_extras(
+    op: &str,
+    mode: &str,
+    source_hwnd: Option<isize>,
+    title: &str,
+    parked_offscreen: bool,
+    display_id: Option<u32>,
+    rect: Option<[i32; 4]>,
+    extras: Value,
+) -> Value {
+    let mut response = workspace_response(
+        op,
+        mode,
+        source_hwnd,
+        title,
+        parked_offscreen,
+        display_id,
+        rect,
+    );
+    if let (Some(target), Some(extra)) = (response.as_object_mut(), extras.as_object()) {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    response
 }
 
 fn recommend_workspace_mode(
@@ -447,7 +844,14 @@ fn resolve_pip_source(
     if let Some(target) = target.map(str::trim).filter(|value| !value.is_empty()) {
         if let Ok(numeric) = target.parse::<isize>() {
             if numeric != 0 {
-                return Ok((numeric, None));
+                let window = window_find::list_visible_windows()
+                    .ok()
+                    .and_then(|windows| {
+                        windows
+                            .into_iter()
+                            .find(|window| window.id as isize == numeric)
+                    });
+                return Ok((numeric, window));
             }
         }
         let window = resolve_window_target(target)?;
@@ -466,17 +870,67 @@ fn resolve_pip_source(
     bail!("pip_open requires target or exe (or an active workspace window)")
 }
 
-fn wait_for_launched_window(pid: u32, exe: &str, timeout: Duration) -> Option<WindowSummary> {
+fn launch_window_matches(window: &WindowSummary, exe: &str) -> bool {
+    let exe_low = exe.trim().to_ascii_lowercase();
+    if exe_low.is_empty() {
+        return false;
+    }
+    let exe_name = Path::new(&exe_low)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(exe_low.as_str());
+    let exe_stem = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
+    if exe_stem.is_empty() {
+        return false;
+    }
+    let window_exe_low = window.exe.to_ascii_lowercase();
+    let window_exe_stem = window_exe_low
+        .strip_suffix(".exe")
+        .unwrap_or(window_exe_low.as_str());
+    let title_low = window.title.to_ascii_lowercase();
+    if window_exe_low == exe_name || window_exe_stem == exe_stem {
+        return true;
+    }
+    if window_exe_low.contains(exe_stem) || window_exe_stem.contains(exe_stem) {
+        return true;
+    }
+    if title_low.contains(exe_stem) {
+        return true;
+    }
+    // Windows 11 Store app execution aliases can launch a different process
+    // and window title (for example mspaint.exe -> Paint).
+    matches!(exe_stem, "mspaint")
+        && (window_exe_low.contains("paint") || title_low.contains("paint"))
+}
+
+fn find_launched_window(
+    windows: &[WindowSummary],
+    pid: u32,
+    exe: &str,
+    before_ids: &HashSet<u64>,
+) -> Option<WindowSummary> {
+    if pid != 0 {
+        if let Some(found) = windows.iter().find(|window| window.pid == pid) {
+            return Some(found.clone());
+        }
+    }
+    windows
+        .iter()
+        .find(|window| !before_ids.contains(&window.id) && launch_window_matches(window, exe))
+        .cloned()
+}
+
+fn wait_for_launched_window(
+    pid: u32,
+    exe: &str,
+    before_ids: &HashSet<u64>,
+    timeout: Duration,
+) -> Option<WindowSummary> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(windows) = window_find::list_visible_windows() {
-            if let Some(found) = windows.iter().find(|window| window.pid == pid) {
-                return Some(found.clone());
-            }
-            if Instant::now() >= deadline {
-                if let Some(found) = window_find::match_target_window(&windows, exe) {
-                    return Some(found.clone());
-                }
+            if let Some(found) = find_launched_window(&windows, pid, exe, before_ids) {
+                return Some(found);
             }
         }
         if Instant::now() >= deadline {
@@ -496,9 +950,63 @@ pub fn handle_workspace_op(
     width: Option<i32>,
     height: Option<i32>,
 ) -> Result<Value> {
+    handle_workspace_op_ex(
+        op, mode, target, exe, args, display_id, width, height, None,
+    )
+}
+
+pub fn handle_workspace_op_ex(
+    op: &str,
+    mode: Option<&str>,
+    target: Option<&str>,
+    exe: Option<&str>,
+    args: &[String],
+    display_id: Option<u32>,
+    width: Option<i32>,
+    height: Option<i32>,
+    offscreen: Option<bool>,
+) -> Result<Value> {
     let normalized_op = op.trim().to_ascii_lowercase();
     match normalized_op.as_str() {
-        "status" => Ok(serde_json::to_value(detect_workspace_status())?),
+        "status" => {
+            let status = detect_workspace_status();
+            let (active_mode, stored_target, stored_display, active_parked) = {
+                let runtime = lock_runtime();
+                let active_parked = runtime
+                    .active_target_hwnd
+                    .map(|hwnd| runtime.parked_hwnds.contains(&hwnd))
+                    .unwrap_or(false);
+                (
+                    runtime.active_mode.clone(),
+                    runtime.active_target_hwnd,
+                    runtime.active_display_id,
+                    active_parked,
+                )
+            };
+            let mode = active_mode.unwrap_or_else(|| status.recommended_mode.clone());
+            let source_hwnd = stored_target.or_else(|| {
+                if status.active_pip_open {
+                    pip_window::active_source_hwnd()
+                } else {
+                    None
+                }
+            });
+            let title = source_hwnd
+                .map(|hwnd| resolve_window_title(None, hwnd))
+                .unwrap_or_default();
+            let rect = source_hwnd.and_then(read_window_rect);
+            let extras = serde_json::to_value(&status)?;
+            Ok(response_with_extras(
+                "status",
+                &mode,
+                source_hwnd,
+                &title,
+                active_parked,
+                stored_display.or(status.active_display_id),
+                rect,
+                extras,
+            ))
+        }
         "create" => {
             let status = detect_workspace_status();
             let requested_mode = match parse_mode_hint(mode)? {
@@ -515,10 +1023,12 @@ pub fn handle_workspace_op(
             )?;
             let display_id_value = display.id;
             let workspace_rect = fit_window_rect(&display, width, height);
+            let _ = unpark_all();
             {
                 let mut runtime = lock_runtime();
                 runtime.active_display_id = Some(display_id_value);
                 runtime.active_target_hwnd = None;
+                runtime.active_mode = Some(requested_mode.clone());
             }
             let note = match requested_mode.as_str() {
                 MODE_VIRTUAL_DISPLAY => {
@@ -532,12 +1042,9 @@ pub fn handle_workspace_op(
                 }
                 _ => "No isolated workspace mode is available.",
             };
-            Ok(json!({
-                "op": "create",
+            let extras = json!({
                 "created": true,
-                "mode": requested_mode,
                 "display": display,
-                "display_id": display_id_value,
                 "workspace_rect": [
                     workspace_rect.0,
                     workspace_rect.1,
@@ -547,7 +1054,22 @@ pub fn handle_workspace_op(
                 "recommended_mode": status.recommended_mode,
                 "note": note,
                 "status": status,
-            }))
+            });
+            Ok(response_with_extras(
+                "create",
+                &requested_mode,
+                None,
+                "",
+                false,
+                Some(display_id_value),
+                Some([
+                    workspace_rect.0,
+                    workspace_rect.1,
+                    workspace_rect.2,
+                    workspace_rect.3,
+                ]),
+                extras,
+            ))
         }
         "launch" => {
             let exe_path = exe
@@ -559,41 +1081,69 @@ pub fn handle_workspace_op(
             if let Some(mode_name) = mode_hint.as_deref() {
                 validate_mode_available(mode_name, &status)?;
             }
-            let active_display_id = lock_runtime().active_display_id;
+            let (active_display_id, active_mode) = {
+                let runtime = lock_runtime();
+                (runtime.active_display_id, runtime.active_mode.clone())
+            };
+            let effective_mode = resolve_effective_mode(mode_hint, active_mode, &status);
             let display = pick_display(
                 &status.displays,
                 display_id,
                 active_display_id,
-                mode_hint.as_deref(),
+                Some(&effective_mode),
                 None,
             )?;
             let (x, y, w, h) = fit_window_rect(&display, width, height);
-            let rect = [x, y, w, h];
+            let display_rect = [x, y, w, h];
+            let before_ids: HashSet<u64> = window_find::list_visible_windows()
+                .map(|windows| windows.into_iter().map(|window| window.id).collect())
+                .unwrap_or_default();
             let pid = window_find::launch_app(exe_path, args, true)?;
-            let window = wait_for_launched_window(pid, exe_path, Duration::from_millis(2000));
+            let window =
+                wait_for_launched_window(pid, exe_path, &before_ids, Duration::from_millis(5000));
+            let should_park = should_park_offscreen(&effective_mode, offscreen);
             let mut placed = false;
+            let mut parked = false;
+            let mut rect = display_rect;
+            let mut title = String::new();
             if let Some(found) = &window {
                 let target_hwnd = found.id as isize;
-                move_window_to_rect(target_hwnd, x, y, w, h, true)?;
+                title = resolve_window_title(Some(found), target_hwnd);
+                if should_park {
+                    rect = park_window_offscreen(target_hwnd, width, height)?;
+                    parked = true;
+                } else {
+                    let _ = unpark_window(target_hwnd);
+                    move_window_to_rect(target_hwnd, x, y, w, h, true)?;
+                }
                 placed = true;
                 let mut runtime = lock_runtime();
                 runtime.active_target_hwnd = Some(target_hwnd);
                 runtime.active_display_id = Some(display.id);
+                runtime.active_mode = Some(effective_mode.clone());
             } else {
                 let mut runtime = lock_runtime();
                 runtime.active_display_id = Some(display.id);
+                runtime.active_mode = Some(effective_mode.clone());
             }
             let display_id_value = display.id;
-            Ok(json!({
-                "op": "launch",
+            let extras = json!({
                 "launched": true,
                 "pid": pid,
                 "exe": exe_path,
-                "display_id": display_id_value,
-                "rect": rect,
                 "placed": placed,
                 "window": window.as_ref().map(window_summary_json),
-            }))
+            });
+            Ok(response_with_extras(
+                "launch",
+                &effective_mode,
+                window.as_ref().map(|found| found.id as isize),
+                &title,
+                parked,
+                Some(display_id_value),
+                Some(rect),
+                extras,
+            ))
         }
         "attach" => {
             let target_value = target
@@ -606,31 +1156,51 @@ pub fn handle_workspace_op(
             if let Some(mode_name) = mode_hint.as_deref() {
                 validate_mode_available(mode_name, &status)?;
             }
-            let active_display_id = lock_runtime().active_display_id;
+            let (active_display_id, active_mode) = {
+                let runtime = lock_runtime();
+                (runtime.active_display_id, runtime.active_mode.clone())
+            };
+            let effective_mode = resolve_effective_mode(mode_hint, active_mode, &status);
             let display = pick_display(
                 &status.displays,
                 display_id,
                 active_display_id,
-                mode_hint.as_deref(),
+                Some(&effective_mode),
                 Some(&window),
             )?;
             let (x, y, w, h) = fit_window_rect(&display, width, height);
             let target_hwnd = window.id as isize;
-            move_window_to_rect(target_hwnd, x, y, w, h, true)?;
+            let title = resolve_window_title(Some(&window), target_hwnd);
+            let should_park = should_park_offscreen(&effective_mode, offscreen);
+            let (rect, parked) = if should_park {
+                (park_window_offscreen(target_hwnd, width, height)?, true)
+            } else {
+                let _ = unpark_window(target_hwnd);
+                move_window_to_rect(target_hwnd, x, y, w, h, true)?;
+                ([x, y, w, h], false)
+            };
             {
                 let mut runtime = lock_runtime();
                 runtime.active_target_hwnd = Some(target_hwnd);
                 runtime.active_display_id = Some(display.id);
+                runtime.active_mode = Some(effective_mode.clone());
             }
             let display_id_value = display.id;
-            Ok(json!({
-                "op": "attach",
+            let extras = json!({
                 "attached": true,
                 "target": target_value,
                 "window": window_summary_json(&window),
-                "display_id": display_id_value,
-                "rect": [x, y, w, h],
-            }))
+            });
+            Ok(response_with_extras(
+                "attach",
+                &effective_mode,
+                Some(target_hwnd),
+                &title,
+                parked,
+                Some(display_id_value),
+                Some(rect),
+                extras,
+            ))
         }
         "pip_open" => {
             let status = detect_workspace_status();
@@ -639,29 +1209,37 @@ pub fn handle_workspace_op(
                     bail!("unknown display id {id}");
                 }
             }
-            let active_target = lock_runtime().active_target_hwnd;
+            let mode_hint = parse_mode_hint(mode)?;
+            let (active_target, active_display_id, active_mode) = {
+                let runtime = lock_runtime();
+                (
+                    runtime.active_target_hwnd,
+                    runtime.active_display_id,
+                    runtime.active_mode.clone(),
+                )
+            };
+            let effective_mode = resolve_effective_mode(mode_hint, active_mode, &status);
             let (source_hwnd, window) = resolve_pip_source(target, exe, active_target)?;
+            let source_title = resolve_window_title(window.as_ref(), source_hwnd);
+            let title = format_pip_title(&source_title);
             let pip_width = width.unwrap_or(480).clamp(160, 3840);
             let pip_height = height.unwrap_or(270).clamp(90, 2160);
-            let title = window
-                .as_ref()
-                .map(|found| {
-                    if found.title.trim().is_empty() {
-                        "Freefall PiP".to_string()
-                    } else {
-                        found.title.clone()
-                    }
-                })
-                .unwrap_or_else(|| {
-                    target
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "Freefall PiP".to_string())
-                });
-            pip_window::open_pip(source_hwnd, &title, pip_width, pip_height)?;
+            let should_park = should_park_offscreen(&effective_mode, offscreen);
+            let parked = if should_park {
+                park_window_offscreen(source_hwnd, None, None)?;
+                true
+            } else {
+                let _ = unpark_window(source_hwnd);
+                false
+            };
+            if let Err(err) = pip_window::open_pip(source_hwnd, &title, pip_width, pip_height) {
+                if parked {
+                    let _ = unpark_window(source_hwnd);
+                }
+                return Err(err);
+            }
             let display_id_value = display_id
-                .or_else(|| lock_runtime().active_display_id)
+                .or(active_display_id)
                 .or_else(|| {
                     status
                         .displays
@@ -672,44 +1250,158 @@ pub fn handle_workspace_op(
             {
                 let mut runtime = lock_runtime();
                 runtime.active_target_hwnd = Some(source_hwnd);
+                runtime.active_mode = Some(effective_mode.clone());
                 if runtime.active_display_id.is_none() {
                     runtime.active_display_id = display_id_value;
                 }
             }
-            Ok(json!({
-                "op": "pip_open",
+            let rect = read_window_rect(source_hwnd)
+                .or_else(|| window.as_ref().map(|found| found.rect));
+            let extras = json!({
                 "open": true,
-                "source_hwnd": source_hwnd,
-                "title": title,
                 "width": pip_width,
                 "height": pip_height,
-                "display_id": display_id_value,
                 "window": window.as_ref().map(window_summary_json),
-            }))
+            });
+            Ok(response_with_extras(
+                "pip_open",
+                &effective_mode,
+                Some(source_hwnd),
+                &title,
+                parked,
+                display_id_value,
+                rect,
+                extras,
+            ))
         }
         "pip_close" => {
+            let mode_hint = parse_mode_hint(mode)?;
+            let status = detect_workspace_status();
             let was_open = pip_window::is_pip_open();
-            pip_window::close_pip()?;
-            Ok(json!({
-                "op": "pip_close",
+            let close_result = pip_window::close_pip();
+            let restored = unpark_all();
+            close_result?;
+            let (active_target, active_display_id, active_mode) = {
+                let runtime = lock_runtime();
+                (
+                    runtime.active_target_hwnd,
+                    runtime.active_display_id,
+                    runtime.active_mode.clone(),
+                )
+            };
+            let mode = mode_hint
+                .or(active_mode)
+                .unwrap_or_else(|| status.recommended_mode.clone());
+            let title = active_target
+                .map(|hwnd| resolve_window_title(None, hwnd))
+                .unwrap_or_default();
+            let rect = active_target.and_then(read_window_rect);
+            let parked = active_target.map(is_hwnd_parked).unwrap_or(false);
+            let extras = json!({
                 "open": false,
                 "closed": was_open,
-            }))
+                "unparked": restored,
+            });
+            Ok(response_with_extras(
+                "pip_close",
+                &mode,
+                active_target,
+                &title,
+                parked,
+                active_display_id,
+                rect,
+                extras,
+            ))
         }
         "close" => {
+            let mode_hint = parse_mode_hint(mode)?;
+            let status_before = detect_workspace_status();
+            let previous_mode = {
+                let runtime = lock_runtime();
+                mode_hint
+                    .or(runtime.active_mode.clone())
+                    .unwrap_or_else(|| status_before.recommended_mode.clone())
+            };
             let was_open = pip_window::is_pip_open();
-            pip_window::close_pip()?;
+            let close_result = pip_window::close_pip();
+            let restored = unpark_all();
             {
                 let mut runtime = lock_runtime();
                 runtime.active_target_hwnd = None;
                 runtime.active_display_id = None;
+                runtime.active_mode = None;
             }
-            Ok(json!({
-                "op": "close",
+            close_result?;
+            let extras = json!({
                 "closed": true,
                 "pip_closed": was_open,
+                "unparked": restored,
                 "status": detect_workspace_status(),
-            }))
+            });
+            Ok(response_with_extras(
+                "close",
+                &previous_mode,
+                None,
+                "",
+                false,
+                None,
+                None,
+                extras,
+            ))
+        }
+        "unpark" => {
+            let mode_hint = parse_mode_hint(mode)?;
+            let status = detect_workspace_status();
+            let (active_target, active_display_id, active_mode) = {
+                let runtime = lock_runtime();
+                (
+                    runtime.active_target_hwnd,
+                    runtime.active_display_id,
+                    runtime.active_mode.clone(),
+                )
+            };
+            let effective_mode = resolve_effective_mode(mode_hint, active_mode, &status);
+            let target_hwnd = match target.map(str::trim).filter(|value| !value.is_empty()) {
+                Some(raw) => {
+                    if let Ok(numeric) = raw.parse::<isize>() {
+                        if numeric == 0 {
+                            bail!("invalid window handle");
+                        }
+                        Some(numeric)
+                    } else {
+                        Some(resolve_window_target(raw)?.id as isize)
+                    }
+                }
+                None => None,
+            };
+            let (restored_rect, restored_count) = match target_hwnd {
+                Some(hwnd) => {
+                    let restored = unpark_window(hwnd)?;
+                    (restored, usize::from(restored.is_some()))
+                }
+                None => {
+                    let count = unpark_all();
+                    (active_target.and_then(read_window_rect), count)
+                }
+            };
+            let source_hwnd = target_hwnd.or(active_target);
+            let title = source_hwnd
+                .map(|hwnd| resolve_window_title(None, hwnd))
+                .unwrap_or_default();
+            let parked = source_hwnd.map(is_hwnd_parked).unwrap_or(false);
+            let extras = json!({
+                "unparked": restored_count,
+            });
+            Ok(response_with_extras(
+                "unpark",
+                &effective_mode,
+                source_hwnd,
+                &title,
+                parked,
+                active_display_id,
+                restored_rect,
+                extras,
+            ))
         }
         other => bail!("unknown workspace op {other:?}"),
     }
@@ -824,7 +1516,227 @@ mod tests {
         assert!(value.get("active_pip_open").is_some());
         assert!(value.get("active_target_hwnd").is_some());
         assert!(value.get("active_display_id").is_some());
+        for key in [
+            "ok",
+            "op",
+            "mode",
+            "isolation",
+            "pip_open",
+            "pip_hwnd",
+            "source_hwnd",
+            "source_size",
+            "title",
+            "parked_offscreen",
+            "display_id",
+            "rect",
+        ] {
+            assert!(value.get(key).is_some(), "status missing unified field {key}");
+        }
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["op"], json!("status"));
         assert!(handle_workspace_op("not-an-op", None, None, None, &[], None, None, None).is_err());
+    }
+
+    #[test]
+    fn computes_offscreen_origin_for_positive_and_negative_virtual_desktops() {
+        let positive = VirtualDesktopBounds {
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 1080,
+        };
+        assert_eq!(compute_offscreen_origin(positive), (12_000, 0));
+
+        let negative = VirtualDesktopBounds {
+            left: -1920,
+            top: -1080,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(compute_offscreen_origin(negative), (12_000, 0));
+
+        let wide = VirtualDesktopBounds {
+            left: 100,
+            top: 0,
+            width: 15_000,
+            height: 1080,
+        };
+        assert_eq!(compute_offscreen_origin(wide), (15_300, 0));
+
+        let negative_wide = VirtualDesktopBounds {
+            left: -1920,
+            top: 0,
+            width: 15_000,
+            height: 1080,
+        };
+        assert_eq!(compute_offscreen_origin(negative_wide), (13_280, 0));
+    }
+
+    #[test]
+    fn formats_pip_title_without_leaking_raw_hwnd() {
+        assert_eq!(format_pip_title("Paint"), "Freefall PiP · Paint");
+        assert_eq!(
+            format_pip_title("  Untitled - Notepad  "),
+            "Freefall PiP · Untitled - Notepad"
+        );
+        assert_eq!(format_pip_title(""), "Freefall PiP");
+        assert_eq!(format_pip_title("   "), "Freefall PiP");
+        assert_eq!(format_pip_title("29758520"), "Freefall PiP");
+    }
+
+    #[test]
+    fn parking_is_default_only_for_pip_mode() {
+        assert!(should_park_offscreen("pip", None));
+        assert!(should_park_offscreen("pip", Some(true)));
+        assert!(!should_park_offscreen("pip", Some(false)));
+        assert!(!should_park_offscreen("vdd", None));
+        assert!(!should_park_offscreen("rdp", None));
+        assert_eq!(isolation_for("vdd", false), "vdd");
+        assert_eq!(isolation_for("pip", true), "offscreen_pip");
+        assert_eq!(isolation_for("pip", false), "visible_pip");
+        assert_eq!(isolation_for("rdp", false), "rdp_child");
+    }
+
+    #[test]
+    fn unified_pip_open_response_fields_are_complete() {
+        let value = workspace_response(
+            "pip_open",
+            "pip",
+            Some(42),
+            "Freefall PiP · Paint",
+            true,
+            Some(1),
+            Some([12_000, 0, 320, 200]),
+        );
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["op"], json!("pip_open"));
+        assert_eq!(value["mode"], json!("pip"));
+        assert_eq!(value["isolation"], json!("offscreen_pip"));
+        assert_eq!(value["source_hwnd"], json!(42));
+        assert_eq!(value["title"], json!("Freefall PiP · Paint"));
+        assert_eq!(value["parked_offscreen"], json!(true));
+        assert_eq!(value["display_id"], json!(1));
+        assert_eq!(value["rect"], json!([12_000, 0, 320, 200]));
+        for key in [
+            "pip_open",
+            "pip_hwnd",
+            "source_size",
+        ] {
+            assert!(value.get(key).is_some(), "pip_open missing unified field {key}");
+        }
+    }
+
+    #[test]
+    fn launch_matching_uses_pid_or_newly_appeared_window() {
+        let existing = WindowSummary {
+            id: 1,
+            pid: 10,
+            exe: "notepad.exe".to_string(),
+            title: "Old - Notepad".to_string(),
+            rect: [0, 0, 640, 480],
+        };
+        let paint = WindowSummary {
+            id: 2,
+            pid: 20,
+            exe: "PaintApp.exe".to_string(),
+            title: "Paint".to_string(),
+            rect: [0, 0, 800, 600],
+        };
+        let before_ids: HashSet<u64> = [existing.id].into_iter().collect();
+        let windows = vec![existing.clone(), paint.clone()];
+
+        assert_eq!(
+            find_launched_window(&windows, 0, "mspaint.exe", &before_ids).map(|w| w.id),
+            Some(2)
+        );
+        assert_eq!(
+            find_launched_window(&windows, 10, "unrelated.exe", &before_ids).map(|w| w.id),
+            Some(1)
+        );
+        assert!(find_launched_window(&windows, 0, "calc.exe", &before_ids).is_none());
+        assert!(launch_window_matches(&paint, "C:\\Windows\\System32\\mspaint.exe"));
+        assert!(launch_window_matches(&existing, "notepad.exe"));
+    }
+
+    #[test]
+    fn unpark_op_returns_unified_fields() {
+        let value = handle_workspace_op_ex(
+            "unpark",
+            Some("pip"),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["op"], json!("unpark"));
+        assert_eq!(value["mode"], json!("pip"));
+        assert_eq!(value["isolation"], json!("visible_pip"));
+        assert_eq!(value["parked_offscreen"], json!(false));
+        assert_eq!(value["unparked"], json!(0));
+        for key in [
+            "pip_open",
+            "pip_hwnd",
+            "source_hwnd",
+            "source_size",
+            "title",
+            "display_id",
+            "rect",
+        ] {
+            assert!(value.get(key).is_some(), "unpark missing unified field {key}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stub_pip_open_returns_unified_fields() {
+        let opened = handle_workspace_op_ex(
+            "pip_open",
+            Some("pip"),
+            Some("1234"),
+            None,
+            &[],
+            None,
+            Some(320),
+            Some(180),
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(opened["ok"], json!(true));
+        assert_eq!(opened["op"], json!("pip_open"));
+        assert_eq!(opened["mode"], json!("pip"));
+        assert_eq!(opened["isolation"], json!("visible_pip"));
+        assert_eq!(opened["pip_open"], json!(true));
+        assert_eq!(opened["source_hwnd"], json!(1234));
+        assert_eq!(opened["parked_offscreen"], json!(false));
+        for key in [
+            "pip_hwnd",
+            "source_size",
+            "title",
+            "display_id",
+            "rect",
+        ] {
+            assert!(opened.get(key).is_some(), "pip_open missing unified field {key}");
+        }
+        let closed = handle_workspace_op_ex(
+            "close",
+            Some("pip"),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(closed["ok"], json!(true));
+        assert_eq!(closed["pip_open"], json!(false));
+        assert_eq!(closed["parked_offscreen"], json!(false));
     }
 
     #[test]
