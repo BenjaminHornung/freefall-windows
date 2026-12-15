@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request
 from websockets.protocol import State
 
+from dexter_model.quantize import QUANTIZE_MODES
 from dexter_server.config import (
     BUSY,
     CAPTURE_SIZES,
@@ -36,6 +38,10 @@ log = logging.getLogger(__name__)
 process_log = logging.getLogger("dexter_server")
 
 
+def quantize_choices() -> list[str]:
+    return list(dict.fromkeys((*QUANTIZE_MODES, "nvfp4")))
+
+
 def is_websocket_route(request: Request) -> bool:
     parts = urlsplit(request.path)
     return parts.path == WEBSOCKET_ROUTE and not parts.query
@@ -54,11 +60,16 @@ def key_matches(offered: str | None, key: str) -> bool:
 
 
 class SessionServer:
-    def __init__(self, runner: Runner, key: str | None):
+    def __init__(
+        self, runner: Runner, key: str | None, idle_unload_s: float = 0.0
+    ):
         if key == "":
             raise ValueError("the key must be None or a non-empty string")
+        if idle_unload_s < 0.0:
+            raise ValueError("idle_unload_s must be >= 0")
         self.runner = runner
         self.key = key
+        self.idle_unload_s = idle_unload_s
         self.thin_config = build_thin_config(runner.checkpoint)
         self.checked_sizes: set[tuple[int, int]] = set()
         self.occupant: ServerConnection | None = None
@@ -70,24 +81,46 @@ class SessionServer:
             self.stopped.set_result(None)
 
     async def run(self, host: str, port: int, on_open: Callable[[], None]) -> None:
-        async with listen(
-            self.take_client,
-            host,
-            port,
-            compression=None,
-            max_size=MAX_MESSAGE_BYTES,
-            ping_interval=PING_S,
-            ping_timeout=PING_S,
-            close_timeout=CLOSE_TIMEOUT_S,
-        ):
-            on_open()
-            await self.stopped
-            await asyncio.gather(
-                *(
-                    ws.close(SESSION_OVER, "the server is stopping")
-                    for ws in list(self.clients)
+        idle_task = (
+            asyncio.create_task(self._sleep_when_idle())
+            if self.idle_unload_s > 0.0
+            else None
+        )
+        try:
+            async with listen(
+                self.take_client,
+                host,
+                port,
+                compression=None,
+                max_size=MAX_MESSAGE_BYTES,
+                ping_interval=PING_S,
+                ping_timeout=PING_S,
+                close_timeout=CLOSE_TIMEOUT_S,
+            ):
+                on_open()
+                await self.stopped
+                await asyncio.gather(
+                    *(
+                        ws.close(SESSION_OVER, "the server is stopping")
+                        for ws in list(self.clients)
+                    )
                 )
-            )
+        finally:
+            if idle_task is not None:
+                idle_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await idle_task
+
+    async def _sleep_when_idle(self) -> None:
+        interval_s = min(max(self.idle_unload_s / 4.0, 0.25), 5.0)
+        while True:
+            await asyncio.sleep(interval_s)
+            try:
+                await self.runner.sleep_if_idle(self.idle_unload_s)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("the idle auto-sleep check failed")
 
     async def take_client(self, ws: ServerConnection) -> None:
         refusal = self.refusal_for(ws)
@@ -147,9 +180,13 @@ def stop_on_signals(loop: asyncio.AbstractEventLoop, stop: Callable[[], None]) -
 
 
 async def serve_until_stopped(
-    runner: Runner, key: str | None, host: str, port: int
+    runner: Runner,
+    key: str | None,
+    host: str,
+    port: int,
+    idle_unload_s: float = 0.0,
 ) -> None:
-    server = SessionServer(runner, key)
+    server = SessionServer(runner, key, idle_unload_s=idle_unload_s)
     stop_on_signals(asyncio.get_running_loop(), server.stop)
     keyed = "with a key" if key else "without a key"
     await server.run(
@@ -219,13 +256,18 @@ def main() -> None:
 @click.option(
     "--quantize",
     envvar="DEXTER_QUANTIZE",
-    type=click.Choice(
-        ["none", "int8", "int8-dynamic", "fp8", "fp8-dynamic", "int4"],
-        case_sensitive=False,
-    ),
+    type=click.Choice(quantize_choices(), case_sensitive=False),
     default="none",
     show_default=True,
     help="Optional weight quantization (torchao on CUDA or PyTorch fallback; excludes pointer_head).",
+)
+@click.option(
+    "--idle-unload-s",
+    envvar="DEXTER_IDLE_UNLOAD_S",
+    type=click.FloatRange(min=0.0),
+    default=0.0,
+    show_default=True,
+    help="Unload CUDA model weights from VRAM after this many idle seconds (0 disables).",
 )
 def serve(
     host: str,
@@ -234,6 +276,7 @@ def serve(
     dtype: str,
     compile_model: bool,
     quantize: str,
+    idle_unload_s: float,
 ) -> None:
     key = read_key()
     try:
@@ -249,7 +292,9 @@ def serve(
     process_log.info(
         "loaded the model on %s (dtype=%s, quantize=%s)", device, dtype, quantize
     )
-    asyncio.run(serve_until_stopped(runner, key, host, port))
+    if idle_unload_s > 0.0:
+        process_log.info("idle auto-sleep enabled after %.1fs", idle_unload_s)
+    asyncio.run(serve_until_stopped(runner, key, host, port, idle_unload_s))
 
 
 @main.command()
@@ -283,10 +328,7 @@ def serve(
 @click.option(
     "--quantize",
     envvar="DEXTER_QUANTIZE",
-    type=click.Choice(
-        ["none", "int8", "int8-dynamic", "fp8", "fp8-dynamic", "int4"],
-        case_sensitive=False,
-    ),
+    type=click.Choice(quantize_choices(), case_sensitive=False),
     default="none",
     show_default=True,
 )
@@ -310,7 +352,12 @@ def bench(
 
     if synthetic:
         report = run_synthetic_bench(
-            device=device, dtype=dtype, runs=runs, warmup=warmup, quantize=quantize
+            device=device,
+            dtype=dtype,
+            runs=runs,
+            warmup=warmup,
+            compile_model=compile_model,
+            quantize=quantize,
         )
     else:
         try:
@@ -326,6 +373,30 @@ def bench(
         except ModelDirError as error:
             raise click.ClickException(str(error)) from error
     click.echo(format_bench_report(report, as_json=as_json))
+
+
+@main.command()
+@click.option(
+    "--device",
+    default="auto",
+    show_default=True,
+    help="Target torch device (auto selects cuda:0 when available, else cpu).",
+)
+@click.option(
+    "--no-probe",
+    is_flag=True,
+    default=False,
+    help="Skip the quick synthetic latency probe.",
+)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def doctor(device: str, no_probe: bool, as_json: bool) -> None:
+    from dexter_server.bench import (  # noqa: PLC0415
+        collect_doctor_report,
+        format_doctor_report,
+    )
+
+    report = collect_doctor_report(device=device, run_probe=not no_probe)
+    click.echo(format_doctor_report(report, as_json=as_json))
 
 
 if __name__ == "__main__":
