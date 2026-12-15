@@ -3241,6 +3241,17 @@ class VirtualWorkspaceManager:
             }
 
         if name == "pip_open":
+            requested_mode = (mode or "auto").strip().lower()
+            if (
+                not target
+                and self.active_hwnd is None
+                and requested_mode in ("rdp-child", "rdp", "rdp_child", "auto")
+            ):
+                if requested_mode != "auto" or vdd.detect_rdp_child_session_support().ready:
+                    created = self._create_workspace(mode, display_id, width, height)
+                    if created.get("mode") == "rdp-child" or not created.get("ok"):
+                        created["op"] = "pip_open"
+                        return created
             return self._handle_pip_open(
                 target=target,
                 source_hwnd=None,

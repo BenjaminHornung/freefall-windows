@@ -491,22 +491,36 @@ def _configure_mstscax_control(
         if get_hr == 0:
             info["desktop_height"] = desktop_height
 
-        adv_hr, advanced = _dispatch_get_dispatch(dispatch, "AdvancedSettings2")
+        adv_hr = -1
+        advanced = 0
+        for adv_name in (
+            "AdvancedSettings9",
+            "AdvancedSettings8",
+            "AdvancedSettings7",
+            "AdvancedSettings6",
+            "AdvancedSettings2",
+        ):
+            adv_hr, advanced = _dispatch_get_dispatch(dispatch, adv_name)
+            if adv_hr == 0 and advanced:
+                break
         if adv_hr != 0 or not advanced:
             raise RuntimeError(
-                "MsTscAx AdvancedSettings2 is unavailable: "
+                "MsTscAx AdvancedSettings is unavailable: "
                 f"{_format_hresult(adv_hr)}"
             )
         try:
             smart_hr = _dispatch_put_bool(advanced, "SmartSizing", True)
             if smart_hr != 0:
                 raise RuntimeError(
-                    "MsTscAx AdvancedSettings2.SmartSizing failed: "
+                    "MsTscAx AdvancedSettings.SmartSizing failed: "
                     f"{_format_hresult(smart_hr)}"
                 )
             get_hr, smart_sizing = _dispatch_get_bool(advanced, "SmartSizing")
             if get_hr == 0:
                 info["smart_sizing"] = smart_sizing
+            credssp_hr = _dispatch_put_bool(advanced, "EnableCredSspSupport", True)
+            if credssp_hr == 0:
+                info["enable_credssp_support"] = True
         finally:
             _com_release(advanced)
 

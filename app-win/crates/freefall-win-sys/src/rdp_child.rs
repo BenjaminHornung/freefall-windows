@@ -192,8 +192,8 @@ mod win_impl {
     };
     use windows::Win32::System::Com::{
         CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch,
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPATCH_PROPERTYPUT,
-        DISPPARAMS,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
+        DISPATCH_PROPERTYPUT, DISPPARAMS,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
@@ -499,6 +499,28 @@ mod win_impl {
         Ok(())
     }
 
+    fn dispatch_get_dispatch(dispatch: &IDispatch, name: &str) -> Result<IDispatch> {
+        let dispid = lookup_dispid(dispatch, name)?;
+        let params = DISPPARAMS::default();
+        let mut result = VARIANT::default();
+        unsafe {
+            dispatch
+                .Invoke(
+                    dispid,
+                    &GUID::zeroed(),
+                    LOCALE_USER_DEFAULT,
+                    DISPATCH_PROPERTYGET,
+                    &params,
+                    Some(&mut result),
+                    None,
+                    None,
+                )
+                .with_context(|| format!("IDispatch::Invoke({name} get) failed"))?;
+        }
+        IDispatch::try_from(&result)
+            .with_context(|| format!("IDispatch property {name} did not return IDispatch"))
+    }
+
     fn dispatch_invoke_method(dispatch: &IDispatch, name: &str) -> Result<()> {
         let dispid = lookup_dispid(dispatch, name)?;
         let params = DISPPARAMS::default();
@@ -586,10 +608,22 @@ mod win_impl {
         dispatch_put(&dispatch, "DesktopWidth", VARIANT::from(desktop_width))?;
         dispatch_put(&dispatch, "DesktopHeight", VARIANT::from(desktop_height))?;
 
+        for adv_name in [
+            "AdvancedSettings9",
+            "AdvancedSettings8",
+            "AdvancedSettings7",
+            "AdvancedSettings6",
+            "AdvancedSettings2",
+        ] {
+            if let Ok(advanced) = dispatch_get_dispatch(&dispatch, adv_name) {
+                let _ = dispatch_put(&advanced, "SmartSizing", VARIANT::from(true));
+                let _ = dispatch_put(&advanced, "EnableCredSspSupport", VARIANT::from(true));
+                break;
+            }
+        }
+
         put_extended_bool(&extended, "ConnectToChildSession", true)
             .context("failed to set ConnectToChildSession on IMsRdpExtendedSettings")?;
-        let _ = put_extended_bool(&extended, "EnableCredSspSupport", true);
-        let _ = put_extended_bool(&extended, "SmartSizing", true);
         drop(extended);
 
         dispatch_invoke_method(&dispatch, "Connect")?;
