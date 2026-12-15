@@ -1,8 +1,12 @@
 import asyncio
+import functools
+import inspect
 import json
+import logging
 import os
 import shutil
 import tempfile
+import time
 from collections.abc import Iterator
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -39,6 +43,8 @@ from dexter_server.config import (
     PROCESSOR_FILES,
 )
 from vla_protocol.messages import ROW_WIDTH
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -193,6 +199,23 @@ def require_fire_shapes(fire: Fire, config: GuiVLAConfig) -> None:
         raise ValueError(f"states {np.shape(fire.states)}, the model reads {expected}")
 
 
+def accepts_keyword_argument(function: object, name: str) -> bool:
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    if parameter is None:
+        return any(
+            candidate.kind is inspect.Parameter.VAR_KEYWORD
+            for candidate in parameters.values()
+        )
+    return parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 class Runner:
     def __init__(
         self,
@@ -210,11 +233,42 @@ class Runner:
         self.served = self.sizes.served
         self.executor = executor
         self.decode_cache = decode_cache if decode_cache is not None else FrameDecodeCache()
+        self._decode_jpeg_frame = decode_jpeg_chw
+        self.last_activity_monotonic = time.monotonic()
+
+    @property
+    def is_asleep(self) -> bool:
+        return False
+
+    def sleep(self) -> bool:
+        return False
+
+    def wake(self) -> bool:
+        return False
 
     async def fire(self, fire: Fire) -> FireResult:
-        return await asyncio.get_running_loop().run_in_executor(
-            self.executor, self.run, fire
+        self.last_activity_monotonic = time.monotonic()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                self.executor, self.run, fire
+            )
+        finally:
+            self.last_activity_monotonic = time.monotonic()
+
+    async def sleep_if_idle(self, idle_unload_s: float) -> bool:
+        if idle_unload_s <= 0.0:
+            return False
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self.executor, self._sleep_if_idle, idle_unload_s
         )
+
+    def _sleep_if_idle(self, idle_unload_s: float) -> bool:
+        if self.is_asleep:
+            return False
+        if time.monotonic() - self.last_activity_monotonic < idle_unload_s:
+            return False
+        return self.sleep()
 
     def run(self, fire: Fire) -> FireResult:
         raise NotImplementedError
@@ -225,7 +279,7 @@ class Runner:
         require_fire_shapes(fire, self.model_config)
         keys = [jpeg_content_key(jpeg) for jpeg in fire.jpegs]
         frames = [
-            self.decode_cache.get_decoded(jpeg, decode_jpeg_chw, key=key)
+            self.decode_cache.get_decoded(jpeg, self._decode_jpeg_frame, key=key)
             for jpeg, key in zip(fire.jpegs, keys, strict=True)
         ]
         for frame in frames:
@@ -247,8 +301,10 @@ class ModelRunner(Runner):
         capture_sizes: tuple[PixelSize, ...],
         device: str,
     ):
+        self.target_device = torch.device(device)
+        self._asleep = False
         executor = ThreadPoolExecutor(
-            max_workers=1, initializer=bind_thread, initargs=(torch.device(device),)
+            max_workers=1, initializer=bind_thread, initargs=(self.target_device,)
         )
         super().__init__(
             config,
@@ -258,6 +314,10 @@ class ModelRunner(Runner):
             decode_cache=backend.rows.frame_cache,
         )
         self.backend = backend
+        if accepts_keyword_argument(decode_jpeg_chw, "device"):
+            self._decode_jpeg_frame = functools.partial(
+                decode_jpeg_chw, device=self.target_device
+            )
 
     @classmethod
     def load(
@@ -287,18 +347,88 @@ class ModelRunner(Runner):
         )
         return cls(backend, policy.config, capture_sizes, device)
 
+    @property
+    def is_asleep(self) -> bool:
+        return self._asleep
+
+    def _vram_allocated_mb(self) -> float | None:
+        try:
+            allocated = torch.cuda.memory_allocated(self.target_device)
+        except Exception:
+            return None
+        return allocated / (1024 * 1024)
+
+    def _keep_pointer_head_fp32(self) -> None:
+        pointer_head = getattr(
+            getattr(self.backend.policy, "model", None), "pointer_head", None
+        )
+        use_fp32 = getattr(pointer_head, "use_fp32", None)
+        if callable(use_fp32):
+            use_fp32()
+
+    def sleep(self) -> bool:
+        if self.target_device.type != "cuda" or self._asleep:
+            return False
+        allocated_before_mb = self._vram_allocated_mb()
+        backend_sleep = getattr(self.backend, "sleep", None)
+        if callable(backend_sleep):
+            backend_sleep()
+        else:
+            self.backend.policy.to("cpu")
+            torch.cuda.empty_cache()
+        self._asleep = True
+        allocated_after_mb = self._vram_allocated_mb()
+        if allocated_before_mb is not None and allocated_after_mb is not None:
+            freed_mb = max(0.0, allocated_before_mb - allocated_after_mb)
+            log.info(
+                "auto-sleep: unloaded the model from %s; VRAM allocated "
+                "%.1f MB -> %.1f MB (%.1f MB freed)",
+                self.target_device,
+                allocated_before_mb,
+                allocated_after_mb,
+                freed_mb,
+            )
+        else:
+            log.info("auto-sleep: unloaded the model from %s", self.target_device)
+        return True
+
+    def wake(self) -> bool:
+        if not self._asleep:
+            return False
+        started = time.perf_counter()
+        backend_wake = getattr(self.backend, "wake", None)
+        if callable(backend_wake):
+            backend_wake()
+        else:
+            self.backend.policy.to(self.target_device)
+        self._keep_pointer_head_fp32()
+        self._asleep = False
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        log.info(
+            "auto-sleep: woke the model on %s in %.1f ms",
+            self.target_device,
+            elapsed_ms,
+        )
+        return True
+
     def run(self, fire: Fire) -> FireResult:
-        frames, states, keys = self.read_fire_with_keys(fire)
-        batch = self.backend.prepare_batch(
-            [frames],
-            [states],
-            [fire.task],
-            obs_times_B=[fire.times],
-            frame_keys_B=[keys],
-        )
-        actions, _, raw, pointer, status = self.backend.run_prepared(batch)
-        if not np.isfinite(raw).all():
-            raise ValueError("the model returned a non-finite chunk")
-        return FireResult(
-            actions[0], tuple(pointer[0].tolist()), tuple(status[0].tolist())
-        )
+        if self._asleep:
+            self.wake()
+        self.last_activity_monotonic = time.monotonic()
+        try:
+            frames, states, keys = self.read_fire_with_keys(fire)
+            batch = self.backend.prepare_batch(
+                [frames],
+                [states],
+                [fire.task],
+                obs_times_B=[fire.times],
+                frame_keys_B=[keys],
+            )
+            actions, _, raw, pointer, status = self.backend.run_prepared(batch)
+            if not np.isfinite(raw).all():
+                raise ValueError("the model returned a non-finite chunk")
+            return FireResult(
+                actions[0], tuple(pointer[0].tolist()), tuple(status[0].tolist())
+            )
+        finally:
+            self.last_activity_monotonic = time.monotonic()

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import io
 import json
+import logging
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -11,6 +15,8 @@ import numpy as np
 import torch
 from PIL import Image
 
+import dexter_model.episode as episode_module
+import dexter_model.quantize as quantize_module
 from dexter_model.cache import FrameDecodeCache, jpeg_content_key
 from dexter_model.episode import (
     GridSpec,
@@ -26,9 +32,15 @@ from dexter_model.quantize import (
     quantize_policy,
 )
 from dexter_server.config import CAPTURE_SIZES
-from dexter_server.runner import Fire, ModelRunner, download_model_dir
+from dexter_server.runner import (
+    Fire,
+    ModelRunner,
+    accepts_keyword_argument,
+    download_model_dir,
+)
 from dexter_server.session import read_jpeg_hw
 
+log = logging.getLogger(__name__)
 STEP_BUDGET_MS = 133.0
 
 
@@ -51,6 +63,9 @@ class BenchReport:
     model_mem_after_mb: float | None = None
     prep_cold_ms: float | None = None
     prep_stream_ms: float | None = None
+    compile_active: bool = False
+    nvjpeg_cuda: bool = False
+    quantize_backend: str = "none"
 
     @property
     def within_budget(self) -> bool:
@@ -152,6 +167,7 @@ def run_synthetic_bench(
     dtype: str = "auto",
     runs: int = 20,
     warmup: int = 5,
+    compile_model: bool = False,
     quantize: str | None = None,
 ) -> BenchReport:
     resolved_device = resolve_bench_device(device)
@@ -176,6 +192,13 @@ def run_synthetic_bench(
 
     q_mode = normalize_quantize_mode(quantize)
     q_summary = quantize_policy(block, q_mode, skip_modules=())
+    compile_active = False
+    if compile_model:
+        try:
+            block = torch.compile(block, mode="reduce-overhead")
+            compile_active = True
+        except Exception as error:  # pragma: no cover - optional runtime compile
+            log.warning("torch.compile unavailable, continuing uncompiled: %s", error)
 
     x = torch.randn(1, seq_len, hidden, device=target, dtype=weight_dtype)
     if target.type == "cuda":
@@ -217,10 +240,13 @@ def run_synthetic_bench(
         max_ms=max_ms,
         vram_peak_mb=vram_peak,
         quantize=q_summary.mode,
+        quantize_backend=q_summary.backend,
         model_mem_before_mb=round(q_summary.before_mb, 3),
         model_mem_after_mb=round(q_summary.after_mb, 3),
         prep_cold_ms=prep_cold_ms,
         prep_stream_ms=prep_stream_ms,
+        compile_active=compile_active,
+        nvjpeg_cuda=bool(target.type == "cuda" and _nvjpeg_cuda_available()),
     )
 
 
@@ -298,8 +324,11 @@ def run_model_bench(
         max_ms=max_ms,
         vram_peak_mb=vram_peak,
         quantize=q_sum.mode if q_sum is not None else "none",
+        quantize_backend=q_sum.backend if q_sum is not None else "none",
         model_mem_before_mb=round(q_sum.before_mb if q_sum is not None else mem_now, 1),
         model_mem_after_mb=round(q_sum.after_mb if q_sum is not None else mem_now, 1),
+        compile_active=bool(compile_model),
+        nvjpeg_cuda=bool(target.type == "cuda" and _nvjpeg_cuda_available()),
     )
 
 
@@ -328,3 +357,306 @@ def format_bench_report(report: BenchReport, *, as_json: bool = False) -> str:
         f"  budget (7.5Hz): <= {report.budget_ms:.1f} ms [{status}]\n"
         f"  vram peak:    {vram}{extra}"
     )
+
+
+def _module_available(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _probe_bool_attribute(obj: object, names: tuple[str, ...]) -> bool | None:
+    for name in names:
+        value = getattr(obj, name, None)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            return value
+        if callable(value):
+            try:
+                return bool(value())
+            except Exception:
+                continue
+    return None
+
+
+_NVJPEG_AVAILABILITY_HINTS = ("available", "enabled", "supported", "ready")
+
+
+def _probe_nvjpeg_module(module: object) -> bool | None:
+    preferred = (
+        "nvjpeg_cuda_available",
+        "nvjpeg_available",
+        "cuda_nvjpeg_available",
+        "NVJPEG_CUDA_AVAILABLE",
+        "_NVJPEG_CUDA_AVAILABLE",
+        "HAS_NVJPEG",
+        "HAS_NVJPEG_CUDA",
+        "_HAS_NVJPEG_CUDA",
+        "is_available",
+        "cuda_available",
+        "available",
+    )
+    discovered = tuple(
+        name
+        for name in dir(module)
+        if "nvjpeg" in name.lower()
+        and any(hint in name.lower() for hint in _NVJPEG_AVAILABILITY_HINTS)
+    )
+    names = tuple(dict.fromkeys((*preferred, *discovered)))
+    return _probe_bool_attribute(module, names)
+
+
+def _nvjpeg_cuda_available() -> bool:
+    modules: list[object] = [episode_module]
+    for module_name in (
+        "dexter_model.nvjpeg",
+        "dexter_model.jpeg",
+        "dexter_model.jpeg_decode",
+    ):
+        try:
+            modules.append(importlib.import_module(module_name))
+        except Exception:
+            continue
+    for module in modules:
+        probe = _probe_nvjpeg_module(module)
+        if probe is not None:
+            return bool(probe and torch.cuda.is_available())
+    if not torch.cuda.is_available():
+        return False
+    if accepts_keyword_argument(decode_jpeg_chw, "device"):
+        return True
+    return any(_module_available(name) for name in ("nvjpeg", "pynvjpeg"))
+
+
+def _quantize_capabilities(device: str) -> object:
+    detector = getattr(quantize_module, "detect_quantize_capabilities", None)
+    if not callable(detector):
+        return None
+    for arguments in ((device,), ()):
+        try:
+            return detector(*arguments)
+        except TypeError:
+            continue
+        except Exception:
+            return None
+    return None
+
+
+def _capabilities_mapping(capabilities: object) -> dict[str, Any]:
+    if isinstance(capabilities, dict):
+        return capabilities
+    if capabilities is None:
+        return {}
+    to_dict = getattr(capabilities, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            return data
+    data = getattr(capabilities, "__dict__", None)
+    if isinstance(data, dict):
+        return {key: value for key, value in data.items() if not key.startswith("_")}
+    return {}
+
+
+def _fallback_quantize_modes() -> list[str]:
+    modes = list(quantize_module.QUANTIZE_MODES)
+    try:
+        normalize_quantize_mode("nvfp4")
+    except Exception:
+        pass
+    else:
+        if "nvfp4" not in modes:
+            modes.append("nvfp4")
+    return list(dict.fromkeys(modes))
+
+
+def _supported_quantize_modes(capabilities: object) -> list[str]:
+    mapping = _capabilities_mapping(capabilities)
+    for key in (
+        "supported_modes",
+        "supported_quantize_modes",
+        "available_modes",
+        "modes",
+    ):
+        value = mapping.get(key)
+        if isinstance(value, (list, tuple, set, frozenset)):
+            modes = [str(mode).strip().lower() for mode in value if str(mode).strip()]
+            if modes:
+                return list(dict.fromkeys(modes))
+    if isinstance(capabilities, (list, tuple, set, frozenset)):
+        modes = [
+            str(mode).strip().lower()
+            for mode in capabilities
+            if str(mode).strip()
+        ]
+        if modes:
+            return list(dict.fromkeys(modes))
+    if mapping:
+        known_modes = (*quantize_module.QUANTIZE_MODES, "nvfp4")
+        enabled = [mode for mode in known_modes if mapping.get(mode) is True]
+        if enabled:
+            return list(dict.fromkeys(enabled))
+    return _fallback_quantize_modes()
+
+
+def collect_doctor_report(
+    device: str = "auto", *, run_probe: bool = True
+) -> dict[str, Any]:
+    resolved_device = resolve_bench_device(device)
+    target = torch.device(resolved_device)
+    cuda_available = bool(torch.cuda.is_available())
+    cuda_version = getattr(torch.version, "cuda", None)
+
+    gpu_name: str | None = None
+    compute_capability: str | None = None
+    vram_total_mb: float | None = None
+    vram_allocated_mb: float | None = None
+    vram_free_mb: float | None = None
+    if cuda_available:
+        device_index: int | None = None
+        try:
+            device_index = (
+                target.index
+                if target.type == "cuda" and target.index is not None
+                else torch.cuda.current_device()
+            )
+            properties = torch.cuda.get_device_properties(device_index)
+            gpu_name = str(properties.name)
+            compute_capability = f"{properties.major}.{properties.minor}"
+            vram_total_mb = round(properties.total_memory / (1024 * 1024), 1)
+        except Exception:
+            device_index = None
+        try:
+            index = (
+                device_index
+                if device_index is not None
+                else torch.cuda.current_device()
+            )
+            vram_allocated_mb = round(
+                torch.cuda.memory_allocated(index) / (1024 * 1024), 1
+            )
+        except Exception:
+            pass
+        try:
+            index = (
+                device_index
+                if device_index is not None
+                else torch.cuda.current_device()
+            )
+            free_bytes, _ = torch.cuda.mem_get_info(index)
+            vram_free_mb = round(free_bytes / (1024 * 1024), 1)
+        except Exception:
+            pass
+
+    bf16_supported = False
+    if cuda_available:
+        probe = getattr(torch.cuda, "is_bf16_supported", None)
+        if callable(probe):
+            try:
+                bf16_supported = bool(probe())
+            except Exception:
+                bf16_supported = False
+
+    capabilities = _quantize_capabilities(resolved_device)
+    capability_map = _capabilities_mapping(capabilities)
+    torchao_available = capability_map.get("torchao_available")
+    if not isinstance(torchao_available, bool):
+        torchao_available = (
+            os.environ.get("DEXTER_DISABLE_TORCHAO", "").lower()
+            not in ("1", "true", "yes")
+            and _module_available("torchao")
+        )
+    triton_available = _module_available("triton")
+    supported_modes = _supported_quantize_modes(capabilities)
+
+    report: dict[str, Any] = {
+        "device": resolved_device,
+        "torch_version": str(torch.__version__),
+        "cuda_available": cuda_available,
+        "cuda_version": cuda_version,
+        "gpu_name": gpu_name,
+        "compute_capability": compute_capability,
+        "vram_total_mb": vram_total_mb,
+        "vram_allocated_mb": vram_allocated_mb,
+        "vram_free_mb": vram_free_mb,
+        "bf16_supported": bf16_supported,
+        "torchao_available": torchao_available,
+        "triton_available": triton_available,
+        "nvjpeg_cuda_available": _nvjpeg_cuda_available(),
+        "supported_quantize_modes": supported_modes,
+        "p50_ms": None,
+        "p95_ms": None,
+        "within_budget": None,
+    }
+    if run_probe:
+        try:
+            probe_report = run_synthetic_bench(
+                device=resolved_device, runs=3, warmup=1
+            )
+        except Exception as error:
+            report["probe_error"] = str(error)
+        else:
+            report["p50_ms"] = probe_report.p50_ms
+            report["p95_ms"] = probe_report.p95_ms
+            report["within_budget"] = probe_report.within_budget
+    return report
+
+
+def format_doctor_report(report: dict[str, Any], *, as_json: bool = False) -> str:
+    if as_json:
+        return json.dumps(report, indent=2)
+
+    def shown(value: Any, unit: str = "") -> str:
+        if value is None:
+            return "n/a"
+        if isinstance(value, bool):
+            return "yes" if value else "no"
+        if isinstance(value, float):
+            return f"{value:.1f}{unit}"
+        return f"{value}{unit}"
+
+    torch_line = report["torch_version"]
+    if report.get("cuda_version"):
+        torch_line += f" (CUDA {report['cuda_version']})"
+    gpu = report.get("gpu_name") or "n/a"
+    if report.get("compute_capability"):
+        gpu += f" (compute capability {report['compute_capability']})"
+    vram_line = ", ".join(
+        (
+            f"total {shown(report.get('vram_total_mb'), ' MB')}",
+            f"allocated {shown(report.get('vram_allocated_mb'), ' MB')}",
+            f"free {shown(report.get('vram_free_mb'), ' MB')}",
+        )
+    )
+    if report.get("p50_ms") is None:
+        probe_line = "skipped"
+    else:
+        status = "OK" if report.get("within_budget") else "OVER BUDGET"
+        probe_line = (
+            f"p50 {report['p50_ms']:.2f} ms, p95 {report['p95_ms']:.2f} ms "
+            f"[{status}]"
+        )
+    rows = (
+        ("device", report["device"]),
+        ("torch", torch_line),
+        ("cuda available", shown(report["cuda_available"])),
+        ("GPU", gpu),
+        ("VRAM", vram_line),
+        ("bf16 supported", shown(report["bf16_supported"])),
+        ("torchao available", shown(report["torchao_available"])),
+        ("triton available", shown(report["triton_available"])),
+        ("nvjpeg cuda available", shown(report["nvjpeg_cuda_available"])),
+        ("quantize modes", ", ".join(report["supported_quantize_modes"])),
+        ("latency probe", probe_line),
+    )
+    width = max(len(label) for label, _ in rows)
+    lines = ["dexter-server doctor"]
+    lines.extend(f"  {label:<{width}}  {value}" for label, value in rows)
+    if report.get("probe_error"):
+        lines.append(f"  {'probe error':<{width}}  {report['probe_error']}")
+    return "\n".join(lines)
