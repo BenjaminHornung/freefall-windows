@@ -610,4 +610,3 @@ def test_live_setup_rdp_pip_status_script_exits_zero():
     assert "atl.dll" in output
     assert "MsTscAx" in output
     assert "No files, registry values, RDP settings, or WTS child-session settings were changed." in output
-

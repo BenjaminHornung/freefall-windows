@@ -1643,4 +1643,3 @@ class RdpChildSessionWindow:
                 u.EndPaint(ctypes.c_void_p(int(hwnd)), ctypes.byref(paint))
             except Exception:
                 pass
-

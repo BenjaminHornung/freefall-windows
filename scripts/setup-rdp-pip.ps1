@@ -375,4 +375,3 @@ if ($Disable) {
 # -Status is the default when no switch is supplied.
 Show-StatusReport
 exit 0
-
