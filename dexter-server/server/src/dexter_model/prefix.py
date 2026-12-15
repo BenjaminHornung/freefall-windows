@@ -5,7 +5,7 @@ from dataclasses import dataclass, fields, replace
 from enum import Enum, IntEnum
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol, cast
-from collections import Counter
+from collections import OrderedDict
 
 import torch
 import torch.nn.functional as F
@@ -81,9 +81,14 @@ def build_patch_geometry(grid: tuple[int, int], box: Tensor) -> tuple[Tensor, Te
             "patch geometry requires a positive grid and a four-value crop box"
         )
     height, width = grid
-    xy = make_patch_positions(grid).to(device=box.device, dtype=torch.float32).flip(-1)
+    xy = _patch_centres(grid).to(device=box.device, dtype=torch.float32)
     size = box[2:] / box.new_tensor([width, height])
     return box[:2] + (xy + 0.5) * size, size.expand(len(xy), -1)
+
+
+@functools.lru_cache(maxsize=64)
+def _patch_centres(grid: tuple[int, int]) -> Tensor:
+    return make_patch_positions(grid).flip(-1).to(torch.float32)
 
 
 @dataclass(frozen=True)
@@ -168,6 +173,11 @@ def normalize_pixels(img: Tensor, stats: PixelStats) -> Tensor:
     else:
         mean, std = cached
     return (img - mean) / std
+
+
+def clear_pixel_norm_cache() -> None:
+    with _PIXEL_NORM_LOCK:
+        _PIXEL_NORM_CACHE.clear()
 
 
 def assert_fovea_grid(render_px: int, stats: PixelStats) -> None:
@@ -582,7 +592,7 @@ def _as_batch_of_one(sample: "SampleSlots", prompt: int) -> PrefixLayout:
         index=sample.index[None],
         pad_masks=real,
         att_masks=real,
-        positions=sample.positions.T[None],
+        positions=sample.positions.T.contiguous()[None],
         image_positions=sample.image_positions[None],
         image_sizes=sample.image_sizes[None],
         prompt_lengths=torch.tensor([prompt]),
@@ -590,6 +600,8 @@ def _as_batch_of_one(sample: "SampleSlots", prompt: int) -> PrefixLayout:
 
 
 def stack_layouts(layouts: Sequence[PrefixLayout]) -> PrefixLayout:
+    if len(layouts) == 1:
+        return layouts[0]
     return PrefixLayout(
         **{
             field.name: _cat_padded([getattr(layout, field.name) for layout in layouts])
@@ -639,38 +651,169 @@ def _validate_grids(inputs: LayoutInputs) -> None:
 def _lay_out_sample(
     spec: LayoutSpec, inputs: LayoutInputs, b: int, timestamps: list[float]
 ) -> SampleSlots:
+    prompt_ids = inputs.lang_tokens[b][inputs.lang_masks[b].bool()].tolist()
+    state_count = len(timestamps)
+    timestamp_blocks = []
+    for row in range(state_count):
+        rows_before_newest = state_count - 1 - row
+        if rows_before_newest and row_has_timestamp(spec.config, rows_before_newest):
+            timestamp_blocks.append(timestamp_token_ids(spec, timestamps[row]))
+    frame_grid = tuple(inputs.frame_grids[b])
+    fovea_grid = (
+        None if inputs.fovea_grids is None else tuple(inputs.fovea_grids[b])
+    )
+    fovea_box = None if inputs.fovea_boxes is None else inputs.fovea_boxes[b]
+    if fovea_grid is not None and fovea_box is None:
+        raise ValueError("the fovea is placed by its crop box, but no boxes arrived")
+    template = _cached_layout_template(
+        spec,
+        prompt_ids,
+        frame_grid,
+        fovea_grid,
+        tuple(timestamp_blocks),
+        state_count,
+    )
+    return _apply_layout_template(
+        template, cursor_unit_xy(inputs.state[b]), fovea_box
+    )
+
+
+@dataclass(frozen=True)
+class _LayoutTemplate:
+    token_ids: tuple[int, ...]
+    segment: Tensor
+    index: Tensor
+    positions: Tensor
+    image_positions: Tensor
+    image_sizes: Tensor
+    state_slots: Tensor
+    frame_span: ImageSpan
+    fovea_grid: Grid | None
+    fovea_slots: tuple[int, int] | None
+
+
+_LAYOUT_TEMPLATE_LOCK = threading.RLock()
+_LAYOUT_TEMPLATE_CACHE: OrderedDict[tuple[Any, ...], _LayoutTemplate] = OrderedDict()
+_LAYOUT_TEMPLATE_LIMIT = 32
+
+
+def _cached_layout_template(
+    spec: LayoutSpec,
+    prompt_ids: list[int],
+    frame_grid: Grid,
+    fovea_grid: Grid | None,
+    timestamp_blocks: tuple[tuple[int, ...], ...],
+    state_count: int,
+) -> _LayoutTemplate:
+    key = (
+        spec.vision_start_id,
+        spec.vision_end_id,
+        spec.head_tokens,
+        spec.config.action_offset,
+        spec.config.chunk_size,
+        tuple(prompt_ids),
+        frame_grid,
+        fovea_grid,
+        timestamp_blocks,
+        state_count,
+    )
+    with _LAYOUT_TEMPLATE_LOCK:
+        cached = _LAYOUT_TEMPLATE_CACHE.get(key)
+        if cached is not None:
+            _LAYOUT_TEMPLATE_CACHE.move_to_end(key)
+            return cached
+    template = _build_layout_template(
+        spec, prompt_ids, frame_grid, fovea_grid, timestamp_blocks, state_count
+    )
+    with _LAYOUT_TEMPLATE_LOCK:
+        _LAYOUT_TEMPLATE_CACHE[key] = template
+        _LAYOUT_TEMPLATE_CACHE.move_to_end(key)
+        while len(_LAYOUT_TEMPLATE_CACHE) > _LAYOUT_TEMPLATE_LIMIT:
+            _LAYOUT_TEMPLATE_CACHE.popitem(last=False)
+    return template
+
+
+def _build_layout_template(
+    spec: LayoutSpec,
+    prompt_ids: list[int],
+    frame_grid: Grid,
+    fovea_grid: Grid | None,
+    timestamp_blocks: tuple[tuple[int, ...], ...],
+    state_count: int,
+) -> _LayoutTemplate:
     sample = SampleLayout()
-    sample.add_text(inputs.lang_tokens[b][inputs.lang_masks[b].bool()].tolist())
-    span = _add_frame(sample, inputs, b, spec)
-    _add_fovea(spec, sample, inputs, b, span)
-    _add_history_rows(spec, sample, inputs, b, timestamps, span)
+    sample.add_text(prompt_ids)
+    frame_span = _add_frame(sample, frame_grid, spec)
+    fovea_slots = _add_fovea_placeholder(sample, fovea_grid, spec)
+    state_slots = _add_history_rows(sample, state_count, timestamp_blocks, spec)
     if spec.head_tokens:
         sample.add_head_tokens(spec.head_tokens)
-    return sample.finish()
+    slots = sample.finish()
+    return _LayoutTemplate(
+        token_ids=tuple(slots.token_ids),
+        segment=slots.segment,
+        index=slots.index,
+        positions=slots.positions,
+        image_positions=slots.image_positions,
+        image_sizes=slots.image_sizes,
+        state_slots=torch.tensor(state_slots, dtype=torch.long),
+        frame_span=frame_span,
+        fovea_grid=fovea_grid,
+        fovea_slots=fovea_slots,
+    )
+
+
+def _apply_layout_template(
+    template: _LayoutTemplate, cursors: Tensor, fovea_box: Tensor | None
+) -> SampleSlots:
+    positions = template.positions.clone()
+    if template.state_slots.numel():
+        positions[:, template.state_slots] = template.frame_span.patch_position(
+            patch_under(cursors, template.frame_span.grid)
+        )
+    image_positions = template.image_positions.clone()
+    image_sizes = template.image_sizes.clone()
+    if template.fovea_grid is not None:
+        assert template.fovea_slots is not None
+        if fovea_box is None:
+            raise ValueError("the fovea is placed by its crop box, but no boxes arrived")
+        centres, sizes = build_patch_geometry(template.fovea_grid, fovea_box)
+        start, stop = template.fovea_slots
+        image_positions[start:stop] = centres
+        image_sizes[start:stop] = sizes
+        positions[:, start:stop] = template.frame_span.patch_position(
+            patch_under(centres, template.frame_span.grid)
+        )
+    return SampleSlots(
+        token_ids=list(template.token_ids),
+        segment=template.segment.clone(),
+        index=template.index.clone(),
+        positions=positions,
+        image_positions=image_positions,
+        image_sizes=image_sizes,
+    )
 
 
 def _add_history_rows(
-    spec: LayoutSpec,
     sample: SampleLayout,
-    inputs: LayoutInputs,
-    b: int,
-    timestamps: list[float],
-    span: ImageSpan,
-) -> None:
-    cursors = cursor_unit_xy(inputs.state[b])
-    for row in range(len(timestamps)):
-        rows_before_newest = len(timestamps) - 1 - row
+    state_count: int,
+    timestamp_blocks: tuple[tuple[int, ...], ...],
+    spec: LayoutSpec,
+) -> list[int]:
+    timestamp_index = 0
+    slots = []
+    for row in range(state_count):
+        rows_before_newest = state_count - 1 - row
         if rows_before_newest and row_has_timestamp(spec.config, rows_before_newest):
-            sample.add_text(timestamp_token_ids(spec, timestamps[row]))
-        slot = sample.add_state(row, linked=True)
-        sample.place_state(slot, cursors[row], span)
+            sample.add_text(timestamp_blocks[timestamp_index])
+            timestamp_index += 1
+        slots.append(sample.add_state(row, linked=True))
+    return slots
 
 
-def _add_frame(
-    sample: SampleLayout, inputs: LayoutInputs, b: int, spec: LayoutSpec
-) -> ImageSpan:
+def _add_frame(sample: SampleLayout, grid: Grid, spec: LayoutSpec) -> ImageSpan:
     whole = torch.tensor([0.0, 0.0, 1.0, 1.0])
-    return _add_image_group(spec, sample, Segment.FRAME, inputs.frame_grids[b], whole)
+    return _add_image_group(spec, sample, Segment.FRAME, grid, whole)
 
 
 def _add_image_group(
@@ -687,20 +830,20 @@ def _add_image_group(
     return span
 
 
-def _add_fovea(
-    spec: LayoutSpec,
-    sample: SampleLayout,
-    inputs: LayoutInputs,
-    b: int,
-    frame: ImageSpan,
-) -> None:
-    if inputs.fovea_grids is None:
-        return
-    if inputs.fovea_boxes is None:
-        raise ValueError("the fovea is placed by its crop box, but no boxes arrived")
-    _add_image_group(
-        spec, sample, Segment.FOVEA, inputs.fovea_grids[b], inputs.fovea_boxes[b], frame
-    )
+def _add_fovea_placeholder(
+    sample: SampleLayout, fovea_grid: Grid | None, spec: LayoutSpec
+) -> tuple[int, int] | None:
+    if fovea_grid is None:
+        return None
+    sample.add_text([spec.vision_start_id])
+    count = fovea_grid[0] * fovea_grid[1]
+    offset = sample.length
+    placeholder = torch.zeros(count, 2)
+    sample.images.append((offset, placeholder, placeholder))
+    sample._append(Segment.FOVEA, 0, torch.zeros(3, count, dtype=torch.long))
+    sample.pos += max(fovea_grid)
+    sample.add_text([spec.vision_end_id])
+    return offset, offset + count
 
 
 def row_has_timestamp(config, rows_before_newest: int) -> bool:
@@ -816,8 +959,16 @@ def require_layout_fits(
             Segment.FOVEA: fovea,
             Segment.FRAME: grid[0] * grid[1],
         }
-        named = Counter(layout.segment[b][layout.pad_masks[b]].tolist())
-        read = {segment: named.pop(segment, 0) for segment in encoded}
+        unique_segments, counts = torch.unique(
+            layout.segment[b][layout.pad_masks[b]], return_counts=True
+        )
+        named = {
+            int(segment): int(count)
+            for segment, count in zip(
+                unique_segments.tolist(), counts.tolist(), strict=True
+            )
+        }
+        read = {segment: named.pop(int(segment), 0) for segment in encoded}
         shapes = {int(Segment.FRAME): grid}
         if fovea_grids is not None:
             shapes[int(Segment.FOVEA)] = fovea_grids[b]
@@ -896,7 +1047,7 @@ def assemble_prefix_batch(
         head_tokens=head_tokens,
         image_mask=layout.image_sizes.gt(0).all(-1),
         prompt_mask=(
-            torch.arange(embs.shape[1], device=embs.device)[None]
+            _cached_position_range(embs.shape[1], embs.device)[None]
             < upload(layout.prompt_lengths, embs.device)[:, None]
         ),
         image_positions=layout.image_positions,
@@ -1084,6 +1235,20 @@ def flat_patchify_qwen_vision(
 
 _EYE_CACHE_LOCK = threading.RLock()
 _EYE_CACHE: dict[tuple[int, torch.dtype, torch.device], Tensor] = {}
+
+_POSITION_CACHE_LOCK = threading.RLock()
+_POSITION_CACHE: dict[tuple[int, torch.device], Tensor] = {}
+_CAUSAL_SKIP_IMPLEMENTATIONS = frozenset({"sdpa", "flash_attention_2"})
+
+
+def _cached_position_range(length: int, device: torch.device) -> Tensor:
+    key = (length, device)
+    with _POSITION_CACHE_LOCK:
+        cached = _POSITION_CACHE.get(key)
+        if cached is None:
+            cached = torch.arange(length, device=device)
+            _POSITION_CACHE[key] = cached
+        return cached
 
 
 def _cached_eye(size: int, dtype: torch.dtype, device: torch.device) -> Tensor:
@@ -1419,15 +1584,26 @@ class Qwen3_5Backbone(nn.Module):
         positions, text_positions = split_position_rows(
             position_ids, batch_size, seq_len
         )
-        cache_position = torch.arange(seq_len, device=embeds.device)
-        mask = create_causal_mask(
-            config=text_model.config,
-            inputs_embeds=embeds,
-            attention_mask=attention_mask,
-            cache_position=cache_position,
-            past_key_values=None,
-            position_ids=text_positions,
-        )
+        cache_position = _cached_position_range(seq_len, embeds.device)
+        if attention_mask is not None and attention_mask.ndim == 4:
+            mask = attention_mask
+        elif (
+            attention_mask is None
+            and text_positions is None
+            and getattr(text_model.config, "is_causal", True)
+            and getattr(text_model.config, "_attn_implementation", None)
+            in _CAUSAL_SKIP_IMPLEMENTATIONS
+        ):
+            mask = None
+        else:
+            mask = create_causal_mask(
+                config=text_model.config,
+                inputs_embeds=embeds,
+                attention_mask=attention_mask,
+                cache_position=cache_position,
+                past_key_values=None,
+                position_ids=text_positions,
+            )
         return positions, cache_position, mask, text_model.rotary_emb(embeds, positions)
 
 
