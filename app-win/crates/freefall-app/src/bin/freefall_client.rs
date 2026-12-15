@@ -298,7 +298,10 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 UiBridgeEvent::InkRect { rect, ttl_ms } => {
                     println!("ink.draw: rect={rect:?} ttl={ttl_ms}ms");
                 }
-                UiBridgeEvent::GhostCursor { .. } | UiBridgeEvent::Metrics(_) => {}
+                UiBridgeEvent::GhostCursor { .. }
+                | UiBridgeEvent::GhostClick { .. }
+                | UiBridgeEvent::Metrics(_)
+                | UiBridgeEvent::WorkspaceStatus(_) => {}
                 UiBridgeEvent::Confirm(c) => {
                     println!("confirm.request ({}): {} -> auto-denying in headless mode", c.confirm_id, c.summary);
                     let _ = cmd_tx.send(UiCommand::ConfirmReply {

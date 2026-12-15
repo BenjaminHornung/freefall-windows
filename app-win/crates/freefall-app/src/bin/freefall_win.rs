@@ -11,6 +11,7 @@ mod win_gui {
     use std::process::Child;
     use std::time::{Duration, Instant};
 
+    use freefall_app::overlay::{state_from_label, OverlayBuddyState, OverlayManager};
     use freefall_app::{
         read_all_credential_statuses, run_client_session, spawn_brain_process, SessionRunConfig,
         UiBridgeEvent, UiCommand, KNOWN_CREDENTIAL_KEYS,
@@ -228,6 +229,7 @@ mod win_gui {
         last_workspace_refresh: Instant,
         demo_overlay: bool,
         app_icon: isize,
+        overlay: Option<OverlayManager>,
     }
 
     thread_local! {
@@ -1828,11 +1830,17 @@ mod win_gui {
                 provider,
             } => {
                 state.hud_label = "Listening".to_string();
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.set_status("Listening", OverlayBuddyState::Listening);
+                }
                 set_connect_state(state, true);
                 append_log(state, &format!("Connected ({session_id}, {provider})"));
             }
             UiBridgeEvent::Label(label) => {
                 if state.hud_label != label {
+                    if let Some(ov) = state.overlay.as_ref() {
+                        ov.set_status(&label, state_from_label(&label));
+                    }
                     state.hud_label = label;
                     if let Some(hud) = state.controls.hud {
                         let _ = InvalidateRect(hud, None, false);
@@ -1842,6 +1850,9 @@ mod win_gui {
             }
             UiBridgeEvent::Metrics(metrics) => {
                 if state.hud_metrics != metrics {
+                    if let Some(ov) = state.overlay.as_ref() {
+                        ov.set_metrics(&metrics);
+                    }
                     state.hud_metrics = metrics;
                     if let Some(hud) = state.controls.hud {
                         let _ = InvalidateRect(hud, None, false);
@@ -1857,9 +1868,9 @@ mod win_gui {
                 }
             }
             UiBridgeEvent::GhostCursor { x, y, ttl_ms } => {
-                // MERGE_HOOK_P3_OVERLAY: forward ghost cursor position and TTL
-                // to freefall_app::overlay::OverlayManager::ghost_cursor(...).
-                if let Some(ghost) = state.controls.ghost {
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.move_cursor(x, y, ttl_ms);
+                } else if let Some(ghost) = state.controls.ghost {
                     let _ = SetWindowPos(
                         ghost,
                         HWND_TOPMOST,
@@ -1873,13 +1884,32 @@ mod win_gui {
                         Some(Instant::now() + Duration::from_millis(ttl_ms.max(150)));
                 }
             }
-            UiBridgeEvent::Say(text) => append_log(state, &format!("Agent: {text}")),
+            UiBridgeEvent::GhostClick { x, y } => {
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.trigger_click(x, y);
+                }
+            }
+            UiBridgeEvent::Say(text) => {
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.set_speech(&text, 4200);
+                }
+                append_log(state, &format!("Agent: {text}"));
+            }
             UiBridgeEvent::InkRect { rect, ttl_ms } => {
-                // MERGE_HOOK_P3_OVERLAY: forward ink highlight rect and TTL to
-                // freefall_app::overlay::OverlayManager::ink_rect(...).
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.show_ink_rect(rect, ttl_ms);
+                }
                 append_log(state, &format!("Inspect box {rect:?} ({ttl_ms}ms)"));
             }
+            UiBridgeEvent::WorkspaceStatus(_status) => {
+                refresh_workspace_status(state);
+                let _ = InvalidateRect(state.controls.panel, None, false);
+            }
             UiBridgeEvent::Confirm(pending) => {
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.set_status("Confirm", OverlayBuddyState::Hold);
+                    ov.set_speech(&pending.summary, 6000);
+                }
                 let text = format!("{}: {}", pending.cmd_id, pending.summary);
                 set_window_string(state.controls.confirm_label, &text);
                 state.pending_confirm = Some(pending);
@@ -1888,12 +1918,21 @@ mod win_gui {
                 let _ = InvalidateRect(state.controls.confirm_win, None, true);
             }
             UiBridgeEvent::Log(line) => append_log(state, &line),
-            UiBridgeEvent::Error(err) => append_log(state, &format!("ERROR: {err}")),
+            UiBridgeEvent::Error(err) => {
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.set_status("Error", OverlayBuddyState::Error);
+                }
+                append_log(state, &format!("ERROR: {err}"));
+            }
             UiBridgeEvent::Disconnected => {
                 state.cmd_tx = None;
                 state.hud_label = "Paused".to_string();
                 state.hud_metrics.clear();
                 state.ghost_hide_at = None;
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.set_status("Paused", OverlayBuddyState::Idle);
+                    ov.set_metrics("");
+                }
                 if let Some(ghost) = state.controls.ghost {
                     let _ = ShowWindow(ghost, SW_HIDE);
                 }
@@ -2331,6 +2370,9 @@ mod win_gui {
                         let _ = DestroyWindow(creds);
                     }
                     let _ = DestroyWindow(state.controls.confirm_win);
+                    if let Some(ov) = state.overlay.take() {
+                        ov.shutdown();
+                    }
                     if let Some(hud) = state.controls.hud.take() {
                         let _ = DestroyWindow(hud);
                     }
@@ -2933,11 +2975,12 @@ mod win_gui {
             set_edit_margins(log_edit, 10, 10);
             apply_child_round_region(log_edit, 388, 230, 11);
 
-            // MERGE_HOOK_P3_OVERLAY: overlay window creation.
-            // After P3-Overlay merges, replace the direct HUD and Ghost window
-            // creation below with freefall_app::overlay::OverlayManager::new and
-            // keep its handles in GuiRuntime for event forwarding.
-            let hud = if no_hud {
+            let overlay = if no_hud {
+                None
+            } else {
+                OverlayManager::new(true).ok()
+            };
+            let hud = if no_hud || overlay.is_some() {
                 None
             } else {
                 let hud_x = (work_r - 320 - 16).max(work_l);
@@ -2969,7 +3012,7 @@ mod win_gui {
                 let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
                 Some(handle)
             };
-            let ghost = if no_hud {
+            let ghost = if no_hud || overlay.is_some() {
                 None
             } else {
                 let handle = CreateWindowExW(
@@ -3098,13 +3141,16 @@ mod win_gui {
                     last_workspace_refresh: Instant::now(),
                     demo_overlay,
                     app_icon: icon_big_raw,
+                    overlay,
                 };
                 populate_targets(&mut state);
                 refresh_workspace_status(&mut state);
                 if demo_overlay && !no_hud {
-                    let ghost_x = work_l + ((work_r - work_l) * 3) / 5;
-                    let ghost_y = work_t + ((work_b - work_t) * 2) / 5;
-                    if let Some(ghost) = state.controls.ghost {
+                    if let Some(ov) = state.overlay.as_ref() {
+                        ov.play_demo();
+                    } else if let Some(ghost) = state.controls.ghost {
+                        let ghost_x = work_l + ((work_r - work_l) * 3) / 5;
+                        let ghost_y = work_t + ((work_b - work_t) * 2) / 5;
                         let _ = SetWindowPos(
                             ghost,
                             HWND_TOPMOST,
@@ -3115,7 +3161,7 @@ mod win_gui {
                             SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
                         );
                     }
-                    append_log(&mut state, "Demo overlay active: HUD and ghost cursor shown.");
+                    append_log(&mut state, "Demo overlay active: Drop Cursor, HUD, and Ink highlight running.");
                 }
                 *cell.borrow_mut() = Some(state);
             });

@@ -1,4 +1,4 @@
+pub mod overlay;
 pub mod runner;
+pub mod theme;
 pub use runner::*;
-
-// MERGE_HOOK_P3: pub mod theme; pub mod overlay;
