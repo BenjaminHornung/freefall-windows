@@ -13,18 +13,21 @@ use serde_json::{json, Value};
 
 use crate::displays::{self, DisplayDetail};
 use crate::pip_window;
+use crate::rdp_child;
 use crate::window_find;
 
 const MODE_VIRTUAL_DISPLAY: &str = "vdd";
-const MODE_RDP_CHILD_SESSION: &str = "rdp";
+const MODE_RDP_CHILD_SESSION: &str = "rdp-child";
 const MODE_DWM_PIP: &str = "pip";
 const MODE_UNAVAILABLE: &str = "unsupported";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RdpChildSessionInfo {
     pub mstscax_present: bool,
-    pub rdp_enabled: bool,
+    pub atl_present: bool,
     pub child_sessions_enabled: bool,
+    pub active_child_session_id: Option<u32>,
+    pub prog_id: Option<String>,
     pub ready: bool,
     pub note: String,
 }
@@ -383,6 +386,7 @@ fn isolation_for(mode: &str, parked_offscreen: bool) -> &'static str {
 fn pip_badge_label(mode: &str, parked_offscreen: bool) -> &'static str {
     match isolation_for(mode, parked_offscreen) {
         "vdd" => "PiP · VDD",
+        "rdp_child" => "PiP · RDP Child",
         "offscreen_pip" => "PiP · Offscreen",
         _ => "PiP · Visible",
     }
@@ -390,6 +394,30 @@ fn pip_badge_label(mode: &str, parked_offscreen: bool) -> &'static str {
 
 fn should_park_offscreen(mode: &str, offscreen: Option<bool>) -> bool {
     mode == MODE_DWM_PIP && offscreen.unwrap_or(true)
+}
+
+fn fallback_mode_after_rdp_failure(
+    virtual_displays: &[DisplayDetail],
+    dwm_pip_supported: bool,
+) -> Option<&'static str> {
+    if !virtual_displays.is_empty() {
+        Some(MODE_VIRTUAL_DISPLAY)
+    } else if dwm_pip_supported {
+        Some(MODE_DWM_PIP)
+    } else {
+        None
+    }
+}
+
+fn insert_rdp_fallback_fields(
+    extras: &mut Value,
+    fallback_from: Option<&str>,
+    fallback_reason: Option<String>,
+) {
+    if let (Some(from), Some(object)) = (fallback_from, extras.as_object_mut()) {
+        object.insert("fallback_from".to_string(), json!(from));
+        object.insert("fallback_reason".to_string(), json!(fallback_reason));
+    }
 }
 
 fn resolve_effective_mode(
@@ -415,8 +443,8 @@ fn workspace_response(
     display_id: Option<u32>,
     rect: Option<[i32; 4]>,
 ) -> Value {
-    let pip_open = pip_window::is_pip_open();
-    let pip_hwnd = pip_window::active_pip_hwnd();
+    let pip_open = pip_window::is_pip_open() || rdp_child::is_rdp_child_open();
+    let pip_hwnd = pip_window::active_pip_hwnd().or_else(rdp_child::active_rdp_child_hwnd);
     let source_size = pip_window::query_source_size();
     json!({
         "ok": true,
@@ -466,12 +494,12 @@ fn recommend_workspace_mode(
     dwm_pip_supported: bool,
     rdp_child_session: &RdpChildSessionInfo,
 ) -> String {
-    if !virtual_displays.is_empty() {
+    if rdp_child_session.ready {
+        MODE_RDP_CHILD_SESSION.to_string()
+    } else if !virtual_displays.is_empty() {
         MODE_VIRTUAL_DISPLAY.to_string()
     } else if dwm_pip_supported {
         MODE_DWM_PIP.to_string()
-    } else if rdp_child_session.ready {
-        MODE_RDP_CHILD_SESSION.to_string()
     } else {
         MODE_UNAVAILABLE.to_string()
     }
@@ -492,7 +520,7 @@ pub fn detect_workspace_status() -> WorkspaceStatus {
         let runtime = lock_runtime();
         (runtime.active_target_hwnd, runtime.active_display_id)
     };
-    let active_pip_open = pip_window::is_pip_open();
+    let active_pip_open = pip_window::is_pip_open() || rdp_child::is_rdp_child_open();
     let active_target_hwnd = stored_target.or_else(|| {
         if active_pip_open {
             pip_window::active_source_hwnd()
@@ -512,112 +540,55 @@ pub fn detect_workspace_status() -> WorkspaceStatus {
     }
 }
 
-#[cfg(windows)]
-const TS_REGISTRY_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Server";
-#[cfg(windows)]
-const TS_CLIENT_REGISTRY_KEY: &str = r"SOFTWARE\Microsoft\Terminal Server Client";
+fn inspect_rdp_child_session() -> RdpChildSessionInfo {
+    let probe = rdp_child::probe_wts_child_sessions();
+    let child_sessions_enabled = probe.child_sessions_enabled == Some(true);
+    let ready = probe.mstscax_present
+        && probe.atl_present
+        && probe.child_sessions_enabled == Some(true)
+        && probe.prog_id.is_some();
 
-#[cfg(windows)]
-fn read_registry_dword(subkey: &str, value_name: &str) -> Option<u32> {
-    use std::ffi::OsStr;
-    use std::mem::size_of;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
-
-    let subkey_wide: Vec<u16> = OsStr::new(subkey)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let value_wide: Vec<u16> = OsStr::new(value_name)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut data: u32 = 0;
-    let mut data_size = size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey_wide.as_ptr()),
-            PCWSTR(value_wide.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut data as *mut u32).cast::<core::ffi::c_void>()),
-            Some(&mut data_size),
+    let note = if !cfg!(windows) {
+        "RDP child-session inspection is only available on Windows (read-only).".to_string()
+    } else if ready {
+        format!(
+            "RDP child-session prerequisites are ready ({}; WTSIsChildSessionsEnabled=true, read-only). Child sessions are local loopback-only and Freefall never modifies the registry or Terminal Services policy.",
+            probe.prog_id.as_deref().unwrap_or("MsTscAx")
+        )
+    } else {
+        let mut missing = Vec::new();
+        if !probe.mstscax_present {
+            missing.push("mstscax.dll missing from %SystemRoot%\\System32".to_string());
+        }
+        if !probe.atl_present {
+            missing.push("atl.dll missing from %SystemRoot%\\System32".to_string());
+        }
+        if probe.prog_id.is_none() {
+            missing.push("no registered MsTscAx.MsTscAx.* ProgID in HKCR".to_string());
+        }
+        match probe.child_sessions_enabled {
+            Some(true) => {}
+            Some(false) => missing.push(
+                "Windows child sessions are disabled (WTSIsChildSessionsEnabled=false); run `.\\scripts\\setup-rdp-pip.ps1 -Enable` once as Administrator on Windows Pro/Enterprise".to_string(),
+            ),
+            None => missing.push(
+                "WTSIsChildSessionsEnabled could not be queried (requires Windows Pro/Enterprise with child sessions enabled)".to_string(),
+            ),
+        }
+        format!(
+            "RDP child-session not ready: {}. Inspection is read-only; Freefall never enables child sessions, modifies the registry or Terminal Services policy.",
+            missing.join("; ")
         )
     };
-    if status.0 == 0 && data_size == size_of::<u32>() as u32 {
-        Some(data)
-    } else {
-        None
-    }
-}
 
-#[cfg(windows)]
-fn mstscax_present() -> bool {
-    use std::path::PathBuf;
-
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join("mstscax.dll").exists()
-        || root.join("SysWOW64").join("mstscax.dll").exists()
-}
-
-fn inspect_rdp_child_session() -> RdpChildSessionInfo {
-    #[cfg(windows)]
-    {
-        let mstscax_present = mstscax_present();
-        let deny_connections = read_registry_dword(TS_REGISTRY_KEY, "fDenyTSConnections");
-        let rdp_enabled = matches!(deny_connections, Some(0));
-        let enable_child_sessions =
-            read_registry_dword(TS_CLIENT_REGISTRY_KEY, "EnableChildSessions");
-        let child_sessions_enabled = matches!(enable_child_sessions, Some(value) if value != 0);
-        let ready = mstscax_present && rdp_enabled && child_sessions_enabled;
-        let mut missing = Vec::new();
-        if !mstscax_present {
-            missing.push("mstscax.dll not found".to_string());
-        }
-        if !rdp_enabled {
-            let detail = match deny_connections {
-                Some(value) => format!("fDenyTSConnections={value}"),
-                None => "fDenyTSConnections not readable".to_string(),
-            };
-            missing.push(format!("RDP disabled ({detail})"));
-        }
-        if !child_sessions_enabled {
-            let detail = match enable_child_sessions {
-                Some(value) => format!("EnableChildSessions={value}"),
-                None => "EnableChildSessions not configured".to_string(),
-            };
-            missing.push(format!("child sessions disabled ({detail})"));
-        }
-        let note = if ready {
-            "RDP child-session prerequisites detected on Windows Pro/Enterprise (read-only inspection).".to_string()
-        } else {
-            format!(
-                "RDP child-session not ready: {}. Inspection is read-only; explicit administrator configuration on Windows Pro/Enterprise is required and Freefall never modifies the registry or Terminal Services policy.",
-                missing.join("; ")
-            )
-        };
-        RdpChildSessionInfo {
-            mstscax_present,
-            rdp_enabled,
-            child_sessions_enabled,
-            ready,
-            note,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        RdpChildSessionInfo {
-            mstscax_present: false,
-            rdp_enabled: false,
-            child_sessions_enabled: false,
-            ready: false,
-            note: "RDP child-session inspection is only available on Windows (read-only)."
-                .to_string(),
-        }
+    RdpChildSessionInfo {
+        mstscax_present: probe.mstscax_present,
+        atl_present: probe.atl_present,
+        child_sessions_enabled,
+        active_child_session_id: probe.active_child_session_id,
+        prog_id: probe.prog_id,
+        ready,
+        note,
     }
 }
 
@@ -1015,21 +986,62 @@ pub fn handle_workspace_op_ex(
             ))
         }
         "create" => {
-            let status = detect_workspace_status();
-            let requested_mode = match parse_mode_hint(mode)? {
+            let mut status = detect_workspace_status();
+            let mode_hint = parse_mode_hint(mode)?;
+            let is_auto = mode_hint.is_none();
+            let mut requested_mode = match mode_hint {
                 Some(mode_name) => mode_name,
                 None => status.recommended_mode.clone(),
             };
             validate_mode_available(&requested_mode, &status)?;
-            let display = pick_display(
+            let mut display = pick_display(
                 &status.displays,
                 display_id,
                 None,
                 Some(&requested_mode),
                 None,
             )?;
+            let mut workspace_rect = fit_window_rect(&display, width, height);
+            let mut rdp_handle: Option<rdp_child::RdpChildHandleInfo> = None;
+            let mut fallback_from: Option<&str> = None;
+            let mut fallback_reason: Option<String> = None;
+            if requested_mode == MODE_RDP_CHILD_SESSION {
+                let rdp_width = width.unwrap_or(960);
+                let rdp_height = height.unwrap_or(600);
+                match rdp_child::open_rdp_child(
+                    rdp_width,
+                    rdp_height,
+                    rdp_child::DEFAULT_RDP_CHILD_TITLE,
+                ) {
+                    Ok(handle) => rdp_handle = Some(handle),
+                    Err(err) => {
+                        if !is_auto {
+                            return Err(err.context("failed to open RDP child-session window"));
+                        }
+                        let reason = err.to_string();
+                        let Some(fallback) = fallback_mode_after_rdp_failure(
+                            &status.virtual_displays,
+                            status.dwm_pip_supported,
+                        ) else {
+                            return Err(anyhow!(
+                                "RDP child-session window failed ({reason}) and no fallback workspace mode is available"
+                            ));
+                        };
+                        requested_mode = fallback.to_string();
+                        fallback_from = Some("rdp-child");
+                        fallback_reason = Some(reason);
+                        display = pick_display(
+                            &status.displays,
+                            display_id,
+                            None,
+                            Some(&requested_mode),
+                            None,
+                        )?;
+                        workspace_rect = fit_window_rect(&display, width, height);
+                    }
+                }
+            }
             let display_id_value = display.id;
-            let workspace_rect = fit_window_rect(&display, width, height);
             let _ = unpark_all();
             {
                 let mut runtime = lock_runtime();
@@ -1042,14 +1054,14 @@ pub fn handle_workspace_op_ex(
                     "Isolated virtual display selected for workspace window placement."
                 }
                 MODE_RDP_CHILD_SESSION => {
-                    "RDP child-session mode is ready; window placement targets the active display."
+                    "RDP child-session loopback window opened."
                 }
                 MODE_DWM_PIP => {
                     "DWM PiP viewport selected; pip_open previews a target window without CPU capture."
                 }
                 _ => "No isolated workspace mode is available.",
             };
-            let extras = json!({
+            let mut extras = json!({
                 "created": true,
                 "display": display,
                 "workspace_rect": [
@@ -1062,6 +1074,20 @@ pub fn handle_workspace_op_ex(
                 "note": note,
                 "status": status,
             });
+            if let Some(handle) = &rdp_handle {
+                status.active_pip_open =
+                    pip_window::is_pip_open() || rdp_child::is_rdp_child_open();
+                if let Some(object) = extras.as_object_mut() {
+                    object.insert("rdp_child_open".to_string(), json!(true));
+                    object.insert("rdp_child_hwnd".to_string(), json!(handle.hwnd));
+                    object.insert("rdp_child_prog_id".to_string(), json!(handle.prog_id));
+                    object.insert(
+                        "rdp_child_session_id".to_string(),
+                        json!(handle.child_session_id),
+                    );
+                }
+            }
+            insert_rdp_fallback_fields(&mut extras, fallback_from, fallback_reason);
             Ok(response_with_extras(
                 "create",
                 &requested_mode,
@@ -1217,6 +1243,7 @@ pub fn handle_workspace_op_ex(
                 }
             }
             let mode_hint = parse_mode_hint(mode)?;
+            let is_auto = mode_hint.is_none();
             let (active_target, active_display_id, active_mode) = {
                 let runtime = lock_runtime();
                 (
@@ -1225,7 +1252,75 @@ pub fn handle_workspace_op_ex(
                     runtime.active_mode.clone(),
                 )
             };
-            let effective_mode = resolve_effective_mode(mode_hint, active_mode, &status);
+            let mut effective_mode = resolve_effective_mode(mode_hint, active_mode, &status);
+            let mut fallback_from: Option<&str> = None;
+            let mut fallback_reason: Option<String> = None;
+            if effective_mode == MODE_RDP_CHILD_SESSION {
+                let rdp_width = width.unwrap_or(960);
+                let rdp_height = height.unwrap_or(600);
+                match rdp_child::open_rdp_child(
+                    rdp_width,
+                    rdp_height,
+                    rdp_child::DEFAULT_RDP_CHILD_TITLE,
+                ) {
+                    Ok(handle) => {
+                        let display_id_value = display_id
+                            .or(active_display_id)
+                            .or_else(|| {
+                                status
+                                    .displays
+                                    .iter()
+                                    .find(|display| display.primary)
+                                    .map(|display| display.id)
+                            });
+                        {
+                            let mut runtime = lock_runtime();
+                            runtime.active_target_hwnd = None;
+                            runtime.active_mode = Some(effective_mode.clone());
+                            if runtime.active_display_id.is_none() {
+                                runtime.active_display_id = display_id_value;
+                            }
+                        }
+                        let extras = json!({
+                            "open": true,
+                            "width": handle.width,
+                            "height": handle.height,
+                            "window": Value::Null,
+                            "rdp_child_open": true,
+                            "rdp_child_hwnd": handle.hwnd,
+                            "rdp_child_prog_id": handle.prog_id,
+                            "rdp_child_session_id": handle.child_session_id,
+                        });
+                        return Ok(response_with_extras(
+                            "pip_open",
+                            &effective_mode,
+                            None,
+                            &handle.title,
+                            false,
+                            display_id_value,
+                            None,
+                            extras,
+                        ));
+                    }
+                    Err(err) => {
+                        if !is_auto {
+                            return Err(err.context("failed to open RDP child-session window"));
+                        }
+                        let reason = err.to_string();
+                        let Some(fallback) = fallback_mode_after_rdp_failure(
+                            &status.virtual_displays,
+                            status.dwm_pip_supported,
+                        ) else {
+                            return Err(anyhow!(
+                                "RDP child-session window failed ({reason}) and no fallback workspace mode is available"
+                            ));
+                        };
+                        effective_mode = fallback.to_string();
+                        fallback_from = Some("rdp-child");
+                        fallback_reason = Some(reason);
+                    }
+                }
+            }
             let (source_hwnd, window) = resolve_pip_source(target, exe, active_target)?;
             let source_title = resolve_window_title(window.as_ref(), source_hwnd);
             let title = format_pip_title(&source_title);
@@ -1267,12 +1362,13 @@ pub fn handle_workspace_op_ex(
             }
             let rect = read_window_rect(source_hwnd)
                 .or_else(|| window.as_ref().map(|found| found.rect));
-            let extras = json!({
+            let mut extras = json!({
                 "open": true,
                 "width": pip_width,
                 "height": pip_height,
                 "window": window.as_ref().map(window_summary_json),
             });
+            insert_rdp_fallback_fields(&mut extras, fallback_from, fallback_reason);
             Ok(response_with_extras(
                 "pip_open",
                 &effective_mode,
@@ -1287,10 +1383,14 @@ pub fn handle_workspace_op_ex(
         "pip_close" => {
             let mode_hint = parse_mode_hint(mode)?;
             let status = detect_workspace_status();
-            let was_open = pip_window::is_pip_open();
-            let close_result = pip_window::close_pip();
+            let was_pip_open = pip_window::is_pip_open();
+            let was_rdp_open = rdp_child::is_rdp_child_open();
+            let was_open = was_pip_open || was_rdp_open;
+            let pip_close_result = pip_window::close_pip();
+            let rdp_close_result = rdp_child::close_rdp_child();
             let restored = unpark_all();
-            close_result?;
+            pip_close_result?;
+            rdp_close_result?;
             let (active_target, active_display_id, active_mode) = {
                 let runtime = lock_runtime();
                 (
@@ -1310,6 +1410,8 @@ pub fn handle_workspace_op_ex(
             let extras = json!({
                 "open": false,
                 "closed": was_open,
+                "pip_closed": was_pip_open,
+                "rdp_child_closed": was_rdp_open,
                 "unparked": restored,
             });
             Ok(response_with_extras(
@@ -1332,8 +1434,11 @@ pub fn handle_workspace_op_ex(
                     .or(runtime.active_mode.clone())
                     .unwrap_or_else(|| status_before.recommended_mode.clone())
             };
-            let was_open = pip_window::is_pip_open();
-            let close_result = pip_window::close_pip();
+            let was_pip_open = pip_window::is_pip_open();
+            let was_rdp_open = rdp_child::is_rdp_child_open();
+            let was_open = was_pip_open || was_rdp_open;
+            let pip_close_result = pip_window::close_pip();
+            let rdp_close_result = rdp_child::close_rdp_child();
             let restored = unpark_all();
             {
                 let mut runtime = lock_runtime();
@@ -1341,10 +1446,12 @@ pub fn handle_workspace_op_ex(
                 runtime.active_display_id = None;
                 runtime.active_mode = None;
             }
-            close_result?;
+            pip_close_result?;
+            rdp_close_result?;
             let extras = json!({
                 "closed": true,
                 "pip_closed": was_open,
+                "rdp_child_closed": was_rdp_open,
                 "unparked": restored,
                 "status": detect_workspace_status(),
             });
@@ -1445,34 +1552,58 @@ mod tests {
     fn rdp_info(ready: bool) -> RdpChildSessionInfo {
         RdpChildSessionInfo {
             mstscax_present: ready,
-            rdp_enabled: ready,
+            atl_present: ready,
             child_sessions_enabled: ready,
+            active_child_session_id: None,
+            prog_id: ready.then(|| "MsTscAx.MsTscAx.13".to_string()),
             ready,
-            note: String::new(),
+            note: if ready {
+                "ready".to_string()
+            } else {
+                r"run .\scripts\setup-rdp-pip.ps1 -Enable".to_string()
+            },
         }
     }
 
     #[test]
-    fn recommends_virtual_display_first() {
+    fn recommends_rdp_child_first_then_vdd_then_pip_then_unsupported() {
         let displays = vec![sample_display(2, true)];
         assert_eq!(
             recommend_workspace_mode(&displays, false, &rdp_info(true)),
+            "rdp-child"
+        );
+        assert_eq!(
+            recommend_workspace_mode(&displays, true, &rdp_info(true)),
+            "rdp-child"
+        );
+        assert_eq!(
+            recommend_workspace_mode(&displays, false, &rdp_info(false)),
             "vdd"
         );
         assert_eq!(
             recommend_workspace_mode(&displays, true, &rdp_info(false)),
             "vdd"
         );
-    }
-
-    #[test]
-    fn recommends_pip_before_opt_in_rdp_then_unsupported() {
         assert_eq!(recommend_workspace_mode(&[], true, &rdp_info(false)), "pip");
-        assert_eq!(recommend_workspace_mode(&[], false, &rdp_info(true)), "rdp");
         assert_eq!(
             recommend_workspace_mode(&[], false, &rdp_info(false)),
             "unsupported"
         );
+    }
+
+    #[test]
+    fn rdp_child_failure_falls_back_to_vdd_then_pip() {
+        let displays = vec![sample_display(2, true)];
+        assert_eq!(
+            fallback_mode_after_rdp_failure(&displays, false),
+            Some("vdd")
+        );
+        assert_eq!(
+            fallback_mode_after_rdp_failure(&displays, true),
+            Some("vdd")
+        );
+        assert_eq!(fallback_mode_after_rdp_failure(&[], true), Some("pip"));
+        assert_eq!(fallback_mode_after_rdp_failure(&[], false), None);
     }
 
     #[test]
@@ -1489,7 +1620,11 @@ mod tests {
         );
         assert_eq!(
             parse_mode_hint(Some("rdp-child")).unwrap().as_deref(),
-            Some("rdp")
+            Some("rdp-child")
+        );
+        assert_eq!(
+            parse_mode_hint(Some("rdp")).unwrap().as_deref(),
+            Some("rdp-child")
         );
         assert_eq!(
             parse_mode_hint(Some("virtual_display")).unwrap().as_deref(),
@@ -1500,6 +1635,66 @@ mod tests {
             Some("pip")
         );
         assert!(parse_mode_hint(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn inspect_rdp_child_session_uses_read_only_wts_probe() {
+        let info = inspect_rdp_child_session();
+        let probe = rdp_child::probe_wts_child_sessions();
+        assert_eq!(info.mstscax_present, probe.mstscax_present);
+        assert_eq!(info.atl_present, probe.atl_present);
+        assert_eq!(
+            info.child_sessions_enabled,
+            probe.child_sessions_enabled == Some(true)
+        );
+        assert_eq!(info.active_child_session_id, probe.active_child_session_id);
+        assert_eq!(info.prog_id, probe.prog_id);
+        assert_eq!(
+            info.ready,
+            probe.mstscax_present
+                && probe.atl_present
+                && probe.child_sessions_enabled == Some(true)
+                && probe.prog_id.is_some()
+        );
+        if !cfg!(windows) {
+            assert!(!info.ready);
+            assert!(info.note.contains("only available on Windows"));
+        } else if probe.child_sessions_enabled != Some(true) {
+            assert!(
+                info.note.contains("setup-rdp-pip.ps1 -Enable"),
+                "note should mention explicit opt-in script: {}",
+                info.note
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_rdp_child_create_refuses_when_child_sessions_disabled() {
+        let probe = rdp_child::probe_wts_child_sessions();
+        if probe.child_sessions_enabled != Some(true) {
+            let err = handle_workspace_op_ex(
+                "create",
+                Some("rdp-child"),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect_err("explicit rdp-child mode must refuse when not ready");
+            let message = err.to_string();
+            assert!(
+                message.contains("RDP child-session mode is not ready"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                message.contains("setup-rdp-pip.ps1 -Enable"),
+                "unexpected error: {message}"
+            );
+        }
     }
 
     #[test]
@@ -1600,11 +1795,11 @@ mod tests {
         assert!(should_park_offscreen("pip", Some(true)));
         assert!(!should_park_offscreen("pip", Some(false)));
         assert!(!should_park_offscreen("vdd", None));
-        assert!(!should_park_offscreen("rdp", None));
+        assert!(!should_park_offscreen("rdp-child", None));
         assert_eq!(isolation_for("vdd", false), "vdd");
         assert_eq!(isolation_for("pip", true), "offscreen_pip");
         assert_eq!(isolation_for("pip", false), "visible_pip");
-        assert_eq!(isolation_for("rdp", false), "rdp_child");
+        assert_eq!(isolation_for("rdp-child", false), "rdp_child");
     }
 
     #[test]
@@ -1612,7 +1807,10 @@ mod tests {
         assert_eq!(pip_badge_label("pip", true), "PiP · Offscreen");
         assert_eq!(pip_badge_label("pip", false), "PiP · Visible");
         assert_eq!(pip_badge_label("vdd", false), "PiP · VDD");
-        assert_eq!(pip_badge_label("rdp", false), "PiP · Visible");
+        assert_eq!(
+            pip_badge_label("rdp-child", false),
+            "PiP · RDP Child"
+        );
     }
 
     #[test]
@@ -1755,6 +1953,54 @@ mod tests {
         assert_eq!(closed["ok"], json!(true));
         assert_eq!(closed["pip_open"], json!(false));
         assert_eq!(closed["parked_offscreen"], json!(false));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stub_rdp_child_pip_open_reports_rdp_isolation_and_closes() {
+        let opened = handle_workspace_op_ex(
+            "pip_open",
+            Some("rdp-child"),
+            Some("1234"),
+            None,
+            &[],
+            None,
+            Some(960),
+            Some(600),
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(opened["ok"], json!(true));
+        assert_eq!(opened["mode"], json!("rdp-child"));
+        assert_eq!(opened["isolation"], json!("rdp_child"));
+        assert_eq!(opened["pip_open"], json!(true));
+        assert!(opened["pip_hwnd"].is_number());
+        assert_eq!(opened["rdp_child_open"], json!(true));
+        for key in [
+            "pip_hwnd",
+            "source_hwnd",
+            "source_size",
+            "title",
+            "display_id",
+            "rect",
+        ] {
+            assert!(opened.get(key).is_some(), "pip_open missing unified field {key}");
+        }
+        let closed = handle_workspace_op_ex(
+            "close",
+            Some("rdp-child"),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(closed["ok"], json!(true));
+        assert_eq!(closed["pip_open"], json!(false));
+        assert_eq!(closed["rdp_child_closed"], json!(true));
     }
 
     #[test]
