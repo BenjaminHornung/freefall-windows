@@ -90,6 +90,10 @@ pub struct CommandResultItem {
     pub at: f64,
     pub ok: bool,
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -117,6 +121,10 @@ pub struct AxResultData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[i32; 2]>,
     pub elements: Vec<AxElement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -210,6 +218,10 @@ pub enum BrainEvent {
     },
     AxQuery {
         query_id: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        fresh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age_ms: Option<u64>,
     },
     AxAct {
         req_id: String,
@@ -326,6 +338,8 @@ impl BrainEvent {
             },
             "ax.query" => Self::AxQuery {
                 query_id: d.get("query_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                fresh: d.get("fresh").and_then(Value::as_bool).unwrap_or(false),
+                max_age_ms: d.get("max_age_ms").and_then(Value::as_u64),
             },
             "ax.act" => Self::AxAct {
                 req_id: d.get("req_id").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -394,6 +408,10 @@ impl BrainEvent {
             },
         })
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn build_client_state(held: &[String], drive_consent: Option<bool>) -> Value {
@@ -558,5 +576,152 @@ mod tests {
             }
             other => panic!("expected WorkspaceOp variant, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_ax_query_optional_fresh_and_max_age() {
+        let make_envelope = |data: Value| Envelope {
+            kind: "ax.query".to_string(),
+            id: "evt_ax_query".to_string(),
+            session: Some("s_abc".to_string()),
+            ts: 4.0,
+            data,
+        };
+
+        match BrainEvent::from_envelope(&make_envelope(json!({
+            "query_id": "q_legacy"
+        })))
+        .unwrap()
+        {
+            BrainEvent::AxQuery {
+                query_id,
+                fresh,
+                max_age_ms,
+            } => {
+                assert_eq!(query_id, "q_legacy");
+                assert!(!fresh);
+                assert_eq!(max_age_ms, None);
+            }
+            other => panic!("expected AxQuery variant, got {other:?}"),
+        }
+
+        match BrainEvent::from_envelope(&make_envelope(json!({
+            "query_id": "q_fresh",
+            "fresh": true,
+            "max_age_ms": 250
+        })))
+        .unwrap()
+        {
+            BrainEvent::AxQuery {
+                query_id,
+                fresh,
+                max_age_ms,
+            } => {
+                assert_eq!(query_id, "q_fresh");
+                assert!(fresh);
+                assert_eq!(max_age_ms, Some(250));
+            }
+            other => panic!("expected AxQuery variant, got {other:?}"),
+        }
+
+        let event = BrainEvent::AxQuery {
+            query_id: "q_roundtrip".to_string(),
+            fresh: true,
+            max_age_ms: Some(300),
+        };
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "AxQuery": {
+                    "query_id": "q_roundtrip",
+                    "fresh": true,
+                    "max_age_ms": 300
+                }
+            })
+        );
+        let decoded: BrainEvent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, event);
+
+        let legacy_event = BrainEvent::AxQuery {
+            query_id: "q_legacy_roundtrip".to_string(),
+            fresh: false,
+            max_age_ms: None,
+        };
+        let encoded = serde_json::to_value(&legacy_event).unwrap();
+        assert_eq!(
+            encoded,
+            json!({ "AxQuery": { "query_id": "q_legacy_roundtrip" } })
+        );
+        let decoded: BrainEvent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, legacy_event);
+    }
+
+    #[test]
+    fn roundtrips_ax_result_optional_metadata_with_legacy_compatibility() {
+        let legacy_json = json!({
+            "query_id": "q_legacy",
+            "windows": [[0, 0, 100, 100]],
+            "elements": []
+        });
+        let legacy: AxResultData = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(legacy.frame, None);
+        assert_eq!(legacy.age_ms, None);
+        assert_eq!(legacy.seq, None);
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_json);
+
+        let result = AxResultData {
+            query_id: "q_metadata".to_string(),
+            windows: vec![[0, 0, 100, 100]],
+            frame: Some([10, 20]),
+            elements: vec![AxElement {
+                id: "e1".to_string(),
+                role: "Button".to_string(),
+                title: "Save".to_string(),
+                description: String::new(),
+                value: String::new(),
+                x: 10,
+                y: 20,
+                w: 30,
+                h: 40,
+                patterns: vec![],
+                enabled: Some(true),
+            }],
+            age_ms: Some(42),
+            seq: Some(7),
+        };
+        let encoded = serde_json::to_value(&result).unwrap();
+        assert_eq!(encoded["age_ms"], json!(42));
+        assert_eq!(encoded["seq"], json!(7));
+        let decoded: AxResultData = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn roundtrips_command_result_optional_metadata_with_legacy_compatibility() {
+        let legacy_json = json!({
+            "cmd_id": "c_legacy",
+            "at": 123.5,
+            "ok": true,
+            "error": ""
+        });
+        let legacy: CommandResultItem = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(legacy.elapsed_ms, None);
+        assert_eq!(legacy.aborted, None);
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_json);
+
+        let item = CommandResultItem {
+            cmd_id: "c_metadata".to_string(),
+            at: 124.25,
+            ok: false,
+            error: "timed out".to_string(),
+            elapsed_ms: Some(37.5),
+            aborted: Some(true),
+        };
+        let encoded = serde_json::to_value(&item).unwrap();
+        assert_eq!(encoded["elapsed_ms"], json!(37.5));
+        assert_eq!(encoded["aborted"], json!(true));
+        let decoded: CommandResultItem = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, item);
     }
 }
