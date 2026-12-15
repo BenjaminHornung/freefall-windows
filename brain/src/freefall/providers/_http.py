@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from typing import Any, AsyncIterator
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -17,6 +18,21 @@ USER_AGENT = "freefall/0.1"
 _clients: dict[str, httpx.AsyncClient] = {}
 
 
+def _is_loopback_url(url: str) -> bool:
+    """True for localhost / loopback targets that must bypass env HTTP proxies."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    text = url.strip()
+    if text.lower() in {"::1", "[::1]"}:
+        return True
+    try:
+        parts = urlsplit(text if "://" in text else "//" + text)
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost")
+
+
 def client(base_url: str = "") -> httpx.AsyncClient:
     """One pooled client per base URL so TLS sessions are reused across turns."""
     c = _clients.get(base_url)
@@ -26,6 +42,7 @@ def client(base_url: str = "") -> httpx.AsyncClient:
             limits=DEFAULT_LIMITS,
             http2=_HTTP2_AVAILABLE,
             headers={"user-agent": USER_AGENT},
+            trust_env=not _is_loopback_url(base_url),
         )
         _clients[base_url] = c
     return c
@@ -63,7 +80,8 @@ async def sse_json(
     base_url: str = "",
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives."""
-    c = client(base_url)
+    client_key = base_url or (url if _is_loopback_url(url) else "")
+    c = client(client_key)
     async with c.stream("POST", url, headers=headers, json=payload) as resp:
         if timing:
             timing.mark_headers()
@@ -86,7 +104,8 @@ async def sse_json(
 async def post_json(
     url: str, *, headers: dict[str, str], payload: dict[str, Any], base_url: str = "", timeout: float | None = None
 ) -> dict[str, Any]:
-    c = client(base_url)
+    client_key = base_url or (url if _is_loopback_url(url) else "")
+    c = client(client_key)
     resp = await c.post(url, headers=headers, json=payload, timeout=timeout or DEFAULT_TIMEOUT)
     if resp.status_code >= 400:
         raise ProviderError(f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}")

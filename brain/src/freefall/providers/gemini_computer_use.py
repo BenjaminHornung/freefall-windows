@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
+from ..platforms import resolve_platform
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -78,6 +79,17 @@ def quote_arg(text: str) -> str:
 def format_say(text: str) -> str:
     cleaned = " ".join(text.strip().split())
     return f"say {quote_arg(cleaned or 'action noted')}"
+
+
+def platform_guidance(platform: str | None = None) -> str:
+    """OS label and shortcut guidance for the computer-use model."""
+    info = resolve_platform(platform)
+    return (
+        f"Operating system: {info.device_label}. Use {info.primary_mod} as the primary modifier: "
+        f"{info.launcher_shortcut} opens the launcher, {info.address_bar_shortcut} focuses the "
+        f"browser address bar, {info.app_switch_shortcut} switches apps, and "
+        f"{info.select_all_shortcut} selects all text."
+    )
 
 
 def denormalize_coord(value: int | float, size: int) -> int:
@@ -148,8 +160,11 @@ def action_to_lines(
     width: int,
     height: int,
     require_confirmation_blocks: bool = True,
+    platform: str | None = "macos",
 ) -> list[str]:
     """Convert one Gemini Computer Use function call into Freefall command lines.
+    The optional platform defaults to legacy macOS output; the provider passes
+    its resolved platform so Windows actions use Windows shortcuts.
 
     Every returned line conforms to the command grammar and parses
     cleanly with `freefall.commands.parse_line(..., width=width, height=height)`.
@@ -252,7 +267,7 @@ def action_to_lines(
                 return [_unsupported_say(action, data, "invalid x/y for type")]
             lines.append(f"click {pt[0]} {pt[1]}")
         if data.get("clear_before_typing"):
-            lines.append("press cmd+a")
+            lines.append(f"press {resolve_platform(platform).select_all_shortcut}")
             lines.append("press delete")
         text = data.get("text")
         if isinstance(text, str) and text:
@@ -349,6 +364,7 @@ def build_payload(
     excluded_predefined_functions: Sequence[str] = (),
     enable_prompt_injection_detection: bool | None = None,
     thinking_level: str | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Build a `streamGenerateContent` request body with the `computerUse` tool."""
     system_parts = [m.content for m in messages if m.role == "system" and m.content]
@@ -395,8 +411,11 @@ def build_payload(
         "tools": request_tools,
         "generationConfig": gen_cfg,
     }
+    instruction_parts: list[dict[str, str]] = []
     if system_parts:
-        payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        instruction_parts.append({"text": "\n\n".join(system_parts)})
+    instruction_parts.append({"text": platform_guidance(platform)})
+    payload["systemInstruction"] = {"parts": instruction_parts}
     return payload
 
 
@@ -420,6 +439,7 @@ class GeminiComputerUseProvider:
         enable_prompt_injection_detection: bool | None = None,
         thinking_level: str | None = None,
         require_confirmation_blocks: bool = True,
+        platform: str | None = None,
     ) -> None:
         self.model = (model or DEFAULT_MODEL).removeprefix("models/")
         self.name = f"gemini-computer-use:{self.model}"
@@ -432,6 +452,7 @@ class GeminiComputerUseProvider:
         self.enable_prompt_injection_detection = enable_prompt_injection_detection
         self.thinking_level = thinking_level
         self.require_confirmation_blocks = require_confirmation_blocks
+        self.platform = resolve_platform(platform)
         self.timing = StreamTiming()
 
     async def stream(
@@ -459,6 +480,7 @@ class GeminiComputerUseProvider:
             excluded_predefined_functions=self.excluded_predefined_functions,
             enable_prompt_injection_detection=self.enable_prompt_injection_detection,
             thinking_level=self.thinking_level,
+            platform=self.platform.os_name,
         )
 
         text_buffer: list[str] = []
@@ -501,6 +523,7 @@ class GeminiComputerUseProvider:
                             width=width,
                             height=height,
                             require_confirmation_blocks=self.require_confirmation_blocks,
+                            platform=self.platform.os_name,
                         )
                         for line in lines:
                             self.timing.mark_token()

@@ -25,9 +25,25 @@ from ..decide.base import Answer, Decider
 from ..decide.local import LocalDecider
 from ..types import Frame
 
+_RM_RECURSIVE = r"(?:(?<!\S)-[a-z]*r[a-z]*(?!\S)|(?<!\S)--recursive(?!\S))"
+_RM_FORCE = r"(?:(?<!\S)-[a-z]*f[a-z]*(?!\S)|(?<!\S)--force(?!\S))"
+_REMOVE_ITEM_RECURSE = r"(?<!\S)-(?:recurse|r)(?!\S)"
+_REMOVE_ITEM_FORCE = r"(?<!\S)-force(?!\S)"
+
 DENY_TEXT = re.compile(
-    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    r"curl[^|]*\|\s*(ba|z)?sh|wget[^|]*\|\s*(ba|z)?sh|\bdiskutil\s+erase|csrutil\s+disable)",
+    rf"(?:"
+    rf"\brm(?:\.exe)?\s+(?=[^;&|\n]*{_RM_RECURSIVE})(?=[^;&|\n]*{_RM_FORCE})"
+    r"|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{"
+    r"|\bcurl\b[^|\n]*\|\s*(?:ba|z|da)?sh\b"
+    r"|\bwget\b[^|\n]*\|\s*(?:ba|z|da)?sh\b"
+    r"|\b(?:bash|sh|zsh|dash)\s+<\(\s*(?:curl|wget)\b"
+    r"|\beval\s+[\"']?\$\(\s*(?:curl|wget)\b"
+    r"|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|\n]*\|\s*(?:iex|invoke-expression)\b"
+    rf"|\bremove-item\s+(?=[^;&|\n]*{_REMOVE_ITEM_RECURSE})(?=[^;&|\n]*{_REMOVE_ITEM_FORCE})"
+    r"|\bformat-volume\b|\bbcdedit(?:\.exe)?\b"
+    r"|\breg(?:\.exe)?\s+delete\s+[\"']?hklm\b"
+    r"|\bdiskutil\s+erase|csrutil\s+disable"
+    rf")",
     re.I,
 )
 CONFIRM_COMBOS = [
@@ -37,15 +53,31 @@ CONFIRM_COMBOS = [
     {"cmd", "q"},
     {"cmd", "option", "escape"},
     {"cmd", "control", "q"},
+    {"option", "f4"},  # Windows Alt+F4
+    {"shift", "delete"},
+    {"control", "delete"},
 ]
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end", "space"}
 # Navigation / clipboard / view combos that cannot send, delete or buy anything.
 SAFE_COMBOS = [
     {"cmd", "l"}, {"cmd", "t"}, {"cmd", "f"}, {"cmd", "c"}, {"cmd", "a"}, {"cmd", "z"},
     {"cmd", "space"}, {"cmd", "tab"}, {"cmd", "shift", "t"}, {"cmd", "r"}, {"cmd", "["}, {"cmd", "]"},
+    {"control", "l"}, {"control", "t"}, {"control", "f"}, {"control", "c"}, {"control", "a"}, {"control", "z"},
+    {"control", "r"}, {"control", "["}, {"control", "]"}, {"option", "tab"},
     {"cmd", "="}, {"cmd", "-"}, {"shift", "tab"}, {"cmd", "shift", "tab"}, {"control", "tab"},
 ]
 CHECK_VERBS = {"click", "double", "drag", "type", "press"}
+
+_RAW_PRESS = re.compile(r"^\s*(?:press|key|hotkey|keypress)\s+(.+?)\s*$", re.I)
+
+
+def _raw_key_tokens(cmd: Command) -> set[str]:
+    """Modifier/key tokens as the model wrote them (before alias normalization)."""
+    match = _RAW_PRESS.match(cmd.as_written.strip())
+    if not match:
+        return set()
+    combo = match.group(1).replace(" ", "")
+    return {token.strip().lower() for token in combo.split("+") if token.strip()}
 
 
 @dataclass
@@ -96,6 +128,12 @@ class SafetyGate:
         if cmd.verb == "press":
             keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k
                     for k in cmd.args["keys"]}
+            raw = _raw_key_tokens(cmd)
+            win_mod = bool(raw & {"win", "super", "windows"}) and "cmd" in keys
+            if win_mod and "l" in keys:
+                return Verdict("deny", "locks the Windows screen")
+            if win_mod and "r" in keys:
+                return Verdict("confirm", "opens the Windows Run dialog")
             if {"cmd", "v"} <= keys or {"control", "v"} <= keys:
                 return Verdict("confirm", "clipboard contents are unknown")
             if any(c <= keys for c in CONFIRM_COMBOS):

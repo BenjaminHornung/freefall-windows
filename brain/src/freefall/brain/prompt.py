@@ -1,9 +1,22 @@
 """Planner prompt and per-turn context."""
 from __future__ import annotations
 
+from ..platforms import PlatformInfo, resolve_platform
 from ..types import Frame
 
-SYSTEM_PROMPT = """You are Freefall, an agent that operates a macOS computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
+
+def _render_system_prompt(info: PlatformInfo) -> str:
+    mod = info.primary_mod
+    if info.os_name == "macos":
+        launcher_hint = f"{info.launcher_shortcut} opens Spotlight"
+        help_hint = f"press {mod}+shift+/ to search the Help menu, type the item name, then press down and return"
+    elif info.os_name == "windows":
+        launcher_hint = f"{info.launcher_shortcut} opens the Start menu"
+        help_hint = "press f1 for Help or use the app's menu search, type the item name, then press down and return"
+    else:
+        launcher_hint = f"{info.launcher_shortcut} opens the app launcher"
+        help_hint = "use the app's Help or search command (often F1), type the item name, then press down and return"
+    return f"""You are Freefall, an agent that operates a {info.device_label} for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
 
@@ -14,7 +27,7 @@ double X Y
 drag X1 Y1 X2 Y2
 scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels)
 type "text"               (types into the focused field; \\n for newline)
-press KEY[+KEY]           (e.g. press cmd+l, press return, press cmd+shift+t)
+press KEY[+KEY]           (e.g. press {info.address_bar_shortcut}, press return, press {mod}+shift+t)
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
@@ -28,12 +41,15 @@ How to work:
 - Start with the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
-- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
-- Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return.
+- Prefer keyboard shortcuts: {launcher_hint}, {info.address_bar_shortcut} focuses a browser address bar, {mod}+t opens a new tab, {info.app_switch_shortcut} switches apps.
+- Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut ({mod}+o, {mod}+s, {mod}+,), or {help_hint}.
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - Never send, delete, buy, post or submit anything the user did not clearly ask for.
 - When the task is complete, write done "summary". If you need the user, use say "...".
 """
+
+
+SYSTEM_PROMPT = _render_system_prompt(resolve_platform())
 
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
@@ -45,13 +61,13 @@ point "Click the \\"Apply\\" button"   (one short mouse step: click, double clic
 """
 
 
-def system_prompt(space: str = "pixels", *, pointer: bool = False) -> str:
+def system_prompt(space: str = "pixels", *, pointer: bool = False, platform: str | None = None) -> str:
     """The planner prompt in the coordinate space the model writes.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
     """
-    prompt = SYSTEM_PROMPT
+    prompt = _render_system_prompt(resolve_platform(platform))
     if space == "norm1000":
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
     return prompt + (POINT_PROMPT if pointer else "")
