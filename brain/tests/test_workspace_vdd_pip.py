@@ -217,6 +217,50 @@ class FakePreview:
         self._source_hwnd = None
 
 
+class FakeRdpChild:
+    """Thread-free RDP child PiP double used for manager transition tests."""
+
+    def __init__(self) -> None:
+        self._open = False
+        self._hwnd: int | None = None
+        self._child_session_id: int | None = None
+        self.open_calls: list[tuple[int, int, str]] = []
+        self.close_calls = 0
+        self.fail_open = False
+        self.fail_message = "simulated RDP child open failure"
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    @property
+    def hwnd(self) -> int | None:
+        return self._hwnd
+
+    @property
+    def child_session_id(self) -> int | None:
+        return self._child_session_id
+
+    def open(
+        self,
+        width: int = 640,
+        height: int = 400,
+        title: str = "Freefall PiP \u00b7 RDP Child",
+    ) -> bool:
+        self.open_calls.append((int(width), int(height), title))
+        if self.fail_open:
+            raise RuntimeError(self.fail_message)
+        self._open = True
+        self._hwnd = 9100
+        self._child_session_id = 7
+        return True
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self._open = False
+        self._hwnd = None
+
+
 def _make_manager(
     monkeypatch: pytest.MonkeyPatch,
     displays: list[DisplayDeviceInfo],
@@ -224,13 +268,17 @@ def _make_manager(
     backend: FakeBackend | None = None,
     preview: FakePreview | None = None,
     rdp_ready: bool = False,
+    rdp_child: FakeRdpChild | None = None,
 ) -> tuple[VirtualWorkspaceManager, FakeBackend, FakePreview]:
     backend = backend or FakeBackend()
     preview = preview or FakePreview()
+    rdp_child = rdp_child or FakeRdpChild()
     monkeypatch.setattr(vdd_module, "detect_displays", lambda: list(displays))
     monkeypatch.setattr(vdd_module, "detect_rdp_child_session_support", lambda: _rdp_status(rdp_ready))
     monkeypatch.setattr(vdd_module, "_dwm_composition_enabled", lambda: True)
-    manager = VirtualWorkspaceManager(backend=backend, preview=preview)
+    manager = VirtualWorkspaceManager(
+        backend=backend, preview=preview, rdp_child=rdp_child
+    )
     return manager, backend, preview
 
 
@@ -311,7 +359,7 @@ def test_workspace_status_pip_mode_and_rdp_session_fields(monkeypatch):
 
     status = workspace_status()
 
-    assert status["recommended_mode"] == "pip"
+    assert status["recommended_mode"] == "rdp-child"
     assert status["vdd_available"] is False
     assert status["virtual_displays"] == []
     assert status["rdp_child_session"]["ready"] is True
@@ -405,8 +453,7 @@ def test_manager_attach_launch_pip_and_close_state_transitions(monkeypatch):
 
     status = manager.handle_op("status")
     assert status["ok"] is True
-    expected_recommended = "pip" if sys.platform == "win32" else "unsupported"
-    assert status["recommended_mode"] == expected_recommended
+    assert status["recommended_mode"] == "pip"
     assert status["active"]["mode"] == "pip"
     assert status["active"]["workspace_rect"] is None
     json.dumps(status)
@@ -542,12 +589,15 @@ def test_manager_create_rdp_child_mode_requires_readiness(monkeypatch):
     assert not_ready["ok"] is False
     assert not_ready["mode"] == "rdp-child"
     assert not_ready["rdp_child_session"]["ready"] is False
+    assert "setup-rdp-pip.ps1" in not_ready["error"]
     assert manager.workspace_rect is None
 
     manager, _backend, _preview = _make_manager(monkeypatch, [display], rdp_ready=True)
     ready = manager.handle_op("create", mode="rdp-child")
     assert ready["ok"] is True
     assert ready["mode"] == "rdp-child"
+    assert ready["isolation"] == "rdp_child"
+    assert ready["rdp_open"] is True
     assert ready["rdp_child_session"]["ready"] is True
     assert manager.mode == "rdp-child"
     assert manager.workspace_rect == (0, 0, 1920, 1040)
@@ -1201,8 +1251,14 @@ def test_windows_live_detect_displays_rdp_and_dwm_pip_smoke():
     assert isinstance(rdp.rdp_enabled, bool)
     assert isinstance(rdp.child_sessions_enabled, bool)
     assert isinstance(rdp.ready, bool)
+    assert isinstance(rdp.atl_present, bool)
+    assert rdp.prog_id is None or isinstance(rdp.prog_id, str)
+    assert rdp.child_session_id is None or isinstance(rdp.child_session_id, int)
     assert rdp.ready == (
-        rdp.mstscax_present and rdp.rdp_enabled and rdp.child_sessions_enabled
+        rdp.mstscax_present
+        and rdp.atl_present
+        and rdp.child_sessions_enabled
+        and bool(rdp.prog_id)
     )
     assert rdp.note
 
