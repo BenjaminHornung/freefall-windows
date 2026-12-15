@@ -5,6 +5,8 @@ One command per line; a line is executed as soon as its newline arrives.
     move X Y            click X Y [left|right|middle] [xN]     double X Y
     drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
+    wait_settle [QUIET_MS] [MAX_MS]    expect ui:".."|text:".."|window:".." [MS]
+    click ui:"Name" | ui#e12 | text:"OK"    type ui:"Name" "value"
     hold mouse [left|right|middle] | release mouse
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
@@ -25,7 +27,8 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "wait", "wait_change", "wait_ui", "inspect", "say", "done", "task", "note", "point",
+    "wait", "wait_change", "wait_ui", "wait_settle", "expect",
+    "inspect", "say", "done", "task", "note", "point",
 }
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -58,6 +61,19 @@ class Command:
     @property
     def as_written(self) -> str:
         return self.source or self.raw
+
+
+@dataclass(frozen=True)
+class Target:
+    """A semantic target: ui:"Save", ui#e12, text:"OK", or window:"Title"."""
+
+    kind: str  # ui | ui_id | text | window
+    value: str
+
+    def __str__(self) -> str:
+        if self.kind == "ui_id":
+            return f"ui#{self.value}"
+        return f'{self.kind}:"{self.value}"'
 
 
 @dataclass
@@ -115,6 +131,82 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
     return out
 
 
+def _tokenize_args(text: str) -> list[str]:
+    """Split arguments on whitespace, keeping quoted strings as one token."""
+    tokens: list[str] = []
+    current: list[str] = []
+    has_token = False
+    quote: str | None = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        i += 1
+        if quote is not None:
+            if ch == "\\" and i < len(text):
+                nxt = text[i]
+                i += 1
+                escaped = {"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}.get(nxt, "\\" + nxt)
+                current.append(escaped)
+            elif ch == quote:
+                quote = None
+            else:
+                current.append(ch)
+            continue
+        if ch in "\"'":
+            quote = ch
+            has_token = True
+        elif ch.isspace():
+            if has_token:
+                tokens.append("".join(current))
+                current = []
+                has_token = False
+        else:
+            current.append(ch)
+            has_token = True
+    if quote is not None:
+        raise ValueError("unterminated quoted string")
+    if has_token:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _parse_uint(token: str, label: str) -> int:
+    if not re.fullmatch(r"[0-9]+", token):
+        raise ValueError(f"invalid {label} {token!r}")
+    if len(token) > 10:
+        raise ValueError(f"{label} too large")
+    value = int(token)
+    if value > 2**31 - 1:
+        raise ValueError(f"{label} too large")
+    return value
+
+
+def _non_empty_target(value: str, kind: str) -> str:
+    if not value.strip():
+        raise ValueError(f"{kind} target needs a non-empty value")
+    return value
+
+
+def _parse_semantic_target(token: str) -> Target:
+    if token.startswith("ui#"):
+        return Target("ui_id", _non_empty_target(token[3:], "ui"))
+    if token.startswith("ui:"):
+        return Target("ui", _non_empty_target(token[3:], "ui"))
+    if token.startswith("text:"):
+        return Target("text", _non_empty_target(token[5:], "text"))
+    raise ValueError(f'expected semantic target ui:"...", ui#id, or text:"..." (got {token!r})')
+
+
+def _parse_expect_target(token: str) -> Target:
+    if token.startswith("ui:"):
+        return Target("ui", _non_empty_target(token[3:], "ui"))
+    if token.startswith("text:"):
+        return Target("text", _non_empty_target(token[5:], "text"))
+    if token.startswith("window:"):
+        return Target("window", _non_empty_target(token[7:], "window"))
+    raise ValueError(f'expected expect target ui:"...", text:"...", or window:"..." (got {token!r})')
+
+
 def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose."""
     s = _clean(line)
@@ -140,6 +232,23 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if width is None or height is None:
             return x >= 0 and y >= 0
         return 0 <= x < width and 0 <= y < height
+
+    if verb == "type":
+        body = rest[1:].strip() if rest.startswith(":") else rest
+        if body.startswith(("ui:", "ui#", "text:")):
+            try:
+                toks = _tokenize_args(body)
+                target = _parse_semantic_target(toks[0]) if toks else None
+            except ValueError as exc:
+                return bad(str(exc))
+            if target is None:
+                return bad("type semantic target needs a target")
+            text = " ".join(toks[1:])
+            if not text:
+                return bad("type semantic target needs non-empty text")
+            if len(text) > MAX_TYPE_CHARS:
+                return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
+            return Command("type", {"target": target, "text": text}, raw, index)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
@@ -167,6 +276,15 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
 
     if verb == "click":
+        if rest.startswith(("ui:", "ui#", "text:")):
+            try:
+                toks = _tokenize_args(rest)
+                if len(toks) != 1:
+                    return bad("click semantic target takes a single target")
+                target = _parse_semantic_target(toks[0])
+            except ValueError as exc:
+                return bad(str(exc))
+            return Command("click", {"target": target}, raw, index)
         xy = _nums(tokens, 2)
         if xy is None:
             return bad("click needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
@@ -283,6 +401,54 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad(f"wait_ui must be 1-{MAX_WAIT_MS} ms")
         return Command("wait_ui", {"text": needle, "ms": ms}, raw, index)
 
+    if verb == "wait_settle":
+        try:
+            toks = _tokenize_args(rest)
+        except ValueError as exc:
+            return bad(str(exc))
+        if len(toks) > 2:
+            return bad("wait_settle takes at most quiet_ms and max_ms")
+        quiet_ms, max_ms = 120, 1200
+        try:
+            if toks:
+                quiet_ms = _parse_uint(toks[0], "wait_settle quiet_ms")
+            if len(toks) > 1:
+                max_ms = _parse_uint(toks[1], "wait_settle max_ms")
+        except ValueError as exc:
+            return bad(str(exc))
+        if quiet_ms > MAX_WAIT_MS:
+            return bad(f"wait_settle quiet_ms must be 0-{MAX_WAIT_MS} ms")
+        if max_ms > MAX_WAIT_MS:
+            return bad(f"wait_settle max_ms must be 0-{MAX_WAIT_MS} ms")
+        return Command("wait_settle", {"quiet_ms": quiet_ms, "max_ms": max_ms}, raw, index)
+
+    if verb == "expect":
+        if not rest:
+            return bad("expect needs a target")
+        try:
+            toks = _tokenize_args(rest)
+        except ValueError as exc:
+            return bad(str(exc))
+        if not toks:
+            return bad("expect needs a target")
+        if len(toks) > 2:
+            return bad("expect takes a target and optional timeout_ms")
+        try:
+            target = _parse_expect_target(toks[0])
+        except ValueError as exc:
+            if verb_raw[:1].isupper() and not toks[0].startswith(("ui:", "text:", "window:")):
+                return None  # prose such as "Expect the dialog to open"
+            return bad(str(exc))
+        timeout_ms = 0
+        if len(toks) > 1:
+            try:
+                timeout_ms = _parse_uint(toks[1], "expect timeout_ms")
+            except ValueError as exc:
+                return bad(str(exc))
+            if timeout_ms > MAX_WAIT_MS:
+                return bad(f"expect timeout_ms must be 0-{MAX_WAIT_MS} ms")
+        return Command("expect", {"target": target, "timeout_ms": timeout_ms}, raw, index)
+
     if verb == "task":
         sub, _, tail = rest.partition(" ")
         sub = sub.lower()
@@ -330,6 +496,8 @@ def format_command(cmd: Command) -> str:
     if cmd.verb in {"move", "double"}:
         return f"{cmd.verb} {a['x']} {a['y']}"
     if cmd.verb == "click":
+        if "x" not in a:
+            return cmd.raw
         tail = f" {a['button']}" + (f" x{a['count']}" if a["count"] > 1 else "")
         return f"click {a['x']} {a['y']}{tail}"
     if cmd.verb == "drag":
@@ -347,7 +515,7 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
     Points and inspect sizes are scaled; scroll amounts (DX DY) stay as they
     are, since the grammar defines them as an amount to scroll, not a place.
     """
-    if cmd.verb not in POINTER:
+    if cmd.verb not in POINTER or ("x" not in cmd.args and "x1" not in cmd.args):
         return cmd
     a = dict(cmd.args)
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.error import URLError
 
@@ -89,6 +89,7 @@ class _TabConn:
     reader_task: asyncio.Task
     pending: dict[int, asyncio.Future]
     next_id: int = 1
+    enabled_domains: set[str] = field(default_factory=set)
 
 
 class CdpBrowser:
@@ -99,6 +100,7 @@ class CdpBrowser:
         self._tabs: dict[str, _TabConn] = {}
         self._refs: dict[str, tuple[str, int]] = {}  # "@e1" -> (tab_id, backendDOMNodeId)
         self._active_tab_id: str | None = None
+        self._enabled_domains: set[str] = set()
         self._proc: subprocess.Popen | None = None
         self._profile_dir: str | None = None
 
@@ -111,6 +113,7 @@ class CdpBrowser:
                 pass
         self._tabs.clear()
         self._refs.clear()
+        self._enabled_domains = set()
         if self._proc is not None:
             try:
                 self._proc.terminate()
@@ -206,6 +209,7 @@ class CdpBrowser:
 
         existing = self._tabs.get(tid)
         if existing is not None and not existing.reader_task.done():
+            self._enabled_domains = existing.enabled_domains
             return tid, existing
 
         ws = await connect(chosen["ws_url"], max_size=16 * 1024 * 1024, compression=None)
@@ -230,9 +234,29 @@ class CdpBrowser:
                 pending.clear()
 
         task = asyncio.create_task(_reader())
-        conn = _TabConn(ws_url=chosen["ws_url"], ws=ws, reader_task=task, pending=pending)
+        enabled_domains: set[str] = set()
+        conn = _TabConn(
+            ws_url=chosen["ws_url"],
+            ws=ws,
+            reader_task=task,
+            pending=pending,
+            enabled_domains=enabled_domains,
+        )
         self._tabs[tid] = conn
+        self._enabled_domains = enabled_domains
         return tid, conn
+
+    async def _ensure_domain(
+        self, domain: str, *, tab_id: str | None = None, cdp_url: str | None = None
+    ) -> str:
+        tid, conn = await self._ensure_tab(tab_id=tab_id, cdp_url=cdp_url)
+        if domain in conn.enabled_domains:
+            return tid
+        await self._rpc(f"{domain}.enable", tab_id=tid, cdp_url=cdp_url)
+        current = self._tabs.get(tid) or conn
+        current.enabled_domains.add(domain)
+        self._enabled_domains = current.enabled_domains
+        return tid
 
     async def _rpc(
         self,
@@ -259,9 +283,9 @@ class CdpBrowser:
     async def navigate(
         self, url: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> dict:
-        await self._rpc("Page.enable", tab_id=tab_id, cdp_url=cdp_url)
+        tid = await self._ensure_domain("Page", tab_id=tab_id, cdp_url=cdp_url)
         tid, res = await self._rpc(
-            "Page.navigate", {"url": url}, tab_id=tab_id, cdp_url=cdp_url
+            "Page.navigate", {"url": url}, tab_id=tid, cdp_url=cdp_url
         )
         await asyncio.sleep(0.15)
         return {"tab_id": tid, "url": url, "frame_id": res.get("frameId")}
@@ -273,9 +297,10 @@ class CdpBrowser:
         cdp_url: str | None = None,
         max_nodes: int = 200,
     ) -> dict:
-        await self._rpc("Accessibility.enable", tab_id=tab_id, cdp_url=cdp_url)
+        tid = await self._ensure_domain("Accessibility", tab_id=tab_id, cdp_url=cdp_url)
+        await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
         tid, tree = await self._rpc(
-            "Accessibility.getFullAXTree", tab_id=tab_id, cdp_url=cdp_url
+            "Accessibility.getFullAXTree", tab_id=tid, cdp_url=cdp_url
         )
         _, info = await self._rpc(
             "Runtime.evaluate",
@@ -329,7 +354,8 @@ class CdpBrowser:
         self, ref: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> dict:
         tid, backend_id = self._resolve_ref(ref, tab_id)
-        await self._rpc("DOM.enable", tab_id=tid, cdp_url=cdp_url)
+        await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
+        await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
         try:
             await self._rpc(
                 "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
@@ -370,7 +396,8 @@ class CdpBrowser:
         self, ref: str, text: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> dict:
         tid, backend_id = self._resolve_ref(ref, tab_id)
-        await self._rpc("DOM.enable", tab_id=tid, cdp_url=cdp_url)
+        await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
+        await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
         await self._rpc("DOM.focus", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url)
         try:
             _, resolved = await self._rpc(
@@ -410,10 +437,11 @@ class CdpBrowser:
     async def eval(
         self, script: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> Any:
+        tid = await self._ensure_domain("Runtime", tab_id=tab_id, cdp_url=cdp_url)
         _, res = await self._rpc(
             "Runtime.evaluate",
             {"expression": script, "returnByValue": True, "awaitPromise": True},
-            tab_id=tab_id,
+            tab_id=tid,
             cdp_url=cdp_url,
         )
         return (res.get("result") or {}).get("value")
@@ -421,10 +449,11 @@ class CdpBrowser:
     async def screenshot(
         self, *, tab_id: str | None = None, cdp_url: str | None = None, quality: int = 75
     ) -> str:
+        tid = await self._ensure_domain("Page", tab_id=tab_id, cdp_url=cdp_url)
         _, res = await self._rpc(
             "Page.captureScreenshot",
             {"format": "jpeg", "quality": max(30, min(95, int(quality)))},
-            tab_id=tab_id,
+            tab_id=tid,
             cdp_url=cdp_url,
         )
         return str(res.get("data", ""))

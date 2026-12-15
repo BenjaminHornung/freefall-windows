@@ -357,7 +357,7 @@ class DexterPointer:
         if frame is None:
             return PointResult("error", "no frame")
         try:
-            img = self._source(frame)
+            img = await asyncio.to_thread(self._source, frame)
         except Exception as exc:
             return PointResult("error", f"frame guard: {exc}")
 
@@ -436,7 +436,7 @@ class DexterPointer:
             if not cfg.image_on_every_capture or cfg.combine != "play_steps":
                 raise PointerError("this dexter-server does not serve a step model")
             display = Rect(0, 0, *size)
-            box = lit_bbox(img)
+            box = await asyncio.to_thread(lit_bbox, img)
             wanted = Rect(box[0], box[1], box[2] - box[0], box[3] - box[1]) if box else display
             await ws.send(wire.view(display, wanted))
             kind, value = await self._expect(ws, {"view_set", "view_refused"}, OPEN_TIMEOUT_S)
@@ -449,7 +449,10 @@ class DexterPointer:
             if capture.x < 0 or capture.y < 0 or capture.x + capture.w > size[0] or capture.y + capture.h > size[1]:
                 raise PointerError(f"dexter-server set a view {capture} outside the {size[0]}x{size[1]} frame")
             lane_init = Lane(capture, cursor=(capture.x + capture.w // 2, capture.y + capture.h // 2))
-            await ws.send(wire.warmup(self._encode(img, capture, lane_init.cursor, raw_jpeg=frame.jpeg)))
+            warmup_jpeg = await asyncio.to_thread(
+                self._encode, img, capture, lane_init.cursor, raw_jpeg=frame.jpeg
+            )
+            await ws.send(wire.warmup(warmup_jpeg))
             await self._expect(ws, {"warmup_done"}, WARMUP_TIMEOUT_S)
             if self.persistent:
                 self._pool_cfg = cfg
@@ -585,7 +588,7 @@ class DexterPointer:
                         drop("frame size changed")
                         break
                     try:
-                        img = self._source(newest)  # guard every new frame
+                        img = await asyncio.to_thread(self._source, newest)  # guard every new frame
                     except Exception as exc:
                         drop(f"frame guard refused a frame mid-run: {str(exc)[:200]}")
                         break
@@ -602,7 +605,10 @@ class DexterPointer:
                     requested_at[fid] = time.perf_counter()
                 key = (seq, _cursor_px(state, lane.capture))
                 if key != cached[0]:
-                    cached = (key, self._encode(img, lane.capture, key[1], raw_jpeg=cur_raw_jpeg))
+                    encoded = await asyncio.to_thread(
+                        self._encode, img, lane.capture, key[1], raw_jpeg=cur_raw_jpeg
+                    )
+                    cached = (key, encoded)
                 jpeg = cached[1]
                 await ws.send(wire.obs(sid, jpeg, tuple(state), fid, fid / hz, request))
                 state[4] = 0.0  # a scroll is reported once

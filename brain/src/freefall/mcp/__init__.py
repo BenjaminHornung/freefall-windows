@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -119,8 +120,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         include_ui_tree: bool = False,
         include_ocr: bool = False,
         max_edge: int | None = None,
+        mode: Literal["image", "text", "auto"] = "image",
+        fresh: bool = False,
     ):
-        """Return the latest JPEG (optionally cropped/zoomed/SoM-annotated), frame metadata, and optional UI/OCR tree."""
+        """Return the latest frame in image, text, or auto mode (text omits the JPEG and returns UIA/OCR diffs and window list; auto adds a compact JPEG only when UIA+OCR are empty)."""
+        t0 = time.perf_counter()
         data = await bridge.call(
             "observe",
             crop=crop,
@@ -129,12 +133,21 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             include_ui_tree=include_ui_tree,
             include_ocr=include_ocr,
             max_edge=max_edge,
+            mode=mode,
+            fresh=fresh,
         )
-        jpeg = data.pop("jpeg")
-        return [
-            TextContent(type="text", text=json.dumps(data)),
-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
-        ]
+        if not isinstance(data, dict):
+            data = {"value": data}
+        timings = data.get("timings")
+        if not isinstance(timings, dict):
+            timings = {}
+            data["timings"] = timings
+        timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
+        jpeg = data.pop("jpeg", None)
+        content = [TextContent(type="text", text=json.dumps(data))]
+        if jpeg:
+            content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+        return content
 
     @m.tool()
     async def freefall_run_task(
@@ -166,6 +179,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         annotate_ui: bool = False,
     ):
         """Run validated command lines in order through safety in the current mode. Set return_frame=True to auto-observe in one turn."""
+        t0 = time.perf_counter()
         res = await bridge.call(
             "act",
             lines=lines,
@@ -176,11 +190,17 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         if not return_frame:
             return res
         frame = res.pop("frame")
-        jpeg = frame.pop("jpeg")
-        return [
-            TextContent(type="text", text=json.dumps({"results": res["results"], "frame": frame})),
-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
-        ]
+        jpeg = frame.pop("jpeg", None)
+        payload = {"results": res["results"], "frame": frame}
+        timings = res.get("timings")
+        if not isinstance(timings, dict):
+            timings = {}
+        timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
+        payload["timings"] = timings
+        content = [TextContent(type="text", text=json.dumps(payload))]
+        if jpeg:
+            content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+        return content
 
     @m.tool()
     async def freefall_point(
@@ -190,6 +210,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     ):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Set return_frame=True to auto-observe."""
+        t0 = time.perf_counter()
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
         res = await bridge.call(
             "act",
@@ -200,11 +221,17 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         if not return_frame:
             return res
         frame = res.pop("frame")
-        jpeg = frame.pop("jpeg")
-        return [
-            TextContent(type="text", text=json.dumps({"results": res["results"], "frame": frame})),
-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
-        ]
+        jpeg = frame.pop("jpeg", None)
+        payload = {"results": res["results"], "frame": frame}
+        timings = res.get("timings")
+        if not isinstance(timings, dict):
+            timings = {}
+        timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
+        payload["timings"] = timings
+        content = [TextContent(type="text", text=json.dumps(payload))]
+        if jpeg:
+            content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+        return content
 
     @m.tool()
     async def freefall_ui(
@@ -216,8 +243,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         rect: list[int] | None = None,
         return_frame: bool = False,
         wait_change_ms: int = 600,
+        fresh: bool = False,
     ):
         """Zero-GPU X-Ray UI Automation + instant Windows offline OCR (find_text). Prefer before pixel clicks for standard Windows apps."""
+        t0 = time.perf_counter()
         res = await bridge.call(
             "ui",
             subop=op,
@@ -228,14 +257,26 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             rect=rect,
             return_frame=return_frame,
             wait_change_ms=wait_change_ms,
+            fresh=fresh,
         )
         if return_frame and isinstance(res, dict) and "frame" in res:
             frame = res.pop("frame")
-            jpeg = frame.pop("jpeg")
-            return [
-                TextContent(type="text", text=json.dumps({**res, "frame": frame})),
-                ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
-            ]
+            jpeg = frame.pop("jpeg", None)
+            timings = res.get("timings")
+            if not isinstance(timings, dict):
+                timings = {}
+                res["timings"] = timings
+            timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
+            content = [TextContent(type="text", text=json.dumps({**res, "frame": frame}))]
+            if jpeg:
+                content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+            return content
+        if isinstance(res, dict):
+            timings = res.get("timings")
+            if not isinstance(timings, dict):
+                res["timings"] = {"total_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+            elif "total_ms" not in timings:
+                timings["total_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
         return res
 
     @m.tool()

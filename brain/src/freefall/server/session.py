@@ -65,6 +65,64 @@ def _normalize_workspace_result(reply, op: str) -> dict:
     return result
 
 
+def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
+    """Compact UIA diff between two observe turns, keyed by element id."""
+    prev_map = {str(el.get("id", "")): el for el in (previous or [])}
+    curr_map = {str(el.get("id", "")): el for el in current}
+    return {
+        "added": [el for el in current if str(el.get("id", "")) not in prev_map],
+        "removed": [el for el in (previous or []) if str(el.get("id", "")) not in curr_map],
+        "changed": [
+            {"id": key, "before": prev_map[key], "after": curr_map[key]}
+            for key in curr_map
+            if key in prev_map and curr_map[key] != prev_map[key]
+        ],
+    }
+
+
+def _ocr_diff(previous: list[dict] | None, current: list[dict]) -> dict:
+    """OCR lines added or removed since the previous observe turn."""
+    def key(line: dict) -> tuple:
+        return (
+            str(line.get("text", "")),
+            int(line.get("x", 0) or 0),
+            int(line.get("y", 0) or 0),
+            int(line.get("w", 0) or 0),
+            int(line.get("h", 0) or 0),
+        )
+
+    prev_lines = [line for line in (previous or []) if isinstance(line, dict)]
+    curr_lines = [line for line in current if isinstance(line, dict)]
+    prev_keys = {key(line) for line in prev_lines}
+    curr_keys = {key(line) for line in curr_lines}
+    return {
+        "added": [line for line in curr_lines if key(line) not in prev_keys],
+        "removed": [line for line in prev_lines if key(line) not in curr_keys],
+    }
+
+
+def _ui_summary(elements: list[dict], limit: int = 32) -> list[dict]:
+    """Actionable elements first, capped for text-first observations."""
+    actionable = [el for el in elements if el.get("patterns")]
+    other = [el for el in elements if not el.get("patterns")]
+    return (actionable + other)[:limit]
+
+
+def _text_summary(ui_summary: list[dict], windows: list[dict], ocr_lines: list[dict]) -> str:
+    parts: list[str] = []
+    for win in windows[:3]:
+        title = str(win.get("title") or "").strip()
+        if title:
+            parts.append(f"window: {title}")
+    for el in ui_summary[:12]:
+        label = el.get("title") or el.get("value") or ""
+        parts.append(f"{el.get('role', '')} {label!r} @{el.get('id', '')} {el.get('box')}")
+    texts = [str(line.get("text") or "") for line in ocr_lines[:12] if line.get("text")]
+    if texts:
+        parts.append("ocr: " + " | ".join(texts))
+    return "\n".join(parts)
+
+
 class Session:
     def __init__(self, cfg, ws=None):
         self.ws = ws
@@ -103,6 +161,8 @@ class Session:
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
+        self._last_ui_snapshot: list[dict] | None = None
+        self._last_ocr_lines: list[dict] | None = None
         self.guard_refresh = None
         self.guard_stopped = False
         self._pointer = None
@@ -309,7 +369,7 @@ class Session:
                         self.mode = "dry-run"
             case "computer.command.results":
                 for r in d["results"]:
-                    if r["cmd_id"] == getattr(self, "cmd_id", None):
+                    if r["cmd_id"] in self.pending:
                         self.resolve(r["cmd_id"], r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
@@ -525,13 +585,13 @@ class Session:
             await agent.close()
             await self.emit("live.state", on=False, provider=agent.backend.name)
 
-    async def ax_query(self):
+    async def ax_query(self, fresh: bool = False):
         """Actionable elements of the session's target app (only that app when
         one is set; the frontmost app only without a target), in frame px."""
         if self.local or "ax.query" not in self.capabilities:
             return []
         key = "ax_" + uuid.uuid4().hex
-        reply = await self.request(key, "ax.query", 2.0, query_id=key)
+        reply = await self.request(key, "ax.query", 2.0, query_id=key, fresh=bool(fresh))
         if not reply:
             return None
         wins = reply.get("windows")
@@ -562,6 +622,112 @@ class Session:
             payload["rect"] = list(rect)
         reply = await self.request(key, "ocr.query", 5.0, **payload)
         return reply or {"lines": [], "frame": None, "elapsed_ms": 0.0}
+
+    def _elapsed_ms(self, since: float) -> float:
+        return round(max(0.0, (self.clock.now() - since) * 1000.0), 1)
+
+    async def wait_settle(
+        self, quiet_ms: int = 120, max_ms: int = 1200, *, require_activity: bool = False
+    ) -> bool:
+        """Wait until no new frame arrived for quiet_ms, bounded by max_ms."""
+        quiet_s = max(0, int(quiet_ms)) / 1000.0
+        max_s = max(0, int(max_ms)) / 1000.0
+        now = self.clock.now()
+        deadline = now + max_s
+        latest = self.ring.newest()
+        seen = self.ring.seq
+        if not require_activity and latest is not None:
+            last_activity = min(now, latest.t)
+            if now - last_activity >= quiet_s:
+                return True
+        else:
+            last_activity = now
+        while True:
+            now = self.clock.now()
+            if now - last_activity >= quiet_s:
+                return True
+            remaining = deadline - now
+            if remaining <= 0:
+                return False
+            wait_s = min(quiet_s - (now - last_activity), remaining)
+            if wait_s <= 0:
+                return False
+            frame = await self.ring.wait_for(lambda f, seq=seen: f.seq != seq, wait_s)
+            if frame is None:
+                return self.clock.now() - last_activity >= quiet_s - 0.002
+            seen = frame.seq
+            last_activity = self.clock.now()
+
+    async def _send_wait_settle(self, quiet_ms: int, max_ms: int) -> bool:
+        frame = self.ring.newest()
+        if frame is None:
+            return False
+        key = "wait_" + uuid.uuid4().hex[:16]
+        item = dict(
+            cmd_id=key,
+            line=f"wait_settle {int(quiet_ms)} {int(max_ms)}",
+            seq=frame.seq,
+            frame_seq=frame.seq,
+            mode=self.mode,
+        )
+        timeout = min(10.0, max_ms / 1000.0 + 1.0)
+        reply = await self.request(key, "computer.commands", timeout, cmds=[item])
+        return bool(reply and reply.get("ok") is True)
+
+    async def _post_action_settle(self, wait_change_ms: int, quiet_ms: int = 120) -> float:
+        """Let the UI settle after an action; falls back to ring detection when
+        an older client does not recognize wait_settle."""
+        if wait_change_ms <= 0:
+            return 0.0
+        start = self.clock.now()
+        max_ms = max(0, int(wait_change_ms))
+        client_task = None
+        if not self.local and self.ring.newest() is not None:
+            client_task = asyncio.create_task(self._send_wait_settle(quiet_ms, max_ms))
+        try:
+            await self.wait_settle(quiet_ms, max_ms, require_activity=True)
+        finally:
+            if client_task is not None:
+                elapsed = self.clock.now() - start
+                left = max(0.05, min(1.0, max_ms / 1000.0 + 0.25 - elapsed))
+                try:
+                    await asyncio.wait_for(asyncio.shield(client_task), left)
+                except Exception:
+                    if not client_task.done():
+                        client_task.cancel()
+                    await asyncio.gather(client_task, return_exceptions=True)
+        return self._elapsed_ms(start)
+
+    async def window_list(self) -> list[dict]:
+        if not self.local and "window.op" in self.capabilities:
+            key = "win_" + uuid.uuid4().hex
+            reply = await self.request(
+                key,
+                "window.op",
+                2.0,
+                req_id=key,
+                op="list",
+                target=None,
+                exe=None,
+                args=[],
+                background=True,
+                display_id=None,
+            )
+            data = reply.get("data") if isinstance(reply, dict) else None
+            wins = data.get("windows") if isinstance(data, dict) else None
+            if not isinstance(wins, list) and isinstance(reply, dict):
+                wins = reply.get("windows")
+            if isinstance(wins, list):
+                return [w for w in wins if isinstance(w, dict)]
+            return [{"rect": r} for r in self.ax_windows if isinstance(r, list)]
+        if self.local and sys.platform == "win32":
+            try:
+                res = await self._local_window_op("list")
+            except Exception:
+                res = None
+            if isinstance(res, dict) and isinstance(res.get("windows"), list):
+                return [w for w in res["windows"] if isinstance(w, dict)]
+        return [{"rect": r} for r in self.ax_windows if isinstance(r, list)]
 
     def _get_cdp(self, cdp_url: str | None = None):
         if self._cdp is None:
@@ -803,6 +969,7 @@ class Session:
             raise ValueError("no screen frame")
         match op:
             case "observe":
+                t_total = self.clock.now()
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 f = self.ring.newest()
@@ -813,11 +980,93 @@ class Session:
                 annotate_ui = bool(args.get("annotate_ui"))
                 include_ui_tree = bool(args.get("include_ui_tree"))
                 include_ocr = bool(args.get("include_ocr"))
+                view_mode = str(args.get("mode") or "image").lower()
+                if view_mode not in ("image", "text", "auto"):
+                    raise ValueError(f"unknown observe mode {view_mode!r}")
+                fresh = bool(args.get("fresh", False))
+                timings: dict[str, float] = {}
+
+                if view_mode in ("text", "auto"):
+                    t_uia = self.clock.now()
+                    raw_elements = await self.ax_query(fresh=fresh) if "ax.query" in self.capabilities else []
+                    raw_elements = raw_elements or []
+                    timings["uia_ms"] = self._elapsed_ms(t_uia)
+                    t_ocr = self.clock.now()
+                    ocr_res = await self.ocr_query()
+                    ocr_lines = [
+                        line for line in ((ocr_res or {}).get("lines") or []) if isinstance(line, dict)
+                    ]
+                    timings["ocr_ms"] = self._elapsed_ms(t_ocr)
+                    t_win = self.clock.now()
+                    windows = await self.window_list()
+                    timings["window_ms"] = self._elapsed_ms(t_win)
+                    compact = format_ui_tree_compact(raw_elements)
+                    summary = _ui_summary(compact)
+                    ui_diff = _ui_diff(self._last_ui_snapshot, compact)
+                    ocr_diff = _ocr_diff(self._last_ocr_lines, ocr_lines)
+                    self._last_ui_snapshot = compact
+                    self._last_ocr_lines = list(ocr_lines)
+                    out = dict(
+                        width=f.width,
+                        height=f.height,
+                        seq=f.seq,
+                        label=self.status,
+                        mode=self.mode,
+                        observe_mode=view_mode,
+                        tasks=await self.call("tasks"),
+                        ui_summary=summary,
+                        ui_count=len(compact),
+                        text_summary=_text_summary(summary, windows, ocr_lines),
+                        ui_diff=ui_diff,
+                        ocr=ocr_lines,
+                        ocr_diff=ocr_diff,
+                        windows=windows,
+                    )
+                    if include_ui_tree:
+                        out["ui_tree"] = compact
+                    sparse = not raw_elements and not ocr_lines
+                    if view_mode == "auto" and sparse:
+                        t_img = self.clock.now()
+                        edge = 1024 if max_edge is None else min(int(max_edge), 1024)
+                        # crop_zoom_jpeg only re-encodes after resizing when crop is
+                        # set (its passthrough check runs after the resize), so pass
+                        # the full frame explicitly to guarantee the compact JPEG.
+                        encode_crop = crop if crop is not None else [0, 0, f.width, f.height]
+                        jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+                            f.jpeg,
+                            crop=encode_crop,
+                            zoom=zoom,
+                            max_edge=edge,
+                            quality=70,
+                        )
+                        if annotate_ui and raw_elements:
+                            jpeg_bytes = draw_set_of_mark(
+                                jpeg_bytes,
+                                raw_elements,
+                                crop=crop,
+                                zoom=zoom,
+                                quality=70,
+                            )
+                        out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
+                        out["width"], out["height"] = out_w, out_h
+                        out["image_included"] = True
+                        timings["image_ms"] = self._elapsed_ms(t_img)
+                    else:
+                        out["image_included"] = False
+                    if self.recent_events:
+                        out["events"] = list(self.recent_events)
+                        self.recent_events.clear()
+                    timings["total_ms"] = self._elapsed_ms(t_total)
+                    out["timings"] = timings
+                    return out
 
                 raw_elements = None
+                t_uia = self.clock.now()
                 if (annotate_ui or include_ui_tree) and "ax.query" in self.capabilities:
-                    raw_elements = await self.ax_query()
+                    raw_elements = await self.ax_query(fresh=fresh)
+                    timings["uia_ms"] = self._elapsed_ms(t_uia)
 
+                t_img = self.clock.now()
                 jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
                     f.jpeg,
                     crop=crop,
@@ -833,6 +1082,7 @@ class Session:
                         zoom=zoom,
                         quality=quality,
                     )
+                timings["image_ms"] = self._elapsed_ms(t_img)
 
                 b64 = (
                     f.b64()
@@ -846,16 +1096,29 @@ class Session:
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
+                    observe_mode=view_mode,
+                    image_included=True,
                     tasks=await self.call("tasks"),
                 )
+                compact = format_ui_tree_compact(raw_elements or [])
+                if raw_elements is not None:
+                    self._last_ui_snapshot = compact
                 if include_ui_tree:
-                    out["ui_tree"] = format_ui_tree_compact(raw_elements or [])
+                    out["ui_tree"] = compact
                 if include_ocr:
+                    t_ocr = self.clock.now()
                     ocr_res = await self.ocr_query()
-                    out["ocr"] = ocr_res.get("lines", []) if ocr_res else []
+                    ocr_lines = [
+                        line for line in ((ocr_res or {}).get("lines") or []) if isinstance(line, dict)
+                    ]
+                    out["ocr"] = ocr_lines
+                    self._last_ocr_lines = list(ocr_lines)
+                    timings["ocr_ms"] = self._elapsed_ms(t_ocr)
                 if self.recent_events:
                     out["events"] = list(self.recent_events)
                     self.recent_events.clear()
+                timings["total_ms"] = self._elapsed_ms(t_total)
+                out["timings"] = timings
                 return out
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
@@ -872,12 +1135,13 @@ class Session:
             case "run_task":
                 return await self.start(**args)
             case "act":
+                t_total = self.clock.now()
                 self.idle()
                 self.validate_mode(self.mode)
                 return_frame = bool(args.get("return_frame", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
                 annotate_ui = bool(args.get("annotate_ui", False))
-                before_seq = self.ring.newest().seq if self.ring.newest() else 0
+                t_exec = self.clock.now()
 
                 async def act():
                     await self.fresh()
@@ -893,25 +1157,33 @@ class Session:
                 finally:
                     await self.label("Listening")
 
+                timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
                 if not return_frame:
                     return results
-                if wait_change_ms > 0:
-                    await self.ring.wait_for(
-                        lambda f: f.seq > before_seq,
-                        min(10.0, wait_change_ms / 1000.0),
-                    )
-                return dict(
-                    results=results,
-                    frame=await self.call("observe", annotate_ui=annotate_ui),
+                t_wait = self.clock.now()
+                timings["wait_ms"] = (
+                    await self._post_action_settle(wait_change_ms) if wait_change_ms > 0 else 0.0
                 )
+                t_obs = self.clock.now()
+                frame = await self.call("observe", annotate_ui=annotate_ui)
+                timings["observe_ms"] = self._elapsed_ms(t_obs)
+                timings["total_ms"] = self._elapsed_ms(t_total)
+                return dict(results=results, frame=frame, timings=timings)
             case "ui":
+                t_total = self.clock.now()
                 sub = str(args.get("subop") or "tree")
                 if sub == "tree":
-                    elements = await self.ax_query()
+                    t_ax = self.clock.now()
+                    elements = await self.ax_query(fresh=bool(args.get("fresh", False)))
+                    timings = {
+                        "ax_ms": self._elapsed_ms(t_ax),
+                        "total_ms": self._elapsed_ms(t_total),
+                    }
                     return dict(
                         elements=format_ui_tree_compact(elements or []),
                         windows=self.ax_windows,
                         frame=self.ax_frame,
+                        timings=timings,
                     )
                 if sub == "act":
                     el_id = args.get("id")
@@ -919,7 +1191,7 @@ class Session:
                         raise ValueError("ui act requires id")
                     action = str(args.get("action") or "invoke")
                     val = args.get("value")
-                    before_seq = self.ring.newest().seq if self.ring.newest() else 0
+                    t_act = self.clock.now()
                     if self.mode == "dry-run":
                         res = {
                             "ok": True,
@@ -930,20 +1202,32 @@ class Session:
                         }
                     else:
                         res = await self.ax_act(el_id, action, val)
+                    timings = {"act_ms": self._elapsed_ms(t_act)}
                     if args.get("return_frame"):
                         wait_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 600)
+                        t_wait = self.clock.now()
                         if wait_ms > 0:
-                            await self.ring.wait_for(
-                                lambda f: f.seq > before_seq,
-                                min(10.0, wait_ms / 1000.0),
-                            )
+                            await self._post_action_settle(wait_ms)
+                        timings["wait_ms"] = self._elapsed_ms(t_wait)
+                        t_obs = self.clock.now()
                         res = dict(res)
                         res["frame"] = await self.call("observe")
+                        timings["observe_ms"] = self._elapsed_ms(t_obs)
+                    timings["total_ms"] = self._elapsed_ms(t_total)
+                    res = dict(res)
+                    res["timings"] = timings
                     return res
                 if sub == "find_text":
-                    return await self.ocr_query(
+                    t_ocr = self.clock.now()
+                    res = await self.ocr_query(
                         query=args.get("query"), rect=args.get("rect")
                     )
+                    res = dict(res) if isinstance(res, dict) else {"lines": []}
+                    res["timings"] = {
+                        "ocr_ms": self._elapsed_ms(t_ocr),
+                        "total_ms": self._elapsed_ms(t_total),
+                    }
+                    return res
                 raise ValueError(f"unknown ui op {sub!r}")
             case "window":
                 sub = str(args.get("subop") or "list")

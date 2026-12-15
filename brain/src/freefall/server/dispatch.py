@@ -10,7 +10,7 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
-from ..commands import MUTATING, POINTER, Command, parse_line
+from ..commands import MUTATING, POINTER, Command, Target, parse_line
 from ..safety.gate import SafetyGate
 
 
@@ -18,11 +18,107 @@ def target(cmd, frame):
     if cmd.verb not in POINTER:
         return None
     a = cmd.args
+    if "x" not in a and "x1" not in a:
+        return None
     return dict(
         x=a.get("x", a.get("x1")),
         y=a.get("y", a.get("y1")),
         display=frame.meta.get("display", 0),
     )
+
+
+def _center(el: dict) -> tuple[int, int] | None:
+    try:
+        x, y = float(el.get("x", 0)), float(el.get("y", 0))
+        w, h = float(el.get("w", 0)), float(el.get("h", 0))
+    except (TypeError, ValueError):
+        return None
+    return round(x + w / 2), round(y + h / 2)
+
+
+def _match_ui(elements: list[dict], needle: str, *, target_id: str | None = None) -> dict | None:
+    needle = needle.strip().lower()
+    if target_id is not None:
+        wanted = target_id.strip().lower().removeprefix("#")
+        for el in elements:
+            if str(el.get("id", "")).strip().lower().removeprefix("#") == wanted:
+                return el
+        return None
+    if not needle:
+        return None
+    for field in ("title", "value", "description", "id"):
+        for el in elements:
+            if str(el.get(field) or "").strip().lower() == needle:
+                return el
+    for el in elements:
+        for field in ("title", "value", "description", "id"):
+            if needle in str(el.get(field) or "").lower():
+                return el
+    return None
+
+
+async def _resolve_semantic(session, target_value) -> tuple[int, int] | None:
+    if not isinstance(target_value, Target):
+        return None
+    if target_value.kind == "ui_id":
+        elements = await session.ax_query() or []
+        el = _match_ui(elements, "", target_id=target_value.value)
+    elif target_value.kind == "ui":
+        elements = await session.ax_query() or []
+        el = _match_ui(elements, target_value.value)
+    elif target_value.kind == "text":
+        res = await session.ocr_query(query=target_value.value)
+        needle = target_value.value.strip().lower()
+        el = next(
+            (
+                line
+                for line in ((res or {}).get("lines") or [])
+                if isinstance(line, dict) and needle in str(line.get("text", "")).lower()
+            ),
+            None,
+        )
+    else:
+        return None
+    return _center(el) if isinstance(el, dict) else None
+
+
+async def _expect_matches(session, target_value) -> bool:
+    if not isinstance(target_value, Target):
+        return False
+    needle = target_value.value.strip().lower()
+    if not needle:
+        return False
+    if target_value.kind in ("ui", "ui_id"):
+        elements = await session.ax_query() or []
+        if target_value.kind == "ui_id":
+            return _match_ui(elements, "", target_id=target_value.value) is not None
+        return _match_ui(elements, needle) is not None
+    if target_value.kind == "text":
+        res = await session.ocr_query(query=target_value.value)
+        return any(
+            needle in str(line.get("text", "")).lower()
+            for line in ((res or {}).get("lines") or [])
+            if isinstance(line, dict)
+        )
+    if target_value.kind == "window":
+        for event in reversed(session.recent_events):
+            if needle in str(event.get("title") or "").lower():
+                return True
+        windows = await session.window_list()
+        return any(needle in str(w.get("title") or "").lower() for w in windows if isinstance(w, dict))
+    return False
+
+
+async def _wait_expect(session, cmd: Command) -> bool:
+    target_value = cmd.args.get("target")
+    timeout_ms = int(cmd.args.get("timeout_ms") or 0) or 2000
+    deadline = session.clock.now() + timeout_ms / 1000.0
+    while True:
+        if await _expect_matches(session, target_value):
+            return True
+        if session.clock.now() >= deadline:
+            return False
+        await asyncio.sleep(0.06)
 
 
 def stale(cmd, frame, latest, now):
@@ -140,31 +236,27 @@ class WireSink(Executor):
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
 
-    async def execute(self, cmd, frame):
+    async def _semantic_local(self, cmd: Command, frame) -> ExecResult:
         s = self.s
-        if self.scripted and not s.scripted_ok(s.mode):
-            return ExecResult(cmd, error="dry_run_only")
-        if cmd.verb == "say":
-            await s.emit("say", text=cmd.args["text"])
-        if cmd.verb in ("task", "note"):
-            await s.publish_tasks()
-        if s.local:
-            if cmd.verb == "wait_change":
-                await s.ring.wait_for(
-                    lambda f: f.seq > frame.seq, max(0.05, cmd.args["ms"] / 1000.0)
-                )
+        target_value = cmd.args["target"]
+        center = await _resolve_semantic(s, target_value)
+        if center is None:
+            if s.mode == "dry-run":
                 return ExecResult(cmd, posted_t=s.clock.now())
-            if cmd.verb == "wait_ui":
-                needle = cmd.args["text"].lower()
-                deadline = s.clock.now() + cmd.args["ms"] / 1000.0
-                while s.clock.now() < deadline:
-                    hits = await s.ocr_query(query=needle)
-                    if hits and hits.get("lines"):
-                        return ExecResult(cmd, posted_t=s.clock.now())
-                    await asyncio.sleep(0.08)
-                return ExecResult(cmd, error=f"wait_ui timed out waiting for {cmd.args['text']!r}")
-            return await super().execute(cmd, frame)
-        s.validate_mode(s.mode)
+            return ExecResult(cmd, error=f"semantic target not found: {target_value}")
+        x, y = center
+        sub = Command(
+            "click", {"x": x, "y": y, "button": "left", "count": 1}, cmd.raw, cmd.index
+        )
+        res = await super().execute(sub, frame)
+        if res.error is None and cmd.verb == "type":
+            typing = Command("type", {"text": cmd.args.get("text", "")}, cmd.raw, cmd.index)
+            res = await super().execute(typing, frame)
+        res.command = cmd
+        return res
+
+    async def _send_remote(self, cmd: Command, frame) -> ExecResult:
+        s = self.s
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
@@ -189,6 +281,77 @@ class WireSink(Executor):
         if cmd.verb in MUTATING:
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
         return ExecResult(cmd, posted_t=s.clock.now())
+
+    async def execute(self, cmd, frame):
+        s = self.s
+        if self.scripted and not s.scripted_ok(s.mode):
+            return ExecResult(cmd, error="dry_run_only")
+        if cmd.verb == "say":
+            await s.emit("say", text=cmd.args["text"])
+        if cmd.verb in ("task", "note"):
+            await s.publish_tasks()
+        if cmd.verb == "wait_settle" and s.local:
+            await s.wait_settle(cmd.args.get("quiet_ms", 120), cmd.args.get("max_ms", 1200))
+            return ExecResult(cmd, posted_t=s.clock.now())
+        if cmd.verb == "expect":
+            if await _wait_expect(s, cmd):
+                return ExecResult(cmd, posted_t=s.clock.now())
+            return ExecResult(cmd, error=f"expect timed out waiting for {cmd.args.get('target')}")
+        if s.local:
+            if cmd.verb == "wait_change":
+                await s.ring.wait_for(
+                    lambda f: f.seq > frame.seq, max(0.05, cmd.args["ms"] / 1000.0)
+                )
+                return ExecResult(cmd, posted_t=s.clock.now())
+            if cmd.verb == "wait_ui":
+                needle = cmd.args["text"].lower()
+                deadline = s.clock.now() + cmd.args["ms"] / 1000.0
+                while s.clock.now() < deadline:
+                    hits = await s.ocr_query(query=needle)
+                    if hits and hits.get("lines"):
+                        return ExecResult(cmd, posted_t=s.clock.now())
+                    await asyncio.sleep(0.08)
+                return ExecResult(cmd, error=f"wait_ui timed out waiting for {cmd.args['text']!r}")
+            if cmd.verb in ("click", "type") and "target" in cmd.args:
+                return await self._semantic_local(cmd, frame)
+            return await super().execute(cmd, frame)
+        s.validate_mode(s.mode)
+        if cmd.verb in ("click", "type") and "target" in cmd.args:
+            target_value = cmd.args["target"]
+            center = await _resolve_semantic(s, target_value)
+            if center is not None:
+                x, y = center
+                if cmd.verb == "click":
+                    cmd = Command(
+                        "click",
+                        {"x": x, "y": y, "button": "left", "count": 1},
+                        f"click {x} {y}",
+                        cmd.index,
+                        source=cmd.raw,
+                    )
+                else:
+                    focus = Command(
+                        "click",
+                        {"x": x, "y": y, "button": "left", "count": 1},
+                        f"click {x} {y}",
+                        cmd.index,
+                        source=cmd.raw,
+                    )
+                    focus_res = await self._send_remote(focus, frame)
+                    if focus_res.error:
+                        return ExecResult(cmd, error=focus_res.error)
+                    text = str(cmd.args.get("text", "")).replace("\\", "\\\\").replace('"', '\\"')
+                    cmd = Command(
+                        "type", {"text": cmd.args.get("text", "")}, f'type "{text}"', cmd.index, source=cmd.raw
+                    )
+            elif s.mode == "dry-run":
+                return ExecResult(cmd, posted_t=s.clock.now())
+        res = await self._send_remote(cmd, frame)
+        if res.error and cmd.verb == "wait_settle":
+            # Older clients do not know wait_settle yet: settle on the ring instead.
+            await s.wait_settle(cmd.args.get("quiet_ms", 120), cmd.args.get("max_ms", 1200))
+            return ExecResult(cmd, posted_t=s.clock.now())
+        return res
 
 
 class SessionBrain(Brain):
