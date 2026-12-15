@@ -1,12 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 #[cfg(windows)]
 use freefall_core::commands::MouseButton;
 use freefall_core::commands::ParsedCommand;
 use freefall_core::mapping::DisplayMapping;
-#[cfg(windows)]
 use freefall_core::protocol::AxElement;
 use freefall_core::traits::{AxProvider, AxSnapshot, BackgroundActuator};
 
@@ -15,11 +16,161 @@ use crate::input_drive::win_vk_for_key;
 #[cfg(windows)]
 use crate::window_find::{list_visible_windows, match_target_window};
 
+#[derive(Debug, Clone)]
+pub struct CachedUiaSnapshot {
+    pub seq: u64,
+    pub age_ms: u64,
+    pub elements: Vec<AxElement>,
+    pub from_cache: bool,
+}
+
+const BACKGROUND_REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
+const FIND_CACHE_MAX_AGE_MS: u64 = 2_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UiaCacheKey {
+    target_app: Option<String>,
+    hwnd: isize,
+}
+
+#[derive(Debug, Clone)]
+struct UiaCacheEntry {
+    seq: u64,
+    captured_at: Instant,
+    elements: Vec<AxElement>,
+    dirty: bool,
+    last_refresh_trigger: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct UiaCacheState {
+    next_seq: u64,
+    entries: HashMap<UiaCacheKey, UiaCacheEntry>,
+    refresh_triggers: HashMap<Option<String>, Instant>,
+    last_query_target: Option<Option<String>>,
+}
+
+fn normalize_target_app(target_app: Option<&str>) -> Option<String> {
+    target_app.map(|target| target.trim().to_ascii_lowercase())
+}
+
+fn lock_cache(cache: &Mutex<UiaCacheState>) -> MutexGuard<'_, UiaCacheState> {
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct FreshQueryReply {
+    snapshot: AxSnapshot,
+    seq: u64,
+}
+
+fn store_fresh_snapshot(
+    cache: &Mutex<UiaCacheState>,
+    target_app: Option<&str>,
+    hwnd: isize,
+    snapshot: &AxSnapshot,
+) -> u64 {
+    let normalized = normalize_target_app(target_app);
+    let captured_at = Instant::now();
+    let mut state = lock_cache(cache);
+    state.next_seq = state.next_seq.saturating_add(1);
+    let seq = state.next_seq;
+    let key = UiaCacheKey {
+        target_app: normalized.clone(),
+        hwnd,
+    };
+    let last_refresh_trigger = state
+        .refresh_triggers
+        .get(&normalized)
+        .copied()
+        .or_else(|| {
+            state
+                .entries
+                .get(&key)
+                .and_then(|entry| entry.last_refresh_trigger)
+        });
+    state
+        .entries
+        .retain(|entry_key, _| entry_key.target_app != normalized || entry_key.hwnd == hwnd);
+    state.entries.insert(
+        key,
+        UiaCacheEntry {
+            seq,
+            captured_at,
+            elements: snapshot.elements.clone(),
+            dirty: false,
+            last_refresh_trigger,
+        },
+    );
+    state.last_query_target = Some(normalized);
+    seq
+}
+
+#[cfg(windows)]
+fn current_hwnd_for_cache(cache: &UiaCacheState, target_app: &Option<String>) -> Option<isize> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+
+    match target_app {
+        Some(_) => {
+            let hwnd = cache
+                .entries
+                .iter()
+                .filter(|(key, _)| key.target_app == *target_app)
+                .max_by_key(|(_, entry)| entry.seq)
+                .map(|(key, _)| key.hwnd)?;
+            let window = HWND(hwnd as *mut core::ffi::c_void);
+            if !window.0.is_null() && unsafe { IsWindow(window).as_bool() } {
+                Some(hwnd)
+            } else {
+                None
+            }
+        }
+        None => {
+            let hwnd = unsafe { GetForegroundWindow() };
+            if hwnd.0.is_null() {
+                None
+            } else {
+                Some(hwnd.0 as isize)
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn current_hwnd_for_cache(_cache: &UiaCacheState, _target_app: &Option<String>) -> Option<isize> {
+    Some(0)
+}
+
+fn find_element_in_elements(elements: &[AxElement], query: &str, by_id: bool) -> Option<AxElement> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let id_query = lower.strip_prefix("ui#").unwrap_or(&lower);
+    if by_id || lower.starts_with("ui#") {
+        return elements
+            .iter()
+            .find(|element| element.id.eq_ignore_ascii_case(id_query))
+            .cloned();
+    }
+    elements
+        .iter()
+        .find(|element| {
+            element.title.to_ascii_lowercase().contains(&lower)
+                || element.role.to_ascii_lowercase().contains(&lower)
+        })
+        .cloned()
+}
+
 #[allow(dead_code)]
 enum ComJob {
     Query {
         target_app: Option<String>,
-        reply: SyncSender<Result<AxSnapshot>>,
+        reply: SyncSender<Result<FreshQueryReply>>,
+    },
+    RefreshCache {
+        target_app: Option<String>,
     },
     Act {
         cmd: ParsedCommand,
@@ -37,6 +188,7 @@ enum ComJob {
 
 pub struct WinBackgroundActuator {
     tx: SyncSender<ComJob>,
+    cache: Arc<Mutex<UiaCacheState>>,
 }
 
 impl Default for WinBackgroundActuator {
@@ -48,16 +200,120 @@ impl Default for WinBackgroundActuator {
 impl WinBackgroundActuator {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel::<ComJob>(16);
+        let cache = Arc::new(Mutex::new(UiaCacheState::default()));
+        let worker_cache = Arc::clone(&cache);
         std::thread::Builder::new()
             .name("freefall-uia-com".to_string())
-            .spawn(move || com_worker_loop(rx))
+            .spawn(move || com_worker_loop(rx, worker_cache))
             .expect("spawn COM worker");
-        Self { tx }
+        Self { tx, cache }
     }
-}
 
-impl AxProvider for WinBackgroundActuator {
-    fn query(&self, target_app: Option<&str>) -> Result<AxSnapshot> {
+    pub fn query_cached(
+        &self,
+        target_app: Option<&str>,
+        max_age_ms: u64,
+        fresh: bool,
+    ) -> Result<CachedUiaSnapshot> {
+        if !fresh {
+            if let Some(snapshot) = self.try_warm_cache(target_app, max_age_ms) {
+                return Ok(snapshot);
+            }
+        }
+        let (snapshot, seq) = self.query_fresh_snapshot(target_app)?;
+        Ok(CachedUiaSnapshot {
+            seq,
+            age_ms: 0,
+            elements: snapshot.elements,
+            from_cache: false,
+        })
+    }
+
+    pub fn invalidate_cache(&self) {
+        let mut cache = lock_cache(&self.cache);
+        for entry in cache.entries.values_mut() {
+            entry.dirty = true;
+        }
+    }
+
+    pub fn trigger_background_refresh(&self, target_app: Option<String>) {
+        let normalized = normalize_target_app(target_app.as_deref());
+        let now = Instant::now();
+        {
+            let mut cache = lock_cache(&self.cache);
+            let last_trigger = cache
+                .refresh_triggers
+                .get(&normalized)
+                .copied()
+                .or_else(|| {
+                    cache
+                        .entries
+                        .iter()
+                        .filter(|(key, _)| key.target_app == normalized)
+                        .filter_map(|(_, entry)| entry.last_refresh_trigger)
+                        .max()
+                });
+            if let Some(last) = last_trigger {
+                if now.saturating_duration_since(last) < BACKGROUND_REFRESH_DEBOUNCE {
+                    return;
+                }
+            }
+            cache.refresh_triggers.insert(normalized.clone(), now);
+            for (key, entry) in cache.entries.iter_mut() {
+                if key.target_app == normalized {
+                    entry.last_refresh_trigger = Some(now);
+                }
+            }
+        }
+        let _ = self.tx.try_send(ComJob::RefreshCache {
+            target_app: normalized,
+        });
+    }
+
+    pub fn find_cached_element(
+        &self,
+        target_app: Option<&str>,
+        query: &str,
+        by_id: bool,
+    ) -> Result<Option<AxElement>> {
+        let snapshot = self.query_cached(target_app, FIND_CACHE_MAX_AGE_MS, false)?;
+        if let Some(found) = find_element_in_elements(&snapshot.elements, query, by_id) {
+            return Ok(Some(found));
+        }
+        if snapshot.from_cache {
+            let fresh = self.query_cached(target_app, 0, true)?;
+            if let Some(found) = find_element_in_elements(&fresh.elements, query, by_id) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_warm_cache(&self, target_app: Option<&str>, max_age_ms: u64) -> Option<CachedUiaSnapshot> {
+        let normalized = normalize_target_app(target_app);
+        let now = Instant::now();
+        let cache = lock_cache(&self.cache);
+        let hwnd = current_hwnd_for_cache(&cache, &normalized)?;
+        let entry = cache.entries.get(&UiaCacheKey {
+            target_app: normalized,
+            hwnd,
+        })?;
+        if entry.dirty {
+            return None;
+        }
+        let age_ms = now.saturating_duration_since(entry.captured_at).as_millis() as u64;
+        if age_ms > max_age_ms {
+            return None;
+        }
+        Some(CachedUiaSnapshot {
+            seq: entry.seq,
+            age_ms,
+            elements: entry.elements.clone(),
+            from_cache: true,
+        })
+    }
+
+    fn query_fresh_snapshot(&self, target_app: Option<&str>) -> Result<(AxSnapshot, u64)> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(ComJob::Query {
@@ -65,9 +321,21 @@ impl AxProvider for WinBackgroundActuator {
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("UIA COM worker stopped"))?;
-        reply_rx
+        let reply = reply_rx
             .recv()
-            .map_err(|_| anyhow!("UIA COM worker dropped reply"))?
+            .map_err(|_| anyhow!("UIA COM worker dropped reply"))??;
+        Ok((reply.snapshot, reply.seq))
+    }
+
+    fn last_query_target(&self) -> Option<Option<String>> {
+        lock_cache(&self.cache).last_query_target.clone()
+    }
+}
+
+impl AxProvider for WinBackgroundActuator {
+    fn query(&self, target_app: Option<&str>) -> Result<AxSnapshot> {
+        self.query_fresh_snapshot(target_app)
+            .map(|(snapshot, _)| snapshot)
     }
 
     fn act_element(&self, id: &str, action: &str, value: Option<&str>) -> Result<()> {
@@ -80,9 +348,15 @@ impl AxProvider for WinBackgroundActuator {
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("UIA COM worker stopped"))?;
-        reply_rx
+        let result = reply_rx
             .recv()
-            .map_err(|_| anyhow!("UIA COM worker dropped reply"))?
+            .map_err(|_| anyhow!("UIA COM worker dropped reply"))?;
+        if result.is_ok() {
+            let refresh_target = self.last_query_target().unwrap_or(None);
+            self.invalidate_cache();
+            self.trigger_background_refresh(refresh_target);
+        }
+        result
     }
 }
 
@@ -102,9 +376,14 @@ impl BackgroundActuator for WinBackgroundActuator {
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("UIA COM worker stopped"))?;
-        reply_rx
+        let result = reply_rx
             .recv()
-            .map_err(|_| anyhow!("UIA COM worker dropped reply"))?
+            .map_err(|_| anyhow!("UIA COM worker dropped reply"))?;
+        if result.is_ok() {
+            self.invalidate_cache();
+            self.trigger_background_refresh(Some(target_app.to_string()));
+        }
+        result
     }
 }
 
@@ -488,16 +767,24 @@ mod win_uia {
         }
     }
 
+    struct UiaQueryResult {
+        snapshot: AxSnapshot,
+        hwnd: isize,
+    }
+
     unsafe fn run_uia_query(
         uia: &IUIAutomation,
         state: &mut WorkerState,
         target_app: Option<&str>,
-    ) -> Result<AxSnapshot> {
+    ) -> Result<UiaQueryResult> {
         let Some((hwnd, rect)) = state.resolve_hwnd(target_app) else {
-            return Ok(AxSnapshot {
-                windows: Vec::new(),
-                frame: None,
-                elements: Vec::new(),
+            return Ok(UiaQueryResult {
+                snapshot: AxSnapshot {
+                    windows: Vec::new(),
+                    frame: None,
+                    elements: Vec::new(),
+                },
+                hwnd: 0,
             });
         };
         let root = uia.ElementFromHandle(hwnd)?;
@@ -629,10 +916,13 @@ mod win_uia {
             });
         }
 
-        Ok(AxSnapshot {
-            windows: vec![rect],
-            frame: Some([rect[2].max(1), rect[3].max(1)]),
-            elements,
+        Ok(UiaQueryResult {
+            snapshot: AxSnapshot {
+                windows: vec![rect],
+                frame: Some([rect[2].max(1), rect[3].max(1)]),
+                elements,
+            },
+            hwnd: hwnd.0 as isize,
         })
     }
 
@@ -800,7 +1090,10 @@ mod win_uia {
         Ok(())
     }
 
-    pub unsafe fn worker_loop(rx: mpsc::Receiver<ComJob>) {
+    pub unsafe fn worker_loop(
+        rx: mpsc::Receiver<ComJob>,
+        cache: Arc<Mutex<UiaCacheState>>,
+    ) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let uia: Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL);
         let mut state = WorkerState::new(uia.as_ref().ok());
@@ -809,10 +1102,35 @@ mod win_uia {
             match job {
                 ComJob::Query { target_app, reply } => {
                     let res = match uia.as_ref() {
-                        Ok(auto) => run_uia_query(auto, &mut state, target_app.as_deref()),
+                        Ok(auto) => run_uia_query(auto, &mut state, target_app.as_deref()).map(
+                            |result| {
+                                let seq = store_fresh_snapshot(
+                                    cache.as_ref(),
+                                    target_app.as_deref(),
+                                    result.hwnd,
+                                    &result.snapshot,
+                                );
+                                FreshQueryReply {
+                                    snapshot: result.snapshot,
+                                    seq,
+                                }
+                            },
+                        ),
                         Err(e) => Err(anyhow!("CUIAutomation unavailable: {e}")),
                     };
                     let _ = reply.send(res);
+                }
+                ComJob::RefreshCache { target_app } => {
+                    if let Ok(auto) = uia.as_ref() {
+                        if let Ok(result) = run_uia_query(auto, &mut state, target_app.as_deref()) {
+                            let _ = store_fresh_snapshot(
+                                cache.as_ref(),
+                                target_app.as_deref(),
+                                result.hwnd,
+                                &result.snapshot,
+                            );
+                        }
+                    }
                 }
                 ComJob::Act {
                     cmd,
@@ -845,27 +1163,233 @@ mod win_uia {
     }
 }
 
-fn com_worker_loop(rx: mpsc::Receiver<ComJob>) {
+fn com_worker_loop(rx: mpsc::Receiver<ComJob>, cache: Arc<Mutex<UiaCacheState>>) {
     #[cfg(windows)]
     unsafe {
-        win_uia::worker_loop(rx);
+        win_uia::worker_loop(rx, cache);
     }
 
     #[cfg(not(windows))]
     {
         while let Ok(job) = rx.recv() {
             match job {
-                ComJob::Query { reply, .. } => {
-                    let _ = reply.send(Ok(AxSnapshot {
+                ComJob::Query { target_app, reply } => {
+                    let snapshot = AxSnapshot {
                         windows: Vec::new(),
                         frame: None,
                         elements: Vec::new(),
-                    }));
+                    };
+                    let seq = store_fresh_snapshot(
+                        cache.as_ref(),
+                        target_app.as_deref(),
+                        0,
+                        &snapshot,
+                    );
+                    let _ = reply.send(Ok(FreshQueryReply { snapshot, seq }));
+                }
+                ComJob::RefreshCache { target_app } => {
+                    let snapshot = AxSnapshot {
+                        windows: Vec::new(),
+                        frame: None,
+                        elements: Vec::new(),
+                    };
+                    let _ = store_fresh_snapshot(
+                        cache.as_ref(),
+                        target_app.as_deref(),
+                        0,
+                        &snapshot,
+                    );
                 }
                 ComJob::Act { reply, .. } | ComJob::ActElement { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("Windows UIA only runs on Windows")));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_element(id: &str, role: &str, title: &str) -> AxElement {
+        AxElement {
+            id: id.to_string(),
+            role: role.to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            value: String::new(),
+            x: 10,
+            y: 20,
+            w: 100,
+            h: 30,
+            patterns: vec!["invoke".to_string()],
+            enabled: Some(true),
+        }
+    }
+
+    #[cfg(windows)]
+    fn current_test_hwnd() -> isize {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow().0 as isize }
+    }
+
+    #[cfg(not(windows))]
+    fn current_test_hwnd() -> isize {
+        0
+    }
+
+    fn seed_warm_cache(
+        actuator: &WinBackgroundActuator,
+        target_app: Option<&str>,
+        elements: Vec<AxElement>,
+    ) {
+        let normalized = normalize_target_app(target_app);
+        let hwnd = current_test_hwnd();
+        let key = UiaCacheKey {
+            target_app: normalized.clone(),
+            hwnd,
+        };
+        let mut cache = lock_cache(&actuator.cache);
+        cache.next_seq = 7;
+        cache.entries.clear();
+        cache.entries.insert(
+            key,
+            UiaCacheEntry {
+                seq: 7,
+                captured_at: Instant::now(),
+                elements,
+                dirty: false,
+                last_refresh_trigger: None,
+            },
+        );
+        cache.last_query_target = Some(normalized);
+    }
+
+    #[test]
+    fn cache_hit_within_max_age_returns_cached_snapshot_without_com_walk() {
+        let actuator = WinBackgroundActuator::new();
+        seed_warm_cache(
+            &actuator,
+            Some("  Notepad.EXE "),
+            vec![sample_element("e1", "Button", "Save")],
+        );
+
+        let cached = actuator
+            .query_cached(Some("notepad.exe"), 1_000, false)
+            .expect("warm cache query");
+
+        assert!(cached.from_cache);
+        assert_eq!(cached.seq, 7);
+        assert!(cached.age_ms <= 1_000);
+        assert_eq!(cached.elements.len(), 1);
+        assert_eq!(cached.elements[0].id, "e1");
+        assert_eq!(cached.elements[0].title, "Save");
+    }
+
+    #[test]
+    fn fresh_and_invalidated_queries_never_return_stale_snapshots() {
+        let target = Some("no-such-app-freefall-cache-test");
+        let actuator = WinBackgroundActuator::new();
+        seed_warm_cache(
+            &actuator,
+            target,
+            vec![sample_element("e9", "Button", "Stale")],
+        );
+
+        let forced_fresh = actuator
+            .query_cached(target, 60_000, true)
+            .expect("forced fresh query");
+        assert!(!forced_fresh.from_cache);
+        assert_eq!(forced_fresh.age_ms, 0);
+        assert!(forced_fresh.elements.iter().all(|e| e.title != "Stale"));
+
+        seed_warm_cache(
+            &actuator,
+            target,
+            vec![sample_element("e9", "Button", "Stale")],
+        );
+        actuator.invalidate_cache();
+        let after_invalidate = actuator
+            .query_cached(target, 60_000, false)
+            .expect("post-invalidation query");
+        assert!(!after_invalidate.from_cache);
+        assert!(after_invalidate.elements.iter().all(|e| e.title != "Stale"));
+    }
+
+    #[test]
+    fn find_cached_element_resolves_ui_ids_and_case_insensitive_names() {
+        let actuator = WinBackgroundActuator::new();
+        seed_warm_cache(
+            &actuator,
+            Some("notepad"),
+            vec![
+                sample_element("e1", "Button", "Save File"),
+                sample_element("e2", "Button", "Cancel"),
+                sample_element("e3", "Edit", "Search Box"),
+            ],
+        );
+
+        let by_ui_id = actuator
+            .find_cached_element(Some("notepad"), "ui#e2", true)
+            .expect("ui# id lookup")
+            .expect("element e2");
+        assert_eq!(by_ui_id.id, "e2");
+        assert_eq!(by_ui_id.title, "Cancel");
+
+        let by_plain_id = actuator
+            .find_cached_element(Some("notepad"), "E1", true)
+            .expect("plain id lookup")
+            .expect("element e1");
+        assert_eq!(by_plain_id.id, "e1");
+
+        let by_name = actuator
+            .find_cached_element(Some("notepad"), "SAVE f", false)
+            .expect("name lookup")
+            .expect("Save File element");
+        assert_eq!(by_name.id, "e1");
+
+        let by_role = actuator
+            .find_cached_element(Some("notepad"), "edit", false)
+            .expect("role lookup")
+            .expect("Edit element");
+        assert_eq!(by_role.id, "e3");
+    }
+
+    #[test]
+    fn cached_query_latency_is_under_one_millisecond() {
+        let actuator = WinBackgroundActuator::new();
+        let elements = (0..64)
+            .map(|index| {
+                sample_element(
+                    &format!("e{}", index + 1),
+                    "Button",
+                    &format!("Button {index}"),
+                )
+            })
+            .collect();
+        seed_warm_cache(&actuator, Some("latency-probe"), elements);
+
+        let iterations = 200u32;
+        let mut samples_us = Vec::with_capacity(iterations as usize);
+        for _ in 0..iterations {
+            let start = Instant::now();
+            let snapshot = actuator
+                .query_cached(Some("latency-probe"), 60_000, false)
+                .expect("cached query");
+            samples_us.push(start.elapsed().as_nanos() as f64 / 1_000.0);
+            assert!(snapshot.from_cache);
+            assert_eq!(snapshot.elements.len(), 64);
+        }
+        samples_us.sort_by(|a, b| a.total_cmp(b));
+        let avg_us = samples_us.iter().sum::<f64>() / f64::from(iterations);
+        let p95_us = samples_us[(iterations as usize * 95 / 100).min(samples_us.len() - 1)];
+        let max_us = *samples_us.last().unwrap_or(&0.0);
+        println!(
+            "cached query latency: avg={avg_us:.1}us p95={p95_us:.1}us max={max_us:.1}us (n={iterations}, elements=64)"
+        );
+        assert!(
+            avg_us < 1_000.0,
+            "cached query average {avg_us:.1}us exceeded 1ms"
+        );
     }
 }
