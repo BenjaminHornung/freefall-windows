@@ -100,6 +100,98 @@ pub fn compute_aspect_fit_rect(
     )
 }
 
+/// Fixed height of the interactive bottom control bar in PiP client pixels.
+pub const FOOTER_HEIGHT: i32 = 38;
+/// Padding between the client edge and the thumbnail area.
+pub const THUMB_PAD: i32 = 6;
+
+const BTN_HEIGHT: i32 = 24;
+const BTN_UNPARK_WIDTH: i32 = 58;
+const BTN_FOCUS_WIDTH: i32 = 46;
+const BTN_CLOSE_WIDTH: i32 = 48;
+const BTN_GAP: i32 = 6;
+const FOOTER_PAD_RIGHT: i32 = 8;
+
+/// Client-space rectangles (left, top, right, bottom) for the PiP viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipLayout {
+    pub thumb_rect: [i32; 4],
+    pub footer_rect: [i32; 4],
+    pub btn_unpark: [i32; 4],
+    pub btn_focus: [i32; 4],
+    pub btn_close: [i32; 4],
+}
+
+/// Computes the thumbnail, footer, and control button layout for a PiP client
+/// size. The thumbnail is aspect-fit inside the padded region above the footer
+/// so the bottom control bar always stays clear and clickable.
+pub fn compute_pip_layout(client_w: i32, client_h: i32, src_w: i32, src_h: i32) -> PipLayout {
+    let cw = client_w.max(0);
+    let ch = client_h.max(0);
+
+    let footer_top = ch.saturating_sub(FOOTER_HEIGHT).max(0);
+    let footer_rect = [0, footer_top, cw, ch];
+
+    let footer_h = ch - footer_top;
+    let button_h = BTN_HEIGHT.min(footer_h).max(0);
+    let button_top = footer_top + (footer_h - button_h) / 2;
+    let button_bottom = button_top + button_h;
+
+    let button_span = cw.saturating_sub(FOOTER_PAD_RIGHT).max(0);
+    let desired_span = BTN_UNPARK_WIDTH + BTN_FOCUS_WIDTH + BTN_CLOSE_WIDTH + BTN_GAP * 2;
+    let (unpark_w, focus_w, close_w, gap) = if button_span >= desired_span {
+        (BTN_UNPARK_WIDTH, BTN_FOCUS_WIDTH, BTN_CLOSE_WIDTH, BTN_GAP)
+    } else {
+        let scale = |value: i32| -> i32 {
+            ((i64::from(value) * i64::from(button_span)) / i64::from(desired_span)) as i32
+        };
+        (
+            scale(BTN_UNPARK_WIDTH),
+            scale(BTN_FOCUS_WIDTH),
+            scale(BTN_CLOSE_WIDTH),
+            scale(BTN_GAP),
+        )
+    };
+
+    let right = button_span;
+    let close_left = right.saturating_sub(close_w).max(0);
+    let focus_right = close_left.saturating_sub(gap).max(0);
+    let focus_left = focus_right.saturating_sub(focus_w).max(0);
+    let unpark_right = focus_left.saturating_sub(gap).max(0);
+    let unpark_left = unpark_right.saturating_sub(unpark_w).max(0);
+
+    let btn_unpark = [unpark_left, button_top, unpark_right, button_bottom];
+    let btn_focus = [focus_left, button_top, focus_right, button_bottom];
+    let btn_close = [close_left, button_top, right, button_bottom];
+
+    let area_left = THUMB_PAD.min(cw);
+    let area_right = cw.saturating_sub(THUMB_PAD).max(area_left);
+    let area_bottom = ch
+        .saturating_sub(FOOTER_HEIGHT)
+        .saturating_sub(THUMB_PAD)
+        .max(THUMB_PAD + 1)
+        .min(footer_top)
+        .min(ch);
+    let area_top = THUMB_PAD.min(ch).min(area_bottom);
+    let area_w = area_right - area_left;
+    let area_h = area_bottom - area_top;
+    let (left, top, right, bottom) = compute_aspect_fit_rect(area_w, area_h, src_w, src_h);
+    let thumb_rect = [
+        area_left + left,
+        area_top + top,
+        area_left + right,
+        area_top + bottom,
+    ];
+
+    PipLayout {
+        thumb_rect,
+        footer_rect,
+        btn_unpark,
+        btn_focus,
+        btn_close,
+    }
+}
+
 #[cfg(not(windows))]
 mod stub_impl {
     use super::PipStubState;
@@ -118,7 +210,17 @@ mod stub_impl {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn open_pip(source_hwnd: isize, _title: &str, _width: i32, _height: i32) -> Result<()> {
+    pub fn open_pip(source_hwnd: isize, title: &str, width: i32, height: i32) -> Result<()> {
+        open_pip_with_badge(source_hwnd, title, "PiP", width, height)
+    }
+
+    pub fn open_pip_with_badge(
+        source_hwnd: isize,
+        _title: &str,
+        _badge: &str,
+        _width: i32,
+        _height: i32,
+    ) -> Result<()> {
         lock_stub().open(source_hwnd)
     }
 
@@ -154,10 +256,10 @@ mod stub_impl {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::compute_aspect_fit_rect;
+    use super::{compute_pip_layout, PipLayout};
     use std::cell::RefCell;
     use std::ffi::OsStr;
-    use std::mem::size_of;
+    use std::mem::{size_of, size_of_val};
     use std::os::windows::ffi::OsStrExt;
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -167,31 +269,72 @@ mod win_impl {
     use anyhow::{anyhow, bail, Context, Result};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
-        GetLastError, BOOL, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
-        WPARAM,
+        COLORREF, GetLastError, BOOL, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM,
+        LRESULT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DwmIsCompositionEnabled, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
-        DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES,
-        DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY,
-        DWM_TNP_VISIBLE,
+        DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+        DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
     };
-    use windows::Win32::Graphics::Gdi::HBRUSH;
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+        GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+        RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, NULL_PEN, OUT_DEFAULT_PRECIS,
+        PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
-        TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+        GetMessageW, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, LoadCursorW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+        SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WNDCLASSEXW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_PIP_RETARGET: u32 = WM_APP + 10;
+    const WM_PIP_UPDATE: u32 = WM_APP + 11;
+    // The windows crate exposes WM_MOUSELEAVE under Win32_UI_Controls, which is
+    // not enabled for this crate; the message id is stable since Windows 2000.
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+
+    // Freefall design tokens stored in Win32 COLORREF (0x00BBGGRR) form.
+    const COLOR_BACKDROP: u32 = 0x001C1715; // #15171C deep canvas letterbox
+    const COLOR_FOOTER: u32 = 0x00261F1D; // #1D1F26 dark chrome / footer
+    const COLOR_PILL: u32 = 0x00382E2B; // #2B2E38 hairline divider / idle pill
+    const COLOR_PILL_HOVER: u32 = 0x004A3C38; // #383C4A hover pill
+    const COLOR_ACCENT: u32 = 0x004672FF; // #FF7246 canopy orange
+    const COLOR_LIVE_GREEN: u32 = 0x008BC938; // #38C98B landed green
+    const COLOR_TEXT_PRIMARY: u32 = 0x00F7F4F3; // #F3F4F7
+    const COLOR_TEXT_SECONDARY: u32 = 0x00B5A9A4; // #A4A9B5
+    const COLOR_CLOSE_HOVER: u32 = 0x005A36E3; // #E3365A cutaway red
+    const COLOR_WHITE: u32 = 0x00FFFFFF;
+
+    const BTN_UNPARK: usize = 0;
+    const BTN_FOCUS: usize = 1;
+    const BTN_CLOSE: usize = 2;
 
     struct PipWindowContext {
         thumbnail: isize,
         source_hwnd: isize,
+        badge: String,
+        label: String,
+        hovered_btn: Option<usize>,
+        tracking_mouse: bool,
+        font: HFONT,
+    }
+
+    struct ContentUpdateRequest {
+        badge: Option<String>,
+        label: Option<String>,
     }
 
     thread_local! {
@@ -247,6 +390,290 @@ mod win_impl {
         }
     }
 
+    fn normalized_badge(badge: &str) -> String {
+        let trimmed = badge.trim();
+        if trimmed.is_empty() {
+            "PiP".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn footer_label(title: &str) -> String {
+        let normalized = normalized_title(title);
+        normalized
+            .strip_prefix("Freefall PiP \u{00b7} ")
+            .map(str::to_string)
+            .unwrap_or(normalized)
+    }
+
+    unsafe fn apply_windows11_styling(hwnd: HWND) {
+        let dark_mode = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const BOOL).cast(),
+            size_of_val(&dark_mode) as u32,
+        );
+        let corner_preference = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::addr_of!(corner_preference).cast(),
+            size_of_val(&corner_preference) as u32,
+        );
+        let border_color: u32 = COLOR_ACCENT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast(),
+            size_of_val(&border_color) as u32,
+        );
+        let caption_color: u32 = COLOR_FOOTER;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_color as *const u32).cast(),
+            size_of_val(&caption_color) as u32,
+        );
+        let text_color: u32 = COLOR_TEXT_PRIMARY;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_color as *const u32).cast(),
+            size_of_val(&text_color) as u32,
+        );
+    }
+
+    fn create_pip_font() -> HFONT {
+        unsafe {
+            CreateFontW(
+                -12,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                w!("Segoe UI"),
+            )
+        }
+    }
+
+    unsafe fn fill_pip_rect(hdc: HDC, rect: [i32; 4], color: u32) {
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return;
+        }
+        let brush = CreateSolidBrush(COLORREF(color));
+        if brush.0.is_null() {
+            return;
+        }
+        let fill = RECT {
+            left: rect[0],
+            top: rect[1],
+            right: rect[2],
+            bottom: rect[3],
+        };
+        let _ = FillRect(hdc, &fill, brush);
+        let _ = DeleteObject(brush);
+    }
+
+    unsafe fn fill_pip_round_rect(hdc: HDC, rect: [i32; 4], radius: i32, color: u32) {
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return;
+        }
+        let brush = CreateSolidBrush(COLORREF(color));
+        if brush.0.is_null() {
+            return;
+        }
+        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        let roundness = radius.saturating_mul(2);
+        let _ = RoundRect(
+            hdc,
+            rect[0],
+            rect[1],
+            rect[2],
+            rect[3],
+            roundness,
+            roundness,
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(brush);
+    }
+
+    unsafe fn fill_pip_ellipse(hdc: HDC, left: i32, top: i32, size: i32, color: u32) {
+        if size <= 0 {
+            return;
+        }
+        let brush = CreateSolidBrush(COLORREF(color));
+        if brush.0.is_null() {
+            return;
+        }
+        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        let _ = Ellipse(hdc, left, top, left + size, top + size);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(brush);
+    }
+
+    unsafe fn measure_pip_text(hdc: HDC, text: &str) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+        size.cx.max(0)
+    }
+
+    unsafe fn draw_pip_text(
+        hdc: HDC,
+        text: &str,
+        rect: [i32; 4],
+        color: u32,
+        format: DRAW_TEXT_FORMAT,
+    ) {
+        if text.is_empty() || rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return;
+        }
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut text_rect = RECT {
+            left: rect[0],
+            top: rect[1],
+            right: rect[2],
+            bottom: rect[3],
+        };
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(color));
+        let _ = DrawTextW(
+            hdc,
+            &mut wide,
+            &mut text_rect,
+            format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+
+    unsafe fn draw_pip_button(
+        hdc: HDC,
+        rect: [i32; 4],
+        label: &str,
+        hovered: bool,
+        destructive: bool,
+    ) {
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return;
+        }
+        let fill_color = if hovered {
+            if destructive {
+                COLOR_CLOSE_HOVER
+            } else {
+                COLOR_PILL_HOVER
+            }
+        } else {
+            COLOR_PILL
+        };
+        fill_pip_round_rect(hdc, rect, 6, fill_color);
+        let text_color = if hovered {
+            if destructive {
+                COLOR_WHITE
+            } else {
+                COLOR_TEXT_PRIMARY
+            }
+        } else {
+            COLOR_TEXT_SECONDARY
+        };
+        let inset = 2.min((rect[2] - rect[0]) / 2);
+        let text_rect = [rect[0] + inset, rect[1], rect[2] - inset, rect[3]];
+        draw_pip_text(hdc, label, text_rect, text_color, DT_CENTER | DT_END_ELLIPSIS);
+    }
+
+    unsafe fn pip_layout_for_window(hwnd: HWND, thumbnail: isize) -> PipLayout {
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return compute_pip_layout(0, 0, 0, 0);
+        }
+        let (src_w, src_h) = match DwmQueryThumbnailSourceSize(thumbnail) {
+            Ok(size) if size.cx > 0 && size.cy > 0 => (size.cx, size.cy),
+            _ => (0, 0),
+        };
+        compute_pip_layout(
+            (client.right - client.left).max(0),
+            (client.bottom - client.top).max(0),
+            src_w,
+            src_h,
+        )
+    }
+
+    fn lparam_client_point(lparam: LPARAM) -> (i32, i32) {
+        let packed = lparam.0 as u32;
+        let x = (packed & 0xFFFF) as u16 as i16 as i32;
+        let y = ((packed >> 16) & 0xFFFF) as u16 as i16 as i32;
+        (x, y)
+    }
+
+    fn point_in_pip_rect(rect: [i32; 4], x: i32, y: i32) -> bool {
+        rect[2] > rect[0]
+            && rect[3] > rect[1]
+            && x >= rect[0]
+            && x < rect[2]
+            && y >= rect[1]
+            && y < rect[3]
+    }
+
+    fn hit_test_pip_button(layout: &PipLayout, x: i32, y: i32) -> Option<usize> {
+        if point_in_pip_rect(layout.btn_unpark, x, y) {
+            Some(BTN_UNPARK)
+        } else if point_in_pip_rect(layout.btn_focus, x, y) {
+            Some(BTN_FOCUS)
+        } else if point_in_pip_rect(layout.btn_close, x, y) {
+            Some(BTN_CLOSE)
+        } else {
+            None
+        }
+    }
+
+    fn send_content_update(hwnd: HWND, badge: Option<&str>, label: Option<&str>) {
+        let request = ContentUpdateRequest {
+            badge: badge.map(str::to_string),
+            label: label.map(str::to_string),
+        };
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_PIP_UPDATE,
+                WPARAM(0),
+                LPARAM((&request as *const ContentUpdateRequest) as isize),
+            );
+        }
+    }
+
+    fn update_pip_badge(hwnd: HWND, badge: &str) {
+        let changed = PIP_CTX.with(|cell| {
+            let mut borrowed = cell.borrow_mut();
+            match borrowed.as_mut() {
+                Some(context) if context.badge != badge => {
+                    context.badge = badge.to_string();
+                    true
+                }
+                _ => false,
+            }
+        });
+        if changed {
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    }
+
     fn compute_pip_rect(width: i32, height: i32) -> (i32, i32, i32, i32) {
         let (left, top, right, bottom) = crate::displays::primary_work_area();
         let work_w = (right - left).max(1);
@@ -279,17 +706,17 @@ mod win_impl {
             Ok(size) if size.cx > 0 && size.cy > 0 => (size.cx, size.cy),
             _ => (0, 0),
         };
-        let (left, top, right, bottom) = compute_aspect_fit_rect(width, height, src_w, src_h);
+        let layout = compute_pip_layout(width, height, src_w, src_h);
         let properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION
                 | DWM_TNP_VISIBLE
                 | DWM_TNP_OPACITY
                 | DWM_TNP_SOURCECLIENTAREAONLY,
             rcDestination: RECT {
-                left,
-                top,
-                right,
-                bottom,
+                left: layout.thumb_rect[0],
+                top: layout.thumb_rect[1],
+                right: layout.thumb_rect[2],
+                bottom: layout.thumb_rect[3],
             },
             rcSource: RECT::default(),
             opacity: 255,
@@ -307,6 +734,154 @@ mod win_impl {
         error: Option<String>,
     }
 
+    unsafe fn paint_pip_window(hwnd: HWND, hdc: HDC) {
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        let width = (client.right - client.left).max(0);
+        let height = (client.bottom - client.top).max(0);
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        let (thumbnail, badge, label, hovered, font) = PIP_CTX.with(|cell| {
+            let borrowed = cell.borrow();
+            match borrowed.as_ref() {
+                Some(context) => (
+                    context.thumbnail,
+                    context.badge.clone(),
+                    context.label.clone(),
+                    context.hovered_btn,
+                    context.font,
+                ),
+                None => (0, String::new(), String::new(), None, HFONT::default()),
+            }
+        });
+        let (src_w, src_h) = if thumbnail != 0 {
+            match DwmQueryThumbnailSourceSize(thumbnail) {
+                Ok(size) if size.cx > 0 && size.cy > 0 => (size.cx, size.cy),
+                _ => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
+        let layout = compute_pip_layout(width, height, src_w, src_h);
+
+        let mem_dc = CreateCompatibleDC(hdc);
+        if mem_dc.0.is_null() {
+            return;
+        }
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        if bitmap.0.is_null() {
+            let _ = DeleteDC(mem_dc);
+            return;
+        }
+        let old_bitmap = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+        let old_font = if font.0.is_null() {
+            None
+        } else {
+            Some(SelectObject(mem_dc, HGDIOBJ(font.0)))
+        };
+
+        fill_pip_rect(mem_dc, [0, 0, width, height], COLOR_BACKDROP);
+        let footer = layout.footer_rect;
+        fill_pip_rect(mem_dc, footer, COLOR_FOOTER);
+        if footer[3] > footer[1] {
+            fill_pip_rect(
+                mem_dc,
+                [footer[0], footer[1], footer[2], footer[1] + 1],
+                COLOR_PILL,
+            );
+        }
+
+        let footer_h = footer[3] - footer[1];
+        if footer_h > 0 && footer[2] > footer[0] {
+            let center_y = footer[1] + footer_h / 2;
+            let content_left = footer[0] + 10;
+            let content_right = layout.btn_unpark[0].saturating_sub(8);
+            if content_right > content_left {
+                let dot_size = 8.min(footer_h);
+                let dot_y = center_y - dot_size / 2;
+                fill_pip_ellipse(
+                    mem_dc,
+                    content_left,
+                    dot_y,
+                    dot_size,
+                    COLOR_LIVE_GREEN,
+                );
+                let mut cursor_x = content_left + dot_size + 8;
+
+                if !badge.is_empty() && cursor_x < content_right {
+                    let pill_h = 20.min(footer_h);
+                    let pill_top = center_y - pill_h / 2;
+                    let max_pill_w = content_right - cursor_x;
+                    let desired_pill_w = measure_pip_text(mem_dc, &badge) + 16;
+                    let pill_w = desired_pill_w.min(max_pill_w);
+                    if pill_w >= 10 {
+                        let pill_rect =
+                            [cursor_x, pill_top, cursor_x + pill_w, pill_top + pill_h];
+                        fill_pip_round_rect(mem_dc, pill_rect, pill_h / 2, COLOR_PILL);
+                        let inset = 8.min((pill_w - 2) / 2);
+                        draw_pip_text(
+                            mem_dc,
+                            &badge,
+                            [
+                                pill_rect[0] + inset,
+                                pill_top,
+                                pill_rect[2] - inset,
+                                pill_top + pill_h,
+                            ],
+                            COLOR_ACCENT,
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                        cursor_x += pill_w + 8;
+                    }
+                }
+
+                if !label.is_empty() && content_right - cursor_x >= 12 {
+                    draw_pip_text(
+                        mem_dc,
+                        &label,
+                        [cursor_x, footer[1], content_right, footer[3]],
+                        COLOR_TEXT_PRIMARY,
+                        DT_LEFT | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+        }
+
+        draw_pip_button(
+            mem_dc,
+            layout.btn_unpark,
+            "Unpark",
+            hovered == Some(BTN_UNPARK),
+            false,
+        );
+        draw_pip_button(
+            mem_dc,
+            layout.btn_focus,
+            "Focus",
+            hovered == Some(BTN_FOCUS),
+            false,
+        );
+        draw_pip_button(
+            mem_dc,
+            layout.btn_close,
+            "Close",
+            hovered == Some(BTN_CLOSE),
+            true,
+        );
+
+        let _ = BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
+        if let Some(old_font) = old_font {
+            SelectObject(mem_dc, old_font);
+        }
+        SelectObject(mem_dc, old_bitmap);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(mem_dc);
+    }
+
     unsafe extern "system" fn pip_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -314,11 +889,105 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut paint);
+                if !hdc.0.is_null() {
+                    paint_pip_window(hwnd, hdc);
+                }
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
             WM_SIZE => {
                 let thumbnail =
                     PIP_CTX.with(|cell| cell.borrow().as_ref().map(|ctx| ctx.thumbnail));
                 if let Some(thumbnail) = thumbnail {
                     let _ = update_thumbnail_destination(hwnd, thumbnail);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_client_point(lparam);
+                let mut hover_changed = false;
+                let mut needs_tracking = false;
+                PIP_CTX.with(|cell| {
+                    let mut borrowed = cell.borrow_mut();
+                    if let Some(context) = borrowed.as_mut() {
+                        let layout = pip_layout_for_window(hwnd, context.thumbnail);
+                        let hovered = hit_test_pip_button(&layout, x, y);
+                        if context.hovered_btn != hovered {
+                            context.hovered_btn = hovered;
+                            hover_changed = true;
+                        }
+                        if !context.tracking_mouse {
+                            context.tracking_mouse = true;
+                            needs_tracking = true;
+                        }
+                    }
+                });
+                if needs_tracking {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                if hover_changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                let hover_cleared = PIP_CTX.with(|cell| {
+                    let mut borrowed = cell.borrow_mut();
+                    match borrowed.as_mut() {
+                        Some(context) => {
+                            context.tracking_mouse = false;
+                            context.hovered_btn.take().is_some()
+                        }
+                        None => false,
+                    }
+                });
+                if hover_cleared {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_client_point(lparam);
+                let hit = PIP_CTX.with(|cell| {
+                    let borrowed = cell.borrow();
+                    let context = borrowed.as_ref()?;
+                    let layout = pip_layout_for_window(hwnd, context.thumbnail);
+                    let button = hit_test_pip_button(&layout, x, y)?;
+                    Some((button, context.source_hwnd))
+                });
+                if let Some((button, source_hwnd)) = hit {
+                    match button {
+                        BTN_UNPARK => {
+                            let _ = crate::workspace::unpark_window(source_hwnd);
+                            update_pip_badge(hwnd, "PiP \u{00b7} Visible");
+                        }
+                        BTN_FOCUS => {
+                            let _ = crate::workspace::unpark_window(source_hwnd);
+                            update_pip_badge(hwnd, "PiP \u{00b7} Visible");
+                            let source = hwnd_from_isize(source_hwnd);
+                            if IsWindow(source).as_bool() {
+                                if IsIconic(source).as_bool() {
+                                    let _ = ShowWindow(source, SW_RESTORE);
+                                }
+                                let _ = SetForegroundWindow(source);
+                            }
+                        }
+                        BTN_CLOSE => {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        _ => {}
+                    }
                 }
                 LRESULT(0)
             }
@@ -372,16 +1041,52 @@ mod win_impl {
                     }
                 }
             }
+            WM_PIP_UPDATE => {
+                let request_ptr = lparam.0 as *const ContentUpdateRequest;
+                if request_ptr.is_null() {
+                    return LRESULT(1);
+                }
+                let request = &*request_ptr;
+                let changed = PIP_CTX.with(|cell| {
+                    let mut borrowed = cell.borrow_mut();
+                    match borrowed.as_mut() {
+                        Some(context) => {
+                            let mut changed = false;
+                            if let Some(badge) = &request.badge {
+                                if context.badge != *badge {
+                                    context.badge = badge.clone();
+                                    changed = true;
+                                }
+                            }
+                            if let Some(label) = &request.label {
+                                if context.label != *label {
+                                    context.label = label.clone();
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        }
+                        None => false,
+                    }
+                });
+                if changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
-                PIP_CTX.with(|cell| {
-                    if let Some(context) = cell.borrow_mut().take() {
-                        let _ = DwmUnregisterThumbnail(context.thumbnail);
+                let context = PIP_CTX.with(|cell| cell.borrow_mut().take());
+                if let Some(context) = context {
+                    let _ = DwmUnregisterThumbnail(context.thumbnail);
+                    if !context.font.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(context.font.0));
                     }
-                });
+                    let _ = crate::workspace::unpark_window(context.source_hwnd);
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -440,6 +1145,7 @@ mod win_impl {
     fn create_pip_window(
         source_hwnd: isize,
         title: &str,
+        badge: &str,
         width: i32,
         height: i32,
     ) -> Result<(HWND, isize)> {
@@ -455,7 +1161,7 @@ mod win_impl {
                 lpfnWndProc: Some(pip_wnd_proc),
                 hInstance: hinstance,
                 hCursor: cursor,
-                hbrBackground: HBRUSH((5 + 1) as isize as *mut _),
+                hbrBackground: HBRUSH::default(),
                 lpszClassName: w!("FreefallPiPClass"),
                 ..Default::default()
             };
@@ -483,10 +1189,15 @@ mod win_impl {
                 hinstance,
                 None,
             )?;
+            apply_windows11_styling(hwnd);
 
+            let font = create_pip_font();
             let thumbnail = match DwmRegisterThumbnail(hwnd, source) {
                 Ok(thumbnail) => thumbnail,
                 Err(err) => {
+                    if !font.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(font.0));
+                    }
                     let _ = DestroyWindow(hwnd);
                     return Err(anyhow!("DwmRegisterThumbnail failed: {err}"));
                 }
@@ -495,12 +1206,20 @@ mod win_impl {
                 *cell.borrow_mut() = Some(PipWindowContext {
                     thumbnail,
                     source_hwnd,
+                    badge: badge.to_string(),
+                    label: footer_label(title),
+                    hovered_btn: None,
+                    tracking_mouse: false,
+                    font,
                 });
             });
             if let Err(err) = update_thumbnail_destination(hwnd, thumbnail) {
-                PIP_CTX.with(|cell| {
-                    let _ = cell.borrow_mut().take();
-                });
+                let context = PIP_CTX.with(|cell| cell.borrow_mut().take());
+                if let Some(context) = context {
+                    if !context.font.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(context.font.0));
+                    }
+                }
                 let _ = DwmUnregisterThumbnail(thumbnail);
                 let _ = DestroyWindow(hwnd);
                 return Err(err);
@@ -523,11 +1242,12 @@ mod win_impl {
     fn pip_thread_main(
         source_hwnd: isize,
         title: String,
+        badge: String,
         width: i32,
         height: i32,
         init_tx: SyncSender<Result<(isize, isize)>>,
     ) {
-        match create_pip_window(source_hwnd, &title, width, height) {
+        match create_pip_window(source_hwnd, &title, &badge, width, height) {
             Ok((hwnd, thumbnail)) => {
                 if init_tx.send(Ok((hwnd.0 as isize, thumbnail))).is_err() {
                     unsafe {
@@ -542,11 +1262,14 @@ mod win_impl {
                         DispatchMessageW(&message);
                     }
                 }
-                PIP_CTX.with(|cell| {
-                    if let Some(context) = cell.borrow_mut().take() {
-                        let _ = unsafe { DwmUnregisterThumbnail(context.thumbnail) };
+                let leftover = PIP_CTX.with(|cell| cell.borrow_mut().take());
+                if let Some(context) = leftover {
+                    let _ = unsafe { DwmUnregisterThumbnail(context.thumbnail) };
+                    if !context.font.0.is_null() {
+                        let _ = unsafe { DeleteObject(HGDIOBJ(context.font.0)) };
                     }
-                });
+                    let _ = crate::workspace::unpark_window(context.source_hwnd);
+                }
                 let mut runtime = lock_runtime();
                 runtime.open = false;
                 runtime.window_hwnd = None;
@@ -560,6 +1283,16 @@ mod win_impl {
     }
 
     pub fn open_pip(source_hwnd: isize, title: &str, width: i32, height: i32) -> Result<()> {
+        open_pip_with_badge(source_hwnd, title, "PiP", width, height)
+    }
+
+    pub fn open_pip_with_badge(
+        source_hwnd: isize,
+        title: &str,
+        badge: &str,
+        width: i32,
+        height: i32,
+    ) -> Result<()> {
         if source_hwnd == 0 {
             bail!("invalid PiP source window handle");
         }
@@ -572,6 +1305,7 @@ mod win_impl {
 
         let _api = api_lock();
         let title = normalized_title(title);
+        let badge = normalized_badge(badge);
 
         let existing = {
             let runtime = lock_runtime();
@@ -588,6 +1322,7 @@ mod win_impl {
             }
             let target = hwnd_from_isize(hwnd);
             let _ = set_pip_title(target, &title);
+            send_content_update(target, Some(&badge), Some(&footer_label(&title)));
             place_pip_window(target, width, height);
             return Ok(());
         }
@@ -606,10 +1341,18 @@ mod win_impl {
 
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(isize, isize)>>(1);
         let thread_title = title.clone();
+        let thread_badge = badge.clone();
         let handle = thread::Builder::new()
             .name("freefall-pip-window".to_string())
             .spawn(move || {
-                pip_thread_main(source_hwnd, thread_title, width, height, init_tx);
+                pip_thread_main(
+                    source_hwnd,
+                    thread_title,
+                    thread_badge,
+                    width,
+                    height,
+                    init_tx,
+                );
             })
             .context("failed to spawn freefall-pip-window thread")?;
 
@@ -692,6 +1435,7 @@ mod win_impl {
             .map(|title| format!("Freefall PiP · {title}"))
             .unwrap_or_else(|| "Freefall PiP".to_string());
         let _ = set_pip_title(target, &title);
+        send_content_update(target, None, Some(&footer_label(&title)));
         Ok(())
     }
 
@@ -793,13 +1537,13 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{
     active_pip_hwnd, active_source_hwnd, close_pip, dwm_pip_supported, is_pip_open, open_pip,
-    query_source_size, retarget_pip,
+    open_pip_with_badge, query_source_size, retarget_pip,
 };
 
 #[cfg(not(windows))]
 pub use stub_impl::{
     active_pip_hwnd, active_source_hwnd, close_pip, dwm_pip_supported, is_pip_open, open_pip,
-    query_source_size, retarget_pip,
+    open_pip_with_badge, query_source_size, retarget_pip,
 };
 
 #[cfg(test)]
@@ -865,5 +1609,90 @@ mod tests {
     fn non_windows_pip_queries_return_none() {
         assert_eq!(active_pip_hwnd(), None);
         assert_eq!(query_source_size(), None);
+    }
+
+    #[test]
+    fn pip_layout_reserves_footer_and_fits_thumbnail_above_it() {
+        let layout = compute_pip_layout(480, 270, 1920, 1080);
+        assert_eq!(layout.footer_rect, [0, 270 - FOOTER_HEIGHT, 480, 270]);
+        let thumb = layout.thumb_rect;
+        assert!(thumb[0] >= THUMB_PAD);
+        assert!(thumb[1] >= THUMB_PAD);
+        assert!(thumb[2] <= 480 - THUMB_PAD);
+        assert!(thumb[3] <= 270 - FOOTER_HEIGHT - THUMB_PAD);
+        assert!(thumb[3] <= layout.footer_rect[1]);
+        assert!(thumb[2] > thumb[0] && thumb[3] > thumb[1]);
+    }
+
+    #[test]
+    fn pip_layout_preserves_source_aspect_ratio() {
+        for (client_w, client_h, src_w, src_h) in [
+            (480, 270, 1920, 1080),
+            (480, 400, 1080, 1920),
+            (640, 400, 1280, 720),
+        ] {
+            let layout = compute_pip_layout(client_w, client_h, src_w, src_h);
+            let thumb_w = i64::from(layout.thumb_rect[2] - layout.thumb_rect[0]);
+            let thumb_h = i64::from(layout.thumb_rect[3] - layout.thumb_rect[1]);
+            assert!(thumb_w > 0 && thumb_h > 0);
+            let diff = (thumb_w * i64::from(src_h) - thumb_h * i64::from(src_w)).abs();
+            assert!(
+                diff <= i64::from(src_w.max(src_h)),
+                "aspect ratio drift {diff} for {client_w}x{client_h} source {src_w}x{src_h}"
+            );
+        }
+    }
+
+    #[test]
+    fn pip_layout_keeps_buttons_inside_footer() {
+        let layout = compute_pip_layout(480, 270, 1920, 1080);
+        let footer = layout.footer_rect;
+        for button in [layout.btn_unpark, layout.btn_focus, layout.btn_close] {
+            assert!(button[0] >= footer[0]);
+            assert!(button[2] <= footer[2]);
+            assert!(button[1] >= footer[1]);
+            assert!(button[3] <= footer[3]);
+            assert!(button[2] > button[0]);
+            assert!(button[3] > button[1]);
+        }
+        assert!(layout.btn_unpark[2] <= layout.btn_focus[0]);
+        assert!(layout.btn_focus[2] <= layout.btn_close[0]);
+        assert_eq!(layout.btn_close[2], 480 - 8);
+        assert_eq!(
+            layout.btn_close[1] - footer[1],
+            footer[3] - layout.btn_close[3]
+        );
+    }
+
+    #[test]
+    fn pip_layout_handles_tiny_and_zero_client_sizes() {
+        for (client_w, client_h) in [(0, 0), (1, 1), (12, 20), (80, 40), (160, 90), (480, 30)] {
+            let layout = compute_pip_layout(client_w, client_h, 1280, 720);
+            for rect in [
+                layout.thumb_rect,
+                layout.footer_rect,
+                layout.btn_unpark,
+                layout.btn_focus,
+                layout.btn_close,
+            ] {
+                assert!(
+                    rect[0] <= rect[2],
+                    "inverted x in {client_w}x{client_h}: {rect:?}"
+                );
+                assert!(
+                    rect[1] <= rect[3],
+                    "inverted y in {client_w}x{client_h}: {rect:?}"
+                );
+                assert!(rect[0] >= 0 && rect[1] >= 0);
+                assert!(rect[2] <= client_w && rect[3] <= client_h);
+            }
+            assert!(layout.thumb_rect[3] <= layout.footer_rect[1]);
+            for button in [layout.btn_unpark, layout.btn_focus, layout.btn_close] {
+                assert!(button[0] >= layout.footer_rect[0]);
+                assert!(button[2] <= layout.footer_rect[2]);
+                assert!(button[1] >= layout.footer_rect[1]);
+                assert!(button[3] <= layout.footer_rect[3]);
+            }
+        }
     }
 }

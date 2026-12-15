@@ -381,6 +381,14 @@ fn isolation_for(mode: &str, parked_offscreen: bool) -> &'static str {
     }
 }
 
+fn pip_badge_label(mode: &str, parked_offscreen: bool) -> &'static str {
+    match isolation_for(mode, parked_offscreen) {
+        "vdd" => "PiP · VDD",
+        "offscreen_pip" => "PiP · Offscreen",
+        _ => "PiP · Visible",
+    }
+}
+
 fn should_park_offscreen(mode: &str, offscreen: Option<bool>) -> bool {
     mode == MODE_DWM_PIP && offscreen.unwrap_or(true)
 }
@@ -1232,7 +1240,10 @@ pub fn handle_workspace_op_ex(
                 let _ = unpark_window(source_hwnd);
                 false
             };
-            if let Err(err) = pip_window::open_pip(source_hwnd, &title, pip_width, pip_height) {
+            let badge = pip_badge_label(&effective_mode, parked);
+            if let Err(err) =
+                pip_window::open_pip_with_badge(source_hwnd, &title, badge, pip_width, pip_height)
+            {
                 if parked {
                     let _ = unpark_window(source_hwnd);
                 }
@@ -1595,6 +1606,14 @@ mod tests {
         assert_eq!(isolation_for("pip", true), "offscreen_pip");
         assert_eq!(isolation_for("pip", false), "visible_pip");
         assert_eq!(isolation_for("rdp", false), "rdp_child");
+    }
+
+    #[test]
+    fn pip_badge_matches_mode_and_parking_isolation() {
+        assert_eq!(pip_badge_label("pip", true), "PiP · Offscreen");
+        assert_eq!(pip_badge_label("pip", false), "PiP · Visible");
+        assert_eq!(pip_badge_label("vdd", false), "PiP · VDD");
+        assert_eq!(pip_badge_label("rdp", false), "PiP · Visible");
     }
 
     #[test]
