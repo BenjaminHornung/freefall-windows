@@ -1,0 +1,500 @@
+"""Phase 4 Skydive speed tests: grammar, text/auto observe, CDP domains, off-loop Dexter encoding."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
+
+from PIL import Image
+
+from freefall.commands import Command, LineParser, Rejected, parse_line
+from freefall.config import Config
+from freefall.decide.fake import FakeDecider
+from freefall.mcp import Bridge, build
+from freefall.point.dexter import DexterPointer
+from freefall.point.wire import Rect
+from freefall.safety.gate import SafetyGate
+from freefall.server.session import Session
+from freefall.types import Frame
+
+
+def _make_jpeg(w: int, h: int, color=(40, 90, 180)) -> bytes:
+    im = Image.new("RGB", (w, h), color)
+    buf = BytesIO()
+    im.save(buf, "JPEG", quality=80)
+    return buf.getvalue()
+
+
+def test_commands_parse_wait_settle_and_semantic_targets():
+    settle = parse_line("wait_settle")
+    assert isinstance(settle, Command) and settle.verb == "wait_settle"
+    assert settle.args == {"quiet_ms": 120, "max_ms": 1200}
+
+    settle2 = parse_line("wait_settle 80 400")
+    assert isinstance(settle2, Command)
+    assert settle2.args == {"quiet_ms": 80, "max_ms": 400}
+
+    for line, kind, value in (
+        ('click ui:"Save"', "ui", "Save"),
+        ("click ui#e12", "ui_id", "e12"),
+        ('click text:"OK"', "text", "OK"),
+    ):
+        cmd = parse_line(line)
+        assert isinstance(cmd, Command) and cmd.verb == "click"
+        assert cmd.args["target"].kind == kind
+        assert cmd.args["target"].value == value
+
+    typed = parse_line('type ui:"Name" "Alice"')
+    assert isinstance(typed, Command) and typed.verb == "type"
+    assert typed.args["target"].kind == "ui"
+    assert typed.args["target"].value == "Name"
+    assert typed.args["text"] == "Alice"
+
+    for line, kind, value, timeout_ms in (
+        ('expect ui:"Save"', "ui", "Save", 0),
+        ('expect text:"OK" 1500', "text", "OK", 1500),
+        ('expect window:"Save As"', "window", "Save As", 0),
+    ):
+        cmd = parse_line(line)
+        assert isinstance(cmd, Command) and cmd.verb == "expect"
+        assert cmd.args["target"].kind == kind
+        assert cmd.args["target"].value == value
+        assert cmd.args["timeout_ms"] == timeout_ms
+
+    assert isinstance(parse_line("wait_settle -1"), Rejected)
+    assert isinstance(parse_line('click ui:""'), Rejected)
+    assert isinstance(parse_line("expect"), Rejected)
+
+    # Coordinate commands and grid conversion stay intact.
+    click = parse_line("click 10 20")
+    assert isinstance(click, Command) and click.args["x"] == 10 and click.args["y"] == 20
+    parsed = LineParser(width=100, height=100, space="norm1000").feed('click ui:"Save"\n')
+    assert len(parsed) == 1 and isinstance(parsed[0], Command)
+    assert parsed[0].args["target"].value == "Save"
+
+    # SafetyGate validates semantic commands without KeyErrors.
+    gate = SafetyGate(FakeDecider({"risk": 0}))
+    assert asyncio.run(gate.check(parse_line('click ui:"Save"'))).action == "allow"
+    assert asyncio.run(gate.check(parse_line('type ui:"Name" "Alice"'))).action == "allow"
+    assert asyncio.run(gate.check(parse_line('expect ui:"Save"'))).action == "allow"
+    assert asyncio.run(gate.check(parse_line("wait_settle"))).action == "allow"
+
+
+class _SessionBridge(Bridge):
+    def __init__(self, session: Session):
+        super().__init__()
+        self.local = session
+
+    async def call(self, op, **args):
+        return await self.local.call(op, **args)
+
+
+class _SpeedWs:
+    """Minimal client mock for UIA/OCR/window queries and frames."""
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        elements: list[dict] | None = None,
+        ocr_lines: list[dict] | None = None,
+        windows: list[dict] | None = None,
+    ):
+        self.session = session
+        self.elements = list(elements or [])
+        self.ocr_lines = list(ocr_lines or [])
+        self.windows = list(windows or [])
+        self.ax_requests: list[dict] = []
+        self.command_lines: list[str] = []
+
+    async def send(self, payload: str):
+        env = json.loads(payload)
+        kind = env["type"]
+        d = env["data"]
+        if kind == "ax.query":
+            self.ax_requests.append(dict(d))
+            await self.session.receive(json.dumps({
+                "type": "ax.result",
+                "id": "r_ax",
+                "session": self.session.id,
+                "ts": 1.0,
+                "data": {
+                    "query_id": d["query_id"],
+                    "windows": [[0, 0, 320, 240]],
+                    "frame": [320, 240],
+                    "elements": list(self.elements),
+                },
+            }))
+        elif kind == "ocr.query":
+            query = str(d.get("query") or "").lower()
+            lines = [
+                line for line in self.ocr_lines
+                if not query or query in str(line.get("text", "")).lower()
+            ]
+            await self.session.receive(json.dumps({
+                "type": "ocr.result",
+                "id": "r_ocr",
+                "session": self.session.id,
+                "ts": 1.1,
+                "data": {
+                    "query_id": d["query_id"],
+                    "frame": [320, 240],
+                    "lines": lines,
+                    "elapsed_ms": 0.4,
+                },
+            }))
+        elif kind == "window.op":
+            data = {"target_app": d.get("target")} if d.get("op") == "set_target" else {"windows": list(self.windows)}
+            await self.session.receive(json.dumps({
+                "type": "window.op.result",
+                "id": "r_win",
+                "session": self.session.id,
+                "ts": 1.2,
+                "data": {"req_id": d["req_id"], "ok": True, "error": "", "data": data},
+            }))
+        elif kind == "computer.commands":
+            self.command_lines.extend(c["line"] for c in d.get("cmds", []))
+            results = [
+                {"cmd_id": c["cmd_id"], "at": 1, "ok": True, "error": ""}
+                for c in d.get("cmds", [])
+            ]
+            await self.session.receive(json.dumps({
+                "type": "computer.command.results",
+                "id": "r_cmd",
+                "session": self.session.id,
+                "ts": 1.3,
+                "data": {"results": results},
+            }))
+        elif kind == "ax.act":
+            await self.session.receive(json.dumps({
+                "type": "ax.act.result",
+                "id": "r_act",
+                "session": self.session.id,
+                "ts": 1.4,
+                "data": {"req_id": d["req_id"], "ok": True, "error": "", "elapsed_ms": 1.0},
+            }))
+
+
+def test_observe_text_and_auto_modes_with_diffs_and_timings():
+    async def _run():
+        cfg = Config(decider="local")
+        sess = Session(cfg)
+        element = {
+            "id": "e1",
+            "role": "Button",
+            "title": "Apply",
+            "x": 10,
+            "y": 20,
+            "w": 60,
+            "h": 24,
+            "patterns": ["invoke"],
+        }
+        ws = _SpeedWs(
+            sess,
+            elements=[element],
+            ocr_lines=[{"text": "Apply", "x": 12, "y": 22, "w": 45, "h": 18}],
+            windows=[{"id": 1, "title": "Notepad", "exe": "notepad.exe", "rect": [0, 0, 320, 240]}],
+        )
+        sess.ws = ws
+        sess.local = False
+        sess.mode = "background"
+        sess.modes = {"dry-run", "background", "drive"}
+        sess.capabilities = {"ax.query", "ax.act", "ocr.query", "window.op"}
+        sess.ring.push(Frame(_make_jpeg(1600, 1200), 1600, 1200, 1.0), seq=1)
+
+        mcp = build(_SessionBridge(sess))
+        obs_fn = mcp._tool_manager._tools["freefall_observe"].fn
+
+        # text mode: no JPEG, UIA summary + diff + OCR + windows + timings
+        res = await obs_fn(mode="text")
+        assert len(res) == 1 and res[0].type == "text"
+        meta = json.loads(res[0].text)
+        assert "jpeg" not in meta and meta["observe_mode"] == "text"
+        assert [el["title"] for el in meta["ui_summary"]] == ["Apply"]
+        assert meta["ui_diff"]["added"][0]["id"] == "e1"
+        assert meta["ui_diff"]["removed"] == [] and meta["ui_diff"]["changed"] == []
+        assert meta["ocr"][0]["text"] == "Apply"
+        assert meta["ocr_diff"]["added"][0]["text"] == "Apply"
+        assert meta["windows"][0]["title"] == "Notepad"
+        assert "text_summary" in meta and "Apply" in meta["text_summary"]
+        assert meta["timings"]["total_ms"] >= 0
+        assert "uia_ms" in meta["timings"] and "ocr_ms" in meta["timings"]
+        assert ws.ax_requests[-1]["fresh"] is False
+
+        # second turn with identical tree: empty diff
+        res2 = await obs_fn(mode="text")
+        meta2 = json.loads(res2[0].text)
+        assert meta2["ui_diff"] == {"added": [], "removed": [], "changed": []}
+        assert meta2["ocr_diff"] == {"added": [], "removed": []}
+
+        # changed UIA/OCR diff
+        ws.elements = [
+            {**element, "title": "Save"},
+            {"id": "e2", "role": "Edit", "title": "Name", "x": 80, "y": 20, "w": 80, "h": 24},
+        ]
+        ws.ocr_lines = [{"text": "Save", "x": 12, "y": 22, "w": 40, "h": 18}]
+        res3 = await obs_fn(mode="text")
+        meta3 = json.loads(res3[0].text)
+        assert meta3["ui_diff"]["changed"][0]["id"] == "e1"
+        assert meta3["ui_diff"]["added"][0]["id"] == "e2"
+        assert meta3["ui_diff"]["removed"] == []
+        assert meta3["ocr_diff"]["added"][0]["text"] == "Save"
+        assert meta3["ocr_diff"]["removed"][0]["text"] == "Apply"
+
+        # auto with UIA+OCR coverage stays text-only
+        res_auto = await obs_fn(mode="auto")
+        assert len(res_auto) == 1
+        meta_auto = json.loads(res_auto[0].text)
+        assert "jpeg" not in meta_auto and meta_auto["image_included"] is False
+        assert "ui_diff" in meta_auto and "ocr_diff" in meta_auto
+        assert "timings" in meta_auto
+
+        # auto with empty UIA+OCR includes a compact JPEG
+        ws.elements = []
+        ws.ocr_lines = []
+        res_empty = await obs_fn(mode="auto")
+        assert len(res_empty) == 2 and res_empty[1].mimeType == "image/jpeg"
+        meta_empty = json.loads(res_empty[0].text)
+        assert meta_empty["image_included"] is True
+        assert meta_empty["ui_summary"] == [] and meta_empty["ocr"] == []
+        img = Image.open(BytesIO(base64.b64decode(res_empty[1].data)))
+        assert max(img.size) <= 1024
+        assert meta_empty["width"] == img.width and meta_empty["height"] == img.height
+
+        # default mode remains image + metadata (backward compatible)
+        ws.elements = [element]
+        ws.ocr_lines = [{"text": "Apply", "x": 12, "y": 22, "w": 45, "h": 18}]
+        res_default = await obs_fn()
+        assert len(res_default) == 2 and res_default[1].mimeType == "image/jpeg"
+        meta_default = json.loads(res_default[0].text)
+        assert (meta_default["width"], meta_default["height"]) == (1600, 1200)
+        assert meta_default["timings"]["total_ms"] >= 0
+
+        # freefall_ui tree forwards fresh and returns timings
+        ui_fn = mcp._tool_manager._tools["freefall_ui"].fn
+        tree = await ui_fn(op="tree")
+        assert tree["elements"][0]["title"] == "Apply"
+        assert tree["timings"]["total_ms"] >= 0
+        assert ws.ax_requests[-1]["fresh"] is False
+        tree_fresh = await ui_fn(op="tree", fresh=True)
+        assert ws.ax_requests[-1]["fresh"] is True
+        assert tree_fresh["timings"]["total_ms"] >= 0
+
+        # act return_frame: wait_settle default line + timings
+        async def push_soon():
+            await asyncio.sleep(0.02)
+            sess.ring.push(Frame(_make_jpeg(160, 120, (90, 90, 90)), 160, 120, 2.0), seq=2)
+
+        pusher = asyncio.create_task(push_soon())
+        act_fn = mcp._tool_manager._tools["freefall_act"].fn
+        acted = await act_fn(lines=["wait 10"], return_frame=True, wait_change_ms=300)
+        await pusher
+        payload = json.loads(acted[0].text)
+        assert payload["results"] == ["wait 10 (ok)"]
+        assert payload["frame"]["seq"] == 2
+        assert payload["timings"]["total_ms"] >= 0
+        assert "exec_ms" in payload["timings"] and "wait_ms" in payload["timings"]
+        assert any(line.startswith("wait_settle 120 300") for line in ws.command_lines)
+
+        await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_freefall_point_return_frame_includes_timings():
+    class Bridge:
+        def __init__(self):
+            self.last = None
+
+        async def call(self, op, **args):
+            self.last = (op, args)
+            return {
+                "results": ['point "Click Save" (pointer done)'],
+                "frame": {
+                    "jpeg": base64.b64encode(_make_jpeg(64, 64)).decode(),
+                    "width": 64,
+                    "height": 64,
+                },
+                "timings": {"total_ms": 42.5},
+            }
+
+        async def close(self):
+            pass
+
+    bridge = Bridge()
+    mcp = build(bridge)
+
+    async def go():
+        return await mcp._tool_manager._tools["freefall_point"].fn(
+            instruction='Click "Save"', return_frame=True, wait_change_ms=250
+        )
+
+    res = asyncio.run(go())
+    assert len(res) == 2 and res[1].mimeType == "image/jpeg"
+    payload = json.loads(res[0].text)
+    assert payload["timings"]["total_ms"] == 42.5
+    assert payload["results"] and payload["frame"]["width"] == 64
+    assert bridge.last[0] == "act"
+    assert bridge.last[1]["lines"][0].startswith('point "')
+
+
+def test_cdp_domains_enabled_once_per_connection_and_after_reconnect():
+    async def _run():
+        from websockets.asyncio.server import serve as ws_serve
+        from freefall.browser import CdpBrowser
+
+        calls_by_conn: list[list[str]] = []
+        server_sockets: list = []
+
+        async def cdp_handler(ws):
+            calls: list[str] = []
+            calls_by_conn.append(calls)
+            server_sockets.append(ws)
+            async for raw in ws:
+                req = json.loads(raw)
+                mid = req["id"]
+                method = req["method"]
+                params = req.get("params", {})
+                calls.append(method)
+                if method == "Accessibility.getFullAXTree":
+                    result = {
+                        "nodes": [
+                            {
+                                "role": {"value": "button"},
+                                "name": {"value": "Go"},
+                                "backendDOMNodeId": 101,
+                            }
+                        ]
+                    }
+                elif method == "Runtime.evaluate":
+                    expr = params.get("expression", "")
+                    if "location.href" in expr:
+                        result = {"result": {"value": {"url": "https://example.local", "title": "Demo"}}}
+                    else:
+                        result = {"result": {"value": 42}}
+                elif method == "DOM.getBoxModel":
+                    result = {"model": {"content": [0, 0, 20, 0, 20, 20, 0, 20]}}
+                elif method == "DOM.resolveNode":
+                    result = {"object": {"objectId": "obj_1"}}
+                elif method == "Page.captureScreenshot":
+                    result = {"data": base64.b64encode(_make_jpeg(32, 32)).decode()}
+                else:
+                    result = {}
+                await ws.send(json.dumps({"id": mid, "result": result}))
+
+        ws_server = await ws_serve(cdp_handler, "127.0.0.1", 0)
+        ws_port = ws_server.sockets[0].getsockname()[1]
+
+        class _JsonListHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload = json.dumps([{
+                    "id": "tab_1",
+                    "type": "page",
+                    "title": "Demo",
+                    "url": "https://example.local",
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{ws_port}/devtools/page/tab_1",
+                }]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                return
+
+        httpd = HTTPServer(("127.0.0.1", 0), _JsonListHandler)
+        http_port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            cdp = CdpBrowser(f"http://127.0.0.1:{http_port}")
+            snap = await cdp.snapshot()
+            assert snap["refs"] == [{"ref": "@e1", "role": "button", "name": "Go"}]
+            await cdp.snapshot()
+            await cdp.click("@e1")
+            await cdp.fill("@e1", "hello")
+            assert await cdp.eval("21 * 2") == 42
+            await cdp.navigate("https://example.local")
+            await cdp.screenshot()
+
+            first = calls_by_conn[0]
+            assert first.count("DOM.enable") == 1
+            assert first.count("Accessibility.enable") == 1
+            assert first.count("Runtime.enable") == 1
+            assert first.count("Page.enable") == 1
+
+            # Drop the connection; the next call reconnects and re-enables once.
+            await server_sockets[0].close()
+            for _ in range(200):
+                tab = cdp._tabs.get("tab_1")
+                if tab is None or tab.reader_task.done():
+                    break
+                await asyncio.sleep(0.01)
+            await cdp.snapshot()
+            assert len(calls_by_conn) == 2
+            second = calls_by_conn[1]
+            assert second.count("DOM.enable") == 0
+            assert second.count("Accessibility.enable") == 1
+            assert second.count("Runtime.enable") == 1
+            await cdp.close()
+            assert cdp._enabled_domains == set()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    asyncio.run(_run())
+
+
+def test_dexter_decode_and_cursor_reencode_run_off_event_loop():
+    from test_pointer import dexter, masked_jpeg, ring_with, rows
+
+    async def go():
+        main_thread = threading.current_thread()
+        calls: list[tuple[str, threading.Thread]] = []
+        steps = [
+            (rows(0.5, 0.5, left=(1, 0, 0, 0)), None),
+            (rows(0.5, 0.5), "complete"),
+        ]
+        async with dexter(steps) as (fake, connect):
+            pointer = DexterPointer("ws://127.0.0.1:8770/ws", max_seconds=3, connect=connect)
+            source = pointer._source
+            encode = pointer._encode
+
+            def tracked_source(*args, **kwargs):
+                calls.append(("source", threading.current_thread()))
+                return source(*args, **kwargs)
+
+            def tracked_encode(*args, **kwargs):
+                calls.append(("encode", threading.current_thread()))
+                return encode(*args, **kwargs)
+
+            pointer._source = tracked_source
+            pointer._encode = tracked_encode
+
+            async def dispatch(_line):
+                return True
+
+            result = await pointer.point(
+                "Click the Search button", frames=ring_with(masked_jpeg()), dispatch=dispatch
+            )
+        return result, calls, main_thread, fake
+
+    result, calls, main_thread, fake = asyncio.run(go())
+    assert result.status == "done" and result.lines
+    assert calls and all(thread is not main_thread for _, thread in calls)
+    assert {kind for kind, _ in calls} == {"source", "encode"}
+    assert fake.obs_sizes and all(w <= 400 and h <= 300 for w, h in fake.obs_sizes)
+
+    # Synchronous encode output stays intact for direct callers.
+    pointer = DexterPointer("ws://127.0.0.1:8770/ws", draw_cursor=True)
+    img = Image.new("RGB", (320, 240), (35, 75, 115))
+    before = img.tobytes()
+    jpeg = pointer._encode(img, Rect(40, 30, 160, 120), (100, 80))
+    assert jpeg[:2] == b"\xff\xd8"
+    assert img.tobytes() == before
