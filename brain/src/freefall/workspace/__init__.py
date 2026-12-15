@@ -1,7 +1,13 @@
 """Windows virtual-display and live Picture-in-Picture workspace package."""
 from __future__ import annotations
 
-from .pip import PipPreviewWindow, VirtualWorkspaceManager
+from .pip import (
+    PipPreviewWindow,
+    VirtualWorkspaceManager,
+    compute_aspect_fit_rect,
+    compute_offscreen_origin,
+    format_pip_window_title,
+)
 from .vdd import (
     DisplayDeviceInfo,
     RdpChildSessionStatus,
@@ -28,6 +34,9 @@ __all__ = [
     "RdpChildSessionStatus",
     "PipPreviewWindow",
     "VirtualWorkspaceManager",
+    "compute_aspect_fit_rect",
+    "compute_offscreen_origin",
+    "format_pip_window_title",
     "classify_virtual_adapter",
     "detect_displays",
     "detect_vdd_displays",

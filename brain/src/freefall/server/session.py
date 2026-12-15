@@ -33,6 +33,38 @@ HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
 
 
+def _normalize_workspace_result(reply, op: str) -> dict:
+    """Flatten Rust workspace.result envelopes to the local Brain shape."""
+    if not isinstance(reply, dict):
+        return {"ok": False, "op": op, "error": "workspace.op timed out"}
+    result: dict = {}
+    data = reply.get("data")
+    if isinstance(data, dict):
+        result.update(data)
+    elif data is not None:
+        result["result"] = data
+    if not isinstance(data, dict):
+        for key, value in reply.items():
+            if key not in ("data", "req_id"):
+                result.setdefault(key, value)
+    result.pop("req_id", None)
+    if "ok" in reply:
+        result["ok"] = bool(reply.get("ok"))
+    else:
+        result.setdefault("ok", True)
+    error = reply.get("error")
+    if isinstance(error, str) and error.strip():
+        result["error"] = error
+    elif not result.get("ok", False):
+        existing_error = result.get("error")
+        if not isinstance(existing_error, str) or not existing_error.strip():
+            result["error"] = "workspace.op failed"
+    elif result.get("error") == "":
+        result.pop("error", None)
+    result.setdefault("op", op)
+    return result
+
+
 class Session:
     def __init__(self, cfg, ws=None):
         self.ws = ws
@@ -660,6 +692,7 @@ class Session:
             display_id=args.get("display_id"),
             width=int(args.get("width") or 640),
             height=int(args.get("height") or 400),
+            offscreen=bool(args.get("offscreen", True)),
         )
         if inspect.isawaitable(result):
             result = await result
@@ -954,8 +987,9 @@ class Session:
                         display_id=args.get("display_id"),
                         width=int(args.get("width") or 640),
                         height=int(args.get("height") or 400),
+                        offscreen=bool(args.get("offscreen", True)),
                     )
-                    return reply or {"ok": False, "error": "workspace.op timed out"}
+                    return _normalize_workspace_result(reply, sub)
                 return await self._local_workspace_op(sub, **args)
             case "clipboard":
                 sub = str(args.get("subop") or "read")

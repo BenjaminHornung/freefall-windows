@@ -1,9 +1,11 @@
 """Tests for the Windows VDD, DWM PiP, and virtual workspace package."""
 from __future__ import annotations
 
+import ctypes
 import json
 import sys
 import time
+import types
 
 import pytest
 
@@ -15,9 +17,12 @@ from freefall.workspace import (
     RdpChildSessionStatus,
     VirtualWorkspaceManager,
     classify_virtual_adapter,
+    compute_aspect_fit_rect,
+    compute_offscreen_origin,
     detect_displays,
     detect_rdp_child_session_support,
     detect_vdd_displays,
+    format_pip_window_title,
     workspace_status,
 )
 
@@ -405,8 +410,12 @@ def test_manager_attach_launch_pip_and_close_state_transitions(monkeypatch):
     assert manager.active_hwnd == 111
     assert manager.attached_hwnds == [111]
     assert manager.workspace_rect is not None
-    assert backend.placed[-1] == (111, manager.workspace_rect, True)
-    assert attached["rect"] == manager.workspace_rect
+    assert backend.placed[-2] == (111, manager.workspace_rect, True)
+    assert attached["parked_offscreen"] is True
+    assert attached["isolation"] == "offscreen_pip"
+    assert attached["rect"][0] >= 12000 and attached["rect"][1] == 0
+    assert tuple(attached["rect"])[2:] == manager.workspace_rect[2:]
+    assert backend.windows[111]["rect"] == tuple(attached["rect"])
 
     # attach by integer HWND and repeat attach must not duplicate tracking
     attached_again = manager.handle_op("attach", target="111")
@@ -425,7 +434,10 @@ def test_manager_attach_launch_pip_and_close_state_transitions(monkeypatch):
     assert launched["ok"] is True
     assert backend.launched == [("calc.exe", ["--test"], 5.0)]
     assert launched["hwnd"] != 111
-    assert launched["rect"] == manager.workspace_rect
+    assert launched["parked_offscreen"] is True
+    assert launched["isolation"] == "offscreen_pip"
+    assert launched["rect"][0] >= 12000
+    assert tuple(launched["rect"])[2:] == manager.workspace_rect[2:]
     assert launched["pip_open"] is True
     assert launched["pip_hwnd"] == 9001
     assert launched["source_hwnd"] == launched["hwnd"]
@@ -439,6 +451,7 @@ def test_manager_attach_launch_pip_and_close_state_transitions(monkeypatch):
     popped = manager.handle_op("pip_open", width=400, height=300)
     assert popped["ok"] is True
     assert popped["pip_open"] is True
+    assert popped["parked_offscreen"] is True
     assert popped["pip_hwnd"] == 9001
     assert popped["source_hwnd"] == manager.active_hwnd
     assert popped["source_size"] == (1280, 720)
@@ -455,6 +468,7 @@ def test_manager_attach_launch_pip_and_close_state_transitions(monkeypatch):
     # pip_open with an explicit target retargets the existing preview
     popped_target = manager.handle_op("pip_open", target="notepad")
     assert popped_target["ok"] is True
+    assert popped_target["parked_offscreen"] is True
     assert popped_target["source_hwnd"] == 111
     assert popped_target["title"] == "Notes - Notepad"
     assert preview.retarget_calls[-1] == (111, "Notes - Notepad")
@@ -472,17 +486,24 @@ def test_manager_attach_launch_pip_and_close_state_transitions(monkeypatch):
     launched_no_pip = manager.handle_op("launch", exe="notepad.exe", width=0)
     assert launched_no_pip["ok"] is True
     assert launched_no_pip["pip_open"] is False
+    assert launched_no_pip["parked_offscreen"] is True
     assert len(preview.open_calls) == open_count_before
 
     # closing the workspace clears state, closes PiP, and is safely idempotent
     closed = manager.handle_op("close")
     assert closed["ok"] is True
+    assert closed["restored"] == 3
+    assert closed["parked_offscreen"] is False
     assert closed["workspace_rect"] is None
     assert closed["attached_hwnds"] == []
     assert closed["active_hwnd"] is None
     assert manager.workspace_rect is None
     assert manager.attached_hwnds == []
     assert manager.active_hwnd is None
+    for hwnd in (111, launched["hwnd"], launched_no_pip["hwnd"]):
+        restored_rect = backend.windows[hwnd]["rect"]
+        assert restored_rect[0] < 12000
+        assert restored_rect[1] >= 0
     assert len(backend.launched) == 2  # user launches only; close never kills apps
     manager.close()
     manager.close()
@@ -552,6 +573,336 @@ def test_pip_preview_close_is_idempotent_before_open():
     preview.close()
     preview.close()
     assert preview.is_open is False
+
+
+def test_compute_aspect_fit_rect_landscape_portrait_square_and_zero():
+    # Landscape source letterboxes vertically.
+    assert compute_aspect_fit_rect(800, 600, 1280, 720) == (0, 75, 800, 525)
+    # Portrait source pillarboxes horizontally.
+    assert compute_aspect_fit_rect(800, 600, 600, 1200) == (250, 0, 550, 600)
+    # Square source centered in a wide client rect.
+    assert compute_aspect_fit_rect(500, 300, 100, 100) == (100, 0, 400, 300)
+    # Degenerate input never produces invalid coordinates.
+    assert compute_aspect_fit_rect(0, 600, 1280, 720) == (0, 0, 0, 0)
+    assert compute_aspect_fit_rect(800, 0, 1280, 720) == (0, 0, 0, 0)
+    assert compute_aspect_fit_rect(800, 600, 0, 0) == (0, 0, 800, 600)
+
+
+def test_compute_offscreen_origin_stays_outside_all_displays():
+    assert compute_offscreen_origin([]) == (12000, 0)
+    assert compute_offscreen_origin([_display(1, width=1920)]) == (12000, 0)
+    dual = [
+        _display(1, left=0, width=1920, work_width=1920),
+        _display(2, primary=False, left=1920, width=1280, work_width=1280),
+    ]
+    assert compute_offscreen_origin(dual) == (12000, 0)
+    ultra_wide = [
+        _display(1, primary=False, left=18000, width=1920, work_left=18000, work_width=1920)
+    ]
+    origin = compute_offscreen_origin(ultra_wide)
+    assert origin == (18000 + 1920 + 200, 0)
+    assert origin[0] > 12000
+
+
+def test_manager_parks_offscreen_and_unpark_restores_saved_rect(monkeypatch):
+    display = _display(1, primary=True, width=1920, height=1080, work_width=1920, work_height=1040)
+    manager, backend, preview = _make_manager(monkeypatch, [display])
+    backend.add_window(111, "Notes - Notepad", rect=(20, 30, 800, 600))
+
+    parked = manager.park_window_offscreen(111)
+    assert parked == (12000, 0, 800, 600)
+    assert manager._saved_rects[111] == (20, 30, 800, 600)
+    assert manager._parked_hwnds == {111}
+    assert backend.windows[111]["rect"] == parked
+    assert backend.placed[-1] == (111, parked, True)
+
+    restored = manager.unpark_window(111)
+    assert restored == (20, 30, 800, 600)
+    assert manager._parked_hwnds == set()
+    assert manager._saved_rects == {}
+    assert backend.windows[111]["rect"] == (20, 30, 800, 600)
+    assert manager.unpark_window(111) is None
+
+
+def test_manager_offscreen_false_keeps_window_on_screen(monkeypatch):
+    display = _display(1, primary=True, width=1920, height=1080, work_width=1920, work_height=1040)
+    manager, backend, _preview = _make_manager(monkeypatch, [display])
+    backend.add_window(111, "Notes - Notepad", rect=(20, 30, 800, 600))
+
+    attached = manager.handle_op("attach", target="notepad", offscreen=False)
+    assert attached["ok"] is True
+    assert attached["parked_offscreen"] is False
+    assert attached["isolation"] == "visible_pip"
+    assert attached["rect"] == manager.workspace_rect
+    assert tuple(backend.windows[111]["rect"]) == manager.workspace_rect
+
+
+def test_manager_unpark_centers_originally_offscreen_window_on_primary(monkeypatch):
+    display = _display(1, primary=True, width=1920, height=1080, work_width=1920, work_height=1040)
+    manager, backend, preview = _make_manager(monkeypatch, [display])
+    backend.add_window(222, "Offscreen App", rect=(13000, 0, 800, 600))
+    manager._saved_rects[222] = (13000, 0, 800, 600)
+    manager._parked_hwnds.add(222)
+
+    result = manager.handle_op("unpark", target="222")
+    assert result["ok"] is True
+    assert result["restored"] is True
+    assert result["parked_offscreen"] is False
+    assert tuple(result["rect"]) == (560, 240, 800, 600)
+    assert backend.windows[222]["rect"] == (560, 240, 800, 600)
+    assert preview.close_calls == 0
+
+
+def test_manager_close_always_unparks_and_closes_pip(monkeypatch):
+    display = _display(1, primary=True, width=1920, height=1080, work_width=1920, work_height=1040)
+    manager, backend, preview = _make_manager(monkeypatch, [display])
+    backend.add_window(111, "Notes - Notepad", rect=(20, 30, 800, 600))
+    backend.add_window(222, "Calculator", rect=(50, 60, 700, 500), exe="calc.exe")
+
+    assert manager.handle_op("attach", target="notepad")["parked_offscreen"] is True
+    assert manager.handle_op("attach", target="calc.exe")["parked_offscreen"] is True
+    assert manager._parked_hwnds == {111, 222}
+
+    closed = manager.handle_op("close")
+    assert closed["ok"] is True
+    assert closed["restored"] == 2
+    assert closed["parked_offscreen"] is False
+    assert closed["pip_open"] is False
+    assert closed["workspace_rect"] is None
+    assert manager._parked_hwnds == set()
+    assert preview.close_calls >= 1
+    assert backend.windows[111]["rect"][0] < 12000
+    assert backend.windows[222]["rect"][0] < 12000
+
+
+def test_manager_unified_response_contract_and_isolation(monkeypatch):
+    display = _display(1, primary=True, width=1920, height=1080, work_width=1920, work_height=1040)
+    manager, backend, _preview = _make_manager(monkeypatch, [display])
+    backend.add_window(111, "Notes - Notepad", rect=(20, 30, 800, 600))
+    required = {
+        "ok",
+        "op",
+        "mode",
+        "isolation",
+        "pip_open",
+        "pip_hwnd",
+        "source_hwnd",
+        "source_size",
+        "title",
+        "parked_offscreen",
+        "display_id",
+        "rect",
+    }
+    allowed_isolation = {"vdd", "offscreen_pip", "visible_pip", "rdp_child"}
+
+    created = manager.handle_op("create", mode="pip", height=400, width=640)
+    assert created["op"] == "create"
+    assert created["isolation"] == "offscreen_pip"
+    assert required <= set(created) and created["isolation"] in allowed_isolation
+
+    attached = manager.handle_op("attach", target="notepad")
+    assert required <= set(attached)
+    assert attached["isolation"] == "offscreen_pip"
+    assert attached["parked_offscreen"] is True
+
+    visible = manager.handle_op("attach", target="notepad", offscreen=False)
+    assert required <= set(visible)
+    assert visible["isolation"] == "visible_pip"
+    assert visible["parked_offscreen"] is False
+
+    unparked = manager.handle_op("unpark", target="notepad")
+    assert required <= set(unparked)
+
+    closed = manager.handle_op("close")
+    assert required <= set(closed)
+    assert closed["op"] == "close"
+
+    unknown = manager.handle_op("not-an-op")
+    assert required <= set(unknown)
+    assert unknown["ok"] is False
+
+    vdd_display = _display(
+        2,
+        primary=False,
+        is_virtual=True,
+        virtual_driver="MikeTheTech Virtual Display Driver",
+        left=1920,
+        work_left=1920,
+        width=1280,
+        work_width=1280,
+        height=1024,
+        work_height=1024,
+    )
+    manager, _backend, _preview = _make_manager(monkeypatch, [display, vdd_display])
+    vdd_created = manager.handle_op("create", mode="vdd")
+    assert required <= set(vdd_created)
+    assert vdd_created["isolation"] == "vdd"
+
+
+def test_manager_pip_title_never_falls_back_to_numeric_hwnd(monkeypatch):
+    assert format_pip_window_title("Notes - Notepad") == "Freefall PiP · Notes - Notepad"
+    assert format_pip_window_title("") == "Freefall PiP"
+    assert format_pip_window_title("Freefall PiP · Notes - Notepad") == "Freefall PiP · Notes - Notepad"
+
+    manager, backend, preview = _make_manager(monkeypatch, [_display(1, primary=True)])
+    backend.add_window(111, "", exe="notepad.exe", rect=(20, 30, 800, 600))
+    result = manager.handle_op("pip_open", target="111")
+    assert result["ok"] is True
+    assert result["title"] == "Freefall PiP"
+    assert preview.open_calls[-1][1] == "Freefall PiP"
+    assert "HWND" not in result["title"] and "111" not in result["title"]
+
+
+def test_pip_preview_update_thumbnail_dest_letterboxes_with_source_size(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class FakeUser32:
+        def GetClientRect(self, _hwnd, rect_ptr):
+            rect = rect_ptr._obj
+            rect.left = 0
+            rect.top = 0
+            rect.right = 800
+            rect.bottom = 600
+            return 1
+
+    class FakeDwm:
+        def DwmQueryThumbnailSourceSize(self, thumb, size_ptr):
+            captured["queried_thumb"] = int(thumb.value or 0) if hasattr(thumb, "value") else int(thumb or 0)
+            size = size_ptr._obj
+            size.cx = 1280
+            size.cy = 720
+            return 0
+
+        def DwmUpdateThumbnailProperties(self, thumb, props_ptr):
+            props = props_ptr._obj
+            captured["updated_thumb"] = int(thumb.value or 0) if hasattr(thumb, "value") else int(thumb or 0)
+            captured["dest"] = (
+                props.rcDestination.left,
+                props.rcDestination.top,
+                props.rcDestination.right,
+                props.rcDestination.bottom,
+            )
+            captured["flags"] = props.dwFlags
+            return 0
+
+    fake_runtime = types.SimpleNamespace(user32=FakeUser32(), dwmapi=FakeDwm())
+    monkeypatch.setattr(pip_module, "_get_win32", lambda: fake_runtime)
+    preview = PipPreviewWindow()
+    preview._thumbnail = 77
+
+    assert preview._update_thumbnail_dest(1234) is True
+    assert captured["queried_thumb"] == 77
+    assert captured["updated_thumb"] == 77
+    assert captured["dest"] == (0, 75, 800, 525)
+    assert int(captured["flags"]) & pip_module.DWM_TNP_RECTDESTINATION
+
+
+@pytest.mark.parametrize(
+    ("launched_exe", "window_title", "window_pid"),
+    [
+        ("calc.exe", "Calculator", 2222),
+        ("mspaint.exe", "Untitled - Paint", 2222),
+        ("notepad.exe", "Untitled - Notepad", 2222),
+        (r"C:\Tools\custom.exe", "Unrelated window", 1111),
+    ],
+)
+def test_windows_backend_launch_detects_new_window_when_alias_pid_exits(
+    monkeypatch, launched_exe, window_title, window_pid
+):
+    state = {
+        "windows": {
+            100: {"pid": 999, "title": window_title},
+        }
+    }
+
+    class FakeUser32:
+        def __init__(self, win_state):
+            self.state = win_state
+
+        @staticmethod
+        def _int(handle):
+            return int(handle.value or 0) if hasattr(handle, "value") else int(handle or 0)
+
+        def IsWindowVisible(self, handle):
+            return 1 if self._int(handle) in self.state["windows"] else 0
+
+        def IsWindow(self, handle):
+            return 1 if self._int(handle) in self.state["windows"] else 0
+
+        def IsIconic(self, _handle):
+            return 0
+
+        def GetWindowTextLengthW(self, handle):
+            info = self.state["windows"].get(self._int(handle), {})
+            return len(str(info.get("title", "")))
+
+        def GetWindowTextW(self, handle, buffer, _maxcount):
+            info = self.state["windows"].get(self._int(handle), {})
+            buffer.value = str(info.get("title", ""))
+            return len(buffer.value)
+
+        def GetClassNameW(self, _handle, buffer, _maxcount):
+            buffer.value = "FakeTopLevelWindow"
+            return len(buffer.value)
+
+        def GetWindowThreadProcessId(self, handle, pid_ptr):
+            info = self.state["windows"].get(self._int(handle), {})
+            pid_ptr._obj.value = int(info.get("pid", 0))
+            return 1
+
+        def GetWindow(self, _handle, _cmd):
+            return 0
+
+        def GetWindowRect(self, handle, rect_ptr):
+            rect = rect_ptr._obj
+            rect.left = 10
+            rect.top = 20
+            rect.right = 810
+            rect.bottom = 620
+            return 1
+
+        def EnumWindows(self, proc, lparam):
+            for hwnd in list(self.state["windows"]):
+                if not proc(hwnd, lparam):
+                    break
+            return 1
+
+    class FakeKernel32:
+        def OpenProcess(self, *_args):
+            return 0
+
+        def CreateToolhelp32Snapshot(self, *_args):
+            return 0
+
+    fake_user32 = FakeUser32(state)
+    fake_runtime = types.SimpleNamespace(
+        user32=fake_user32,
+        kernel32=FakeKernel32(),
+        ENUMWINDOWSPROC=lambda fn: fn,
+        get_window_long=lambda _handle, _index: 0,
+    )
+
+    class FakeProcess:
+        pid = 1111
+
+    def fake_popen(command, startupinfo=None):
+        state["windows"][200] = {
+            "pid": window_pid,
+            "title": window_title,
+        }
+        return FakeProcess()
+
+    monkeypatch.setattr(pip_module.subprocess, "STARTUPINFO", lambda: types.SimpleNamespace(dwFlags=0, wShowWindow=0), raising=False)
+    monkeypatch.setattr(pip_module.subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
+    monkeypatch.setattr(pip_module.subprocess, "Popen", fake_popen)
+
+    backend = pip_module._WindowsWorkspaceBackend.__new__(pip_module._WindowsWorkspaceBackend)
+    backend._runtime = fake_runtime
+    result = backend.launch_app(launched_exe, [], timeout_s=0.5)
+
+    assert result["hwnd"] == 200
+    assert result["pid"] == 1111
+    assert result["title"] == window_title
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only live Win32/DWM smoke test")
@@ -641,6 +992,7 @@ def test_windows_live_detect_displays_rdp_and_dwm_pip_smoke():
         assert preview.is_open is True
         assert preview.hwnd and preview.hwnd != source_hwnd
         assert preview.source_hwnd == source_hwnd
+        assert preview.title == "Freefall PiP · Freefall PiP Live Smoke Source"
 
         deadline = time.monotonic() + 2.0
         source_size = None

@@ -908,13 +908,14 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
     w = sub.add_parser("workspace", help="manage parallel Windows VDD and PiP workspaces")
-    w.add_argument("op", nargs="?", default="status", choices=["status", "pip-open", "pip-close", "vdd"],
+    w.add_argument("op", nargs="?", default="status", choices=["status", "pip-open", "pip-close", "unpark", "vdd"],
                    help="workspace operation (default: status)")
     w.add_argument("--json", action="store_true", help="print status as JSON")
-    w.add_argument("--target", help="target window or app name for pip-open")
+    w.add_argument("--target", help="target window or app name for pip-open/unpark")
     w.add_argument("--width", type=int, default=640)
     w.add_argument("--height", type=int, default=400)
     w.add_argument("--display-id", type=int)
+    w.add_argument("--visible", action="store_true", help="keep the PiP target on-screen instead of parking it off-screen")
     w.set_defaults(func=cmd_workspace)
     return p
 
@@ -1009,6 +1010,7 @@ def cmd_workspace(args) -> int:
             return 1
         return 0
     manager = workspace_mod.get_default_manager()
+    offscreen = not bool(getattr(args, "visible", False))
     if op == "pip_open":
         result = manager.handle_op(
             "pip_open",
@@ -1017,9 +1019,12 @@ def cmd_workspace(args) -> int:
             display_id=args.display_id,
             width=args.width,
             height=args.height,
+            offscreen=offscreen,
         )
     elif op == "pip_close":
         result = manager.handle_op("pip_close")
+    elif op == "unpark":
+        result = manager.handle_op("unpark", target=args.target)
     elif op == "vdd":
         result = manager.handle_op(
             "create",
