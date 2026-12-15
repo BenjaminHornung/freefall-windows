@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use bytes::Bytes;
 use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient, SessionHandle};
 use freefall_core::commands::{
     parse_command_line, ExpectTarget, MouseButton, ParsedCommand, SemanticTarget,
@@ -16,7 +17,7 @@ use freefall_core::media::HEADER_LEN;
 use freefall_core::protocol::{
     AxActResultData, AxElement, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem,
     DisplayInfo, MediaFrameMetaData, OcrResultData, SessionCreateData, WindowOpResultData,
-    WorkspaceResultData,
+    VoiceModeData, VoicePttEventData, WorkspaceResultData,
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
@@ -152,6 +153,11 @@ pub enum UiBridgeEvent {
     Error(String),
     Disconnected,
     WorkspaceStatus(serde_json::Value),
+    VoiceState {
+        state: String,
+        mode: String,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +174,13 @@ pub enum UiCommand {
         width: Option<i32>,
         height: Option<i32>,
     },
+    VoicePttStart,
+    VoicePttStop,
+    VoiceSetMode {
+        mode: String,
+        profile: String,
+    },
+    VoiceAudioPcm(Vec<u8>),
 }
 
 pub fn find_freefall_brain_executable() -> PathBuf {
@@ -923,6 +936,7 @@ pub async fn run_client_session(
     let mut last_ax_targets: HashMap<String, AxTargetBox> = HashMap::new();
     let mut scale_buf: Vec<u8> = Vec::new();
     let (_hook_handle, mut interrupt_rx) = start_interrupt_hooks()?;
+    let mut voice_mode = String::from("ptt");
 
     let ocr_worker = Arc::new(OcrWorker::new());
     let ocr_bg_enabled = std::env::var("FREEFALL_OCR_BG").as_deref() != Ok("0");
@@ -1068,6 +1082,65 @@ pub async fn run_client_session(
                     UiCommand::Disconnect => {
                         let _ = handle.close().await;
                         break;
+                    }
+                    UiCommand::VoicePttStart => {
+                        handle
+                            .send_event(
+                                "voice.ptt",
+                                serde_json::to_value(VoicePttEventData {
+                                    active: true,
+                                    mode: voice_mode.clone(),
+                                })?,
+                            )
+                            .await?;
+                        let _ = ui_tx.send(UiBridgeEvent::VoiceState {
+                            state: "recording".to_string(),
+                            mode: voice_mode.clone(),
+                            detail: "Push-to-talk active".to_string(),
+                        });
+                    }
+                    UiCommand::VoicePttStop => {
+                        handle
+                            .send_event(
+                                "voice.ptt",
+                                serde_json::to_value(VoicePttEventData {
+                                    active: false,
+                                    mode: voice_mode.clone(),
+                                })?,
+                            )
+                            .await?;
+                        let _ = ui_tx.send(UiBridgeEvent::VoiceState {
+                            state: "transcribing".to_string(),
+                            mode: voice_mode.clone(),
+                            detail: "Push-to-talk released".to_string(),
+                        });
+                    }
+                    UiCommand::VoiceSetMode { mode, profile } => {
+                        handle
+                            .send_event(
+                                "voice.mode",
+                                serde_json::to_value(VoiceModeData {
+                                    mode: mode.clone(),
+                                    profile: profile.clone(),
+                                })?,
+                            )
+                            .await?;
+                        voice_mode = mode.clone();
+                        let detail = if profile.is_empty() {
+                            format!("Voice mode set to {mode}")
+                        } else {
+                            format!("Voice mode set to {mode} ({profile})")
+                        };
+                        let _ = ui_tx.send(UiBridgeEvent::VoiceState {
+                            state: "idle".to_string(),
+                            mode,
+                            detail,
+                        });
+                    }
+                    UiCommand::VoiceAudioPcm(pcm) => {
+                        if !pcm.is_empty() {
+                            handle.send_pcm16_audio(Bytes::from(pcm)).await?;
+                        }
                     }
                 }
             }
@@ -1792,6 +1865,9 @@ pub async fn run_client_session(
                         }
                         BrainEvent::TaskUpdated { task_id, state, title, .. } => {
                             let _ = ui_tx.send(UiBridgeEvent::Log(format!("Task {task_id}: [{state}] {title}")));
+                        }
+                        BrainEvent::VoiceState { state, mode, detail } => {
+                            let _ = ui_tx.send(UiBridgeEvent::VoiceState { state, mode, detail });
                         }
                         _ => {}
                     }
