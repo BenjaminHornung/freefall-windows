@@ -19,6 +19,8 @@ pub enum OverlayBuddyState {
     Hold,
     Error,
     Landed,
+    Recording,
+    Transcribing,
 }
 
 impl OverlayBuddyState {
@@ -32,6 +34,8 @@ impl OverlayBuddyState {
             Self::Hold => "Hold",
             Self::Error => "Error",
             Self::Landed => "Landed",
+            Self::Recording => "Listening · Mic",
+            Self::Transcribing => "Transcribing...",
         }
     }
 }
@@ -52,6 +56,14 @@ pub fn state_from_label(label: &str) -> OverlayBuddyState {
     if has_any(&["land", "done", "complete", "success", "finished"]) {
         return OverlayBuddyState::Landed;
     }
+    if has_any(&["transcrib", "transcri"]) {
+        return OverlayBuddyState::Transcribing;
+    }
+    if has_any(&["recording", "record", "live mic", "mic live"])
+        || (normalized.contains("listen") && normalized.contains("mic"))
+    {
+        return OverlayBuddyState::Recording;
+    }
     if has_any(&["hold", "confirm", "approv", "wait"]) {
         return OverlayBuddyState::Hold;
     }
@@ -60,7 +72,6 @@ pub fn state_from_label(label: &str) -> OverlayBuddyState {
         "work",
         "plan",
         "reason",
-        "transcrib",
         "rout",
         "analy",
         "inspect",
@@ -92,6 +103,8 @@ fn state_color(state: OverlayBuddyState) -> (u8, u8, u8) {
         OverlayBuddyState::Hold => HOLD_AMBER,
         OverlayBuddyState::Error => CUTAWAY_RED,
         OverlayBuddyState::Landed => LANDED_GREEN,
+        OverlayBuddyState::Recording => CUTAWAY_RED,
+        OverlayBuddyState::Transcribing => SKY_BLUE,
     }
 }
 
@@ -102,6 +115,8 @@ fn ink_accent_for_state(state: OverlayBuddyState) -> (u8, u8, u8) {
         OverlayBuddyState::Hold => HOLD_AMBER,
         OverlayBuddyState::Error => CUTAWAY_RED,
         OverlayBuddyState::Landed => LANDED_GREEN,
+        OverlayBuddyState::Recording => CUTAWAY_RED,
+        OverlayBuddyState::Transcribing => SKY_BLUE,
         OverlayBuddyState::Idle | OverlayBuddyState::Thinking | OverlayBuddyState::Acting => {
             CANOPY_ORANGE
         }
@@ -120,6 +135,40 @@ const INK_FADE_IN_MS: u64 = 80;
 const INK_FADE_OUT_MS: u64 = 220;
 #[cfg_attr(not(windows), allow(dead_code))]
 const THINKING_PERIOD_MS: u64 = 1200;
+#[cfg_attr(not(windows), allow(dead_code))]
+const RECORDING_PERIOD_MS: u64 = 1000;
+#[cfg_attr(not(windows), allow(dead_code))]
+const TRANSCRIBING_PERIOD_MS: u64 = 1200;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn animation_period_ms(state: OverlayBuddyState) -> u64 {
+    match state {
+        OverlayBuddyState::Thinking => THINKING_PERIOD_MS,
+        OverlayBuddyState::Recording => RECORDING_PERIOD_MS,
+        OverlayBuddyState::Transcribing => TRANSCRIBING_PERIOD_MS,
+        _ => 0,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn animation_phase(state: OverlayBuddyState, now_ms: u64) -> f32 {
+    let period = animation_period_ms(state);
+    if period == 0 {
+        0.0
+    } else {
+        (now_ms % period) as f32 / period as f32
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn animation_phase_step(state: OverlayBuddyState, now_ms: u64) -> u8 {
+    let period = animation_period_ms(state);
+    if period == 0 {
+        0
+    } else {
+        ((now_ms % period) * 30 / period) as u8
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct CursorState {
@@ -325,7 +374,12 @@ impl OverlayAnimator {
             || !self.ripples.is_empty()
             || !self.ink_rects.is_empty()
             || self.speech.is_some()
-            || self.buddy_state == OverlayBuddyState::Thinking
+            || matches!(
+                self.buddy_state,
+                OverlayBuddyState::Thinking
+                    | OverlayBuddyState::Recording
+                    | OverlayBuddyState::Transcribing
+            )
     }
 
     pub fn is_cursor_visible(&self, now_ms: u64) -> bool {
@@ -682,6 +736,113 @@ impl Canvas {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
+    fn stroke_polyline(
+        &mut self,
+        points: &[(f32, f32)],
+        width: f32,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        if points.len() < 2 || !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let half = width * 0.5;
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for &(x, y) in points {
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let pad = half + 1.0;
+        let x0 = (min_x - pad).floor().max(0.0) as i32;
+        let y0 = (min_y - pad).floor().max(0.0) as i32;
+        let x1 = (max_x + pad).ceil().min(self.width as f32) as i32;
+        let y1 = (max_y + pad).ceil().min(self.height as f32) as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let mut nearest = f32::MAX;
+                for segment in points.windows(2) {
+                    let (ax, ay) = segment[0];
+                    let (bx, by) = segment[1];
+                    let (ex, ey) = (bx - ax, by - ay);
+                    let length_sq = (ex * ex + ey * ey).max(1e-6);
+                    let t = (((px - ax) * ex + (py - ay) * ey) / length_sq).clamp(0.0, 1.0);
+                    nearest = nearest.min((px - ax - ex * t).hypot(py - ay - ey * t));
+                }
+                let coverage = (half + 0.5 - nearest).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_coverage(x, y, rgb, coverage * alpha);
+                }
+            }
+        }
+    }
+
+    /// Sweeps a soft, rounded-rectangle-clipped shimmer band across `left..right`.
+    /// Used by the Sky-Blue Transcribing HUD pill without spilling past its AA edge.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rounded_rect_shimmer(
+        &mut self,
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        radius: f32,
+        phase: f32,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        if right <= left || bottom <= top || !(alpha > 0.0) {
+            return;
+        }
+        let width = right - left;
+        let phase = if phase.is_finite() {
+            phase.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        let radius = radius
+            .max(0.0)
+            .min(width * 0.5)
+            .min((bottom - top) * 0.5);
+        let band_center = left + width * phase;
+        let band_half = (width * 0.22).clamp(18.0, 56.0);
+        let x0 = (left - 1.0).floor().max(0.0) as i32;
+        let y0 = (top - 1.0).floor().max(0.0) as i32;
+        let x1 = (right + 1.0).ceil().min(self.width as f32) as i32;
+        let y1 = (bottom + 1.0).ceil().min(self.height as f32) as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let sd = rounded_rect_distance(px, py, left, top, right, bottom, radius);
+                let inside = (0.5 - sd).clamp(0.0, 1.0);
+                if inside <= 0.0 {
+                    continue;
+                }
+                let distance = (px - band_center).abs() / band_half;
+                if distance >= 1.0 {
+                    continue;
+                }
+                let t = 1.0 - distance;
+                let band = t * t * (3.0 - 2.0 * t);
+                if band > 0.0 {
+                    self.blend_coverage(x, y, rgb, inside * band * alpha);
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn draw_rounded_shadow(
         &mut self,
         left: f32,
@@ -757,12 +918,23 @@ pub fn render_drop_cursor_bgra(size: u32, state: OverlayBuddyState, shimmer_phas
         0.0
     };
     let thinking = state == OverlayBuddyState::Thinking;
+    let transcribing = state == OverlayBuddyState::Transcribing;
+    let recording = state == OverlayBuddyState::Recording;
+    let shimmer_ring = thinking || transcribing;
+    let recording_pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
+    let shimmer_rgb = if transcribing {
+        mix_rgb(SKY_BLUE, (255, 255, 255), 0.55)
+    } else {
+        (255, 255, 255)
+    };
+    let recording_rgb = mix_rgb(CUTAWAY_RED, CANOPY_ORANGE, recording_pulse);
     let samples: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
 
     for py in 0..size {
         for px in 0..size {
             let mut shadow_sum = 0.0_f32;
             let mut shimmer_sum = 0.0_f32;
+            let mut recording_halo_sum = 0.0_f32;
             let mut white_sum = 0.0_f32;
             let mut fill_sum = 0.0_f32;
 
@@ -779,28 +951,45 @@ pub fn render_drop_cursor_bgra(size: u32, state: OverlayBuddyState, shimmer_phas
                 white_sum += (0.5 - sd_px).clamp(0.0, 1.0);
                 fill_sum += (0.5 - (sd_px + outline_width * scale)).clamp(0.0, 1.0);
 
-                if thinking {
+                if shimmer_ring {
                     let dx = lx - DROP_BULB_CENTER.0;
                     let dy = ly - DROP_BULB_CENTER.1;
                     let distance = dx.hypot(dy);
                     let ring_sd = ((distance - 10.8).abs() - 0.35) * scale;
                     let ring_cov = (0.5 - ring_sd).clamp(0.0, 1.0);
                     let angle = dy.atan2(dx);
-                    let arc =
-                        0.35 + 0.65 * (0.5 + 0.5 * (angle - phase * std::f32::consts::TAU).cos());
+                    let wave = 0.5 + 0.5 * (angle - phase * std::f32::consts::TAU).cos();
+                    let arc = if thinking {
+                        0.35 + 0.65 * wave
+                    } else {
+                        0.15 + 0.85 * wave * wave
+                    };
                     shimmer_sum += ring_cov * arc;
+                }
+                if recording {
+                    let dx = lx - DROP_BULB_CENTER.0;
+                    let dy = ly - DROP_BULB_CENTER.1;
+                    let distance = dx.hypot(dy);
+                    let halo_radius = 10.6 + 0.8 * recording_pulse;
+                    let halo_sd = ((distance - halo_radius).abs() - 0.55) * scale;
+                    let halo_cov = (0.5 - halo_sd).clamp(0.0, 1.0);
+                    recording_halo_sum += halo_cov * (0.35 + 0.65 * recording_pulse);
                 }
             }
 
             let shadow_alpha = (shadow_sum * 0.25) * 0.34;
             let shimmer_alpha = (shimmer_sum * 0.25) * 0.45;
+            let recording_alpha = (recording_halo_sum * 0.25) * 0.55;
             let white_alpha = white_sum * 0.25;
             let fill_alpha = fill_sum * 0.25;
             let x = px as i32;
             let y = py as i32;
             canvas.blend_coverage(x, y, (0, 0, 0), shadow_alpha);
-            if thinking {
-                canvas.blend_coverage(x, y, (255, 255, 255), shimmer_alpha);
+            if shimmer_ring {
+                canvas.blend_coverage(x, y, shimmer_rgb, shimmer_alpha);
+            }
+            if recording {
+                canvas.blend_coverage(x, y, recording_rgb, recording_alpha);
             }
             canvas.blend_coverage(x, y, (255, 255, 255), white_alpha);
             if fill_alpha > 0.0 {
@@ -1026,10 +1215,11 @@ mod platform {
     };
 
     use super::{
-        composite_bgra, compute_effect_bounds, cursor_sprite_origin, ink_accent_for_state,
-        place_hud_top_right, render_drop_cursor_bgra, render_ink_rect_bgra,
-        render_ripple_and_trail_bgra, state_color, Canvas, OverlayAnimator, OverlayBuddyState,
-        HUD_BACKDROP, THINKING_PERIOD_MS,
+        animation_phase, animation_phase_step, composite_bgra, compute_effect_bounds,
+        cursor_sprite_origin, ink_accent_for_state, mix_rgb, place_hud_top_right,
+        render_drop_cursor_bgra, render_ink_rect_bgra, render_ripple_and_trail_bgra, state_color,
+        Canvas, OverlayAnimator, OverlayBuddyState, CANOPY_ORANGE, CUTAWAY_RED, HUD_BACKDROP,
+        SKY_BLUE,
     };
 
     const WM_APP_WAKE: u32 = WM_APP + 51;
@@ -1087,6 +1277,7 @@ mod platform {
         end: (f32, f32),
         ink_rect: [i32; 4],
         speech_done: bool,
+        transcribing_done: bool,
         acting_done: bool,
         ink_done: bool,
         click_done: bool,
@@ -1184,11 +1375,7 @@ mod platform {
 
             if let Some((cx, cy)) = snapshot.cursor_position(now_ms) {
                 let (ox, oy) = cursor_sprite_origin(cx, cy, CURSOR_SPRITE_SIZE);
-                let phase = if snapshot.buddy_state() == OverlayBuddyState::Thinking {
-                    (now_ms % THINKING_PERIOD_MS) as f32 / THINKING_PERIOD_MS as f32
-                } else {
-                    0.0
-                };
+                let phase = animation_phase(snapshot.buddy_state(), now_ms);
                 let sprite =
                     render_drop_cursor_bgra(CURSOR_SPRITE_SIZE, snapshot.buddy_state(), phase);
                 composite_bgra(
@@ -1237,11 +1424,7 @@ mod platform {
 
         fn render_hud(&mut self, snapshot: &OverlayAnimator, now_ms: u64) -> Result<()> {
             let speech = snapshot.speech_text_at(now_ms).map(sanitize_single_line);
-            let phase_step = if snapshot.buddy_state() == OverlayBuddyState::Thinking {
-                ((now_ms % THINKING_PERIOD_MS) * 30 / THINKING_PERIOD_MS) as u8
-            } else {
-                0
-            };
+            let phase_step = animation_phase_step(snapshot.buddy_state(), now_ms);
             let key = HudKey {
                 label: snapshot.status_label().to_string(),
                 metrics: snapshot.metrics().to_string(),
@@ -1320,8 +1503,11 @@ mod platform {
             {
                 let mut animator = self.shared.animator();
                 animator.set_speech(String::new(), 0, now);
-                animator.set_status("Listening".to_string(), OverlayBuddyState::Listening);
-                animator.set_metrics("demo | 60 fps".to_string());
+                animator.set_status(
+                    "Listening · Mic".to_string(),
+                    OverlayBuddyState::Recording,
+                );
+                animator.set_metrics("mic | 60 fps".to_string());
                 animator.move_cursor(start.0.round() as i32, start.1.round() as i32, 420, now);
             }
             self.demo = Some(DemoState {
@@ -1331,6 +1517,7 @@ mod platform {
                 end,
                 ink_rect,
                 speech_done: false,
+                transcribing_done: false,
                 acting_done: false,
                 ink_done: false,
                 click_done: false,
@@ -1362,8 +1549,17 @@ mod platform {
                     animator.set_speech("Ready on Windows 11".to_string(), 1400, now_ms);
                     demo.speech_done = true;
                 }
+                if !demo.transcribing_done && elapsed >= 560 {
+                    animator.set_status(
+                        "Transcribing...".to_string(),
+                        OverlayBuddyState::Transcribing,
+                    );
+                    animator.set_metrics("stt | 60 fps".to_string());
+                    demo.transcribing_done = true;
+                }
                 if !demo.acting_done && elapsed >= 780 {
                     animator.set_status("Acting".to_string(), OverlayBuddyState::Acting);
+                    animator.set_metrics("drive | 60 fps".to_string());
                     demo.acting_done = true;
                 }
                 if !demo.ink_done && elapsed >= 840 {
@@ -1422,6 +1618,33 @@ mod platform {
             .collect()
     }
 
+    fn draw_live_mic_glyph(canvas: &mut Canvas, cx: f32, cy: f32, rgb: (u8, u8, u8)) {
+        // Capsule, lower cradle arc, stem and foot, all on the SDF canvas so the
+        // live-mic indicator stays crisp at 1x/2x scaling.
+        canvas.fill_rounded_rect(cx - 2.4, cy - 6.2, cx + 2.4, cy + 1.0, 2.4, rgb, 1.0);
+        let radius = 4.3;
+        let center_y = cy - 0.6;
+        let cradle: Vec<(f32, f32)> = (0..=10)
+            .map(|step| {
+                let t = step as f32 / 10.0;
+                let angle = std::f32::consts::PI * (0.10 + 0.80 * t);
+                (cx + radius * angle.cos(), center_y + radius * angle.sin())
+            })
+            .collect();
+        canvas.stroke_polyline(&cradle, 1.4, rgb, 1.0);
+        let stem_top = center_y + radius - 0.3;
+        canvas.fill_rounded_rect(cx - 0.7, stem_top, cx + 0.7, stem_top + 2.4, 0.7, rgb, 1.0);
+        canvas.fill_rounded_rect(
+            cx - 2.8,
+            stem_top + 1.9,
+            cx + 2.8,
+            stem_top + 2.9,
+            0.5,
+            rgb,
+            1.0,
+        );
+    }
+
     fn build_hud_pixels(
         label: &str,
         metrics: &str,
@@ -1476,28 +1699,88 @@ mod platform {
 
         let dot_x = (HUD_MARGIN + 18) as f32;
         let dot_y = (HUD_MARGIN + HUD_PILL_H / 2) as f32;
-        let phase = if state == OverlayBuddyState::Thinking {
-            (now_ms % THINKING_PERIOD_MS) as f32 / THINKING_PERIOD_MS as f32
+        let phase = animation_phase(state, now_ms);
+        let pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
+        let is_thinking = state == OverlayBuddyState::Thinking;
+        let is_recording = state == OverlayBuddyState::Recording;
+        let is_transcribing = state == OverlayBuddyState::Transcribing;
+        let recording_rgb = mix_rgb(CUTAWAY_RED, CANOPY_ORANGE, 0.25 + 0.55 * pulse);
+        let transcribing_pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU * 2.0).sin();
+
+        if is_transcribing {
+            // Sky-Blue shimmer sweeps inside the pill without spilling over the
+            // anti-aliased edge, paired with a brighter Sky-Blue border pulse.
+            canvas.fill_rounded_rect_shimmer(
+                pill_left + 1.0,
+                pill_top + 1.0,
+                pill_right - 1.0,
+                pill_bottom - 1.0,
+                pill_radius - 1.0,
+                phase,
+                SKY_BLUE,
+                0.30,
+            );
+            canvas.stroke_rounded_rect(
+                pill_left,
+                pill_top,
+                pill_right,
+                pill_bottom,
+                pill_radius,
+                1.0,
+                SKY_BLUE,
+                0.28 + 0.28 * pulse,
+            );
+        } else if is_recording {
+            canvas.stroke_rounded_rect(
+                pill_left,
+                pill_top,
+                pill_right,
+                pill_bottom,
+                pill_radius,
+                1.0,
+                recording_rgb,
+                0.30 + 0.40 * pulse,
+            );
+        }
+
+        let (halo_radius, halo_alpha, halo_rgb) = if is_recording {
+            (6.4 + 2.2 * pulse, 0.15 + 0.34 * pulse, recording_rgb)
+        } else if is_transcribing {
+            (
+                6.2 + 1.6 * transcribing_pulse,
+                0.16 + 0.28 * transcribing_pulse,
+                SKY_BLUE,
+            )
+        } else if is_thinking {
+            (6.2 + 1.7 * pulse, 0.16 + 0.30 * pulse, state_rgb)
         } else {
-            0.0
+            (6.4, 0.22, state_rgb)
         };
-        let pulse = if state == OverlayBuddyState::Thinking {
-            0.5 + 0.5 * (phase * std::f32::consts::TAU).sin()
+        if is_recording {
+            canvas.stroke_ring(
+                dot_x,
+                dot_y,
+                8.6 + 2.6 * pulse,
+                1.2,
+                recording_rgb,
+                0.30 * (1.0 - 0.55 * pulse),
+            );
+        } else if is_transcribing {
+            canvas.stroke_ring(
+                dot_x,
+                dot_y,
+                8.2 + 1.8 * transcribing_pulse,
+                1.1,
+                SKY_BLUE,
+                0.24 * (1.0 - 0.5 * transcribing_pulse),
+            );
+        }
+        canvas.fill_circle(dot_x, dot_y, halo_radius, halo_rgb, halo_alpha);
+        if is_recording {
+            draw_live_mic_glyph(&mut canvas, dot_x, dot_y, recording_rgb);
         } else {
-            0.0
-        };
-        let halo_radius = if state == OverlayBuddyState::Thinking {
-            6.2 + 1.7 * pulse
-        } else {
-            6.4
-        };
-        let halo_alpha = if state == OverlayBuddyState::Thinking {
-            0.16 + 0.30 * pulse
-        } else {
-            0.22
-        };
-        canvas.fill_circle(dot_x, dot_y, halo_radius, state_rgb, halo_alpha);
-        canvas.fill_circle(dot_x, dot_y, 4.0, state_rgb, 1.0);
+            canvas.fill_circle(dot_x, dot_y, 4.0, state_rgb, 1.0);
+        }
 
         if has_speech {
             let speech_left = HUD_MARGIN as f32;
@@ -2216,6 +2499,36 @@ mod platform {
                 "GDI label text should be visible in the HUD"
             );
         }
+
+        #[test]
+        fn hud_voice_states_pulse_and_shimmer() {
+            for (state, label, period) in [
+                (
+                    OverlayBuddyState::Recording,
+                    "Listening · Mic",
+                    super::super::RECORDING_PERIOD_MS,
+                ),
+                (
+                    OverlayBuddyState::Transcribing,
+                    "Transcribing...",
+                    super::super::TRANSCRIBING_PERIOD_MS,
+                ),
+            ] {
+                let (width, height, start) =
+                    build_hud_pixels(label, "mic | 60 fps", state, None, period / 4);
+                let (_, _, mid) =
+                    build_hud_pixels(label, "mic | 60 fps", state, None, period * 3 / 4);
+                assert_eq!(start.len(), width as usize * height as usize * 4);
+                for (index, pixel) in start.chunks_exact(4).enumerate() {
+                    let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
+                    assert!(b <= a && g <= a && r <= a, "HUD pixel {index}: {b},{g},{r},{a}");
+                }
+                assert_ne!(
+                    start, mid,
+                    "{state:?} HUD indicator must animate across its pulse period"
+                );
+            }
+        }
     }
 }
 
@@ -2383,7 +2696,19 @@ mod tests {
         assert_eq!(state_from_label("Working"), OverlayBuddyState::Thinking);
         assert_eq!(
             state_from_label("transcribing"),
-            OverlayBuddyState::Thinking
+            OverlayBuddyState::Transcribing
+        );
+        assert_eq!(
+            state_from_label("Transcribing..."),
+            OverlayBuddyState::Transcribing
+        );
+        assert_eq!(
+            state_from_label("Recording..."),
+            OverlayBuddyState::Recording
+        );
+        assert_eq!(
+            state_from_label("Listening · Mic"),
+            OverlayBuddyState::Recording
         );
         assert_eq!(state_from_label("Acting"), OverlayBuddyState::Acting);
         assert_eq!(state_from_label("Clicking"), OverlayBuddyState::Acting);
@@ -2406,6 +2731,8 @@ mod tests {
             OverlayBuddyState::Hold,
             OverlayBuddyState::Error,
             OverlayBuddyState::Landed,
+            OverlayBuddyState::Recording,
+            OverlayBuddyState::Transcribing,
         ];
         for state in states {
             let pixels = render_drop_cursor_bgra(28, state, 0.25);
@@ -2444,6 +2771,26 @@ mod tests {
         let ring_pixel_a = pixel_at(&thinking_a, 28, 26, 16);
         let ring_pixel_idle = pixel_at(&idle, 28, 26, 16);
         assert!(ring_pixel_a[3] > ring_pixel_idle[3]);
+
+        let recording_a = render_drop_cursor_bgra(28, OverlayBuddyState::Recording, 0.25);
+        let recording_b = render_drop_cursor_bgra(28, OverlayBuddyState::Recording, 0.75);
+        let transcribing_a = render_drop_cursor_bgra(28, OverlayBuddyState::Transcribing, 0.25);
+        let transcribing_b = render_drop_cursor_bgra(28, OverlayBuddyState::Transcribing, 0.75);
+        for buffer in [
+            &recording_a,
+            &recording_b,
+            &transcribing_a,
+            &transcribing_b,
+        ] {
+            assert_premultiplied_bgra(buffer);
+        }
+        assert_ne!(recording_a, recording_b, "recording pulse must animate");
+        assert_ne!(
+            transcribing_a, transcribing_b,
+            "transcribing shimmer must animate"
+        );
+        assert_eq!(state_color(OverlayBuddyState::Recording), CUTAWAY_RED);
+        assert_eq!(state_color(OverlayBuddyState::Transcribing), SKY_BLUE);
     }
 
     #[test]
@@ -2498,6 +2845,18 @@ mod tests {
         assert!(thinking.tick(0));
         thinking.set_status("Idle".to_string(), OverlayBuddyState::Idle);
         assert!(!thinking.tick(16));
+
+        let mut recording = OverlayAnimator::new();
+        recording.set_status(
+            "Listening · Mic".to_string(),
+            OverlayBuddyState::Recording,
+        );
+        assert!(recording.tick(0));
+        assert!(recording.tick(500));
+        recording.set_status("Transcribing...".to_string(), OverlayBuddyState::Transcribing);
+        assert!(recording.tick(1000));
+        recording.set_status("Idle".to_string(), OverlayBuddyState::Idle);
+        assert!(!recording.tick(1016));
     }
 
     #[test]
