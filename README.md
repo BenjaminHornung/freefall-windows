@@ -307,11 +307,16 @@ Fresh local measurements (`PyTorch 2.10.0+cu128`, `nvJPEG CUDA` enabled, without
 | Component / Benchmark | Mode / Config | Weights | Peak VRAM | Latency (p50 / p95) | Notes |
 |---|---|---:|---:|---:|---|
 | **Rust** `bench-capture` (`1920x1200 -> 1366x854`) | DXGI + D3D11 downscale | — | — | **`8.11 ms` / `9.20 ms`** | `-60.2%` vs legacy `20.37 ms`; idle gate `0.001 ms` |
-| **Rust** `bench-ocr-index` lookup | Spatial OCR index | — | — | **`0.147 ms`** | Sub-millisecond cached lookup |
+| **Rust** UIA hot-cache query (`n=200`, 64 elements) | Always-hot COM cache | — | — | **`0.014 ms` / `0.019 ms`** | `<0.06 ms` max vs `50–500 ms` cold COM walk |
+| **Rust** `bench-ocr-index` lookup | Spatial OCR index | — | — | **`0.028 ms`** | Sub-millisecond cached lookup |
+| **Brain** Live CDP browser snapshot (persistent domains) | Zero-dep Chrome CDP | — | — | **`8.7 ms`** | `fill + click + eval` roundtrip `103.4 ms` |
 | **Brain** Live DWM PiP open (`DwmRegisterThumbnail`) | Zero-admin `pip` mode | — | — | **`15.8 ms`** | Hardware-composited thumbnail preview |
 | **Dexter** `doctor` synthetic probe (`cuda:0`) | `bf16` | — | — | **`0.53 ms` / `1.44 ms`** | `sm_120`, `nvjpeg_cuda=true` |
-| **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=none` | `2116.0 MB` | `2356.2 MB` | **`264.7 ms` / `284.6 ms`** | Fastest without `torchao` |
-| **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=int8` (PyTorch) | `1549.4 MB` (`-26.8%`) | `1792.8 MB` | **`310.8 ms` / `365.7 ms`** | `-23.9%` peak VRAM |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 15 runs) | `bf16`, `quantize=none`, `--cuda-graphs` | `2116.0 MB` | `2366.9 MB` | **`211.0 ms` / `216.6 ms`** | Fastest (`-20.3%` vs prior `264.7 ms` eager) |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 15 runs) | `bf16`, `quantize=fp8_w8a8`, `--cuda-graphs` | `1548.4 MB` (`-26.8%`) | `1807.1 MB` | **`218.1 ms` / `241.0 ms`** | Best 6 GB laptop balance (`-29.8%` faster than `int8`, bit-exact vs eager FP8) |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 15 runs) | `bf16`, `quantize=none` (eager) | `2116.0 MB` | `2356.2 MB` | **`246.5 ms` / `258.2 ms`** | Unquantized eager baseline |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 15 runs) | `bf16`, `quantize=fp8_w8a8` (eager) | `1548.4 MB` (`-26.8%`) | `1797.3 MB` | **`257.6 ms` / `272.2 ms`** | `torch._scaled_mm` FP8 Tensor Cores (`-53 ms` vs `int8`) |
+| **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=int8` (PyTorch) | `1549.4 MB` (`-26.8%`) | `1792.8 MB` | **`310.8 ms` / `365.7 ms`** | Weight-only dequant overhead on compute-bound prefill |
 | **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=int4` (PyTorch) | `1273.5 MB` (`-39.8%`) | `1511.5 MB` | **`340.3 ms` / `381.0 ms`** | `-35.8%` peak VRAM |
 | **Dexter-1-0.8B** checkpoint (`1366x768`, 10 runs) | `bf16`, `quantize=nvfp4` (PyTorch E2M1) | `1300.1 MB` (`-38.6%`) | `1570.6 MB` | **`421.4 ms` / `434.9 ms`** | `-33.3%` peak VRAM; hardware FP4 speedup requires `torchao` |
 

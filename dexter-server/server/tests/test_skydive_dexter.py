@@ -354,4 +354,3 @@ def test_synthetic_bench_captures_cuda_graph():
     assert report.cuda_graphs_active is True
     assert str(report.device).startswith("cuda")
     assert report.vram_peak_mb is not None
-
