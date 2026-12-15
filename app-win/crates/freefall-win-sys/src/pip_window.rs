@@ -100,6 +100,78 @@ pub fn compute_aspect_fit_rect(
     )
 }
 
+/// Margin in pixels between the PiP window and the target monitor work-area
+/// edges.
+pub const PIP_WINDOW_MARGIN: i32 = 24;
+
+/// Computes the bottom-right origin of a PiP window inside a monitor work
+/// area given as `[left, top, width, height]`.
+///
+/// The origin is clamped to the work-area origin so tiny or negative-origin
+/// work areas still yield valid coordinates that keep the window inside the
+/// monitor whenever the window fits.
+pub fn compute_pip_window_origin(
+    work_area: [i32; 4],
+    outer_w: i32,
+    outer_h: i32,
+    margin: i32,
+) -> (i32, i32) {
+    let [work_left, work_top, work_width, work_height] = work_area;
+    let work_right = i64::from(work_left) + i64::from(work_width);
+    let work_bottom = i64::from(work_top) + i64::from(work_height);
+    let margin = i64::from(margin.max(0));
+    let x = (work_right - i64::from(outer_w.max(0)) - margin).max(i64::from(work_left));
+    let y = (work_bottom - i64::from(outer_h.max(0)) - margin).max(i64::from(work_top));
+    (
+        x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    )
+}
+
+/// Returns the work area (`[left, top, width, height]`) of the monitor under
+/// the mouse cursor, falling back to the primary monitor's work area.
+#[cfg(windows)]
+fn active_cursor_work_area() -> [i32; 4] {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    fn primary_work_area() -> [i32; 4] {
+        let (left, top, right, bottom) = crate::displays::primary_work_area();
+        [
+            left,
+            top,
+            right.saturating_sub(left).max(1),
+            bottom.saturating_sub(top).max(1),
+        ]
+    }
+
+    unsafe {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_err() {
+            return primary_work_area();
+        }
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return primary_work_area();
+        }
+        let mut info = MONITORINFO::default();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return primary_work_area();
+        }
+        let width = info.rcWork.right.saturating_sub(info.rcWork.left);
+        let height = info.rcWork.bottom.saturating_sub(info.rcWork.top);
+        if width <= 0 || height <= 0 {
+            return primary_work_area();
+        }
+        [info.rcWork.left, info.rcWork.top, width, height]
+    }
+}
+
 /// Fixed height of the interactive bottom control bar in PiP client pixels.
 pub const FOOTER_HEIGHT: i32 = 38;
 /// Padding between the client edge and the thumbnail area.
@@ -256,7 +328,10 @@ mod stub_impl {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{compute_pip_layout, PipLayout};
+    use super::{
+        active_cursor_work_area, compute_pip_layout, compute_pip_window_origin, PipLayout,
+        PIP_WINDOW_MARGIN,
+    };
     use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::mem::{size_of, size_of_val};
@@ -675,25 +750,19 @@ mod win_impl {
     }
 
     fn compute_pip_rect(width: i32, height: i32) -> (i32, i32, i32, i32) {
-        let (left, top, right, bottom) = crate::displays::primary_work_area();
-        let work_w = (right - left).max(1);
-        let work_h = (bottom - top).max(1);
+        let [work_left, work_top, work_width, work_height] = active_cursor_work_area();
+        let work_w = work_width.max(1);
+        let work_h = work_height.max(1);
         let min_w = 160.min(work_w);
         let min_h = 90.min(work_h);
         let w = width.clamp(min_w, work_w);
         let h = height.clamp(min_h, work_h);
-        let margin_x = 16.min(work_w.saturating_sub(w) / 2).max(0);
-        let margin_y = 16.min(work_h.saturating_sub(h) / 2).max(0);
-        let x = right
-            .saturating_sub(w)
-            .saturating_sub(margin_x)
-            .max(left)
-            .min(right.saturating_sub(w).max(left));
-        let y = bottom
-            .saturating_sub(h)
-            .saturating_sub(margin_y)
-            .max(top)
-            .min(bottom.saturating_sub(h).max(top));
+        let (x, y) = compute_pip_window_origin(
+            [work_left, work_top, work_w, work_h],
+            w,
+            h,
+            PIP_WINDOW_MARGIN,
+        );
         (x, y, w, h)
     }
 
@@ -1602,6 +1671,34 @@ mod tests {
         assert!(right - left > 0 && bottom - top > 0);
         assert!((left - (301 - right)).abs() <= 1);
         assert!((top - (200 - bottom)).abs() <= 1);
+    }
+
+    #[test]
+    fn pip_origin_uses_bottom_right_with_margin_on_primary_monitor() {
+        assert_eq!(
+            compute_pip_window_origin([0, 0, 1920, 1040], 640, 400, PIP_WINDOW_MARGIN),
+            (1256, 616)
+        );
+    }
+
+    #[test]
+    fn pip_origin_supports_negative_origin_secondary_monitor() {
+        assert_eq!(
+            compute_pip_window_origin([-2560, -949, 2560, 1392], 640, 400, PIP_WINDOW_MARGIN),
+            (-664, 19)
+        );
+    }
+
+    #[test]
+    fn pip_origin_clamps_to_work_area_origin_for_tiny_work_areas() {
+        assert_eq!(
+            compute_pip_window_origin([100, 200, 300, 150], 640, 400, PIP_WINDOW_MARGIN),
+            (100, 200)
+        );
+        assert_eq!(
+            compute_pip_window_origin([-800, -600, 200, 100], 640, 400, PIP_WINDOW_MARGIN),
+            (-800, -600)
+        );
     }
 
     #[cfg(not(windows))]

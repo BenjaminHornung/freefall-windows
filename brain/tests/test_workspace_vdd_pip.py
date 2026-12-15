@@ -663,6 +663,91 @@ def test_compute_offscreen_origin_stays_outside_all_displays():
     assert origin[0] > 12000
 
 
+def test_compute_pip_window_origin_primary_secondary_and_tiny_work_areas():
+    assert pip_module.compute_pip_window_origin((0, 0, 1920, 1040), 640, 400) == (1256, 616)
+    assert pip_module.compute_pip_window_origin(
+        (-2560, -949, 2560, 1392), 640, 400, 24
+    ) == (-664, 19)
+    assert pip_module.compute_pip_window_origin(
+        (-2560, -949, 2560, 1392), 640, 400, 0
+    ) == (-640, 43)
+    assert pip_module.compute_pip_window_origin(
+        (100, 200, 300, 150), 640, 400, 24
+    ) == (100, 200)
+    assert pip_module.compute_pip_window_origin(
+        (-800, -600, 200, 100), 640, 400, 24
+    ) == (-800, -600)
+
+
+def test_active_cursor_work_area_uses_cursor_monitor_and_falls_back():
+    captured: dict[str, object] = {}
+
+    class FakeUser32:
+        def __init__(
+            self,
+            *,
+            cursor_ok: bool = True,
+            monitor: int = 0x1234,
+            info_ok: bool = True,
+        ) -> None:
+            self.cursor_ok = cursor_ok
+            self.monitor = monitor
+            self.info_ok = info_ok
+
+        def GetCursorPos(self, point_ptr):
+            if not self.cursor_ok:
+                return 0
+            point_ptr._obj.x = -300
+            point_ptr._obj.y = -200
+            return 1
+
+        def MonitorFromPoint(self, point, flags):
+            captured["point"] = (point.x, point.y)
+            captured["flags"] = flags
+            return self.monitor
+
+        def GetMonitorInfoW(self, monitor, info_ptr):
+            captured["monitor"] = getattr(monitor, "value", monitor)
+            if not self.info_ok:
+                return 0
+            work = info_ptr._obj.rcWork
+            work.left = -2560
+            work.top = -949
+            work.right = 0
+            work.bottom = 443
+            return 1
+
+        def SystemParametersInfoW(self, action, _param, ptr, _flags):
+            captured["spi_action"] = action
+            work = ctypes.cast(ptr, ctypes.POINTER(pip_module._RECT)).contents
+            work.left = 0
+            work.top = 0
+            work.right = 1920
+            work.bottom = 1040
+            return 1
+
+        def GetSystemMetrics(self, index):
+            return 1920 if index == 0 else 1080
+
+    runtime = types.SimpleNamespace(user32=FakeUser32())
+    assert pip_module._active_cursor_work_area(runtime) == (-2560, -949, 2560, 1392)
+    assert captured["point"] == (-300, -200)
+    assert captured["flags"] == pip_module.MONITOR_DEFAULTTONEAREST
+    assert captured["monitor"] == 0x1234
+
+    for failure in ("cursor", "monitor", "info"):
+        fake = FakeUser32(
+            cursor_ok=failure != "cursor",
+            monitor=0 if failure == "monitor" else 0x1234,
+            info_ok=failure != "info",
+        )
+        fallback = pip_module._active_cursor_work_area(
+            types.SimpleNamespace(user32=fake)
+        )
+        assert fallback == (0, 0, 1920, 1040)
+        assert captured["spi_action"] == pip_module.SPI_GETWORKAREA
+
+
 def test_manager_parks_offscreen_and_unpark_restores_saved_rect(monkeypatch):
     display = _display(1, primary=True, width=1920, height=1080, work_width=1920, work_height=1040)
     manager, backend, preview = _make_manager(monkeypatch, [display])
@@ -1344,3 +1429,18 @@ def test_windows_live_detect_displays_rdp_and_dwm_pip_smoke():
     assert preview.hwnd is None
     assert preview.source_hwnd is None
     assert preview.query_source_size() is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only live Win32 API test")
+def test_windows_live_active_cursor_work_area_matches_detected_display():
+    runtime = pip_module._get_win32()
+    work_rect = pip_module._active_cursor_work_area(runtime)
+    left, top, width, height = work_rect
+    assert width > 0 and height > 0
+    displays = detect_displays()
+    assert displays, "expected at least one active Windows display"
+    assert any(
+        (display.work_left, display.work_top, display.work_width, display.work_height)
+        == (left, top, width, height)
+        for display in displays
+    ), f"cursor work rect {work_rect} did not match any detected display"
