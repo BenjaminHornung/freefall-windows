@@ -2,7 +2,6 @@
 //! RDP child-session readiness inspection, and DWM PiP preview lifecycle.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -883,9 +882,9 @@ fn launch_window_matches(window: &WindowSummary, exe: &str) -> bool {
     if exe_low.is_empty() {
         return false;
     }
-    let exe_name = Path::new(&exe_low)
-        .file_name()
-        .and_then(|name| name.to_str())
+    let exe_name = exe_low
+        .rsplit(['\\', '/'])
+        .next()
         .unwrap_or(exe_low.as_str());
     let exe_stem = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
     if exe_stem.is_empty() {
