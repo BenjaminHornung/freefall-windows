@@ -4,7 +4,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import inspect
+import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -132,6 +135,218 @@ def _perm_checks() -> list[tuple[str, str, str]]:
     return _perm_checks_macos()
 
 
+def _dexter_pointer_active(cfg: Config) -> bool:
+    return cfg.pointer.strip().lower().partition(":")[0] == "dexter"
+
+
+def _windows_build_number() -> int | None:
+    try:
+        return int(sys.getwindowsversion().build)
+    except Exception:
+        return None
+
+
+def _windows_ocr_row() -> tuple[str, str, str]:
+    build = _windows_build_number()
+    if build is None or build >= 10240:
+        return ("Windows OCR", "ok", "Windows.Media.Ocr via native client")
+    return ("Windows OCR", "unavailable", f"needs Windows 10/11 (build {build})")
+
+
+def _cdp_browser_probe(
+    url: str = "http://127.0.0.1:9222/json/version", timeout: float = 0.3
+) -> dict | None:
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as response:
+            data = json.loads(response.read(65536).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _cdp_browser_candidates() -> list[tuple[str, str]]:
+    candidates: list[tuple[str, str]] = []
+    if sys.platform == "win32":
+        roots = [
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ]
+        relative = (
+            ("Chrome", Path("Google", "Chrome", "Application", "chrome.exe")),
+            ("Edge", Path("Microsoft", "Edge", "Application", "msedge.exe")),
+        )
+        for root in roots:
+            if not root:
+                continue
+            for name, tail in relative:
+                path = Path(root) / tail
+                if path.is_file():
+                    candidates.append((name, str(path)))
+    for command in ("lightpanda", "lightpanda.exe", "chrome", "chrome.exe", "msedge", "msedge.exe"):
+        found = shutil.which(command)
+        if not found:
+            continue
+        label = "Lightpanda" if command.startswith("lightpanda") else ("Chrome" if "chrome" in command else "Edge")
+        candidates.append((label, found))
+    unique: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for label, path in candidates:
+        key = path.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append((label, path))
+    return unique
+
+
+def _cdp_browser_row() -> tuple[str, str, str]:
+    info = _cdp_browser_probe()
+    found = _cdp_browser_candidates()
+    if info:
+        browser = str(info.get("Browser") or info.get("browser") or "CDP endpoint")
+        detail = f"live CDP at 127.0.0.1:9222 ({browser})"
+        if found:
+            detail += f"; {found[0][0]} binary found"
+        return ("CDP Browser", "ok", detail)
+    if found:
+        label, path = found[0]
+        return ("CDP Browser", "ok", f"{label} binary found ({path}); no live CDP on 127.0.0.1:9222")
+    return ("CDP Browser", "missing", "no Chrome/Edge/Lightpanda binary or live CDP at 127.0.0.1:9222")
+
+
+def _count_metric(value) -> int | str:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    return "?"
+
+
+def _workspace_metric(status: dict, count_keys: tuple[str, ...], list_keys: tuple[str, ...]) -> int | str:
+    for key in (*count_keys, *list_keys):
+        if key in status and status[key] is not None:
+            return _count_metric(status[key])
+    return "?"
+
+
+def _first_present(status: dict, keys: tuple[str, ...]):
+    for key in keys:
+        if key in status and status[key] is not None:
+            return status[key]
+    return None
+
+
+def _boolish_available(value) -> str:
+    if isinstance(value, dict):
+        for key in ("available", "ready", "supported", "enabled", "ok"):
+            if key in value and value[key] is not None:
+                return _boolish_available(value[key])
+        return "unknown"
+    if value is None:
+        return "unknown"
+    if isinstance(value, bool):
+        return "available" if value else "unavailable"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "yes", "1", "ok", "ready", "available", "supported", "enabled"}:
+            return "available"
+        if low in {"false", "no", "0", "unavailable", "unsupported", "disabled", ""}:
+            return "unavailable"
+        return value
+    return "available" if value else "unavailable"
+
+
+def _rdp_child_status(value) -> str:
+    if isinstance(value, dict):
+        for key in ("ready", "active", "enabled", "child_sessions_enabled", "rdp_enabled", "available"):
+            if key in value and value[key] is not None:
+                if key == "ready":
+                    return "ready" if value[key] else "not ready"
+                return "yes" if value[key] else "no"
+        return "unknown"
+    if value is None:
+        return "unknown"
+    if isinstance(value, (bool, int, float)):
+        return "yes" if value else "no"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "yes", "1", "active", "ready", "enabled"}:
+            return "yes"
+        if low in {"false", "no", "0", "inactive", "disabled", "", "none"}:
+            return "no"
+        return value
+    return str(value)
+
+
+def _workspace_row() -> tuple[str, str, str]:
+    try:
+        from .workspace import workspace_status
+    except ImportError:
+        status = None
+    else:
+        try:
+            status = workspace_status()
+            if inspect.isawaitable(status):
+                status = asyncio.run(status)
+        except Exception as exc:
+            return ("Workspace (VDD/PiP)", "error", f"workspace_status failed: {type(exc).__name__}: {exc}")
+    if status is not None and not isinstance(status, dict):
+        status = {"ok": True, "result": status}
+    if status is not None:
+        display_count = _workspace_metric(status, ("display_count", "displayCount"), ("displays", "monitors"))
+        vdd_count = _workspace_metric(
+            status,
+            ("vdd_count", "vddCount"),
+            ("virtual_displays", "vdd_displays", "vdds"),
+        )
+        if vdd_count == "?" and isinstance(status.get("vdd"), (bool, int, float, list, tuple, dict)):
+            vdd_count = _count_metric(status["vdd"])
+        dwm_value = _first_present(
+            status,
+            ("dwm_pip_supported", "dwm_pip_available", "dwm_pip", "pip_available", "pip_supported"),
+        )
+        if dwm_value is None and isinstance(status.get("pip"), (bool, dict)):
+            dwm_value = status["pip"]
+        dwm_pip = _boolish_available(dwm_value)
+        rdp_value = _first_present(status, ("rdp_child_session", "rdp_child", "rdp_session", "rdp"))
+        rdp_child = _rdp_child_status(rdp_value)
+        detail = f"displays: {display_count}, VDD: {vdd_count}, DWM PiP: {dwm_pip}, RDP child: {rdp_child}"
+        if status.get("error"):
+            return ("Workspace (VDD/PiP)", "error", f"{detail}; error: {status['error']}")
+        return ("Workspace (VDD/PiP)", "ok" if status.get("ok", True) else "error", detail)
+    try:
+        from .capture.displays import list_displays
+
+        display_count = len(list_displays())
+    except Exception as exc:
+        return (
+            "Workspace (VDD/PiP)",
+            "error",
+            f"displays: ?, VDD: ?, DWM PiP: unknown, RDP child: unknown "
+            f"(fallback failed: {type(exc).__name__}: {exc})",
+        )
+    return (
+        "Workspace (VDD/PiP)",
+        "ok" if display_count > 0 else "error",
+        f"displays: {display_count}, VDD: 0, DWM PiP: unknown, RDP child: unknown "
+        "(freefall.workspace not installed)",
+    )
+
+
+def _windows_capabilities() -> list[tuple[str, str, str]]:
+    return [
+        ("Windows UIA", "ok", "native COM UIAutomation (ax.query / ax.act)"),
+        _windows_ocr_row(),
+        _cdp_browser_row(),
+        _workspace_row(),
+    ]
+
+
 async def _ping(spec: str, cfg: Config) -> str:
     from .providers import get_provider
     from .providers.base import Message
@@ -210,19 +425,21 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
         fixes.append(f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
                      f"{host_app}, then quit and reopen it. Shortcut: "
                      f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'")
-    vendor, _ = split_spec(cfg.provider)
-    usable = bool(key_vendors) or bool(local_up)
-    if not usable:
-        fixes.append("No model is reachable: no API key in the environment and no local server running. Pick one: "
-                     "export OPENROUTER_API_KEY=... (one key, many models), or paste a key in Freefall.app > "
-                     "Settings > Models, or start Ollama (ollama serve). To try it with no model at all: "
-                     "freefall run --provider fake:demo --text hi")
-    elif not _vendor_has_key(cfg, cfg.provider):
-        env = KEY_ENV_FOR.get(vendor, f"the {vendor} key")
-        alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
-        hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
-        fixes.append(f"The configured model {cfg.provider} needs {env}, which is not set. "
-                     f"Export {env}=...{hint}.")
+    # Zero-API MCP + local Dexter mode needs no cloud model key.
+    if not _dexter_pointer_active(cfg):
+        vendor, _ = split_spec(cfg.provider)
+        usable = bool(key_vendors) or bool(local_up)
+        if not usable:
+            fixes.append("No model is reachable: no API key in the environment and no local server running. Pick one: "
+                         "export OPENROUTER_API_KEY=... (one key, many models), or paste a key in Freefall.app > "
+                         "Settings > Models, or start Ollama (ollama serve). To try it with no model at all: "
+                         "freefall run --provider fake:demo --text hi")
+        elif not _vendor_has_key(cfg, cfg.provider):
+            env = KEY_ENV_FOR.get(vendor, f"the {vendor} key")
+            alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
+            hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
+            fixes.append(f"The configured model {cfg.provider} needs {env}, which is not set. "
+                         f"Export {env}=...{hint}.")
     return fixes
 
 
@@ -232,6 +449,9 @@ def doctor_notes(cfg: Config) -> list[str]:
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
                      "That works; set OPENAI_API_KEY for a smarter one.")
+    if _dexter_pointer_active(cfg):
+        notes.append("Zero-API MCP + local Dexter mode works without cloud API keys: "
+                     "the MCP host plans tasks and the local Dexter server executes pointer moves.")
     return notes
 
 
@@ -279,6 +499,12 @@ def cmd_doctor(args) -> int:
     perms = _perm_checks()
     for name, status, why in perms:
         print(f"  {name:<17} {status:<14} {why}")
+    if sys.platform == "win32":
+        print("\nWindows capabilities:")
+        capabilities = _windows_capabilities()
+        width = max(len(name) for name, _status, _why in capabilities) + 2
+        for name, cap_status, why in capabilities:
+            print(f"  {name:<{width}} {cap_status:<12} {why}")
     try:
         from .capture.displays import cursor_position, list_displays
 
@@ -681,6 +907,15 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
+    w = sub.add_parser("workspace", help="manage parallel Windows VDD and PiP workspaces")
+    w.add_argument("op", nargs="?", default="status", choices=["status", "pip-open", "pip-close", "vdd"],
+                   help="workspace operation (default: status)")
+    w.add_argument("--json", action="store_true", help="print status as JSON")
+    w.add_argument("--target", help="target window or app name for pip-open")
+    w.add_argument("--width", type=int, default=640)
+    w.add_argument("--height", type=int, default=400)
+    w.add_argument("--display-id", type=int)
+    w.set_defaults(func=cmd_workspace)
     return p
 
 
@@ -732,6 +967,76 @@ def cmd_serve(args):
 def cmd_mcp(args):
     from .mcp import run
     run(args.http)
+
+
+def _format_workspace_status(status) -> str:
+    if not isinstance(status, dict):
+        return str(status)
+    display_count = _workspace_metric(status, ("display_count",), ("displays", "monitors"))
+    vdd_count = _workspace_metric(status, ("vdd_count",), ("virtual_displays", "vdd_displays", "vdds"))
+    dwm_pip = _boolish_available(
+        _first_present(status, ("dwm_pip_supported", "dwm_pip_available", "dwm_pip", "pip_available"))
+    )
+    rdp_child = _rdp_child_status(_first_present(status, ("rdp_child_session", "rdp_child", "rdp_session", "rdp")))
+    lines = [
+        f"displays: {display_count}",
+        f"VDD: {vdd_count}",
+        f"DWM PiP: {dwm_pip}",
+        f"RDP child: {rdp_child}",
+    ]
+    recommended = status.get("recommended_mode")
+    if recommended:
+        lines.append(f"recommended mode: {recommended}")
+    return "\n".join(lines)
+
+
+def cmd_workspace(args) -> int:
+    try:
+        from . import workspace as workspace_mod
+    except ImportError:
+        print("workspace support is unavailable in this build (freefall.workspace not installed)", file=sys.stderr)
+        return 2
+    op = (args.op or "status").replace("-", "_")
+    if op == "status":
+        status = workspace_mod.workspace_status()
+        if inspect.isawaitable(status):
+            status = asyncio.run(status)
+        if args.json:
+            print(json.dumps(status, indent=2, sort_keys=True, default=str))
+        else:
+            print(_format_workspace_status(status))
+        if isinstance(status, dict) and status.get("ok") is False:
+            return 1
+        return 0
+    manager = workspace_mod.get_default_manager()
+    if op == "pip_open":
+        result = manager.handle_op(
+            "pip_open",
+            mode="pip",
+            target=args.target,
+            display_id=args.display_id,
+            width=args.width,
+            height=args.height,
+        )
+    elif op == "pip_close":
+        result = manager.handle_op("pip_close")
+    elif op == "vdd":
+        result = manager.handle_op(
+            "create",
+            mode="vdd",
+            display_id=args.display_id,
+            width=args.width,
+            height=args.height,
+        )
+    else:
+        print(f"unknown workspace op {args.op!r}", file=sys.stderr)
+        return 2
+    if inspect.isawaitable(result):
+        result = asyncio.run(result)
+    print(json.dumps(result, indent=2, sort_keys=True, default=str))
+    if isinstance(result, dict) and result.get("ok") is False:
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

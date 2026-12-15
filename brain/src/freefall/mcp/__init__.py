@@ -259,6 +259,30 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         )
 
     @m.tool()
+    async def freefall_workspace(
+        op: Literal["status", "create", "launch", "attach", "pip_open", "pip_close", "close"] = "status",
+        mode: Literal["auto", "vdd", "pip", "rdp-child"] = "auto",
+        target: str | None = None,
+        exe: str | None = None,
+        args: list[str] | None = None,
+        display_id: int | None = None,
+        width: int = 640,
+        height: int = 400,
+    ) -> dict:
+        """Manage parallel Windows Virtual Display (VDD) and live Picture-in-Picture (PiP) workspaces."""
+        return await bridge.call(
+            "workspace",
+            subop=op,
+            mode=mode,
+            target=target,
+            exe=exe,
+            args=args,
+            display_id=display_id,
+            width=width,
+            height=height,
+        )
+
+    @m.tool()
     async def freefall_clipboard(
         op: Literal["read", "write"] = "read",
         text: str | None = None,

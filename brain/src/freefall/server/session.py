@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import inspect
 import json
 import math
 import os
@@ -74,6 +75,7 @@ class Session:
         self.guard_stopped = False
         self._pointer = None
         self._cdp = None
+        self._workspace_manager = None
         self.recent_events = deque(maxlen=16)
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
@@ -297,6 +299,8 @@ class Session:
             case "window.op.result":
                 self.resolve(d["req_id"], d)
             case "clipboard.result":
+                self.resolve(d["req_id"], d)
+            case "workspace.result":
                 self.resolve(d["req_id"], d)
             case "window.event":
                 self.recent_events.append(dict(d))
@@ -636,6 +640,46 @@ class Session:
                 user32.CloseClipboard()
         raise ValueError("clipboard requires connected Windows client or Windows host")
 
+    async def _local_workspace_op(self, sub: str, **args):
+        try:
+            from .. import workspace as workspace_mod
+
+            manager = workspace_mod.get_default_manager()
+        except (ImportError, AttributeError) as exc:
+            return {
+                "ok": False,
+                "error": f"workspace support unavailable: {type(exc).__name__}: {exc}",
+            }
+        self._workspace_manager = manager
+        result = manager.handle_op(
+            sub,
+            mode=str(args.get("mode") or "auto"),
+            target=args.get("target"),
+            exe=args.get("exe"),
+            args=list(args.get("args") or []),
+            display_id=args.get("display_id"),
+            width=int(args.get("width") or 640),
+            height=int(args.get("height") or 400),
+        )
+        if inspect.isawaitable(result):
+            result = await result
+        return result if isinstance(result, dict) else {"ok": True, "result": result}
+
+    async def _close_workspace(self):
+        manager, self._workspace_manager = self._workspace_manager, None
+        if manager is None:
+            return
+        for name in ("close_pip", "close_all", "close", "shutdown"):
+            closer = getattr(manager, name, None)
+            if callable(closer):
+                try:
+                    result = closer()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:
+                    self.last_error = f"workspace close: {type(exc).__name__}: {exc}"[:300]
+                return
+
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard
         keeps dropping frames until they arrive."""
@@ -692,6 +736,7 @@ class Session:
         if self._pointer is not None and hasattr(self._pointer, "close"):
             await self._pointer.close()
             self._pointer = None
+        await self._close_workspace()
         if self.capture:
             self.capture.stop()
         self.tasks.close()
@@ -892,6 +937,26 @@ class Session:
                                 self.display = did
                     return reply or {"ok": False, "error": "window.op timed out"}
                 return await self._local_window_op(sub, **args)
+            case "workspace":
+                sub = str(args.get("subop") or "status")
+                if "workspace.vdd_pip" in self.capabilities and not self.local:
+                    key = "wsp_" + uuid.uuid4().hex
+                    reply = await self.request(
+                        key,
+                        "workspace.op",
+                        10.0,
+                        req_id=key,
+                        op=sub,
+                        mode=str(args.get("mode") or "auto"),
+                        target=args.get("target"),
+                        exe=args.get("exe"),
+                        args=list(args.get("args") or []),
+                        display_id=args.get("display_id"),
+                        width=int(args.get("width") or 640),
+                        height=int(args.get("height") or 400),
+                    )
+                    return reply or {"ok": False, "error": "workspace.op timed out"}
+                return await self._local_workspace_op(sub, **args)
             case "clipboard":
                 sub = str(args.get("subop") or "read")
                 if "clipboard.op" in self.capabilities and not self.local:
