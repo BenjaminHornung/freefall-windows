@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from .._win32 import ensure_dpi_aware
 from . import vdd
+from .rdp_child import RDP_DEFAULT_TITLE, RdpChildSessionWindow
 
 # Window styles / messages / placement flags.
 WS_CAPTION = 0x00C00000
@@ -2228,10 +2229,14 @@ class VirtualWorkspaceManager:
         *,
         backend: Any | None = None,
         preview: PipPreviewWindow | Any | None = None,
+        rdp_child: RdpChildSessionWindow | Any | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._backend = backend if backend is not None else _get_default_backend()
         self.pip = preview if preview is not None else PipPreviewWindow()
+        self.rdp_child = (
+            rdp_child if rdp_child is not None else RdpChildSessionWindow()
+        )
         self.mode: str = mode if mode in self.VALID_MODES else "pip"
         self.workspace_rect: tuple[int, int, int, int] | None = None
         self.attached_hwnds: list[int] = []
@@ -2354,6 +2359,7 @@ class VirtualWorkspaceManager:
         except Exception:
             pass
         self._reset_workspace_state()
+        self._close_rdp_child()
         close_fn = getattr(self.pip, "close", None)
         if callable(close_fn):
             try:
@@ -2373,6 +2379,11 @@ class VirtualWorkspaceManager:
                 "active_hwnd": active_hwnd,
                 "pip_open": bool(getattr(self.pip, "is_open", False)),
                 "pip_hwnd": getattr(self.pip, "hwnd", None),
+                "rdp_open": bool(getattr(self.rdp_child, "is_open", False)),
+                "rdp_hwnd": getattr(self.rdp_child, "hwnd", None),
+                "rdp_child_session_id": getattr(
+                    self.rdp_child, "child_session_id", None
+                ),
                 "source_hwnd": source_hwnd,
                 "parked_offscreen": bool(
                     (active_hwnd is not None and int(active_hwnd) in self._parked_hwnds)
@@ -2380,6 +2391,30 @@ class VirtualWorkspaceManager:
                     or bool(self._parked_hwnds)
                 ),
             }
+
+    def _rdp_child_state(self) -> dict[str, Any]:
+        return {
+            "rdp_open": bool(getattr(self.rdp_child, "is_open", False)),
+            "rdp_hwnd": getattr(self.rdp_child, "hwnd", None),
+            "rdp_child_session_id": getattr(
+                self.rdp_child, "child_session_id", None
+            ),
+        }
+
+    def _open_rdp_child(self, width: int, height: int, title: str) -> None:
+        opened = self.rdp_child.open(int(width), int(height), title)
+        if opened is False:
+            raise RuntimeError("RdpChildSessionWindow.open returned False")
+
+    def _close_rdp_child(self) -> str | None:
+        close_fn = getattr(self.rdp_child, "close", None)
+        if not callable(close_fn):
+            return None
+        try:
+            close_fn()
+            return None
+        except Exception as exc:
+            return str(exc)
 
     def find_window_by_target(self, target: str) -> int | None:
         return self._backend.find_window(target)
@@ -2591,26 +2626,41 @@ class VirtualWorkspaceManager:
 
         displays = list(vdd.detect_displays() or [])
         virtual_displays = [display for display in displays if display.is_virtual]
+        rdp_status: vdd.RdpChildSessionStatus | None = None
+        fallback_from: str | None = None
+        fallback_reason: str | None = None
+
         if requested == "auto":
-            if virtual_displays:
+            rdp_status = vdd.detect_rdp_child_session_support()
+            if rdp_status.ready:
+                selected_mode = "rdp-child"
+            elif virtual_displays:
                 selected_mode = "vdd"
             elif displays:
                 selected_mode = "pip"
             else:
-                return {"ok": False, "error": "no displays available"}
-            rdp_status: vdd.RdpChildSessionStatus | None = None
+                return {
+                    "ok": False,
+                    "mode": "auto",
+                    "rdp_child_session": rdp_status.to_dict(),
+                    "error": "no displays available",
+                }
         else:
             selected_mode = requested
-            rdp_status = None
 
         if selected_mode == "rdp-child":
-            rdp_status = vdd.detect_rdp_child_session_support()
+            if rdp_status is None:
+                rdp_status = vdd.detect_rdp_child_session_support()
             if not rdp_status.ready:
                 return {
                     "ok": False,
                     "mode": "rdp-child",
                     "rdp_child_session": rdp_status.to_dict(),
-                    "error": f"RDP child sessions are not ready: {rdp_status.note}",
+                    "error": (
+                        f"RDP child sessions are not ready: {rdp_status.note}. "
+                        "Run .\\scripts\\setup-rdp-pip.ps1 -Enable in an Administrator "
+                        "PowerShell, or use mode=\"auto\" for automatic fallback to vdd/pip."
+                    ),
                 }
         elif selected_mode == "vdd" and not virtual_displays:
             return {
@@ -2629,6 +2679,61 @@ class VirtualWorkspaceManager:
                 "error": error or "unable to select a workspace display",
             }
 
+        if selected_mode == "rdp-child":
+            try:
+                self._open_rdp_child(width, height, RDP_DEFAULT_TITLE)
+            except Exception as exc:
+                self._close_rdp_child()
+                failure_reason = str(exc)
+                if requested != "auto":
+                    return {
+                        "ok": False,
+                        "mode": "rdp-child",
+                        "rdp_child_session": (
+                            rdp_status.to_dict() if rdp_status is not None else None
+                        ),
+                        "error": (
+                            "failed to open RDP child session PiP: "
+                            f"{failure_reason}"
+                        ),
+                    }
+                fallback_from = "rdp-child"
+                fallback_reason = failure_reason
+                if virtual_displays:
+                    selected_mode = "vdd"
+                elif displays:
+                    selected_mode = "pip"
+                else:
+                    return {
+                        "ok": False,
+                        "mode": "rdp-child",
+                        "rdp_child_session": (
+                            rdp_status.to_dict() if rdp_status is not None else None
+                        ),
+                        "fallback_from": fallback_from,
+                        "fallback_reason": fallback_reason,
+                        "error": (
+                            "RDP child session failed and no fallback display "
+                            "is available"
+                        ),
+                    }
+                display, rect, error = self._select_display_and_rect(
+                    displays, selected_mode, display_id, width, height
+                )
+                if error or display is None or rect is None:
+                    return {
+                        "ok": False,
+                        "mode": selected_mode,
+                        "rdp_child_session": (
+                            rdp_status.to_dict() if rdp_status is not None else None
+                        ),
+                        "fallback_from": fallback_from,
+                        "fallback_reason": fallback_reason,
+                        "error": (
+                            error or "unable to select a fallback workspace display"
+                        ),
+                    }
+
         try:
             self.unpark_all()
         except Exception:
@@ -2637,6 +2742,8 @@ class VirtualWorkspaceManager:
             self.pip.close()
         except Exception:
             pass
+        if selected_mode != "rdp-child":
+            self._close_rdp_child()
         with self._lock:
             self.mode = selected_mode
             self.display_id = int(display.id)
@@ -2652,8 +2759,8 @@ class VirtualWorkspaceManager:
             "display_id": display.id,
             "workspace_rect": self.workspace_rect,
             "rect": self.workspace_rect,
-            "pip_open": False,
-            "pip_hwnd": None,
+            "pip_open": bool(getattr(self.pip, "is_open", False)),
+            "pip_hwnd": getattr(self.pip, "hwnd", None),
             "source_hwnd": None,
             "source_size": None,
             "title": None,
@@ -2661,8 +2768,13 @@ class VirtualWorkspaceManager:
             "display": display.to_dict(),
             "active": active,
         }
+        result.update(self._rdp_child_state())
         if rdp_status is not None:
             result["rdp_child_session"] = rdp_status.to_dict()
+        if fallback_from is not None:
+            result["fallback_from"] = fallback_from
+        if fallback_reason is not None:
+            result["fallback_reason"] = fallback_reason
         return result
 
     def _ensure_workspace(
@@ -2897,6 +3009,9 @@ class VirtualWorkspaceManager:
                     "active_hwnd": active["active_hwnd"],
                     "pip_open": active["pip_open"],
                     "pip_hwnd": active["pip_hwnd"],
+                    "rdp_open": active["rdp_open"],
+                    "rdp_hwnd": active["rdp_hwnd"],
+                    "rdp_child_session_id": active["rdp_child_session_id"],
                     "source_hwnd": active["source_hwnd"],
                     "source_size": None,
                     "title": getattr(self.pip, "title", None) or None,
@@ -2918,6 +3033,7 @@ class VirtualWorkspaceManager:
                 self.pip.close()
             except Exception:
                 pass
+            self._close_rdp_child()
             self._reset_workspace_state()
             return {
                 "ok": True,
@@ -2931,6 +3047,11 @@ class VirtualWorkspaceManager:
                 "active_hwnd": None,
                 "pip_open": bool(getattr(self.pip, "is_open", False)),
                 "pip_hwnd": getattr(self.pip, "hwnd", None),
+                "rdp_open": bool(getattr(self.rdp_child, "is_open", False)),
+                "rdp_hwnd": getattr(self.rdp_child, "hwnd", None),
+                "rdp_child_session_id": getattr(
+                    self.rdp_child, "child_session_id", None
+                ),
                 "source_hwnd": None,
                 "source_size": None,
                 "title": None,
@@ -3134,6 +3255,9 @@ class VirtualWorkspaceManager:
                 self.pip.close()
             except Exception as exc:
                 error = str(exc)
+            rdp_error = self._close_rdp_child()
+            if rdp_error:
+                error = f"{error}; {rdp_error}" if error else rdp_error
             with self._lock:
                 parked_any = bool(self._parked_hwnds)
             result = {
@@ -3144,6 +3268,11 @@ class VirtualWorkspaceManager:
                 "workspace_rect": self.workspace_rect,
                 "pip_open": bool(getattr(self.pip, "is_open", False)),
                 "pip_hwnd": getattr(self.pip, "hwnd", None),
+                "rdp_open": bool(getattr(self.rdp_child, "is_open", False)),
+                "rdp_hwnd": getattr(self.rdp_child, "hwnd", None),
+                "rdp_child_session_id": getattr(
+                    self.rdp_child, "child_session_id", None
+                ),
                 "source_hwnd": getattr(self.pip, "source_hwnd", None),
                 "source_size": None,
                 "title": getattr(self.pip, "title", None) or None,
@@ -3281,4 +3410,5 @@ class VirtualWorkspaceManager:
             self.pip.close()
         except Exception:
             pass
+        self._close_rdp_child()
         self._reset_workspace_state()

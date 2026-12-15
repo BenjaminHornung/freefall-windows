@@ -10,6 +10,7 @@ import ctypes
 import os
 import re
 import sys
+import threading
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -50,9 +51,33 @@ class RdpChildSessionStatus:
     child_sessions_enabled: bool
     ready: bool
     note: str
+    atl_present: bool = False
+    prog_id: str | None = None
+    child_session_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+class _GUID(ctypes.Structure):
+    """Windows GUID layout for read-only COM class/interface probes."""
+
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+_IID_IUNKNOWN = _GUID(
+    0x00000000,
+    0x0000,
+    0x0000,
+    (ctypes.c_ubyte * 8)(0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46),
+)
+_MSTSCAX_PROGID_VERSIONS: tuple[int, ...] = tuple(range(13, 7, -1))
+_WTS_INVALID_SESSION_ID = 0xFFFFFFFF
 
 
 # Canonical product label -> case-insensitive adapter/device substrings.  More
@@ -297,6 +322,169 @@ def _read_registry_dword(winreg_module: Any, hive: Any, path: str, value_name: s
             pass
 
 
+def _query_wts_child_sessions_enabled() -> bool | None:
+    """Call wtsapi32!WTSIsChildSessionsEnabled(BOOL*) read-only."""
+    if sys.platform != "win32":
+        return None
+    try:
+        wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        fn = wtsapi32.WTSIsChildSessionsEnabled
+        fn.argtypes = [ctypes.POINTER(ctypes.c_int32)]
+        fn.restype = ctypes.c_int32
+        enabled = ctypes.c_int32(0)
+        if not fn(ctypes.byref(enabled)):
+            return None
+        return bool(enabled.value)
+    except Exception:
+        return None
+
+
+def _query_wts_child_session_id() -> int | None:
+    """Call wtsapi32!WTSGetChildSessionId(ULONG*) read-only."""
+    if sys.platform != "win32":
+        return None
+    try:
+        wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        fn = wtsapi32.WTSGetChildSessionId
+        fn.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+        fn.restype = ctypes.c_int32
+        session_id = ctypes.c_uint32(0)
+        if not fn(ctypes.byref(session_id)):
+            return None
+        value = int(session_id.value)
+        if value == _WTS_INVALID_SESSION_ID:
+            return None
+        return value
+    except Exception:
+        return None
+
+
+def _resolve_progid_clsid(prog_id: str, ole32: Any, clsid_type: Any) -> Any | None:
+    try:
+        ole32.CLSIDFromProgID.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(clsid_type)]
+        ole32.CLSIDFromProgID.restype = ctypes.c_int32
+        clsid = clsid_type()
+        if ole32.CLSIDFromProgID(prog_id, ctypes.byref(clsid)) != 0:
+            return None
+        return clsid
+    except Exception:
+        return None
+
+
+def _probe_mstscax_progids_creatable(prog_ids: list[str]) -> list[bool] | None:
+    """Probe which registered MsTscAx ProgIDs can be instantiated read-only."""
+    if sys.platform != "win32" or not prog_ids:
+        return None
+
+    result: list[bool] = [False] * len(prog_ids)
+    completed = False
+
+    def worker() -> None:
+        nonlocal completed
+        initialized = False
+        try:
+            ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            ole32.CoInitializeEx.restype = ctypes.c_int32
+            ole32.CoUninitialize.argtypes = []
+            ole32.CoUninitialize.restype = None
+            ole32.CoCreateInstance.argtypes = [
+                ctypes.POINTER(_GUID),
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(_GUID),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ole32.CoCreateInstance.restype = ctypes.c_int32
+            hr_init = ole32.CoInitializeEx(None, 0x2)
+            initialized = hr_init in (0, 1)
+            for index, prog_id in enumerate(prog_ids):
+                clsid = _resolve_progid_clsid(prog_id, ole32, _GUID)
+                if clsid is None:
+                    continue
+                unknown = ctypes.c_void_p()
+                hr = ole32.CoCreateInstance(
+                    ctypes.byref(clsid),
+                    None,
+                    1,  # CLSCTX_INPROC_SERVER
+                    ctypes.byref(_IID_IUNKNOWN),
+                    ctypes.byref(unknown),
+                )
+                if hr == 0 and unknown.value:
+                    result[index] = True
+                    try:
+                        vtable = ctypes.cast(
+                            unknown.value, ctypes.POINTER(ctypes.c_void_p)
+                        )[0]
+                        release_addr = ctypes.cast(
+                            vtable, ctypes.POINTER(ctypes.c_void_p)
+                        )[2]
+                        ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(
+                            release_addr
+                        )(unknown.value)
+                    except Exception:
+                        pass
+            completed = True
+        except Exception:
+            completed = False
+        finally:
+            if initialized:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    thread = threading.Thread(target=worker, name="FreefallRdpComProbe", daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    if thread.is_alive() or not completed:
+        return None
+    return result
+
+
+def _progid_registered(winreg_module: Any, prog_id: str) -> bool:
+    try:
+        key = winreg_module.OpenKey(
+            winreg_module.HKEY_CLASSES_ROOT, prog_id, 0, winreg_module.KEY_READ
+        )
+    except OSError:
+        return False
+    try:
+        winreg_module.CloseKey(key)
+    except OSError:
+        pass
+    return True
+
+
+def detect_mstscax_progid(
+    winreg_module: Any | None = None,
+) -> tuple[str | None, list[str]]:
+    """Return (usable newest ProgID, all registered ProgIDs) read-only."""
+    if sys.platform != "win32":
+        return None, []
+    if winreg_module is None:
+        try:
+            import winreg as winreg_module
+        except Exception:
+            return None, []
+
+    registered = [
+        f"MsTscAx.MsTscAx.{version}"
+        for version in _MSTSCAX_PROGID_VERSIONS
+        if _progid_registered(winreg_module, f"MsTscAx.MsTscAx.{version}")
+    ]
+    if not registered:
+        return None, []
+
+    creatable = _probe_mstscax_progids_creatable(registered)
+    if creatable is None:
+        return registered[0], registered
+    for prog_id, is_creatable in zip(registered, creatable):
+        if is_creatable:
+            return prog_id, registered
+    return None, registered
+
+
 def detect_rdp_child_session_support() -> RdpChildSessionStatus:
     """Inspect RDP child-session readiness read-only (never changes registry)."""
     if sys.platform != "win32":
@@ -323,6 +511,8 @@ def detect_rdp_child_session_support() -> RdpChildSessionStatus:
         system_root = os.environ.get("SystemRoot", r"C:\Windows")
         mstscax_path = os.path.join(system_root, "System32", "mstscax.dll")
         mstscax_present = os.path.isfile(mstscax_path)
+        atl_path = os.path.join(system_root, "System32", "atl.dll")
+        atl_present = os.path.isfile(atl_path)
 
         deny_connections = _read_registry_dword(
             winreg,
@@ -330,41 +520,79 @@ def detect_rdp_child_session_support() -> RdpChildSessionStatus:
             r"SYSTEM\CurrentControlSet\Control\Terminal Server",
             "fDenyTSConnections",
         )
-        child_sessions = _read_registry_dword(
-            winreg,
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Terminal Server Client",
-            "EnableChildSessions",
-        )
+        wts_enabled = _query_wts_child_sessions_enabled()
+        if wts_enabled is None:
+            registry_child_sessions = _read_registry_dword(
+                winreg,
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Terminal Server Client",
+                "EnableChildSessions",
+            )
+            child_sessions_enabled = bool(registry_child_sessions)
+            if registry_child_sessions is None:
+                registry_child_label = "not configured"
+            else:
+                registry_child_label = (
+                    "enabled" if child_sessions_enabled else "disabled"
+                )
+        else:
+            child_sessions_enabled = wts_enabled
+            registry_child_label = ""
+        child_session_id = _query_wts_child_session_id()
 
+        prog_id, registered_prog_ids = detect_mstscax_progid(winreg)
         rdp_enabled = deny_connections == 0
-        child_sessions_enabled = bool(child_sessions) if child_sessions is not None else False
-        ready = bool(mstscax_present and rdp_enabled and child_sessions_enabled)
+        ready = bool(
+            mstscax_present
+            and atl_present
+            and child_sessions_enabled
+            and bool(prog_id)
+        )
 
         parts: list[str] = []
         parts.append("mstscax.dll present" if mstscax_present else "mstscax.dll missing")
-        if deny_connections is None:
-            parts.append("fDenyTSConnections not readable")
-        elif rdp_enabled:
-            parts.append("RDP enabled (fDenyTSConnections=0)")
-        else:
-            parts.append(f"RDP disabled (fDenyTSConnections={deny_connections})")
-        if child_sessions is None:
-            parts.append("EnableChildSessions not configured")
-        elif child_sessions_enabled:
-            parts.append("EnableChildSessions enabled")
-        else:
-            parts.append("EnableChildSessions disabled")
-
-        if ready:
+        parts.append("atl.dll present" if atl_present else "atl.dll missing")
+        if wts_enabled is None:
             parts.append(
-                "RDP child-session prerequisites are ready on Windows Pro/Enterprise; "
-                "connect explicitly with an RDP client (Freefall never enables RDP or edits the registry)"
+                "WTSIsChildSessionsEnabled unavailable"
+                f" (EnableChildSessions={registry_child_label})"
             )
         else:
             parts.append(
-                "no changes were made; enable RDP child sessions only through explicit "
-                "administrator configuration on Windows Pro/Enterprise"
+                "WTSIsChildSessionsEnabled="
+                + ("enabled" if child_sessions_enabled else "disabled")
+            )
+        if prog_id is not None:
+            parts.append(f"MsTscAx ProgID={prog_id}")
+        elif registered_prog_ids:
+            parts.append(
+                "MsTscAx ProgID registered but not instantiable: "
+                + ", ".join(registered_prog_ids)
+            )
+        else:
+            parts.append("no registered MsTscAx ProgID (13..8)")
+        if child_session_id is not None:
+            parts.append(f"child session id={child_session_id}")
+        else:
+            parts.append("no active child session id")
+        if deny_connections is None:
+            parts.append("fDenyTSConnections not readable")
+        else:
+            parts.append(
+                f"fDenyTSConnections={deny_connections} "
+                "(inbound network RDP is informational only for local loopback child sessions)"
+            )
+
+        if ready:
+            parts.append(
+                "RDP child-session prerequisites are ready; Freefall can open the "
+                "local loopback ConnectToChildSession PiP host"
+            )
+        else:
+            parts.append(
+                "no changes were made; run .\\scripts\\setup-rdp-pip.ps1 -Enable in an "
+                "elevated PowerShell only if you want rdp-child mode (Freefall never "
+                "enables child sessions automatically)"
             )
         return RdpChildSessionStatus(
             mstscax_present=mstscax_present,
@@ -372,6 +600,9 @@ def detect_rdp_child_session_support() -> RdpChildSessionStatus:
             child_sessions_enabled=child_sessions_enabled,
             ready=ready,
             note="; ".join(parts),
+            atl_present=atl_present,
+            prog_id=prog_id,
+            child_session_id=child_session_id,
         )
     except Exception as exc:
         return RdpChildSessionStatus(
@@ -403,10 +634,13 @@ def workspace_status(active_state: dict | None = None) -> dict[str, Any]:
     virtual_displays = detect_vdd_displays()
     vdd_available = bool(virtual_displays)
     rdp_status = detect_rdp_child_session_support()
+    dwm_pip_supported = _dwm_composition_enabled()
 
-    if vdd_available:
+    if rdp_status.ready:
+        recommended_mode = "rdp-child"
+    elif vdd_available:
         recommended_mode = "vdd"
-    elif sys.platform == "win32":
+    elif dwm_pip_supported:
         recommended_mode = "pip"
     else:
         recommended_mode = "unsupported"
@@ -416,7 +650,7 @@ def workspace_status(active_state: dict | None = None) -> dict[str, Any]:
         "displays": [display.to_dict() for display in displays],
         "virtual_displays": [display.to_dict() for display in virtual_displays],
         "vdd_available": vdd_available,
-        "dwm_pip_supported": _dwm_composition_enabled(),
+        "dwm_pip_supported": dwm_pip_supported,
         "rdp_child_session": rdp_status.to_dict(),
         "recommended_mode": recommended_mode,
         "active": dict(active_state) if active_state is not None else None,

@@ -9,11 +9,16 @@ from .pip import (
     compute_pip_layout,
     format_pip_window_title,
 )
+from .rdp_child import (
+    RdpChildSessionWindow,
+    probe_mstscax_control_creation,
+)
 from .vdd import (
     DisplayDeviceInfo,
     RdpChildSessionStatus,
     classify_virtual_adapter,
     detect_displays,
+    detect_mstscax_progid,
     detect_rdp_child_session_support,
     detect_vdd_displays,
     workspace_status,
@@ -33,6 +38,7 @@ def get_default_manager() -> VirtualWorkspaceManager:
 __all__ = [
     "DisplayDeviceInfo",
     "RdpChildSessionStatus",
+    "RdpChildSessionWindow",
     "PipPreviewWindow",
     "VirtualWorkspaceManager",
     "compute_aspect_fit_rect",
@@ -41,8 +47,10 @@ __all__ = [
     "format_pip_window_title",
     "classify_virtual_adapter",
     "detect_displays",
+    "detect_mstscax_progid",
     "detect_vdd_displays",
     "detect_rdp_child_session_support",
+    "probe_mstscax_control_creation",
     "workspace_status",
     "get_default_manager",
 ]
