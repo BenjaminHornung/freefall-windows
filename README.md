@@ -2,7 +2,7 @@
 
 A Windows-native, high-speed port of [**Freefall**](https://github.com/walidboulanouar/freefall) paired with a GPU-tuned [**Dexter-1-0.8B**](https://github.com/Steelman-Labs/dexter) pointer server — built around **Zero-API MCP + Local Dexter**.
 
-**Zero-API Design:** Your own local or CLI coding agent (**OpenCode**, **Pi**, **Claude Code**, **Codex**, or any MCP-capable client) *is* the high-level Brain/Planner. **No external OpenAI, DeepSeek, or OpenRouter API keys are needed.** Freefall provides live vision (`freefall_observe`), local rule-based safety (`FREEFALL_DECIDER=local`), sub-step pixel pointing via your local GPU (`freefall_point` -> `Dexter-1-0.8B`), and native Windows capture & input via Rust (`freefall-win.exe` / `freefall-client.exe`).
+**Zero-API Design:** Your own local or CLI coding agent (**OpenCode**, **Pi**, **Claude Code**, **Codex**, or any MCP-capable client) *is* the high-level Brain/Planner. **No external OpenAI, DeepSeek, or OpenRouter API keys are needed.** Freefall provides live vision (`freefall_observe`), local rule-based safety (`FREEFALL_DECIDER=local`), 14 hybrid MCP tools (UI Automation/OCR, CDP browser, clipboard, parallel Windows workspaces), sub-step pixel pointing via your local GPU (`freefall_point` -> `Dexter-1-0.8B`), and native Windows capture & input via Rust (`freefall-win.exe` / `freefall-client.exe`).
 
 ---
 
@@ -11,23 +11,58 @@ A Windows-native, high-speed port of [**Freefall**](https://github.com/walidboul
 ```mermaid
 flowchart LR
     AGENT["Your Agent (OpenCode / Pi / Claude Code / Codex)<br/>Serves as the Brain / Planner"]
-    BRAIN["brain/ Freefall MCP & Session Bridge<br/>freefall mcp (decider=local, zero API keys)"]
-    DEXTER["dexter-server/ Local Dexter-1-0.8B GPU Server<br/>WebSocket /ws (MsgPack pooled, BF16 / INT8 / FP8 / INT4)"]
+    BRAIN["brain/ Freefall MCP & Session Bridge<br/>freefall mcp (14 tools, decider=local, zero API keys)"]
+    DEXTER["dexter-server/ Local Dexter-1-0.8B GPU Server<br/>WebSocket /ws (MsgPack pooled, BF16 / FP8 / INT8 / INT4 / NVFP4)"]
     WIN["app-win Native Rust Client<br/>freefall-win.exe / freefall-client.exe (DXGI / PrintWindow + AVX2 JPEG)"]
+    WS["Windows Workspaces & Hybrid Lanes<br/>UIA / OCR / DWM PiP / VDD / RDP"]
+    BROWSER["CDP Browser Lane<br/>Chrome / Edge / Lightpanda"]
 
     AGENT <-- "MCP (stdio or 127.0.0.1 HTTP)" --> BRAIN
     BRAIN <-- "WebSocket /ws (MsgPack)" --> DEXTER
-    WIN <-- "WebSocket /v1/session (Zero-Copy JPEG + JSON)" --> BRAIN
+    BRAIN <-- "WebSocket /v1/session (Zero-Copy JPEG + JSON)" --> WIN
+    BRAIN <-- "Loopback CDP / browser tool" --> BROWSER
+    WIN --> WS
 ```
 
 ### Repository Layout
 
 | Directory | Role |
 |---|---|
-| [`brain/`](brain/) | Python Freefall MCP server (`freefall mcp`), Session bridge, rule-based safety gate (`decider=local`, Zero-API fallback on `act`/`point`), Windows capture/input backends, and Pillow fast paths |
-| [`dexter-server/`](dexter-server/) | Dexter-1-0.8B pointer model & WebSocket server tuned for CUDA 12.8 Blackwell, AMD ROCm, GTX 1080 FP16, and CPU, with `solve_triangular` Gated Delta Net & INT8/FP8/INT4 quantization |
+| [`brain/`](brain/) | Python Freefall MCP server (`freefall mcp`), Session bridge, rule-based safety gate (`decider=local`, Zero-API fallback on `act`/`point`), Windows capture/input backends, Pillow fast paths, and hybrid MCP lanes (UIA/OCR, clipboard, CDP browser, workspaces) |
+| [`dexter-server/`](dexter-server/) | Dexter-1-0.8B pointer model & WebSocket server tuned for CUDA 12.8 Blackwell, AMD ROCm, GTX 1080 FP16, and CPU, with `solve_triangular` Gated Delta Net, NVFP4/INT8/FP8/INT4 quantization, `--compile`, `--idle-unload-s` auto-sleep, and `dexter-server doctor` diagnostics |
 | [`app-win/`](app-win/) | Native Rust workspace (`freefall-core`, `freefall-win-sys`, `freefall-app`) building `freefall-win.exe` (Tray + Control Panel + HUD + Confirm Pill) and `freefall-client.exe` |
-| [`scripts/`](scripts/) | Automated setup scripts for Windows Python/Rust, NVIDIA CUDA 12.8 Blackwell, AMD ROCm (Windows & Linux), and MCP registration |
+| [`scripts/`](scripts/) | Automated setup scripts for Windows Python/Rust, NVIDIA CUDA 12.8 Blackwell, AMD ROCm (Windows & Linux), MCP registration, and read-only VDD/PiP/RDP readiness checks plus manual VDD install guidance (`scripts/setup-vdd.ps1`) |
+| [`docs/`](docs/) | Architecture specs: [Parallel Workspace, Live PiP & VDD](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md) and [Skyfall Dictation Mode](docs/SPEC_VOICE_SKYFALL_COHERE.md) |
+
+---
+
+## MCP Tools (14 Tools)
+
+`freefall mcp` exposes 14 tools over stdio or authenticated `127.0.0.1` Streamable HTTP. All tools run through the local Zero-API MCP + Local Dexter stack; no cloud API keys are required.
+
+### Core Session & Action Tools (9)
+
+| Tool | Behavior |
+|---|---|
+| `freefall_observe` | Return the latest JPEG frame with optional `crop`, `zoom`, Set-of-Mark `annotate_ui`, `include_ui_tree`, `include_ocr`, and `max_edge`. |
+| `freefall_act` | Run validated command lines in order through the safety gate in the current mode; `return_frame=True` auto-observes after `wait_change_ms`. |
+| `freefall_point` | Hand one short mouse instruction (for example `Click the "Apply" button`) to the local Dexter pointer lane; clicks, moves, and scrolls are safety-gated. |
+| `freefall_decide` | Ask `predicate`, `choice`, or `score` questions about the screen without acting. |
+| `freefall_stop` | Cancel the current task and pending commands; a fresh frame is required to resume. |
+| `freefall_set_mode` | Select a supported input mode (`dry-run`, `background`, `drive`) while idle; only the app grants drive consent. |
+| `freefall_run_task` | Start a task with `mode`, optional `provider`/`decider`; poll progress with `freefall_task_status`. |
+| `freefall_task_status` | Look up one task by numeric ID, including notes and completion state. |
+| `freefall_tasks` | List this session's active, queued, done, and stopped tasks. |
+
+### v2 Hybrid & Parallel Workspace Tools (5)
+
+| Tool | Operations / behavior |
+|---|---|
+| `freefall_ui` | Zero-GPU X-Ray UI Automation + instant offline Windows OCR. Ops: `tree`, `act`, `find_text`. Actions: `invoke`, `click`, `set_value`, `toggle`, `expand`, `collapse`, `select`, `scroll`, `focus`. Prefer before pixel clicks for standard Windows apps. |
+| `freefall_window` | Ops: `list`, `launch` (`background=True` launches without stealing focus), `focus`, `set_target`, `set_display`. |
+| `freefall_workspace` | Parallel Windows workspaces without stealing focus. Ops: `status`, `create`, `launch`, `attach`, `pip_open`, `pip_close`, `close`; `mode` is `auto`, `vdd`, `pip`, or `rdp-child`. Default immediate mode is the zero-admin DWM thumbnail PiP viewport; optional IddCx VDD and read-only RDP loopback child-session readiness. See [the workspace spec](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md). |
+| `freefall_clipboard` | Read or write plain text in the Windows clipboard (`read`, `write`) without extra roundtrips. |
+| `freefall_browser` | Zero-dependency CDP DOM/AX lane for Chrome, Edge, and Lightpanda. Ops: `tabs`, `launch`, `navigate`, `snapshot`, `click`, `fill`, `press`, `eval`, `screenshot`; use `snapshot` -> `@eN` refs -> `click`/`fill` for token-efficient web automation. |
 
 ---
 
@@ -44,6 +79,10 @@ flowchart LR
 | Secret storage | macOS Keychain | Windows Credential Manager (`CredWriteW` / `CredReadW`) |
 | Standalone / Client IPC | Unix domain socket `~/.freefall/*.sock` | Atomic JSON + 256-bit bearer-authenticated `127.0.0.1` loopback (`control-<port>.json`) |
 | Click-through Companion HUD | SwiftUI transparent NSPanel | Layered `WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE` overlay + separate interactive Confirmation Pill |
+| Zero-GPU UI/OCR & CDP browser lanes | - | `freefall_ui` (`tree`/`act`/`find_text`), `freefall_clipboard`, and zero-dependency `freefall_browser` CDP for Chrome/Edge/Lightpanda |
+| Parallel workspaces without focus theft | - | `freefall_workspace`: zero-admin DWM thumbnail PiP (default), optional IddCx VDD, optional RDP loopback child session |
+| Dexter GPU Turbo | - | NVFP4/INT8/FP8/INT4 quantization, `--compile` (`torch.compile`), `--idle-unload-s` auto-sleep, and `dexter-server doctor` |
+| Optional local PTT voice | - | Skyfall Dictation Mode: local Cohere Transcribe 2 (Nano/2B) + deterministic fast lane; complex requests go to the Host MCP Main Brain |
 
 ### Security & Windows OS Boundaries
 
@@ -51,6 +90,8 @@ flowchart LR
 - **Background Mode without hijacking your cursor**: Targeting a single declared application (`target_app`) uses UI Automation patterns and window messages (`PostMessageW`) while capturing that window via `PrintWindow`.
 - **Keep-Awake without lock-screen bypass**: `--keep-awake` calls documented `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)` strictly while a task runs, clearing on drop. **Freefall never attempts Winlogon / lock-screen or UAC bypasses.**
 - **MCP Safe Defaults**: `freefall mcp` defaults to `dry-run` unless attached to a live client session or explicitly opted into `FREEFALL_MCP_ALLOW_LIVE=1` (ideally scoped with `FREEFALL_TARGET_APP`).
+- **Non-activating workspaces**: `freefall_workspace` defaults to the zero-admin DWM thumbnail PiP viewport; `scripts/setup-vdd.ps1` is a read-only readiness check and manual installation guide (it never elevates, installs, or writes the registry), and RDP child sessions require explicit Pro/Enterprise opt-in. **No lock-screen bypass, Winlogon injection, UAC bypass, or silent registry mutation.** See [the workspace spec](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md).
+- **Local optional voice**: Skyfall Dictation Mode keeps microphone audio and transcripts on the local machine using Cohere Transcribe 2 and the Zero-API host brain; no cloud speech or LLM keys are required. See [the voice spec](docs/SPEC_VOICE_SKYFALL_COHERE.md).
 
 ---
 
@@ -72,7 +113,7 @@ Run detection commands appropriate for this OS (PowerShell on Windows, bash on L
   - Windows WMI fallback: `Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM`
   - AMD ROCm: `rocminfo` or `rocm-smi`
 - Pick the best Dexter-1-0.8B runtime profile:
-  - **NVIDIA RTX Blackwell (e.g. RTX PRO 500 6 GB) or RTX 30xx/40xx/50xx (< 8 GB VRAM)**: `cu128` wheels, `--dtype bf16`, `--quantize int8` (or `fp8`; ~1.5–1.6 GB VRAM)
+  - **NVIDIA RTX Blackwell (e.g. RTX PRO 500 6 GB) or RTX 30xx/40xx/50xx (< 8 GB VRAM)**: `cu128` wheels, `--dtype bf16`, `--quantize nvfp4` on Blackwell or `int8`/`fp8` fallback (~1.5-1.6 GB VRAM), optional `--compile`
   - **NVIDIA RTX >= 8 GB VRAM**: `cu128` wheels, `--dtype bf16`, `--quantize none` (or `int8` for extra speed; ~2.2 GB VRAM)
   - **NVIDIA GTX 1080 / Pascal (`sm_61`, 8 GB)**: `--dtype fp16 --quantize int8` (avoids slow BF16 emulation; `pointer_head` stays FP32)
   - **AMD Radeon RX 7900 XTX / RDNA3**: ROCm PyTorch wheels, `--dtype bf16` (SDPA auto-enabled)
@@ -91,8 +132,8 @@ Run detection commands appropriate for this OS (PowerShell on Windows, bash on L
 ### 3. Verify Locally Before Wiring MCP
 Run and report pass/fail & numbers:
 1. `brain`: `.venv/Scripts/freefall.exe doctor` (or `.venv/bin/freefall doctor`)
-2. `dexter-server/server`: run `dexter-server bench --synthetic --device auto --dtype <chosen> --quantize <chosen> --runs 10 --warmup 2 --json`
-3. `app-win` (if built): run `freefall-client.exe doctor` and `freefall-client.exe bench-capture --frames 30 --width 1920 --height 1080 --max-edge 1366`
+2. `dexter-server/server`: run `dexter-server doctor`, then `dexter-server bench --synthetic --device auto --dtype <chosen> --quantize <chosen> --runs 10 --warmup 2 --json`
+3. `app-win` (if built): run `freefall-client.exe doctor` and `freefall-client.exe bench-capture --frames 30 --width 1920 --height 1080 --max-edge 1366`; run `freefall workspace status` to confirm the zero-admin DWM PiP workspace backend is available
 
 ### 4. Configure Local Dexter Service & Zero-API Env
 Never commit secrets or `.env`. Create `.env` locally (ignored by git) or configure MCP `env` with ONLY:
@@ -102,7 +143,8 @@ Never commit secrets or `.env`. Create `.env` locally (ignored by git) or config
 - `FREEFALL_MAX_EDGE=1366`
 Keep `FREEFALL_MCP_ALLOW_LIVE=0` (`dry-run`) by default unless the user explicitly asks for `FREEFALL_MCP_ALLOW_LIVE=1` (if enabling live standalone MCP without the GUI client, ask which `FREEFALL_TARGET_APP` executable name like `notepad.exe` to scope to).
 Start Dexter server (in background/separate terminal) on `127.0.0.1:8770`:
-`dexter-server serve --host 127.0.0.1 --port 8770 --device <cuda:0|cpu> --dtype <chosen> --quantize <chosen>`
+`dexter-server serve --host 127.0.0.1 --port 8770 --device <cuda:0|cpu> --dtype <chosen> --quantize <chosen> [--compile] [--idle-unload-s <sec>]`
+`--compile` enables `torch.compile` on the prefix encoder; optional `--idle-unload-s <sec>` unloads weights after idle time and reloads on demand (useful when sharing a 6 GB or 8 GB GPU with optional local voice).
 
 ### 5. Register MCP Automatically for This Agent
 Detect which MCP client configuration applies to our active agent/environment and write/register the server using **absolute paths** to `<repo>/brain/.venv/Scripts/freefall.exe` (Windows) or `<repo>/brain/.venv/bin/freefall` (Linux/macOS):
@@ -112,8 +154,9 @@ Detect which MCP client configuration applies to our active agent/environment an
 - **Pi / Other Stdio or HTTP MCP Agents**: configure stdio `["<abs_freefall_exe>", "mcp"]` with the same `FREEFALL_DECIDER` / `FREEFALL_POINTER` / `FREEFALL_DEXTER_URL` env vars, or start `freefall mcp --http 127.0.0.1:8766` with a locally generated 32+ char `FREEFALL_MCP_TOKEN` Bearer header (never commit the token).
 
 ### 6. Smoke Test & Final Report
-- Verify the Dexter WebSocket `/ws` responds (e.g., `freefall doctor` / probe) and verify the MCP server exposes `freefall_observe`, `freefall_point`, `freefall_act`, `freefall_decide`, etc.
-- Summarize: GPU profile selected, exact command lines to start `dexter-server`, `freefall-win.exe`, and `freefall mcp`, where MCP config was written, and safety boundaries (`dry-run` default, per-app `background` vs explicit `drive` consent, RAII keep-awake).
+- Verify the Dexter WebSocket `/ws` responds (e.g., `freefall doctor` / probe) and verify the MCP server exposes all 14 tools (`freefall_observe`, `freefall_act`, `freefall_point`, `freefall_decide`, `freefall_stop`, `freefall_set_mode`, `freefall_run_task`, `freefall_task_status`, `freefall_tasks`, `freefall_ui`, `freefall_window`, `freefall_workspace`, `freefall_clipboard`, `freefall_browser`).
+- If the Windows client is running, verify `freefall workspace status` and `freefall workspace pip-open` work without Administrator rights; optional VDD installation is manual via `scripts/setup-vdd.ps1 -HelpInstall` and is never automatic.
+- Summarize: GPU profile selected, exact command lines to start `dexter-server`, `freefall-win.exe`, and `freefall mcp`, where MCP config was written, and safety boundaries (`dry-run` default, per-app `background` vs explicit `drive` consent, RAII keep-awake, non-activating workspaces).
 ````
 
 ---
@@ -129,10 +172,22 @@ Detect which MCP client configuration applies to our active agent/environment an
 
 | GPU | VRAM | Recommended Command | Notes |
 |---|---|---|---|
-| **NVIDIA RTX PRO 500 Blackwell** (Laptop) | 6 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16 --quantize int8` | CUDA 12.8 (`cu128`, [`scripts/setup-dexter-nvidia.ps1`](scripts/setup-dexter-nvidia.ps1)); `~1.5 GB` VRAM with `int8`/`fp8`, `~1.2 GB` with `int4`, `~2.2 GB` unquantized `bf16`. |
+| **NVIDIA RTX PRO 500 Blackwell** (Laptop) | 6 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16 --quantize nvfp4 --compile` | CUDA 12.8 (`cu128`, [`scripts/setup-dexter-nvidia.ps1`](scripts/setup-dexter-nvidia.ps1)); `nvfp4` is Blackwell-native (use `int8`/`fp8` fallback); `~1.5 GB` VRAM with `int8`/`fp8`, `~1.2 GB` with `int4`, `~2.2 GB` unquantized `bf16`; `--compile` enables `torch.compile`. |
 | **AMD Radeon RX 7900 XTX** | 24 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16` | ROCm uses native PyTorch SDPA automatically (`supports_flash_attention()` guards `torch.version.hip`). |
 | **NVIDIA GTX 1080** | 8 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype fp16 --quantize int8` | Avoids slow BF16 emulation on Pascal (`sm_61`); `int8` halves weight traffic while `pointer_head` stays FP32. |
 | **CPU Fallback / CI Benchmark** | — | `dexter-server serve --host 127.0.0.1 --port 8770 --device cpu --dtype bf16 --quantize int8` | Uses PyTorch `_weight_int8pack_mm` (`pointer_head` stays FP32). |
+
+### Dexter Phase 3 GPU Turbo & Diagnostics
+
+```powershell
+dexter-server doctor
+dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16 --quantize nvfp4 --compile --idle-unload-s 300
+```
+
+- `--quantize nvfp4|int4|int8|fp8|none` selects weight quantization. `nvfp4` is Blackwell-native; `int4`/`int8`/`fp8` provide portable fallbacks for lower-VRAM GPUs, AMD ROCm, GTX 1080 Pascal, and CPU where supported; `none` keeps full precision. Sensitive heads (including `pointer_head`) remain unquantized.
+- `--compile` enables `torch.compile` optimize mode on the prefix encoder.
+- `--idle-unload-s <sec>` (or `DEXTER_IDLE_UNLOAD_S`, default `0` = disabled) unloads CUDA model weights from VRAM after the configured idle period and reloads them on demand (idle auto-sleep); omit it to keep weights resident. This is useful on 6 GB and 8 GB GPUs shared with optional local models such as Skyfall voice.
+- `dexter-server doctor` reports the Python/PyTorch and CUDA/GPU/VRAM environment, BF16/quantization/NVJPEG capabilities, supported quantize modes, and an optional synthetic latency probe; it supports `--device`, `--no-probe`, and `--json`.
 
 ### 3. Connect Your Coding Agent via MCP (No API Keys)
 
@@ -192,6 +247,27 @@ freefall serve --provider deepseek:deepseek-chat --decider local
 ```
 </details>
 
+### 4. Windows VDD & Live PiP Workspaces
+
+From the repository root after `scripts/setup-windows.ps1`:
+
+```powershell
+# Zero-admin DWM thumbnail PiP (default immediate mode): no Administrator rights or kernel driver
+.\brain\.venv\Scripts\freefall.exe workspace status
+.\brain\.venv\Scripts\freefall.exe workspace pip-open
+
+# Optional: read-only VDD/PiP/RDP readiness check (no changes, no elevation)
+.\scripts\setup-vdd.ps1 -Status
+
+# Print manual MikeTheTech VDD installation guidance (script never downloads or installs)
+.\scripts\setup-vdd.ps1 -HelpInstall
+```
+
+- **Default - DWM PiP viewport:** `DwmRegisterThumbnail` / `DwmUpdateThumbnailProperties` renders a live floating preview (60 fps target) using `SW_SHOWNOACTIVATE` / `SetWindowPos(SWP_NOACTIVATE)` and background UIA/`PrintWindow` binding. Works immediately without Administrator rights or kernel drivers.
+- **Optional - IddCx VDD:** recommended `1366x768` virtual monitor (MikeTheTech VDD or Parsec VDD) for full DXGI/WGC capture without a physical monitor. `scripts/setup-vdd.ps1` only reports readiness and prints manual installation guidance; actual driver installation is a separate explicit elevated step by the user. Target the virtual display through `freefall_workspace` (`mode="vdd"`).
+- **Optional - RDP loopback PiP:** Windows Pro/Enterprise only; `mstscax.dll` + `EnableChildSessions` local loopback child session for full independent mouse/keyboard/focus isolation. Readiness inspection is read-only; enabling RDP/child sessions requires explicit administrator opt-in and never happens silently.
+- **MCP & CLI surface:** `freefall_workspace` ops `status`, `create`, `launch`, `attach`, `pip_open`, `pip_close`, `close` with `mode` `auto|vdd|pip|rdp-child`; `freefall workspace` provides `status`, `pip-open`, `pip-close`, and `vdd` CLI helpers. Full comparison matrix: [docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md).
+
 ---
 
 ## Performance Optimizations
@@ -202,7 +278,7 @@ freefall serve --provider deepseek:deepseek-chat --decider local
 - **Vectorized Gated Delta Rule (`fast_chunk_gated_delta_rule`)**: Replaces the 63-iteration sequential Python solver loop in `transformers`' `torch_chunk_gated_delta_rule` with one fused 3D `torch.linalg.solve_triangular` call, cached identity matrices, precomputed chunk tensors, and L2-friendly 32-token chunks on CPU (while keeping native Triton `fla` intact whenever installed on CUDA).
 - **Maskless Causal Fast Path & Cached Pixel Normalization**: [`build_native_prefix()`](dexter-server/server/src/dexter_model/prefix.py) detects unpadded causal layouts on CPU (zero CUDA sync) so [`Qwen3_5Backbone.forward()`](dexter-server/server/src/dexter_model/prefix.py) passes `attention_mask=None` straight to PyTorch SDPA (`is_causal=True`) without materializing an `L x L` float bias matrix or running 24 redundant `.where()` masks, [`PointerHead.compute_scores()`](dexter-server/server/src/dexter_model/policy.py) slices prompt tokens without `argsort`+`gather`, and `normalize_pixels()` caches channel mean/std tensors on device.
 - **Cross-step caching (`dexter_model.cache`)**: [`FrameDecodeCache`](dexter-server/server/src/dexter_model/cache.py) (decode + per-frame native resize before stacking), [`VisionEmbedCache`](dexter-server/server/src/dexter_model/cache.py), and [`PromptTokenCache`](dexter-server/server/src/dexter_model/cache.py) eliminate redundant work across consecutive GUI agent steps.
-- **Selective Weight Quantization & Native CPU/CUDA Kernels (`--quantize` / `DEXTER_QUANTIZE`)**: [`quantize_policy()`](dexter-server/server/src/dexter_model/quantize.py) supports `int8`, `int8-dynamic`, `fp8`, `fp8-dynamic`, and `int4`—using `torchao` on CUDA when installed, and native `torch._weight_int8pack_mm` / `torch._weight_int4pack_mm_for_cpu` / post-scaled FP8 & guarded CUDA `torch._scaled_mm` in the built-in wrappers. Sensitive heads (`pointer_head` in FP32, `task_status_head`, `step_expert`, `state_proj`, `patch_embed`, `embed_tokens`, `lm_head`) always stay unquantized to preserve click accuracy.
+- **Selective Weight Quantization & Native CPU/CUDA Kernels (`--quantize` / `DEXTER_QUANTIZE`)**: [`quantize_policy()`](dexter-server/server/src/dexter_model/quantize.py) supports `nvfp4` (Blackwell CUDA), `int8`, `int8-dynamic`, `fp8`, `fp8-dynamic`, and `int4`—using `torchao` on CUDA when installed, and native `torch._weight_int8pack_mm` / `torch._weight_int4pack_mm_for_cpu` / post-scaled FP8 & guarded CUDA `torch._scaled_mm` in the built-in wrappers. Sensitive heads (`pointer_head` in FP32, `task_status_head`, `step_expert`, `state_proj`, `patch_embed`, `embed_tokens`, `lm_head`) always stay unquantized to preserve click accuracy. The Phase 3 flags `--quantize nvfp4|int4|int8|fp8|none`, `--compile`, `--idle-unload-s <sec>`, and `dexter-server doctor` are summarized under **Dexter Phase 3 GPU Turbo & Diagnostics** above.
 
 ### 2. Freefall Brain & Rust Native Client
 
@@ -223,6 +299,13 @@ freefall serve --provider deepseek:deepseek-chat --decider local
 | **Brain** `lit_bbox` (`1920x1080` full screen) | `7.74 ms` | `7.74 ms` | **`0.004 ms`** | **-99.9%** |
 | **Brain** `DexterPointer._encode` (`1366x768` cropped, cursor patch) | `9.36 ms` | `5.13 ms` | **`3.76 ms`** | **-59.8%** vs orig (**-26.7%** vs R1) |
 | **Brain** `downscale` & `thumbnail` (`1920x1080 -> 1366` / `96x60`) | `25.69 ms` / `6.82 ms` | — | **`19.67 ms`** / **`3.21 ms`** | **-23.4%** / **-52.9%** |
+
+---
+
+## Architecture Specifications
+
+- [Parallel Workspace, Live PiP & VDD](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md) - Option A IddCx VDD, Option B RDP loopback child-session PiP, Option C zero-admin DWM thumbnail PiP (default immediate mode), comparison matrix, `freefall_workspace` / `freefall workspace` surface, and security non-goals.
+- [Skyfall Dictation Mode (PTT + Cohere Transcribe 2)](docs/SPEC_VOICE_SKYFALL_COHERE.md) - optional local Push-to-Talk dual-path voice: Cohere Transcribe 2 (2B) / Nano (450M), deterministic fast-lane single-step commands, complex requests to the Host MCP Main Brain, and single-host VRAM/RAM budgets.
 
 ---
 
