@@ -1,26 +1,94 @@
 use anyhow::Result;
 use freefall_core::mapping::VirtualDesktopBounds;
 use freefall_core::protocol::DisplayInfo;
-use freefall_core::traits::{CapturedFrame, Capturer};
-use jpeg_encoder::{ColorType, Encoder};
+use freefall_core::traits::{CapturedFrame, Capturer, PixelFormat, RawFrame};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
 use crate::displays::{enumerate_displays, virtual_desktop_bounds};
 #[cfg(windows)]
 use crate::window_find::{list_visible_windows, match_target_window};
 
-pub fn encode_jpeg_rgba(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
+pub fn encode_jpeg_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    quality: u8,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     anyhow::ensure!(
-        rgba.len() >= expected && width > 0 && height > 0,
-        "invalid RGBA buffer for {}x{}: {} bytes",
+        pixels.len() >= expected && width > 0 && height > 0,
+        "invalid pixel buffer for {}x{}: {} bytes",
         width,
         height,
-        rgba.len()
+        pixels.len()
     );
+    out.clear();
+    out.reserve((width as usize * height as usize) / 4);
+    let color = match format {
+        PixelFormat::Rgba => ColorType::Rgba,
+        PixelFormat::Bgra => ColorType::Bgra,
+    };
+    let mut enc = Encoder::new(out, quality.clamp(10, 100));
+    enc.set_sampling_factor(SamplingFactor::F_2_2);
+    enc.encode(&pixels[..expected], width as u16, height as u16, color)?;
+    Ok(())
+}
+
+pub fn encode_jpeg_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    quality: u8,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity((width as usize * height as usize) / 4);
-    let enc = Encoder::new(&mut out, quality.clamp(10, 100));
-    enc.encode(rgba, width as u16, height as u16, ColorType::Rgba)?;
+    encode_jpeg_into(pixels, width, height, format, quality, &mut out)?;
     Ok(out)
+}
+
+pub fn encode_jpeg_rgba(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
+    encode_jpeg_pixels(rgba, width, height, PixelFormat::Rgba, quality)
+}
+
+pub fn downscale_4ch_max_edge(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    max_edge: u32,
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
+    let long_edge = width.max(height);
+    if max_edge == 0 || width == 0 || height == 0 || long_edge <= max_edge {
+        return None;
+    }
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if pixels.len() < expected {
+        return None;
+    }
+    let scale = (max_edge as f64) / (long_edge as f64);
+    let new_w = ((width as f64 * scale).round() as u32).max(1);
+    let new_h = ((height as f64 * scale).round() as u32).max(1);
+    let dst_len = (new_w as usize) * (new_h as usize) * 4;
+    out.resize(dst_len, 0);
+
+    let x_map: Vec<usize> = (0..new_w as usize)
+        .map(|dx| ((dx * (width as usize)) / (new_w as usize)) * 4)
+        .collect();
+    let src_stride = (width as usize) * 4;
+    let dst_stride = (new_w as usize) * 4;
+
+    for dy in 0..new_h as usize {
+        let sy = (dy * (height as usize)) / (new_h as usize);
+        let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+        let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+        for (dx, &sx) in x_map.iter().enumerate() {
+            let d = dx * 4;
+            dst_row[d..d + 4].copy_from_slice(&src_row[sx..sx + 4]);
+        }
+    }
+    Some((new_w, new_h))
 }
 
 #[inline]
@@ -33,8 +101,11 @@ pub fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
 
 pub struct WinCapturer {
     quality: u8,
+    max_edge: Option<u32>,
     #[cfg(windows)]
     dxgi: Option<DxgiState>,
+    #[cfg(not(windows))]
+    mock_size: (u32, u32),
 }
 
 impl Default for WinCapturer {
@@ -45,11 +116,32 @@ impl Default for WinCapturer {
 
 impl WinCapturer {
     pub fn new(quality: u8) -> Self {
+        Self::with_max_edge(quality, None)
+    }
+
+    pub fn with_max_edge(quality: u8, max_edge: Option<u32>) -> Self {
         Self {
             quality,
+            max_edge,
             #[cfg(windows)]
             dxgi: None,
+            #[cfg(not(windows))]
+            mock_size: (320, 240),
         }
+    }
+
+    #[cfg(not(windows))]
+    pub fn with_mock_size(mut self, width: u32, height: u32) -> Self {
+        self.mock_size = (width.max(1), height.max(1));
+        self
+    }
+
+    pub fn quality(&self) -> u8 {
+        self.quality
+    }
+
+    pub fn max_edge(&self) -> Option<u32> {
+        self.max_edge
     }
 }
 
@@ -62,13 +154,13 @@ impl Capturer for WinCapturer {
         Ok(virtual_desktop_bounds())
     }
 
-    fn capture(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CapturedFrame> {
+    fn capture_raw(&mut self, display_id: u32, target_app: Option<&str>) -> Result<RawFrame> {
         #[cfg(windows)]
         {
             if let Some(target) = target_app {
                 let windows = list_visible_windows()?;
                 if let Some(win) = match_target_window(&windows, target) {
-                    if let Ok(mut frame) = capture_hwnd_print_window(win.id, win.rect, self.quality) {
+                    if let Ok(mut frame) = capture_hwnd_print_window_raw(win.id, win.rect) {
                         frame.display_id = display_id;
                         return Ok(frame);
                     }
@@ -85,7 +177,7 @@ impl Capturer for WinCapturer {
                 }
             }
             if let Some(dxgi) = self.dxgi.as_mut() {
-                match dxgi.capture_frame(self.quality) {
+                match dxgi.capture_raw_bgra() {
                     Ok(mut frame) => {
                         frame.display_id = display_id;
                         return Ok(frame);
@@ -93,7 +185,7 @@ impl Capturer for WinCapturer {
                     Err(_) => {
                         self.dxgi = DxgiState::init(output_idx).ok();
                         if let Some(reinit) = self.dxgi.as_mut() {
-                            if let Ok(mut frame) = reinit.capture_frame(self.quality) {
+                            if let Ok(mut frame) = reinit.capture_raw_bgra() {
                                 frame.display_id = display_id;
                                 return Ok(frame);
                             }
@@ -119,27 +211,53 @@ impl Capturer for WinCapturer {
             let top = (d.origin[1] * d.scale).round() as i32;
             let width = (d.width_pt * d.scale).round().max(1.0) as u32;
             let height = (d.height_pt * d.scale).round().max(1.0) as u32;
-            return capture_gdi_region(display_id, d.scale, left, top, width, height, self.quality);
+            return capture_gdi_region_raw(display_id, d.scale, left, top, width, height);
         }
 
         #[cfg(not(windows))]
         {
             let _ = target_app;
-            let w = 320u32;
-            let h = 240u32;
-            let rgba = vec![32u8; (w as usize) * (h as usize) * 4];
-            let jpeg = encode_jpeg_rgba(&rgba, w, h, self.quality)?;
-            Ok(CapturedFrame {
+            let (w, h) = self.mock_size;
+            let pixels = vec![32u8; (w as usize) * (h as usize) * 4];
+            Ok(RawFrame {
                 width: w,
                 height: h,
-                rgba,
-                jpeg,
+                format: PixelFormat::Bgra,
+                pixels,
                 display_id,
                 scale: 1.0,
                 region: None,
                 windows: None,
             })
         }
+    }
+
+    fn capture(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CapturedFrame> {
+        let mut raw = self.capture_raw(display_id, target_app)?;
+        if let Some(max_e) = self.max_edge {
+            let mut scaled = Vec::new();
+            if let Some((nw, nh)) =
+                downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, max_e, &mut scaled)
+            {
+                raw.pixels = scaled;
+                raw.width = nw;
+                raw.height = nh;
+            }
+        }
+        let jpeg = encode_jpeg_pixels(&raw.pixels, raw.width, raw.height, raw.format, self.quality)?;
+        if raw.format == PixelFormat::Bgra {
+            bgra_to_rgba_in_place(&mut raw.pixels);
+        }
+        Ok(CapturedFrame {
+            width: raw.width,
+            height: raw.height,
+            rgba: raw.pixels,
+            jpeg,
+            display_id: raw.display_id,
+            scale: raw.scale,
+            region: raw.region,
+            windows: raw.windows,
+        })
     }
 }
 
@@ -152,7 +270,7 @@ struct DxgiState {
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     width: u32,
     height: u32,
-    last_rgba: Vec<u8>,
+    last_bgra: Vec<u8>,
 }
 
 #[cfg(windows)]
@@ -202,12 +320,12 @@ impl DxgiState {
                 staging: None,
                 width,
                 height,
-                last_rgba: Vec::new(),
+                last_bgra: Vec::new(),
             })
         }
     }
 
-    fn capture_frame(&mut self, quality: u8) -> Result<CapturedFrame> {
+    fn capture_raw_bgra(&mut self) -> Result<RawFrame> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
             ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -220,13 +338,12 @@ impl DxgiState {
             let mut res = None;
             match self.dupl.AcquireNextFrame(16, &mut info, &mut res) {
                 Ok(()) => {}
-                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT && !self.last_rgba.is_empty() => {
-                    let jpeg = encode_jpeg_rgba(&self.last_rgba, self.width, self.height, quality)?;
-                    return Ok(CapturedFrame {
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT && !self.last_bgra.is_empty() => {
+                    return Ok(RawFrame {
                         width: self.width,
                         height: self.height,
-                        rgba: self.last_rgba.clone(),
-                        jpeg,
+                        format: PixelFormat::Bgra,
+                        pixels: self.last_bgra.clone(),
                         display_id: self.output_idx + 1,
                         scale: 1.0,
                         region: None,
@@ -261,30 +378,32 @@ impl DxgiState {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let row_bytes = (self.width as usize) * 4;
-                let mut rgba = vec![0u8; row_bytes * (self.height as usize)];
+                let mut bgra = vec![0u8; row_bytes * (self.height as usize)];
                 let base = mapped.pData as *const u8;
-                for y in 0..self.height as usize {
-                    let src = std::slice::from_raw_parts(
-                        base.add(y * (mapped.RowPitch as usize)),
-                        row_bytes,
-                    );
-                    let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
-                    dst.copy_from_slice(src);
-                    bgra_to_rgba_in_place(dst);
+                if mapped.RowPitch as usize == row_bytes {
+                    let src = std::slice::from_raw_parts(base, bgra.len());
+                    bgra.copy_from_slice(src);
+                } else {
+                    for y in 0..self.height as usize {
+                        let src = std::slice::from_raw_parts(
+                            base.add(y * (mapped.RowPitch as usize)),
+                            row_bytes,
+                        );
+                        bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+                    }
                 }
                 self.context.Unmap(&dst_res, 0);
-                Ok(rgba)
+                Ok(bgra)
             })();
 
             let _ = self.dupl.ReleaseFrame();
-            let rgba = copy_res?;
-            self.last_rgba = rgba.clone();
-            let jpeg = encode_jpeg_rgba(&rgba, self.width, self.height, quality)?;
-            Ok(CapturedFrame {
+            let bgra = copy_res?;
+            self.last_bgra = bgra.clone();
+            Ok(RawFrame {
                 width: self.width,
                 height: self.height,
-                rgba,
-                jpeg,
+                format: PixelFormat::Bgra,
+                pixels: bgra,
                 display_id: self.output_idx + 1,
                 scale: 1.0,
                 region: None,
@@ -295,11 +414,7 @@ impl DxgiState {
 }
 
 #[cfg(windows)]
-pub fn capture_hwnd_print_window(
-    hwnd_id: u64,
-    rect: [i32; 4],
-    quality: u8,
-) -> Result<CapturedFrame> {
+pub fn capture_hwnd_print_window_raw(hwnd_id: u64, rect: [i32; 4]) -> Result<RawFrame> {
     use std::mem::size_of;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
@@ -333,24 +448,22 @@ pub fn capture_hwnd_print_window(
         // PW_RENDERFULLCONTENT = 2 captures DirectComposition / Chromium / Electron / Edge
         let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
         let byte_len = (width as usize) * (height as usize) * 4;
-        let mut rgba = Vec::new();
+        let mut bgra = Vec::new();
         if ok && !bits.is_null() {
             let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
-            rgba = slice.to_vec();
-            bgra_to_rgba_in_place(&mut rgba);
+            bgra = slice.to_vec();
         }
         SelectObject(mem_dc, old);
         let _ = DeleteObject(hbmp);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND::default(), screen_dc);
-        anyhow::ensure!(ok && !rgba.is_empty(), "PrintWindow failed for HWND {hwnd_id}");
+        anyhow::ensure!(ok && !bgra.is_empty(), "PrintWindow failed for HWND {hwnd_id}");
 
-        let jpeg = encode_jpeg_rgba(&rgba, width, height, quality)?;
-        Ok(CapturedFrame {
+        Ok(RawFrame {
             width,
             height,
-            rgba,
-            jpeg,
+            format: PixelFormat::Bgra,
+            pixels: bgra,
             display_id: 1,
             scale: 1.0,
             region: Some(rect),
@@ -360,15 +473,35 @@ pub fn capture_hwnd_print_window(
 }
 
 #[cfg(windows)]
-pub fn capture_gdi_region(
+pub fn capture_hwnd_print_window(
+    hwnd_id: u64,
+    rect: [i32; 4],
+    quality: u8,
+) -> Result<CapturedFrame> {
+    let mut raw = capture_hwnd_print_window_raw(hwnd_id, rect)?;
+    let jpeg = encode_jpeg_pixels(&raw.pixels, raw.width, raw.height, raw.format, quality)?;
+    bgra_to_rgba_in_place(&mut raw.pixels);
+    Ok(CapturedFrame {
+        width: raw.width,
+        height: raw.height,
+        rgba: raw.pixels,
+        jpeg,
+        display_id: raw.display_id,
+        scale: raw.scale,
+        region: raw.region,
+        windows: raw.windows,
+    })
+}
+
+#[cfg(windows)]
+pub fn capture_gdi_region_raw(
     display_id: u32,
     scale: f64,
     left: i32,
     top: i32,
     width: u32,
     height: u32,
-    quality: u8,
-) -> Result<CapturedFrame> {
+) -> Result<RawFrame> {
     use std::mem::size_of;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
@@ -407,24 +540,22 @@ pub fn capture_gdi_region(
         )
         .is_ok();
         let byte_len = (width as usize) * (height as usize) * 4;
-        let mut rgba = Vec::new();
+        let mut bgra = Vec::new();
         if ok && !bits.is_null() {
             let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
-            rgba = slice.to_vec();
-            bgra_to_rgba_in_place(&mut rgba);
+            bgra = slice.to_vec();
         }
         SelectObject(mem_dc, old);
         let _ = DeleteObject(hbmp);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND::default(), screen_dc);
-        anyhow::ensure!(ok && !rgba.is_empty(), "BitBlt capture failed");
+        anyhow::ensure!(ok && !bgra.is_empty(), "BitBlt capture failed");
 
-        let jpeg = encode_jpeg_rgba(&rgba, width, height, quality)?;
-        Ok(CapturedFrame {
+        Ok(RawFrame {
             width,
             height,
-            rgba,
-            jpeg,
+            format: PixelFormat::Bgra,
+            pixels: bgra,
             display_id,
             scale,
             region: None,
@@ -433,12 +564,37 @@ pub fn capture_gdi_region(
     }
 }
 
+#[cfg(windows)]
+pub fn capture_gdi_region(
+    display_id: u32,
+    scale: f64,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<CapturedFrame> {
+    let mut raw = capture_gdi_region_raw(display_id, scale, left, top, width, height)?;
+    let jpeg = encode_jpeg_pixels(&raw.pixels, raw.width, raw.height, raw.format, quality)?;
+    bgra_to_rgba_in_place(&mut raw.pixels);
+    Ok(CapturedFrame {
+        width: raw.width,
+        height: raw.height,
+        rgba: raw.pixels,
+        jpeg,
+        display_id: raw.display_id,
+        scale: raw.scale,
+        region: raw.region,
+        windows: raw.windows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn encodes_rgba_buffer_to_valid_jpeg_magic() {
+    fn encodes_rgba_and_bgra_buffers_to_valid_jpeg_magic() {
         let mut rgba = vec![0u8; 64 * 48 * 4];
         for px in rgba.chunks_exact_mut(4) {
             px[0] = 200;
@@ -446,9 +602,32 @@ mod tests {
             px[2] = 50;
             px[3] = 255;
         }
-        let jpg = encode_jpeg_rgba(&rgba, 64, 48, 75).unwrap();
-        assert!(jpg.starts_with(b"\xff\xd8"));
-        assert!(jpg.ends_with(b"\xff\xd9"));
+        let jpg_rgba = encode_jpeg_rgba(&rgba, 64, 48, 75).unwrap();
+        assert!(jpg_rgba.starts_with(b"\xff\xd8"));
+        assert!(jpg_rgba.ends_with(b"\xff\xd9"));
+
+        let mut bgra = vec![0u8; 64 * 48 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 50;  // B
+            px[1] = 100; // G
+            px[2] = 200; // R
+            px[3] = 255; // A
+        }
+        let mut jpg_bgra = Vec::new();
+        encode_jpeg_into(&bgra, 64, 48, PixelFormat::Bgra, 75, &mut jpg_bgra).unwrap();
+        assert_eq!(jpg_rgba, jpg_bgra);
+    }
+
+    #[test]
+    fn downscale_4ch_max_edge_preserves_aspect_and_skips_when_small() {
+        let small = vec![10u8; 160 * 90 * 4];
+        let mut out = Vec::new();
+        assert_eq!(downscale_4ch_max_edge(&small, 160, 90, 320, &mut out), None);
+
+        let large = vec![42u8; 1920 * 1080 * 4];
+        let dims = downscale_4ch_max_edge(&large, 1920, 1080, 1366, &mut out).unwrap();
+        assert_eq!(dims, (1366, 768));
+        assert_eq!(out.len(), 1366 * 768 * 4);
     }
 
     #[test]

@@ -21,6 +21,7 @@ from lerobot.policies.smolvla.processor_smolvla import make_smolvla_pre_post_pro
 from transformers import AutoConfig
 
 from dexter_model.config import (
+    FOVEA_BOX_KEY,
     IDENTITY_ACTION_NORM,
     NATIVE_FRAMES_TCHW_NDIM,
     PREPROCESSOR_FILENAME,
@@ -52,7 +53,9 @@ from dexter_model.prefix import (
     load_processor,
     read_pixel_stats,
 )
+from dexter_model.cache import FrameDecodeCache, PromptTokenCache
 from dexter_model.policy import GuiVLAConfig, GuiVLAPolicy
+from dexter_model.quantize import QuantizeSummary, quantize_policy
 
 
 def validate_cursor_normalization(preprocessor, features: tuple[str, ...]) -> None:
@@ -157,10 +160,19 @@ def to_python(vals):
 
 class RowPreparer:
 
-    def __init__(self, config, preprocessor, stats: PixelStats):
+    def __init__(
+        self,
+        config,
+        preprocessor,
+        stats: PixelStats,
+        *,
+        frame_cache: FrameDecodeCache | None = None,
+    ):
         self.config = config
         self.preprocessor = preprocessor
         self.stats = stats
+        self.frame_cache = frame_cache if frame_cache is not None else FrameDecodeCache()
+        _install_prompt_token_cache(preprocessor)
         self.image_pipeline = ImagePipeline.build(
             native=NativeFrameSpec.from_policy(config, stats)
         )
@@ -170,8 +182,17 @@ class RowPreparer:
         frames: list[Tensor],
         states: list[Tensor],
         task: str,
+        *,
+        frame_keys: list[bytes] | None = None,
     ) -> dict:
-        sample = build_sample(frames, states, task, self.image_pipeline)
+        sample = build_sample(
+            frames,
+            states,
+            task,
+            self.image_pipeline,
+            frame_keys=frame_keys,
+            frame_cache=self.frame_cache,
+        )
         return preprocess_sample(
             sample, self.preprocessor, self.config.n_history_cursor_states
         )
@@ -182,16 +203,19 @@ def build_sample(
     states: list[torch.Tensor],
     task: str,
     image_pipeline: ImagePipeline,
+    *,
+    frame_keys: list[bytes] | None = None,
+    frame_cache: FrameDecodeCache | None = None,
 ) -> dict:
     if len(frames) != VISION_TEMPORAL_PATCH_FRAMES:
         raise ValueError(
             f"a row has {VISION_TEMPORAL_PATCH_FRAMES} input frames, got {len(frames)}"
         )
-    order = find_stackable_input_frames(frames)
-    source = torch.stack([frames[i] for i in order])
     state = torch.stack(states)
     return {
-        **image_pipeline.build_image_inputs(source, state),
+        **image_pipeline.build_image_inputs_cached(
+            frames, state, frame_keys=frame_keys, cache=frame_cache
+        ),
         "observation.state": state,
         "task": task,
     }
@@ -362,7 +386,15 @@ def _resolve_autocast(model, device: torch.device) -> tuple[torch.dtype, bool]:
     ), True
 
 
-def run_inference(policy, batch: dict, action_stats: dict, layout: PrefixLayout):
+def run_inference(
+    policy,
+    batch: dict,
+    action_stats: dict,
+    layout: PrefixLayout,
+    *,
+    frame_cache_keys=None,
+    fovea_cache_keys=None,
+):
     model = policy.model
     config = policy.config
     device = next(model.parameters()).device
@@ -383,6 +415,8 @@ def run_inference(policy, batch: dict, action_stats: dict, layout: PrefixLayout)
                 projection_state,
                 layout,
                 fovea_images=policy.prepare_fovea_native(batch),
+                frame_cache_keys=frame_cache_keys,
+                fovea_cache_keys=fovea_cache_keys,
             )
         with recorder.phase("prefix"):
             prefix_hidden = model.encode_prefix(prefix)
@@ -479,17 +513,31 @@ class PreparedBatch:
     batch: dict
     layout: PrefixLayout
     prep_ms: float
+    frame_cache_keys: tuple | None = None
+    fovea_cache_keys: tuple | None = None
 
 
 class PyTorchBackend:
-    def __init__(self, policy, preprocessor, action_stats: dict):
+    def __init__(
+        self,
+        policy,
+        preprocessor,
+        action_stats: dict,
+        *,
+        frame_cache: FrameDecodeCache | None = None,
+    ):
         validate_cursor_normalization(preprocessor, ("action", "observation.state"))
         self.policy = policy
         self.action_stats = action_stats
+        self._layout_spec = read_layout_spec(policy.model)
         self.rows = RowPreparer(
-            policy.config, preprocessor, policy.model.vlm_with_expert.pixel_stats
+            policy.config,
+            preprocessor,
+            policy.model.vlm_with_expert.pixel_stats,
+            frame_cache=frame_cache,
         )
         self.image_pipeline = self.rows.image_pipeline
+        self.quantize_summary: QuantizeSummary | None = None
 
     def prepare_batch(
         self,
@@ -498,17 +546,32 @@ class PyTorchBackend:
         tasks: list[str],
         *,
         obs_times_B: list[list[float]],
+        frame_keys_B: list[list[bytes]] | None = None,
     ) -> PreparedBatch:
         if not len(frames_B) == len(states_B) == len(tasks) == len(obs_times_B) == 1:
             raise ValueError("the backend serves exactly one row per call")
+        frame_keys = frame_keys_B[0] if frame_keys_B is not None else None
         started = time.perf_counter()
-        batch = self.rows.prepare(frames_B[0], states_B[0], tasks[0])
+        batch = self.rows.prepare(
+            frames_B[0], states_B[0], tasks[0], frame_keys=frame_keys
+        )
         prep_ms = round((time.perf_counter() - started) * 1000.0, 1)
         obs_dt = torch.from_numpy(obs_frame_dt(obs_times_B))
-        layout = build_batch_layout(
-            read_layout_spec(self.policy.model), self.rows.stats, batch, obs_dt
+        layout = build_batch_layout(self._layout_spec, self.rows.stats, batch, obs_dt)
+        frame_cache_keys = None
+        fovea_cache_keys = None
+        if frame_keys is not None and len(frame_keys) == len(frames_B[0]):
+            order = find_stackable_input_frames(frames_B[0])
+            frame_cache_keys = ((frame_keys[order[0]], frame_keys[order[1]]),)
+            if FOVEA_BOX_KEY in batch:
+                box_tuple = tuple(
+                    round(float(x), 6)
+                    for x in batch[FOVEA_BOX_KEY].reshape(-1).tolist()
+                )
+                fovea_cache_keys = ((frame_keys[order[-1]], box_tuple),)
+        return PreparedBatch(
+            batch, layout, prep_ms, frame_cache_keys, fovea_cache_keys
         )
-        return PreparedBatch(batch, layout, prep_ms)
 
     def run_prepared(self, prepared: PreparedBatch):
         device = next(self.policy.model.parameters()).device
@@ -516,7 +579,12 @@ class PyTorchBackend:
             key: move_to_device(value, device) for key, value in prepared.batch.items()
         }
         actions, timings, raw, pointer, status = run_inference(
-            self.policy, batch, self.action_stats, prepared.layout
+            self.policy,
+            batch,
+            self.action_stats,
+            prepared.layout,
+            frame_cache_keys=prepared.frame_cache_keys,
+            fovea_cache_keys=prepared.fovea_cache_keys,
         )
         timings = {
             "prep_ms": prepared.prep_ms,
@@ -533,11 +601,41 @@ def move_to_device(value, device: torch.device):
     return value
 
 
+def _install_prompt_token_cache(preprocessor) -> None:
+    try:
+        processor = require_prompt_tokenizer_processor(preprocessor)
+    except Exception:
+        return
+    if getattr(processor, "_dexter_prompt_cache", None) is not None:
+        return
+    cache = PromptTokenCache(maxsize=128)
+    orig_tokenize = processor._tokenize_text
+
+    def _cached_tokenize_text(text):
+        norm_text = tuple(text) if isinstance(text, list) else text
+        key = (
+            norm_text,
+            processor.max_length,
+            processor.truncation,
+            processor.padding,
+            processor.padding_side,
+        )
+        cached = cache.get_or_compute(key, lambda: orig_tokenize(text))
+        return {
+            k: v.clone() if isinstance(v, torch.Tensor) else v
+            for k, v in cached.items()
+        }
+
+    processor._tokenize_text = _cached_tokenize_text
+    processor._dexter_prompt_cache = cache
+
+
 def configure_prompt_tokenizer(preprocessor, *, max_length: int) -> None:
     processor = require_prompt_tokenizer_processor(preprocessor)
     processor.max_length = max_length
     processor.truncation = False
     processor.input_tokenizer.model_input_names = PROMPT_TENSORS
+    _install_prompt_token_cache(preprocessor)
 
 
 def load_policy_and_preprocessor_for_inference(
@@ -614,34 +712,19 @@ def load_row_preparation(checkpoint_dir: Path) -> RowPreparation:
     )
 
 
-def _apply_quantization(policy, quantize: str) -> None:
-    mode = quantize.strip().lower()
-    if mode in ("", "none"):
-        return
-    try:
-        from torchao.quantization import (  # type: ignore[import-not-found]
-            Float8WeightOnlyConfig,
-            Int8WeightOnlyConfig,
-            quantize_,
-        )
-    except ImportError as exc:
-        raise RuntimeError(
-            f"quantization mode {mode!r} requires optional package 'torchao' "
-            "(install with: uv pip install torchao)"
-        ) from exc
-
-    if mode == "int8":
-        q_config = Int8WeightOnlyConfig()
-    elif mode == "fp8":
-        q_config = Float8WeightOnlyConfig()
-    else:
-        raise ValueError(f"unsupported quantize mode {quantize!r}; choose int8 or fp8")
-
-    quantize_(
-        policy.model,
-        q_config,
-        filter_fn=lambda _mod, fqn: "pointer_head" not in fqn,
+def _apply_quantization(policy, quantize: str) -> QuantizeSummary:
+    summary = quantize_policy(policy.model, quantize)
+    log.info(
+        "quantized policy.model (%s via %s): %d layers, %d skipped, %.1f MB -> %.1f MB (-%.1f%%)",
+        summary.mode,
+        summary.backend,
+        summary.quantized_layers,
+        summary.skipped_layers,
+        summary.before_mb,
+        summary.after_mb,
+        summary.savings_pct,
     )
+    return summary
 
 
 def setup_backend(
@@ -653,9 +736,11 @@ def setup_backend(
     compile_model: bool = False,
     quantize: str | None = None,
 ) -> PyTorchBackend:
+    summary: QuantizeSummary | None = None
     if quantize and quantize.strip().lower() != "none":
-        _apply_quantization(policy, quantize)
+        summary = _apply_quantization(policy, quantize)
     backend = PyTorchBackend(policy, preprocessor, action_stats)
+    backend.quantize_summary = summary
     if pointer_fp32:
         policy.model.pointer_head.use_fp32()
     if compile_model:

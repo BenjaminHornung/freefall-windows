@@ -9,8 +9,9 @@ SERVER_DIR="${REPO_ROOT}/dexter-server/server"
 
 ROCM_INDEX="${ROCM_INDEX:-https://download.pytorch.org/whl/rocm6.2}"
 DEXTER_DTYPE="${DEXTER_DTYPE:-bf16}"
+DEXTER_QUANTIZE="${DEXTER_QUANTIZE:-none}"
 
-echo "==> Setting up Dexter-1-0.8B server for AMD ROCm Linux (${ROCM_INDEX}, dtype=${DEXTER_DTYPE})"
+echo "==> Setting up Dexter-1-0.8B server for AMD ROCm Linux (${ROCM_INDEX}, dtype=${DEXTER_DTYPE}, quantize=${DEXTER_QUANTIZE})"
 cd "${SERVER_DIR}"
 
 uv venv --python 3.12
@@ -22,8 +23,8 @@ uv pip install --index-strategy unsafe-best-match \
     -e . pytest pytest-asyncio
 
 echo "==> Running synthetic Dexter GPU benchmark..."
-.venv/bin/dexter-server bench --synthetic --device auto --dtype "${DEXTER_DTYPE}" --runs 20 --warmup 5
+.venv/bin/dexter-server bench --synthetic --device auto --dtype "${DEXTER_DTYPE}" --quantize "${DEXTER_QUANTIZE}" --runs 20 --warmup 5
 
 echo ""
 echo "Start Dexter server on AMD ROCm GPU:"
-echo "  ${SERVER_DIR}/.venv/bin/dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype ${DEXTER_DTYPE}"
+echo "  ${SERVER_DIR}/.venv/bin/dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype ${DEXTER_DTYPE} --quantize ${DEXTER_QUANTIZE}"

@@ -218,10 +218,14 @@ def main() -> None:
 )
 @click.option(
     "--quantize",
-    type=click.Choice(["none", "int8", "fp8"], case_sensitive=False),
+    envvar="DEXTER_QUANTIZE",
+    type=click.Choice(
+        ["none", "int8", "int8-dynamic", "fp8", "fp8-dynamic", "int4"],
+        case_sensitive=False,
+    ),
     default="none",
     show_default=True,
-    help="Optional weight quantization via torchao (excludes pointer_head).",
+    help="Optional weight quantization (torchao on CUDA or PyTorch fallback; excludes pointer_head).",
 )
 def serve(
     host: str,
@@ -242,7 +246,9 @@ def serve(
         )
     except ModelDirError as error:
         raise click.ClickException(str(error)) from error
-    process_log.info("loaded the model on %s (dtype=%s)", device, dtype)
+    process_log.info(
+        "loaded the model on %s (dtype=%s, quantize=%s)", device, dtype, quantize
+    )
     asyncio.run(serve_until_stopped(runner, key, host, port))
 
 
@@ -276,7 +282,11 @@ def serve(
 @click.option("--compile", "compile_model", is_flag=True, default=False)
 @click.option(
     "--quantize",
-    type=click.Choice(["none", "int8", "fp8"], case_sensitive=False),
+    envvar="DEXTER_QUANTIZE",
+    type=click.Choice(
+        ["none", "int8", "int8-dynamic", "fp8", "fp8-dynamic", "int4"],
+        case_sensitive=False,
+    ),
     default="none",
     show_default=True,
 )
@@ -299,7 +309,9 @@ def bench(
     )
 
     if synthetic:
-        report = run_synthetic_bench(device=device, dtype=dtype, runs=runs, warmup=warmup)
+        report = run_synthetic_bench(
+            device=device, dtype=dtype, runs=runs, warmup=warmup, quantize=quantize
+        )
     else:
         try:
             report = run_model_bench(

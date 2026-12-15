@@ -657,8 +657,19 @@ class GuiVLAModel(PredictionHeads):
         projection_state: Tensor,
         layout: PrefixLayout,
         fovea_images: list[Tensor] | None = None,
+        *,
+        frame_cache_keys=None,
+        fovea_cache_keys=None,
     ) -> PrefixBatch:
-        return build_native_prefix(self, images, projection_state, layout, fovea_images)
+        return build_native_prefix(
+            self,
+            images,
+            projection_state,
+            layout,
+            fovea_images,
+            frame_cache_keys=frame_cache_keys,
+            fovea_cache_keys=fovea_cache_keys,
+        )
 
     def encode_prefix(self, prefix: PrefixBatch) -> Tensor:
         return self.vlm_with_expert(

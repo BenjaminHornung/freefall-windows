@@ -22,7 +22,7 @@ import ipaddress
 import re
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -211,6 +211,8 @@ class DexterPointer:
         self._pool_cfg = None
         self._pool_capture: Rect | None = None
         self._pool_size: tuple[int, int] | None = None
+        self._src_cache: OrderedDict[int, tuple[bytes, Image.Image]] = OrderedDict()
+        self._jpeg_buf = BytesIO()
 
     async def close(self) -> None:
         ws, self._pool_ws = self._pool_ws, None
@@ -228,21 +230,61 @@ class DexterPointer:
         """Decode one ring frame after the guard passed it."""
         if self.guard is not None:
             self.guard(frame.jpeg)
-        with Image.open(BytesIO(frame.jpeg), formats=["JPEG"]) as im:
+        raw = frame.jpeg
+        key = id(raw)
+        entry = self._src_cache.get(key)
+        if entry is not None and entry[0] == raw:
+            self._src_cache.move_to_end(key)
+            return entry[1]
+        for k, (cached_raw, cached_img) in list(self._src_cache.items()):
+            if cached_raw == raw:
+                self._src_cache.move_to_end(k)
+                return cached_img
+        with Image.open(BytesIO(raw), formats=["JPEG"]) as im:
             im.load()
-            return im.convert("RGB")
+            rgb = im if im.mode == "RGB" else im.convert("RGB")
+        self._src_cache[key] = (raw, rgb)
+        while len(self._src_cache) > 4:
+            self._src_cache.popitem(last=False)
+        return rgb
 
     def _encode(self, img: Image.Image, capture: Rect, cursor: tuple[int, int] | None) -> bytes:
-        if capture.x == 0 and capture.y == 0 and capture.w == img.width and capture.h == img.height:
-            crop = img.copy() if (self.draw_cursor and cursor is not None) else img
-        else:
-            crop = img.crop((capture.x, capture.y, capture.x + capture.w, capture.y + capture.h))
+        buf = self._jpeg_buf
+        buf.seek(0)
+        buf.truncate(0)
+        full = (
+            capture.x == 0
+            and capture.y == 0
+            and capture.w == img.width
+            and capture.h == img.height
+        )
+        if full:
+            if self.draw_cursor and cursor is not None:
+                cx, cy = cursor[0], cursor[1]
+                pts = [(cx + dx, cy + dy) for dx, dy in CURSOR]
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                x0 = max(0, min(xs) - 2)
+                y0 = max(0, min(ys) - 2)
+                x1 = min(img.width, max(xs) + 3)
+                y1 = min(img.height, max(ys) + 3)
+                if x1 > x0 and y1 > y0:
+                    patch = img.crop((x0, y0, x1, y1))
+                    try:
+                        ImageDraw.Draw(img).polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
+                        img.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
+                        return buf.getvalue()
+                    finally:
+                        img.paste(patch, (x0, y0))
+            img.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
+            return buf.getvalue()
+
+        crop = img.crop((capture.x, capture.y, capture.x + capture.w, capture.y + capture.h))
         if self.draw_cursor and cursor is not None:
             cx, cy = cursor[0] - capture.x, cursor[1] - capture.y
             pts = [(cx + dx, cy + dy) for dx, dy in CURSOR]
             ImageDraw.Draw(crop).polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
-        buf = BytesIO()
-        crop.save(buf, "JPEG", quality=JPEG_QUALITY)
+        crop.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=2)
         return buf.getvalue()
 
     # ------------------------------------------------------------ socket

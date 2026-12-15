@@ -8,6 +8,8 @@
 param(
     [ValidateSet("auto", "bf16", "fp16", "fp32")]
     [string]$Dtype = "bf16",
+    [ValidateSet("none", "int8", "int8-dynamic", "fp8", "fp8-dynamic", "int4")]
+    [string]$Quantize = "none",
     [string]$RocmWheelIndex = "https://repo.radeon.com/rocm/windows/rocm-rel-6.4/",
     [switch]$SkipBench
 )
@@ -16,7 +18,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ServerDir = Join-Path $RepoRoot "dexter-server\server"
 
-Write-Host "==> Setting up Dexter-1-0.8B server for AMD ROCm Windows (RX 7900 XTX, dtype=$Dtype)..." -ForegroundColor Cyan
+Write-Host "==> Setting up Dexter-1-0.8B server for AMD ROCm Windows (RX 7900 XTX, dtype=$Dtype, quantize=$Quantize)..." -ForegroundColor Cyan
 
 Push-Location $ServerDir
 try {
@@ -28,11 +30,11 @@ try {
         -e . pytest pytest-asyncio
 
     if (-not $SkipBench) {
-        .\.venv\Scripts\dexter-server.exe bench --synthetic --device auto --dtype $Dtype --runs 20 --warmup 5
+        .\.venv\Scripts\dexter-server.exe bench --synthetic --device auto --dtype $Dtype --quantize $Quantize --runs 20 --warmup 5
     }
 } finally {
     Pop-Location
 }
 
 Write-Host "`nStart Dexter server on AMD GPU:" -ForegroundColor Green
-Write-Host "  dexter-server\server\.venv\Scripts\dexter-server.exe serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype $Dtype"
+Write-Host "  dexter-server\server\.venv\Scripts\dexter-server.exe serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype $Dtype --quantize $Quantize"

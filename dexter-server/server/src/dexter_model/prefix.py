@@ -24,6 +24,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 )
 from transformers.utils import is_flash_attn_2_available
 
+from dexter_model.cache import VisionEmbedCache
 from dexter_model.config import (
     FLAT_POSITION_BL_NDIM,
     HOST_FIELDS,
@@ -709,6 +710,7 @@ def text_position_block(start: int, n: int) -> Tensor:
     return torch.arange(start, start + n).unsqueeze(0).expand(3, n)
 
 
+@functools.lru_cache(maxsize=64)
 def vision_position_block(start: int, h_m: int, w_m: int) -> Tensor:
     t = torch.full((h_m * w_m,), start)
     h = torch.arange(start, start + h_m).repeat_interleave(w_m)
@@ -722,6 +724,9 @@ def build_native_prefix(
     projection_state: Tensor,
     layout: PrefixLayout,
     fovea_images: list[Tensor] | None = None,
+    *,
+    frame_cache_keys: Sequence[Any] | None = None,
+    fovea_cache_keys: Sequence[Any] | None = None,
 ) -> PrefixBatch:
     assert_fovea_present(model.config, fovea_images)
     factor = merged_patch_pixels(model.vlm_with_expert.vlm.config.vision_config)
@@ -748,6 +753,8 @@ def build_native_prefix(
         fovea_images=fovea_images,
         token_counts=count_layout_tokens(layout),
         head_tokens=count_head_slots(layout),
+        frame_cache_keys=frame_cache_keys,
+        fovea_cache_keys=fovea_cache_keys,
     )
 
 
@@ -813,17 +820,21 @@ def fill_prefix(
     fovea_images: list[Tensor] | None,
     token_counts: TokenCounts,
     head_tokens: int,
+    frame_cache_keys: Sequence[Any] | None = None,
+    fovea_cache_keys: Sequence[Any] | None = None,
 ) -> PrefixBatch:
     backbone = model.vlm_with_expert
     text = backbone.embed_language_tokens(layout.token_ids)
-    frames, _, _ = backbone.embed_images_native(images)
+    frames, _, _ = backbone.embed_images_native(images, cache_keys=frame_cache_keys)
     state = model.state_proj(projection_state.to(dtype=model.state_proj.weight.dtype))
     sources: dict[int, Tensor] = {
         Segment.TEXT: text,
         Segment.STATE: state.to(text.dtype),
     }
     if fovea_images is not None:
-        fovea, _, _ = backbone.embed_images_native(fovea_images)
+        fovea, _, _ = backbone.embed_images_native(
+            fovea_images, cache_keys=fovea_cache_keys
+        )
         sources[Segment.FOVEA] = fovea.to(text.dtype)
     if model.head_tokens is not None:
         sources[Segment.HEAD] = model.head_tokens.weight.to(text.dtype).expand(
@@ -860,12 +871,12 @@ def assemble_prefix_batch(
 
 
 def gather_slots(layout: PrefixLayout, sources: dict[int, Tensor]) -> Tensor:
-    starts = torch.zeros(max(sources) + 1, dtype=torch.long)
+    offsets = [0] * (max(sources) + 1)
     total = 0
     for segment, source in sources.items():
-        starts[segment] = total
+        offsets[segment] = total
         total += source.shape[1]
-    starts = upload(starts, layout.segment.device)
+    starts = torch.tensor(offsets, dtype=torch.long, device=layout.segment.device)
     bank = torch.cat(list(sources.values()), dim=1)
     slots = (starts[layout.segment] + layout.index)[..., None].expand(
         -1, -1, bank.shape[-1]
@@ -1082,6 +1093,7 @@ class Qwen3_5Backbone(nn.Module):
         )
         self.vlm_hidden_size = self.vlm.config.text_config.hidden_size
         self.grid_inputs: dict[tuple[int, int], GridInputs] = {}
+        self._vision_cache = VisionEmbedCache(maxsize=16)
 
     @property
     def pixel_stats(self) -> PixelStats:
@@ -1091,12 +1103,25 @@ class Qwen3_5Backbone(nn.Module):
         assert_fovea_grid(size, self.pixel_stats)
 
     def embed_images_native(
-        self, images: list[Tensor]
+        self,
+        images: list[Tensor],
+        *,
+        cache_keys: Sequence[Any] | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
+        use_cache = (
+            cache_keys is not None
+            and len(cache_keys) == len(images)
+            and not torch.is_grad_enabled()
+        )
         rows: dict[int, Tensor] = {}
         grids: dict[int, Tensor] = {}
         groups: dict[torch.Size, list[int]] = {}
         for index, image in enumerate(images):
+            if use_cache and cache_keys is not None and cache_keys[index] is not None:
+                cached = self._vision_cache.get(cache_keys[index], image)
+                if cached is not None:
+                    rows[index], grids[index] = cached
+                    continue
             groups.setdefault(image.shape, []).append(index)
         for indices in groups.values():
             prepared = [self.prepare_one_image(images[index]) for index in indices]
@@ -1110,7 +1135,13 @@ class Qwen3_5Backbone(nn.Module):
             for index, row, (_, grid_thw, _) in zip(
                 indices, tokens.chunk(len(indices)), prepared, strict=True
             ):
-                rows[index], grids[index] = row, grid_thw
+                if use_cache and cache_keys is not None and cache_keys[index] is not None:
+                    cached = self._vision_cache.put(
+                        cache_keys[index], images[index], (row, grid_thw)
+                    )
+                    rows[index], grids[index] = cached
+                else:
+                    rows[index], grids[index] = row, grid_thw
         embeds, token_mask = pad_token_rows(
             [rows[index] for index in range(len(images))]
         )

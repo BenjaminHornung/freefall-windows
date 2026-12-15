@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 from collections.abc import Iterator
@@ -12,6 +13,7 @@ import numpy as np
 import torch
 from huggingface_hub import snapshot_download
 
+from dexter_model.cache import FrameDecodeCache, jpeg_content_key
 from dexter_model.episode import (
     VISION_TEMPORAL_PATCH_FRAMES,
     GridSpec,
@@ -172,7 +174,13 @@ def describe_checkpoint(config: GuiVLAConfig) -> ServerConfig:
 
 
 def bind_thread(device: torch.device) -> None:
-    torch.set_num_threads(1)
+    raw_threads = os.environ.get("DEXTER_CPU_THREADS")
+    if raw_threads is not None:
+        torch.set_num_threads(max(1, int(raw_threads)))
+    elif device.type == "cuda":
+        torch.set_num_threads(1)
+    else:
+        torch.set_num_threads(min(4, os.cpu_count() or 1))
     if device.type == "cuda":
         torch.cuda.set_device(device)
 
@@ -192,6 +200,8 @@ class Runner:
         pipeline: ImagePipeline,
         capture_sizes: tuple[PixelSize, ...],
         executor: Executor,
+        *,
+        decode_cache: FrameDecodeCache | None = None,
     ):
         self.model_config = config
         self.checkpoint = describe_checkpoint(config)
@@ -199,6 +209,7 @@ class Runner:
         self.sizes = ServedSizes(pipeline, capture_sizes)
         self.served = self.sizes.served
         self.executor = executor
+        self.decode_cache = decode_cache if decode_cache is not None else FrameDecodeCache()
 
     async def fire(self, fire: Fire) -> FireResult:
         return await asyncio.get_running_loop().run_in_executor(
@@ -208,14 +219,24 @@ class Runner:
     def run(self, fire: Fire) -> FireResult:
         raise NotImplementedError
 
-    def read_fire(self, fire: Fire) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    def read_fire_with_keys(
+        self, fire: Fire
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[bytes]]:
         require_fire_shapes(fire, self.model_config)
-        frames = [decode_jpeg_chw(jpeg) for jpeg in fire.jpegs]
+        keys = [jpeg_content_key(jpeg) for jpeg in fire.jpegs]
+        frames = [
+            self.decode_cache.get_decoded(jpeg, decode_jpeg_chw, key=key)
+            for jpeg, key in zip(fire.jpegs, keys, strict=True)
+        ]
         for frame in frames:
             self.sizes.require(PixelSize(width=frame.shape[2], height=frame.shape[1]))
         return frames, [
             torch.tensor(state, dtype=torch.float32) for state in fire.states
-        ]
+        ], keys
+
+    def read_fire(self, fire: Fire) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        frames, states, _ = self.read_fire_with_keys(fire)
+        return frames, states
 
 
 class ModelRunner(Runner):
@@ -229,7 +250,13 @@ class ModelRunner(Runner):
         executor = ThreadPoolExecutor(
             max_workers=1, initializer=bind_thread, initargs=(torch.device(device),)
         )
-        super().__init__(config, backend.image_pipeline, capture_sizes, executor)
+        super().__init__(
+            config,
+            backend.image_pipeline,
+            capture_sizes,
+            executor,
+            decode_cache=backend.rows.frame_cache,
+        )
         self.backend = backend
 
     @classmethod
@@ -261,12 +288,13 @@ class ModelRunner(Runner):
         return cls(backend, policy.config, capture_sizes, device)
 
     def run(self, fire: Fire) -> FireResult:
-        frames, states = self.read_fire(fire)
+        frames, states, keys = self.read_fire_with_keys(fire)
         batch = self.backend.prepare_batch(
             [frames],
             [states],
             [fire.task],
             obs_times_B=[fire.times],
+            frame_keys_B=[keys],
         )
         actions, _, raw, pointer, status = self.backend.run_prepared(batch)
         if not np.isfinite(raw).all():

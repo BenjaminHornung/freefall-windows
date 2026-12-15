@@ -8,20 +8,35 @@ import torch
 from click.testing import CliRunner
 from PIL import Image
 
+import torch.nn as nn
+
 from dexter_model import prefix as prefix_mod
-from dexter_model.episode import decode_jpeg_chw
+from dexter_model.cache import (
+    FrameDecodeCache,
+    PromptTokenCache,
+    VisionEmbedCache,
+    jpeg_content_key,
+)
+from dexter_model.episode import IMAGE_KEY, ImagePipeline, NativeFrameSpec, decode_jpeg_chw
 from dexter_model.inference import (
     action_stats_tensors,
     resolve_weight_dtype,
     unnormalize_action,
 )
 from dexter_model.policy import PointerHead
+from dexter_model.quantize import (
+    Float8WeightOnlyLinear,
+    Int4WeightOnlyLinear,
+    Int8WeightOnlyLinear,
+    estimate_model_memory_mb,
+    quantize_policy,
+)
 from dexter_server import server as cli
 from dexter_server.session import read_jpeg_hw
 
 
-def _encode_jpeg(width: int, height: int, *, mode: str = "RGB", progressive: bool = False) -> bytes:
-    rng = np.random.default_rng(123)
+def _encode_jpeg(width: int, height: int, *, mode: str = "RGB", progressive: bool = False, seed: int = 123) -> bytes:
+    rng = np.random.default_rng(seed)
     if mode == "L":
         arr = rng.integers(0, 256, (height, width), dtype=np.uint8)
     else:
@@ -143,3 +158,170 @@ def test_bench_synthetic_cli_outputs_valid_metrics():
     assert payload["p50_ms"] >= 0.0
     assert payload["jpeg_header_ms"] >= 0.0
     assert payload["jpeg_decode_ms"] >= 0.0
+    assert payload["prep_cold_ms"] >= 0.0
+    assert payload["prep_stream_ms"] >= 0.0
+
+
+def test_caches_track_hits_eviction_and_detachment():
+    j0 = _encode_jpeg(96, 64)
+    j1 = _encode_jpeg(96, 64, progressive=True)
+    j2 = _encode_jpeg(80, 60)
+    calls = 0
+
+    def _decode(raw: bytes) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return decode_jpeg_chw(raw)
+
+    fcache = FrameDecodeCache(decode_maxsize=2, native_maxsize=2)
+    t0 = fcache.get_decoded(j0, _decode)
+    t0_again = fcache.get_decoded(j0, _decode)
+    assert calls == 1
+    assert t0 is t0_again
+
+    fcache.get_decoded(j1, _decode)
+    fcache.get_decoded(j2, _decode)  # evicts j0
+    fcache.get_decoded(j0, _decode)
+    assert calls == 4
+    assert fcache.stats()["decoded"].hits == 1
+    assert fcache.stats()["decoded"].size == 2
+
+    vcache = VisionEmbedCache(maxsize=2)
+    img = torch.zeros(2, 3, 32, 32)
+    row = torch.ones(4, 16, requires_grad=True)
+    grid = torch.tensor([[1, 2, 2]])
+    vcache.put(("a", "b"), img, (row, grid))
+    cached_row, cached_grid = vcache.get(("a", "b"), img)
+    assert not cached_row.requires_grad
+    assert torch.equal(cached_row, row.detach())
+    assert torch.equal(cached_grid, grid)
+
+    pcache = PromptTokenCache(maxsize=2)
+    tok_calls = 0
+
+    def _tok():
+        nonlocal tok_calls
+        tok_calls += 1
+        return {"ids": [1, 2, 3]}
+
+    assert pcache.get_or_compute(("click ok",), _tok) == {"ids": [1, 2, 3]}
+    assert pcache.get_or_compute(("click ok",), _tok) == {"ids": [1, 2, 3]}
+    assert tok_calls == 1
+
+
+def test_image_pipeline_cached_matches_uncached_exactly():
+    j0 = _encode_jpeg(256, 192, seed=123)
+    j1 = _encode_jpeg(256, 192, seed=124)
+    k0, k1 = jpeg_content_key(j0), jpeg_content_key(j1)
+    f0, f1 = decode_jpeg_chw(j0), decode_jpeg_chw(j1)
+    spec = NativeFrameSpec(
+        factor=32,
+        min_pixels=64 * 64,
+        max_pixels=256 * 192,
+        fovea_crop_px=64,
+        fovea_render_px=64,
+    )
+    pipeline = ImagePipeline.build(native=spec)
+    state = torch.tensor([[0.5, 0.5, 0.0, 0.0, 0.0], [0.25, 0.75, 0.0, 0.0, 0.0]])
+
+    ref = pipeline.build_image_inputs(torch.stack([f0, f1]), state)
+    cache = FrameDecodeCache(decode_maxsize=4, native_maxsize=4)
+    got1 = pipeline.build_image_inputs_cached(
+        [f0, f1], state, frame_keys=[k0, k1], cache=cache
+    )
+    got2 = pipeline.build_image_inputs_cached(
+        [f0, f1], state, frame_keys=[k0, k1], cache=cache
+    )
+    assert torch.equal(ref[IMAGE_KEY], got1[IMAGE_KEY])
+    assert torch.equal(ref[IMAGE_KEY], got2[IMAGE_KEY])
+    assert cache.stats()["native"].hits == 2
+    assert cache.stats()["native"].misses == 2
+
+
+@pytest.mark.parametrize(
+    ("mode", "cls", "atol"),
+    [
+        ("int8", Int8WeightOnlyLinear, 0.12),
+        ("int4", Int4WeightOnlyLinear, 0.55),
+        ("fp8", Float8WeightOnlyLinear, 0.25),
+    ],
+)
+def test_quantized_linear_wrappers_match_dense_and_shrink_memory(mode, cls, atol):
+    torch.manual_seed(0)
+    # Odd in_features not divisible by 128 exercises Int4 padding/unpacking
+    layer = nn.Sequential(nn.Linear(195, 256, bias=True)).to(dtype=torch.bfloat16)
+    x = torch.randn(4, 195, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        y_ref = layer(x)
+
+    summary = quantize_policy(layer, mode, skip_modules=())
+    assert summary.after_mb < summary.before_mb
+    assert isinstance(layer[0], cls)
+    with torch.inference_mode():
+        err = (y_ref.float() - layer(x).float()).abs().max().item()
+    assert err < atol
+    assert y_ref.shape == layer(x).shape
+
+
+def test_quantize_policy_preserves_sensitive_heads_and_clears_vision_cache():
+    class MiniPolicy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vlm_proj = nn.Linear(256, 512, bias=False)
+            self.vlm_mlp = nn.Linear(512, 256, bias=False)
+            self.pointer_head = PointerHead(context_size=32, hidden_size=256)
+            self.task_status_head = nn.Linear(256, 3)
+            self.step_expert = nn.Linear(256, 256)
+            self.state_proj = nn.Linear(5, 256)
+            self.patch_embed = nn.Linear(16, 256)
+            self.embed_tokens = nn.Linear(256, 256)
+            self.lm_head = nn.Linear(256, 32)
+            self._vision_cache = VisionEmbedCache(maxsize=4)
+            self._vision_cache.put("k", torch.zeros(1, 3, 4, 4), torch.ones(2, 2))
+
+    model = MiniPolicy().to(dtype=torch.bfloat16)
+    model.pointer_head.use_fp32()
+
+    int8_sum = quantize_policy(model, "int8")
+    assert int8_sum.quantized_layers == 2
+    assert int8_sum.skipped_layers >= 6
+    assert int8_sum.after_mb < int8_sum.before_mb
+    assert isinstance(model.vlm_proj, Int8WeightOnlyLinear)
+    assert isinstance(model.vlm_mlp, Int8WeightOnlyLinear)
+    assert isinstance(model.step_expert, nn.Linear)
+    assert isinstance(model.task_status_head, nn.Linear)
+    assert model.pointer_head.query.weight.dtype == torch.float32
+    assert model._vision_cache.stats().size == 0
+
+    model2 = MiniPolicy().to(dtype=torch.bfloat16)
+    int4_sum = quantize_policy(model2, "int4")
+    assert isinstance(model2.vlm_proj, Int4WeightOnlyLinear)
+    assert int4_sum.after_mb < int4_sum.before_mb
+    assert estimate_model_memory_mb(model2)["num_quantized_layers"] == 2.0
+
+
+@pytest.mark.parametrize("qmode", ["int8", "int4", "fp8"])
+def test_bench_synthetic_quantize_cli(qmode):
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "bench",
+            "--synthetic",
+            "--device",
+            "cpu",
+            "--dtype",
+            "bf16",
+            "--quantize",
+            qmode,
+            "--runs",
+            "2",
+            "--warmup",
+            "1",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["quantize"] == qmode
+    assert payload["model_mem_after_mb"] < payload["model_mem_before_mb"]
+

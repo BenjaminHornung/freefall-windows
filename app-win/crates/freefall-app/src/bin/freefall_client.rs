@@ -6,8 +6,11 @@ use freefall_app::{
     find_freefall_brain_executable, read_all_credential_statuses, run_client_session,
     SessionRunConfig, UiBridgeEvent, UiCommand,
 };
-use freefall_core::traits::Capturer;
-use freefall_win_sys::capture::WinCapturer;
+use freefall_core::frame_gate::FrameGate;
+use freefall_core::traits::{Capturer, PixelFormat};
+use freefall_win_sys::capture::{
+    bgra_to_rgba_in_place, downscale_4ch_max_edge, encode_jpeg_into, encode_jpeg_rgba, WinCapturer,
+};
 use freefall_win_sys::displays::{enumerate_displays, virtual_desktop_bounds};
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
 use freefall_win_sys::window_find::list_visible_windows;
@@ -18,7 +21,7 @@ fn print_help() {
         "freefall-client — Windows headless client for Freefall Brain\n\n\
          USAGE:\n\
          \tfreefall-client doctor\n\
-         \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72]\n\
+         \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72] [--width W --height H] [--max-edge M]\n\
          \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--target-app APP] [--keep-awake] [--fps 4] [--text PROMPT]"
     );
 }
@@ -66,6 +69,9 @@ fn run_bench_capture(args: &[String]) -> Result<()> {
     let mut display_id = 1u32;
     let mut quality = 72u8;
     let mut target_app: Option<String> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut max_edge: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -86,32 +92,105 @@ fn run_bench_capture(args: &[String]) -> Result<()> {
                 i += 1;
                 target_app = args.get(i).cloned();
             }
+            "--width" => {
+                i += 1;
+                width = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--height" => {
+                i += 1;
+                height = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--max-edge" => {
+                i += 1;
+                max_edge = args.get(i).and_then(|s| s.parse().ok());
+            }
             other => bail!("unknown flag {other}"),
         }
         i += 1;
     }
 
     let _ = ensure_per_monitor_dpi_aware();
-    let mut cap = WinCapturer::new(quality);
-    let mut times_ms = Vec::with_capacity(frames);
-    let mut last_bytes = 0usize;
-    let mut last_dim = (0u32, 0u32);
-
-    for _ in 0..frames.max(1) {
-        let t0 = Instant::now();
-        let f = cap.capture(display_id, target_app.as_deref())?;
-        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        last_bytes = f.jpeg.len();
-        last_dim = (f.width, f.height);
+    let mut cap = WinCapturer::with_max_edge(quality, max_edge);
+    let _ = (width, height);
+    #[cfg(not(windows))]
+    if width.is_some() || height.is_some() {
+        cap = cap.with_mock_size(width.unwrap_or(1920), height.unwrap_or(1080));
     }
 
-    times_ms.sort_by(|a, b| a.total_cmp(b));
-    let p50 = times_ms[times_ms.len() / 2];
-    let p95 = times_ms[((times_ms.len() - 1) * 95) / 100];
-    let max = *times_ms.last().unwrap_or(&0.0);
+    let n = frames.max(1);
+    let mut opt_ms = Vec::with_capacity(n);
+    let mut legacy_ms = Vec::with_capacity(n);
+    let mut gated_skip_ms = Vec::with_capacity(n);
+    let mut jpeg_buf = Vec::with_capacity(128 * 1024);
+    let mut scale_buf = Vec::new();
+    let mut gate = FrameGate::new(1000.0, 1000.0);
+    let mut leg_gate = FrameGate::new(1000.0, 1000.0);
+    let mut static_gate = FrameGate::new(1000.0, 60.0);
+    let mut last_bytes = 0usize;
+    let mut last_dim = (0u32, 0u32);
+    let mut raw = cap.capture_raw(display_id, target_app.as_deref())?;
+    let raw_dim = (raw.width, raw.height);
+    let mut leg_pixels = raw.pixels.clone();
+    let _ = static_gate.evaluate(&raw.pixels, raw.width, raw.height, 0.0, true);
+
+    for step in 0..n {
+        // Ensure a localized change each step so both paths pay worst-case changed-frame encode cost
+        if !raw.pixels.is_empty() {
+            let val = (step as u8).wrapping_mul(17);
+            raw.pixels[0] = val;
+            leg_pixels[0] = val;
+        }
+
+        // Optimized path: zero-swap FrameGate(u32 mask) + optional downscale + native ColorType::Bgra AVX2 + reused jpeg_buf
+        let t0 = Instant::now();
+        let _ = gate.evaluate(&raw.pixels, raw.width, raw.height, step as f64 * 0.05, true);
+        let (send_px, sw, sh) = if let Some((nw, nh)) =
+            max_edge.and_then(|m| downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, &mut scale_buf))
+        {
+            (scale_buf.as_slice(), nw, nh)
+        } else {
+            (raw.pixels.as_slice(), raw.width, raw.height)
+        };
+        encode_jpeg_into(send_px, sw, sh, raw.format, quality, &mut jpeg_buf)?;
+        opt_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        last_bytes = jpeg_buf.len();
+        last_dim = (sw, sh);
+
+        // Static-screen gate check (typical idle/unchanged tick): skips JPEG encode completely
+        let t_idle = Instant::now();
+        let skipped = static_gate.evaluate(&raw.pixels, raw.width, raw.height, 0.02, true);
+        std::hint::black_box(skipped);
+        gated_skip_ms.push(t_idle.elapsed().as_secs_f64() * 1000.0);
+
+        // Legacy baseline: clone -> bgra_to_rgba_in_place -> fresh Vec encode_jpeg_rgba -> FrameGate
+        let t1 = Instant::now();
+        let mut rgba = leg_pixels.clone();
+        if raw.format == PixelFormat::Bgra {
+            bgra_to_rgba_in_place(&mut rgba);
+        }
+        let leg_jpg = encode_jpeg_rgba(&rgba, raw_dim.0, raw_dim.1, quality)?;
+        let _ = leg_gate.evaluate(&rgba, raw_dim.0, raw_dim.1, step as f64 * 0.05, true);
+        legacy_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(leg_jpg);
+    }
+
+    opt_ms.sort_by(|a, b| a.total_cmp(b));
+    legacy_ms.sort_by(|a, b| a.total_cmp(b));
+    gated_skip_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = opt_ms[opt_ms.len() / 2];
+    let p95 = opt_ms[((opt_ms.len() - 1) * 95) / 100];
+    let max = *opt_ms.last().unwrap_or(&0.0);
+    let idle_p50 = gated_skip_ms[gated_skip_ms.len() / 2];
+    let leg_p50 = legacy_ms[legacy_ms.len() / 2];
+    let leg_p95 = legacy_ms[((legacy_ms.len() - 1) * 95) / 100];
+    let speedup_pct = if leg_p50 > 0.0 {
+        (1.0 - p50 / leg_p50) * 100.0
+    } else {
+        0.0
+    };
     println!(
-        "bench-capture {} frames ({}x{}, {} bytes JPEG): p50={:.2}ms p95={:.2}ms max={:.2}ms",
-        frames, last_dim.0, last_dim.1, last_bytes, p50, p95, max
+        "bench-capture {} frames ({}x{} -> {}x{}, {} bytes JPEG): opt_p50={:.2}ms p95={:.2}ms max={:.2}ms (idle_gate p50={:.3}ms) | legacy p50={:.2}ms p95={:.2}ms ({:.1}% faster)",
+        n, raw_dim.0, raw_dim.1, last_dim.0, last_dim.1, last_bytes, p50, p95, max, idle_p50, leg_p50, leg_p95, speedup_pct
     );
     Ok(())
 }

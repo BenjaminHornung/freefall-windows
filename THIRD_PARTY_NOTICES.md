@@ -12,5 +12,5 @@
 - **Repository:** https://github.com/Steelman-Labs/dexter
 - **Model weights:** https://huggingface.co/SteelmanLabs/Dexter-1-0.8B
 - **License:** Apache License, Version 2.0 (see `dexter-server/LICENSE`)
-- **Components in this repository:** `dexter-server/` (`interfaces/` and `server/`, adapted with BF16/FP16 inference loading, fast JPEG decode, cached action stats, CUDA/ROCm SDPA fallback, prompt canonicalization, and benchmarking).
-- **Modification Notice:** Files in `dexter-server/` have been modified relative to upstream `Steelman-Labs/dexter` for lower VRAM consumption, lower latency, Windows/ROCm compatibility, and built-in benchmarking.
+- **Components in this repository:** `dexter-server/` (`interfaces/` and `server/`, adapted with BF16/FP16 inference loading, INT8/FP8/INT4 selective weight quantization, cross-step decode/vision/prompt caches, fast JPEG decode, cached action stats, CUDA/ROCm SDPA fallback, prompt canonicalization, and benchmarking).
+- **Modification Notice:** Files in `dexter-server/` have been modified relative to upstream `Steelman-Labs/dexter` for lower VRAM consumption, lower latency, weight quantization, Windows/ROCm compatibility, and built-in benchmarking.

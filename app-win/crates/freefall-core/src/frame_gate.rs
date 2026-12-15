@@ -43,8 +43,8 @@ impl FrameGate {
         }
         self.last_w = width;
         self.last_h = height;
-        self.last_rgba.clear();
-        self.last_rgba.extend_from_slice(rgba);
+        self.last_rgba.resize(rgba.len(), 0);
+        self.last_rgba.copy_from_slice(rgba);
         self.last_sent_ts = Some(now_ts);
         Some(changed)
     }
@@ -58,6 +58,11 @@ pub fn diff_bounding_box(
     step_px: u32,
     threshold: u8,
 ) -> Option<[i32; 4]> {
+    const RGB_MASK: u32 = if cfg!(target_endian = "little") {
+        0x00FF_FFFF
+    } else {
+        0xFFFF_FF00
+    };
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if prev_rgba.len() < expected || curr_rgba.len() < expected || width == 0 || height == 0 {
         return Some([0, 0, width as i32, height as i32]);
@@ -68,7 +73,6 @@ pub fn diff_bounding_box(
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     let mut any = false;
-    let thr = threshold as i16;
 
     let mut y = 0u32;
     while y < height {
@@ -76,10 +80,23 @@ pub fn diff_bounding_box(
         let mut x = 0u32;
         while x < width {
             let idx = row_off + (x as usize) * 4;
-            let dr = (prev_rgba[idx] as i16 - curr_rgba[idx] as i16).abs();
-            let dg = (prev_rgba[idx + 1] as i16 - curr_rgba[idx + 1] as i16).abs();
-            let db = (prev_rgba[idx + 2] as i16 - curr_rgba[idx + 2] as i16).abs();
-            if dr > thr || dg > thr || db > thr {
+            let p_u32 = u32::from_ne_bytes([
+                prev_rgba[idx],
+                prev_rgba[idx + 1],
+                prev_rgba[idx + 2],
+                prev_rgba[idx + 3],
+            ]);
+            let c_u32 = u32::from_ne_bytes([
+                curr_rgba[idx],
+                curr_rgba[idx + 1],
+                curr_rgba[idx + 2],
+                curr_rgba[idx + 3],
+            ]);
+            if ((p_u32 ^ c_u32) & RGB_MASK) != 0
+                && (prev_rgba[idx].abs_diff(curr_rgba[idx]) > threshold
+                    || prev_rgba[idx + 1].abs_diff(curr_rgba[idx + 1]) > threshold
+                    || prev_rgba[idx + 2].abs_diff(curr_rgba[idx + 2]) > threshold)
+            {
                 any = true;
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
@@ -122,5 +139,21 @@ mod tests {
         frame_b[idx] = 220;
         let rect = gate.evaluate(&frame_b, 64, 64, 1.25, true).unwrap().unwrap();
         assert!(rect[0] <= 16 && rect[1] <= 20);
+    }
+
+    #[test]
+    fn ignores_alpha_only_changes_and_works_on_bgra_pixels() {
+        let frame_a = vec![100u8; 32 * 32 * 4];
+        let mut frame_alpha = frame_a.clone();
+        for px in frame_alpha.chunks_exact_mut(4) {
+            px[3] = 0; // different alpha only, RGB identical
+        }
+        assert_eq!(diff_bounding_box(&frame_a, &frame_alpha, 32, 32, 4, 6), None);
+
+        let mut frame_blue = frame_a.clone();
+        let idx = (12 * 32 + 8) * 4;
+        frame_blue[idx] = 10; // B channel change in BGRA
+        let rect = diff_bounding_box(&frame_a, &frame_blue, 32, 32, 4, 6).unwrap();
+        assert_eq!(rect, [8, 12, 4, 4]);
     }
 }

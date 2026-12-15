@@ -39,9 +39,19 @@ def stale(cmd, frame, latest, now):
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
     box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
+    fseq = getattr(frame, "seq", None)
+    lseq = getattr(latest, "seq", None)
+    if isinstance(fseq, int) and isinstance(lseq, int) and lseq == fseq + 1:
+        changed = latest.meta.get("changed_rect")
+        if isinstance(changed, (list, tuple)) and len(changed) == 4:
+            cx, cy, cw, ch = changed
+            if cw >= 0 and ch >= 0 and (
+                cx + cw <= box[0] or box[2] <= cx or cy + ch <= box[1] or box[3] <= cy
+            ):
+                return False
 
     def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
+        with Image.open(BytesIO(f.jpeg), formats=["JPEG"]) as im:
             return im.crop(box).tobytes()
 
     return pixels(frame) != pixels(latest)

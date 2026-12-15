@@ -11,8 +11,20 @@ import numpy as np
 import torch
 from PIL import Image
 
-from dexter_model.episode import decode_jpeg_chw
+from dexter_model.cache import FrameDecodeCache, jpeg_content_key
+from dexter_model.episode import (
+    GridSpec,
+    ImagePipeline,
+    NativeFrameSpec,
+    decode_jpeg_chw,
+    resize_native,
+)
 from dexter_model.inference import configure_torch_backends, resolve_weight_dtype
+from dexter_model.quantize import (
+    estimate_model_memory_mb,
+    normalize_quantize_mode,
+    quantize_policy,
+)
 from dexter_server.config import CAPTURE_SIZES
 from dexter_server.runner import Fire, ModelRunner, download_model_dir
 from dexter_server.session import read_jpeg_hw
@@ -34,6 +46,11 @@ class BenchReport:
     max_ms: float
     vram_peak_mb: float | None
     budget_ms: float = STEP_BUDGET_MS
+    quantize: str = "none"
+    model_mem_before_mb: float | None = None
+    model_mem_after_mb: float | None = None
+    prep_cold_ms: float | None = None
+    prep_stream_ms: float | None = None
 
     @property
     def within_budget(self) -> bool:
@@ -84,12 +101,58 @@ def _measure_jpeg_pipeline(jpeg_bytes: bytes, runs: int) -> tuple[float, float]:
     return round(header_ms, 3), round(decode_ms, 3)
 
 
+def _measure_streaming_prep(
+    jpegs: list[bytes],
+    *,
+    runs: int,
+) -> tuple[float, float]:
+    spec = NativeFrameSpec(
+        factor=32,
+        min_pixels=64 * 32 * 32,
+        max_pixels=1366 * 768,
+        fovea_crop_px=256,
+        fovea_render_px=128,
+    )
+    pipeline = ImagePipeline.build(native=spec)
+    state = torch.tensor([[0.5, 0.5, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0, 0.0]])
+    pairs = [(jpegs[i % len(jpegs)], jpegs[(i + 1) % len(jpegs)]) for i in range(max(runs, 1))]
+
+    # Baseline: full-res decode of both frames + stack + full-res resize every step
+    t_cold = time.perf_counter()
+    for prev_jpg, curr_jpg in pairs:
+        frames = [decode_jpeg_chw(prev_jpg), decode_jpeg_chw(curr_jpg)]
+        _ = pipeline.build_image_inputs(torch.stack(frames), state)
+    cold_ms = ((time.perf_counter() - t_cold) * 1000.0) / max(len(pairs), 1)
+
+    # Optimized: FrameDecodeCache across sliding window + resize-before-stack
+    cache = FrameDecodeCache(decode_maxsize=8, native_maxsize=8)
+    for prev_jpg, curr_jpg in pairs[: min(2, len(pairs))]:
+        keys = [jpeg_content_key(prev_jpg), jpeg_content_key(curr_jpg)]
+        frames = [
+            cache.get_decoded(prev_jpg, decode_jpeg_chw, key=keys[0]),
+            cache.get_decoded(curr_jpg, decode_jpeg_chw, key=keys[1]),
+        ]
+        _ = pipeline.build_image_inputs_cached(frames, state, frame_keys=keys, cache=cache)
+
+    t_stream = time.perf_counter()
+    for prev_jpg, curr_jpg in pairs:
+        keys = [jpeg_content_key(prev_jpg), jpeg_content_key(curr_jpg)]
+        frames = [
+            cache.get_decoded(prev_jpg, decode_jpeg_chw, key=keys[0]),
+            cache.get_decoded(curr_jpg, decode_jpeg_chw, key=keys[1]),
+        ]
+        _ = pipeline.build_image_inputs_cached(frames, state, frame_keys=keys, cache=cache)
+    stream_ms = ((time.perf_counter() - t_stream) * 1000.0) / max(len(pairs), 1)
+    return round(cold_ms, 2), round(stream_ms, 2)
+
+
 def run_synthetic_bench(
     *,
     device: str = "auto",
     dtype: str = "auto",
     runs: int = 20,
     warmup: int = 5,
+    quantize: str | None = None,
 ) -> BenchReport:
     resolved_device = resolve_bench_device(device)
     target = torch.device(resolved_device)
@@ -98,10 +161,11 @@ def run_synthetic_bench(
 
     jpegs = _make_synthetic_jpegs()
     header_ms, decode_ms = _measure_jpeg_pipeline(jpegs[0], runs=max(runs, 1))
+    prep_cold_ms, prep_stream_ms = _measure_streaming_prep(jpegs, runs=min(max(runs, 1), 6))
 
     # Representative Dexter-1 token projection + attention/MLP probe sized for quick CI execution
     seq_len = 512 if target.type == "cuda" else 64
-    hidden = 1024 if target.type == "cuda" else 256
+    hidden = 1024 if target.type == "cuda" else 512
     block = torch.nn.Sequential(
         torch.nn.LayerNorm(hidden),
         torch.nn.Linear(hidden, hidden * 2, bias=False),
@@ -109,6 +173,9 @@ def run_synthetic_bench(
         torch.nn.Linear(hidden * 2, hidden, bias=False),
     ).to(device=target, dtype=weight_dtype)
     block.eval()
+
+    q_mode = normalize_quantize_mode(quantize)
+    q_summary = quantize_policy(block, q_mode, skip_modules=())
 
     x = torch.randn(1, seq_len, hidden, device=target, dtype=weight_dtype)
     if target.type == "cuda":
@@ -149,6 +216,11 @@ def run_synthetic_bench(
         p95_ms=p95_ms,
         max_ms=max_ms,
         vram_peak_mb=vram_peak,
+        quantize=q_summary.mode,
+        model_mem_before_mb=round(q_summary.before_mb, 3),
+        model_mem_after_mb=round(q_summary.after_mb, 3),
+        prep_cold_ms=prep_cold_ms,
+        prep_stream_ms=prep_stream_ms,
     )
 
 
@@ -211,6 +283,8 @@ def run_model_bench(
         else None
     )
     p50_ms, p95_ms, max_ms = _percentiles(samples_ms)
+    q_sum = runner.backend.quantize_summary
+    mem_now = estimate_model_memory_mb(runner.backend.policy.model)["total_mb"]
     return BenchReport(
         mode="checkpoint",
         device=resolved_device,
@@ -223,6 +297,9 @@ def run_model_bench(
         p95_ms=p95_ms,
         max_ms=max_ms,
         vram_peak_mb=vram_peak,
+        quantize=q_sum.mode if q_sum is not None else "none",
+        model_mem_before_mb=round(q_sum.before_mb if q_sum is not None else mem_now, 1),
+        model_mem_after_mb=round(q_sum.after_mb if q_sum is not None else mem_now, 1),
     )
 
 
@@ -231,12 +308,23 @@ def format_bench_report(report: BenchReport, *, as_json: bool = False) -> str:
         return json.dumps(report.to_dict(), indent=2)
     status = "OK" if report.within_budget else "OVER BUDGET"
     vram = f"{report.vram_peak_mb:.1f} MB" if report.vram_peak_mb is not None else "n/a (CPU)"
+    extra = ""
+    if report.model_mem_before_mb is not None and report.model_mem_after_mb is not None:
+        extra += (
+            f"\n  model weights: {report.model_mem_before_mb:.2f} -> "
+            f"{report.model_mem_after_mb:.2f} MB (quantize={report.quantize})"
+        )
+    if report.prep_cold_ms is not None and report.prep_stream_ms is not None:
+        extra += (
+            f"\n  prep cold/cached: {report.prep_cold_ms:.2f} -> "
+            f"{report.prep_stream_ms:.2f} ms"
+        )
     return (
         f"dexter-server bench ({report.mode})\n"
-        f"  device:       {report.device} (dtype={report.dtype})\n"
+        f"  device:       {report.device} (dtype={report.dtype}, quantize={report.quantize})\n"
         f"  jpeg header:  {report.jpeg_header_ms:.3f} ms\n"
         f"  jpeg decode:  {report.jpeg_decode_ms:.3f} ms\n"
         f"  step p50/p95: {report.p50_ms:.2f} / {report.p95_ms:.2f} ms (max {report.max_ms:.2f} ms)\n"
         f"  budget (7.5Hz): <= {report.budget_ms:.1f} ms [{status}]\n"
-        f"  vram peak:    {vram}"
+        f"  vram peak:    {vram}{extra}"
     )

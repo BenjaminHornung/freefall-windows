@@ -1,6 +1,7 @@
 """Small shared HTTP helpers for adapters (httpx only, no vendor SDKs)."""
 from __future__ import annotations
 
+import importlib.util
 import json
 from typing import Any, AsyncIterator
 
@@ -9,6 +10,8 @@ import httpx
 from .base import ProviderError, StreamTiming
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+DEFAULT_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 USER_AGENT = "freefall/0.1"
 
 _clients: dict[str, httpx.AsyncClient] = {}
@@ -18,7 +21,12 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     """One pooled client per base URL so TLS sessions are reused across turns."""
     c = _clients.get(base_url)
     if c is None or c.is_closed:
-        c = httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, headers={"user-agent": USER_AGENT})
+        c = httpx.AsyncClient(
+            timeout=DEFAULT_TIMEOUT,
+            limits=DEFAULT_LIMITS,
+            http2=_HTTP2_AVAILABLE,
+            headers={"user-agent": USER_AGENT},
+        )
         _clients[base_url] = c
     return c
 

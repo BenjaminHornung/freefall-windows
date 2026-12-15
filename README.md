@@ -57,15 +57,29 @@ flowchart LR
 
 ## Performance Optimizations
 
-1. **Dexter-1-0.8B Precision & VRAM Scaling (`dexter-server`)**:
-   - Auto-selects `bfloat16` on Blackwell/Ada/Ampere/ROCm (~**2.2 GB VRAM** instead of 4.43 GB FP32) or `float16` on Pascal GTX 1080 while keeping `pointer_head` in **FP32** (`pointer_fp32=True`).
-   - Direct `torchvision.io.decode_jpeg` C++ JPEG decoding + zero-allocation pure-bytes SOF header parsing (`read_jpeg_hw` ~0.01 ms).
-   - Cached `action_stats` device tensors per `(device, dtype)`, TF32/cuDNN tuning, automatic PyTorch SDPA vision attention on Windows CUDA & AMD ROCm (no `flash-attn` compilation required), plus optional `--compile` and `--quantize int8|fp8`.
-   - Dexter Issue `#6` fix: quote-safe normalization rewriting `"Left-click"` -> `"Click"` on both client and server.
-   - Persistent WebSocket connection pooling in Freefall Brain (`self._pointer`), avoiding per-step handshake/warmup overhead.
-2. **Freefall Brain & Rust Client**:
-   - Pure-bytes JPEG SOF dimension parser (`freefall._jpeg.jpeg_size`) eliminating PIL overhead on every incoming media frame.
-   - Native compiled Rust `freefall-win.exe` & `freefall-client.exe` with `FrameGate` pixel-diff bounding-rect filtering and pure-Rust `jpeg-encoder`.
+### 1. Dexter-1-0.8B Inference, Quantization & Why Cross-Step Caching Replaces KV-Cache Quantization
+
+- **No autoregressive KV cache in Dexter-1**: [`Qwen3_5Backbone.forward()`](dexter-server/server/src/dexter_model/prefix.py) runs a single-pass prefix prefill (`past_key_values=None`, `use_cache=False`) and predicts action chunks in one shot via `StepExpert`—there is no token-by-token autoregressive KV cache to quantize.
+- **Cross-step caching (`dexter_model.cache`)**: Instead, [`FrameDecodeCache`](dexter-server/server/src/dexter_model/cache.py) (reusing decoded + resized native frames across the 2-frame sliding window without pre-resize stacking), [`VisionEmbedCache`](dexter-server/server/src/dexter_model/cache.py), [`PromptTokenCache`](dexter-server/server/src/dexter_model/cache.py), cached `vision_position_block`, and direct-device `gather_slots` eliminate redundant vision, resize, and tokenizer overhead across consecutive GUI steps.
+- **Model weight quantization (`--quantize` / `DEXTER_QUANTIZE`)**: [`quantize_policy()`](dexter-server/server/src/dexter_model/quantize.py) supports `int8`, `int8-dynamic`, `fp8`, `fp8-dynamic`, and packed `int4` weight-only linear layers—dispatching to native `torchao` kernels on CUDA when installed and falling back to zero-dependency PyTorch wrappers (`Int8WeightOnlyLinear`, `Int4WeightOnlyLinear`, `Float8WeightOnlyLinear`) across CUDA, AMD ROCm, and CPU. Sensitive heads (`pointer_head` in FP32, plus `task_status_head`, `step_expert`, `state_proj`, `patch_embed`, `embed_tokens`, `lm_head`) always stay unquantized to preserve click coordinate accuracy.
+- **Precision, JPEG decode & Dexter `#6` parity**: Auto-selects `bfloat16` (~2.2 GB VRAM) on Blackwell/Ada/Ampere/ROCm or `float16` on Pascal GTX 1080, decodes JPEGs via C++ `torchvision.io.decode_jpeg`, parses dimensions with zero-alloc `read_jpeg_hw`, and keeps quote-safe `"Left-click"` -> `"Click"` normalization.
+
+### 2. Freefall Brain & Rust Native Client
+
+- **Brain (`brain/`)**: [`DexterPointer`](brain/src/freefall/point/dexter.py) caches decoded RGB frames in an LRU (guard always runs first), skips redundant `.convert("RGB")`, draws/restores only the cursor bounding patch instead of cloning the full screenshot, reuses `BytesIO` (`subsampling=2`), and reuses pooled HTTP keep-alive/HTTP2 (`httpx.Limits`) + persistent WebSocket connections. [`thumbnail()`](brain/src/freefall/capture/gate.py) uses `reducing_gap=2.0` + resize-before-luma, and [`stale()`](brain/src/freefall/server/dispatch.py) short-circuits JPEG decoding when consecutive `changed_rect` metadata does not intersect the target click box.
+- **Rust Client (`app-win/`)**: Compiles with `opt-level=3`, `lto="thin"`, `codegen-units=1`, captures raw `PixelFormat::Bgra` via [`Capturer::capture_raw`](app-win/crates/freefall-core/src/traits.rs), runs `u32`-masked pixel diffs inside [`FrameGate`](app-win/crates/freefall-core/src/frame_gate.rs) *before* any encoding (skipping idle encoding completely), and encodes directly with `jpeg-encoder` native SIMD `ColorType::Bgra` + `SamplingFactor::F_2_2` + reusable buffers (zero BGRA->RGBA swap), plus optional [`downscale_4ch_max_edge`](app-win/crates/freefall-win-sys/src/capture.rs).
+
+### Measured Speedups & Memory Savings
+
+| Component / Benchmark | Baseline | Optimized | Improvement |
+|---|---|---|---|
+| Dexter `1366x768` frame prep (`FrameDecodeCache` sliding 1/2) | `59.88 ms` (uncached) | `32.49 ms` | **-45.7%** (static repeat: `4.89 ms`, **-91.8%**) |
+| Dexter `tiny_policy` end-to-end step (`240x180`, cached) | `64.34 ms` | `38.21 ms` | **-40.6%** |
+| Dexter linear probe weights (`bf16` -> `int8` / `fp8` / `int4`) | `2.002 MB` | `1.005 MB` / `0.518 MB` | **-49.8%** (`int8`/`fp8`), **-74.1%** (`int4`) |
+| Brain `DexterPointer` (`1366x768` decode + cursor + JPEG) | `9.36 ms` | `3.96 ms` (cached) / `8.14 ms` (cold) | **-57.6%** (cached) / **-13.0%** (cold) |
+| Brain `ChangeGate.thumbnail` (`1920x1080`) | `6.82 ms` | `2.99 ms` | **-56.1%** |
+| Rust `bench-capture` (`1920x1080` -> `1366x768` `--max-edge 1366`) | `38.69 ms` (`33.3 KB`) | `22.09 ms` (`17.1 KB`) | **-42.9% latency** / **-48.5% JPEG bytes** |
+| Rust `FrameGate` static idle tick (`1920x1080`) | `38.08 ms` (encode every tick) | `0.001 ms` | **>99.9%** idle encode skip |
 
 ---
 
@@ -73,13 +87,13 @@ flowchart LR
 
 | GPU | VRAM | Recommended Command | Notes |
 |---|---|---|---|
-| **NVIDIA RTX PRO 500 Blackwell** (Laptop) | 6 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16` | Requires CUDA 12.8 (`cu128`, see [`scripts/setup-dexter-nvidia.ps1`](scripts/setup-dexter-nvidia.ps1)); uses ~2.2 GB VRAM. |
+| **NVIDIA RTX PRO 500 Blackwell** (Laptop) | 6 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16` | Requires CUDA 12.8 (`cu128`, [`scripts/setup-dexter-nvidia.ps1`](scripts/setup-dexter-nvidia.ps1)); `~2.2 GB` VRAM in BF16, `~1.5–1.6 GB` with `--quantize int8` or `--quantize fp8`, `~1.2–1.3 GB` with `--quantize int4`. |
 | **AMD Radeon RX 7900 XTX** | 24 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16` | ROCm uses native PyTorch SDPA fallback automatically (`supports_flash_attention()` guards `torch.version.hip`). |
-| **NVIDIA GTX 1080** | 8 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype fp16` | Avoids slow BF16 emulation on Pascal (`sm_61`) while staying fast in ~2.2 GB VRAM. |
+| **NVIDIA GTX 1080** | 8 GB | `dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype fp16 --quantize int8` | Avoids slow BF16 emulation on Pascal (`sm_61`); `int8` halves weight bandwidth cleanly while keeping `pointer_head` FP32. |
 
 Benchmark locally with synthetic tensors or a downloaded checkpoint:
 ```bash
-dexter-server bench --synthetic --device auto --dtype auto
+dexter-server bench --synthetic --device auto --dtype bf16 --quantize int8
 ```
 
 ---

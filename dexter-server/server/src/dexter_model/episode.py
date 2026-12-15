@@ -23,6 +23,7 @@ except Exception:  # pragma: no cover - optional fallback when libjpeg op unavai
     ImageReadMode = None  # type: ignore[assignment]
     _tv_decode_jpeg = None  # type: ignore[assignment]
 
+from dexter_model.cache import FrameDecodeCache
 from dexter_model.prompt import (
     format_task_prompt,
     normalize_instruction,
@@ -498,13 +499,55 @@ class ImagePipeline:
             inputs.update(fovea.build_sample())
         return inputs
 
+    def build_image_inputs_cached(
+        self,
+        frames: list[torch.Tensor],
+        state: torch.Tensor,
+        *,
+        frame_keys: list[bytes] | None = None,
+        cache: FrameDecodeCache | None = None,
+    ) -> dict:
+        order = find_stackable_input_frames(frames)
+        newest = frames[order[-1]]
+
+        def _resize_one(idx: int) -> torch.Tensor:
+            frame = frames[idx]
+            if self.native is None:
+                assert_native_frame(frame, "ImagePipeline.resize_uint8")
+                return frame
+            spec = self.native
+            if cache is not None and frame_keys is not None and idx < len(frame_keys):
+                return cache.get_native(
+                    frame_keys[idx],
+                    spec.grid,
+                    lambda f=frame, s=spec: resize_native(f, s),
+                )
+            return resize_native(frame, spec)
+
+        if order[0] == order[1]:
+            resized0 = _resize_one(order[0])
+            resized_frames = [resized0, resized0]
+        else:
+            resized_frames = [_resize_one(order[0]), _resize_one(order[1])]
+
+        inputs = {
+            IMAGE_KEY: torch.stack(resized_frames),
+            SOURCE_SCREEN_WH: torch.tensor(
+                [newest.shape[-1], newest.shape[-2]], dtype=torch.float32
+            ),
+        }
+        fovea = self.prepare_fovea(frames, state)
+        if fovea is not None:
+            inputs.update(fovea.build_sample())
+        return inputs
+
     def resize_uint8(self, frames: torch.Tensor) -> torch.Tensor:
         if self.native is None:
             assert_native_frame(frames, "ImagePipeline.resize_uint8")
             return frames
         return resize_native(frames, self.native)
 
-    def prepare_fovea(self, frames: torch.Tensor, state: torch.Tensor) -> Fovea | None:
+    def prepare_fovea(self, frames: torch.Tensor | list[torch.Tensor], state: torch.Tensor) -> Fovea | None:
         if self.native is None or self.native.fovea_crop_px is None:
             return None
         return render_fovea(frames[-1], state[-1, :2], self.native)

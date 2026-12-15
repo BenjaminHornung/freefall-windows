@@ -16,7 +16,7 @@ use freefall_core::traits::{
     AxProvider, BackgroundActuator, Capturer, CredentialStore, InputActuator, KeepAwakeGuard,
     KeepAwakeProvider,
 };
-use freefall_win_sys::capture::WinCapturer;
+use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_into, WinCapturer};
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
 use freefall_win_sys::hooks::start_interrupt_hooks;
 use freefall_win_sys::input_bg::WinBackgroundActuator;
@@ -197,26 +197,37 @@ pub async fn run_client_session(
         (active_display.width_pt * active_display.scale).round() as u32,
         (active_display.height_pt * active_display.scale).round() as u32,
     );
-
+    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(128 * 1024);
+    let mut scale_buf: Vec<u8> = Vec::new();
     let (_hook_handle, mut interrupt_rx) = start_interrupt_hooks()?;
 
     // Send initial frame immediately so Brain has visual context before any prompt.
-    if let Ok(frame) = capturer.capture(active_display.id, config.target_app.as_deref()) {
-        last_shot = (frame.width, frame.height);
-        let _ = gate.evaluate(&frame.rgba, frame.width, frame.height, handle.ts(), false);
-        let _ = handle
-            .send_jpeg_frame(
-                Bytes::from(frame.jpeg),
-                Some(MediaFrameMetaData {
-                    seq: 0,
-                    display: Some(frame.display_id),
-                    scale: Some(frame.scale),
-                    changed_rect: Some([0, 0, frame.width as i32, frame.height as i32]),
-                    region: frame.region,
-                    windows: frame.windows,
-                }),
-            )
-            .await;
+    if let Ok(raw) = capturer.capture_raw(active_display.id, config.target_app.as_deref()) {
+        let _ = gate.evaluate(&raw.pixels, raw.width, raw.height, handle.ts(), false);
+        let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
+            .max_edge()
+            .and_then(|m| downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, &mut scale_buf))
+        {
+            (scale_buf.as_slice(), nw, nh)
+        } else {
+            (raw.pixels.as_slice(), raw.width, raw.height)
+        };
+        last_shot = (send_w, send_h);
+        if encode_jpeg_into(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut jpeg_buf).is_ok() {
+            let _ = handle
+                .send_jpeg_frame(
+                    Bytes::copy_from_slice(&jpeg_buf),
+                    Some(MediaFrameMetaData {
+                        seq: 0,
+                        display: Some(raw.display_id),
+                        scale: Some(raw.scale),
+                        changed_rect: Some([0, 0, send_w as i32, send_h as i32]),
+                        region: raw.region,
+                        windows: raw.windows,
+                    }),
+                )
+                .await;
+        }
     }
 
     if let Some(prompt) = config.initial_text.as_deref() {
@@ -231,20 +242,44 @@ pub async fn run_client_session(
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if let Ok(frame) = capturer.capture(active_display.id, config.target_app.as_deref()) {
-                    last_shot = (frame.width, frame.height);
-                    if let Some(changed) = gate.evaluate(&frame.rgba, frame.width, frame.height, handle.ts(), working) {
-                        let _ = handle.send_jpeg_frame(
-                            Bytes::from(frame.jpeg),
-                            Some(MediaFrameMetaData {
-                                seq: 0,
-                                display: Some(frame.display_id),
-                                scale: Some(frame.scale),
-                                changed_rect: changed,
-                                region: frame.region,
-                                windows: frame.windows,
-                            }),
-                        ).await;
+                if let Ok(raw) = capturer.capture_raw(active_display.id, config.target_app.as_deref()) {
+                    if let Some(changed) = gate.evaluate(&raw.pixels, raw.width, raw.height, handle.ts(), working) {
+                        let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
+                            .max_edge()
+                            .and_then(|m| downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, &mut scale_buf))
+                        {
+                            (scale_buf.as_slice(), nw, nh)
+                        } else {
+                            (raw.pixels.as_slice(), raw.width, raw.height)
+                        };
+                        last_shot = (send_w, send_h);
+                        let scaled_changed = changed.map(|[cx, cy, cw, ch]| {
+                            if (send_w, send_h) == (raw.width, raw.height) {
+                                [cx, cy, cw, ch]
+                            } else {
+                                let sx = send_w as f64 / raw.width.max(1) as f64;
+                                let sy = send_h as f64 / raw.height.max(1) as f64;
+                                [
+                                    (cx as f64 * sx).floor() as i32,
+                                    (cy as f64 * sy).floor() as i32,
+                                    ((cw as f64 * sx).ceil() as i32).max(1),
+                                    ((ch as f64 * sy).ceil() as i32).max(1),
+                                ]
+                            }
+                        });
+                        if encode_jpeg_into(send_pixels, send_w, send_h, raw.format, capturer.quality(), &mut jpeg_buf).is_ok() {
+                            let _ = handle.send_jpeg_frame(
+                                Bytes::copy_from_slice(&jpeg_buf),
+                                Some(MediaFrameMetaData {
+                                    seq: 0,
+                                    display: Some(raw.display_id),
+                                    scale: Some(raw.scale),
+                                    changed_rect: scaled_changed,
+                                    region: raw.region,
+                                    windows: raw.windows,
+                                }),
+                            ).await;
+                        }
                     }
                 }
             }

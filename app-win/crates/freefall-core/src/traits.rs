@@ -7,6 +7,24 @@ use crate::commands::ParsedCommand;
 use crate::mapping::{DisplayMapping, VirtualDesktopBounds};
 use crate::protocol::{AxElement, DisplayInfo};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba,
+    Bgra,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub pixels: Vec<u8>,
+    pub display_id: u32,
+    pub scale: f64,
+    pub region: Option<[i32; 4]>,
+    pub windows: Option<Vec<[i32; 4]>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub width: u32,
@@ -39,6 +57,19 @@ pub trait Capturer: Send + Sync {
     fn displays(&self) -> Result<Vec<DisplayInfo>>;
     fn virtual_desktop(&self) -> Result<VirtualDesktopBounds>;
     fn capture(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CapturedFrame>;
+    fn capture_raw(&mut self, display_id: u32, target_app: Option<&str>) -> Result<RawFrame> {
+        let frame = self.capture(display_id, target_app)?;
+        Ok(RawFrame {
+            width: frame.width,
+            height: frame.height,
+            format: PixelFormat::Rgba,
+            pixels: frame.rgba,
+            display_id: frame.display_id,
+            scale: frame.scale,
+            region: frame.region,
+            windows: frame.windows,
+        })
+    }
 }
 
 pub trait InputActuator: Send + Sync {
