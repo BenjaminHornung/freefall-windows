@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -42,10 +43,12 @@ from dexter_model.episode import (
     upload,
     obs_frame_dt,
     require_prompt_tokenizer_processor,
+    nvjpeg_cuda_available,
 )
 from dexter_model.prefix import (
     PixelStats,
     PrefixLayout,
+    clear_pixel_norm_cache,
     read_layout_spec,
     build_batch_layout,
     build_layout_spec,
@@ -386,6 +389,50 @@ def _resolve_autocast(model, device: torch.device) -> tuple[torch.dtype, bool]:
     ), True
 
 
+class _CompiledFallback:
+    """Resilient wrapper around a torch.compile'd function."""
+
+    def __init__(
+        self,
+        orig_fn,
+        compiled_fn,
+        backend=None,
+        *,
+        on_fallback=None,
+    ) -> None:
+        self.orig_fn = orig_fn
+        self.compiled_fn = compiled_fn
+        if on_fallback is None and backend is not None:
+            def _mark_inactive() -> None:
+                backend.compile_active = False
+
+            on_fallback = _mark_inactive
+        self._on_fallback = on_fallback
+        self._active = True
+        self._lock = threading.Lock()
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    def __call__(self, *args, **kwargs):
+        if self._active and self.compiled_fn is not None:
+            with self._lock:
+                if self._active and self.compiled_fn is not None:
+                    try:
+                        return self.compiled_fn(*args, **kwargs)
+                    except Exception as exc:
+                        self._active = False
+                        self.compiled_fn = None
+                        log.warning(
+                            "torch.compile failed on first invocation, falling back to eager: %s",
+                            exc,
+                        )
+                        if self._on_fallback is not None:
+                            self._on_fallback()
+        return self.orig_fn(*args, **kwargs)
+
+
 def run_inference(
     policy,
     batch: dict,
@@ -517,6 +564,10 @@ class PreparedBatch:
     fovea_cache_keys: tuple | None = None
 
 
+def _policy_device(policy) -> torch.device:
+    return next(policy.model.parameters()).device
+
+
 class PyTorchBackend:
     def __init__(
         self,
@@ -538,6 +589,43 @@ class PyTorchBackend:
         )
         self.image_pipeline = self.rows.image_pipeline
         self.quantize_summary: QuantizeSummary | None = None
+        self.target_device: torch.device = _policy_device(policy)
+        self.is_asleep: bool = False
+        self.compile_active: bool = False
+        self.nvjpeg_active: bool = (
+            self.target_device.type == "cuda" and nvjpeg_cuda_available()
+        )
+
+    def sleep(self) -> bool:
+        if self.target_device.type != "cuda" or self.is_asleep:
+            return False
+        self.policy.to("cpu")
+        for owner in (
+            self.policy,
+            getattr(self.policy, "model", None),
+            getattr(self.policy, "vlm_with_expert", None),
+            getattr(getattr(self.policy, "model", None), "vlm_with_expert", None),
+        ):
+            vision_cache = getattr(owner, "_vision_cache", None)
+            if vision_cache is not None and hasattr(vision_cache, "clear"):
+                vision_cache.clear()
+        clear_pixel_norm_cache()
+        torch.cuda.empty_cache()
+        self.is_asleep = True
+        return True
+
+    def wake(self) -> bool:
+        if not self.is_asleep:
+            return False
+        self.policy.to(self.target_device)
+        pointer_head = getattr(self.policy.model, "pointer_head", None)
+        if pointer_head is not None and (
+            getattr(self.policy.config, "enable_pointer_head", False)
+            or getattr(pointer_head, "fp32", False)
+        ):
+            pointer_head.use_fp32()
+        self.is_asleep = False
+        return True
 
     def prepare_batch(
         self,
@@ -574,7 +662,7 @@ class PyTorchBackend:
         )
 
     def run_prepared(self, prepared: PreparedBatch):
-        device = next(self.policy.model.parameters()).device
+        device = _policy_device(self.policy)
         batch = {
             key: move_to_device(value, device) for key, value in prepared.batch.items()
         }
@@ -744,10 +832,20 @@ def setup_backend(
     if pointer_fp32:
         policy.model.pointer_head.use_fp32()
     if compile_model:
+        eager_encode = policy.model.encode_prefix
+        if isinstance(eager_encode, _CompiledFallback):
+            eager_encode = eager_encode.orig_fn
         try:
-            policy.model.encode_prefix = torch.compile(
-                policy.model.encode_prefix, mode="reduce-overhead"
+            compiled = torch.compile(eager_encode, mode="reduce-overhead")
+        except Exception as exc:  # pragma: no cover - optional wrap-time failure
+            log.warning(
+                "torch.compile unavailable, continuing uncompiled: %s", exc
             )
-        except Exception as exc:  # pragma: no cover - optional runtime compile
-            log.warning("torch.compile unavailable, continuing uncompiled: %s", exc)
+        else:
+            policy.model.encode_prefix = _CompiledFallback(
+                eager_encode,
+                compiled,
+                backend,
+            )
+            backend.compile_active = True
     return backend

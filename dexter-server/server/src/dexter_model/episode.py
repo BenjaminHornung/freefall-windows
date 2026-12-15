@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import io
+import os
 import re
 from enum import IntEnum
 from collections.abc import Collection, Sequence, Iterator
@@ -10,6 +11,7 @@ from bisect import bisect_right, bisect_left
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 from torch import Tensor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
@@ -359,16 +361,41 @@ def find_stackable_input_frames(frames: list[torch.Tensor]) -> tuple[int, int]:
 
 
 def resize_native(frames: torch.Tensor, spec: NativeFrameSpec) -> torch.Tensor:
-    assert_uint8(frames, "resize_native")
+    if frames.dtype != torch.uint8:
+        assert_native_frame(frames, "resize_native")
     if frames.shape[-3] != IMAGE_CHANNELS:
         raise ValueError(f"resize_native: expected {IMAGE_CHANNELS} channels")
     height, width = frames.shape[-2:]
     grid_w, grid_h = native_grid(width, height, spec.grid)
     if (width, height) == (grid_w, grid_h):
         return frames
-    return tvf.resize(
-        frames, [grid_h, grid_w], InterpolationMode.BILINEAR, antialias=True
+    return _resize_bilinear(frames, grid_h, grid_w)
+
+
+def _resize_bilinear(frames: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    """Resize native CHW frames, keeping CUDA tensors on the GPU."""
+    if not frames.is_cuda:
+        return tvf.resize(
+            frames, [height, width], InterpolationMode.BILINEAR, antialias=True
+        )
+    shape = frames.shape
+    channels, old_height, old_width = shape[-3:]
+    image = frames.reshape(-1, channels, old_height, old_width)
+    original_dtype = image.dtype
+    if original_dtype not in (torch.float32, torch.float64):
+        image = image.to(torch.float32)
+    image = F.interpolate(
+        image,
+        size=(height, width),
+        mode="bilinear",
+        align_corners=False,
+        antialias=True,
     )
+    if original_dtype == torch.uint8:
+        image = image.round_().to(torch.uint8)
+    elif image.dtype != original_dtype:
+        image = image.to(original_dtype)
+    return image.reshape(*shape[:-2], height, width)
 
 
 def compute_fovea_origin(
@@ -409,14 +436,9 @@ def render_fovea(
 ) -> Fovea:
     if spec.fovea_crop_px is None or spec.fovea_render_px is None:
         raise ValueError("render_fovea requires crop and render sizes")
-    assert_uint8(frame, "render_fovea")
+    assert_native_frame(frame, "render_fovea")
     crop, box = crop_clamped(frame, cursor, spec.fovea_crop_px)
-    image = tvf.resize(
-        crop,
-        [spec.fovea_render_px, spec.fovea_render_px],
-        InterpolationMode.BILINEAR,
-        antialias=True,
-    )
+    image = _resize_bilinear(crop, spec.fovea_render_px, spec.fovea_render_px)
     return Fovea(image, box)
 
 
@@ -430,9 +452,53 @@ def jpeg_to_uint8_chw(image: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(image.copy()).permute(2, 0, 1).contiguous()
 
 
-def decode_jpeg_chw(data: bytes) -> torch.Tensor:
-    if not data:
-        raise ValueError("a frame is no JPEG: empty payload")
+_NVJPEG_CUDA_OK: bool | None = None
+_NVJPEG_DISABLE_VALUES = frozenset({"1", "true", "yes"})
+
+
+def _nvjpeg_disabled() -> bool:
+    return (
+        os.environ.get("DEXTER_DISABLE_NVJPEG", "").strip().lower()
+        in _NVJPEG_DISABLE_VALUES
+    )
+
+
+def _probe_nvjpeg_cuda() -> bool:
+    if _tv_decode_jpeg is None or ImageReadMode is None:
+        return False
+    if not torch.cuda.is_available():
+        return False
+    try:
+        probe = io.BytesIO()
+        Image.new("RGB", (2, 2), (0, 0, 0)).save(probe, format="JPEG", quality=75)
+        encoded = torch.frombuffer(bytearray(probe.getvalue()), dtype=torch.uint8)
+        decoded = _tv_decode_jpeg(
+            encoded, mode=ImageReadMode.RGB, device=torch.device("cuda")
+        )
+        return (
+            decoded.is_cuda
+            and decoded.ndim == IMAGE_NDIM
+            and decoded.shape[0] == IMAGE_CHANNELS
+            and decoded.dtype == torch.uint8
+        )
+    except Exception:
+        return False
+
+
+def nvjpeg_cuda_available() -> bool:
+    global _NVJPEG_CUDA_OK
+    if _nvjpeg_disabled() or _tv_decode_jpeg is None or ImageReadMode is None:
+        return False
+    if _NVJPEG_CUDA_OK is False:
+        return False
+    if not torch.cuda.is_available():
+        return False
+    if _NVJPEG_CUDA_OK is None:
+        _NVJPEG_CUDA_OK = _probe_nvjpeg_cuda()
+    return _NVJPEG_CUDA_OK
+
+
+def _decode_jpeg_cpu(data: bytes) -> torch.Tensor:
     if _tv_decode_jpeg is not None and ImageReadMode is not None:
         try:
             encoded = torch.frombuffer(bytearray(data), dtype=torch.uint8)
@@ -450,6 +516,31 @@ def decode_jpeg_chw(data: bytes) -> torch.Tensor:
             return jpeg_to_uint8_chw(np.array(image.convert("RGB")))
     except Exception as error:
         raise ValueError(f"a frame is no JPEG: {error}") from error
+
+
+def decode_jpeg_chw(
+    data: bytes, *, device: str | torch.device | None = None
+) -> torch.Tensor:
+    global _NVJPEG_CUDA_OK
+    if not data:
+        raise ValueError("a frame is no JPEG: empty payload")
+    target = None if device is None else torch.device(device)
+    if target is not None and target.type == "cuda" and nvjpeg_cuda_available():
+        try:
+            encoded = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+            decoded = _tv_decode_jpeg(encoded, mode=ImageReadMode.RGB, device=target)
+            if (
+                decoded.is_cuda
+                and decoded.ndim == IMAGE_NDIM
+                and decoded.shape[0] == IMAGE_CHANNELS
+                and decoded.dtype == torch.uint8
+            ):
+                return decoded.contiguous()
+            _NVJPEG_CUDA_OK = False
+        except Exception:
+            _NVJPEG_CUDA_OK = False
+    frame = _decode_jpeg_cpu(data)
+    return frame if target is None else upload(frame, target)
 
 
 def assert_uint8(frames: torch.Tensor, context: str) -> None:
@@ -517,9 +608,10 @@ class ImagePipeline:
                 return frame
             spec = self.native
             if cache is not None and frame_keys is not None and idx < len(frame_keys):
+                spec_key = (spec.grid, str(frame.device), frame.dtype)
                 return cache.get_native(
                     frame_keys[idx],
-                    spec.grid,
+                    spec_key,
                     lambda f=frame, s=spec: resize_native(f, s),
                 )
             return resize_native(frame, spec)
