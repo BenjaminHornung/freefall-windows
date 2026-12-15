@@ -53,6 +53,8 @@ SWP_NOOWNERZORDER = 0x0200
 GWL_EXSTYLE = -20
 GW_OWNER = 4
 SPI_GETWORKAREA = 0x0030
+MONITOR_DEFAULTTONEAREST = 2
+PIP_WINDOW_MARGIN = 24
 IDC_ARROW = 32512
 COLOR_WINDOW = 5
 
@@ -245,6 +247,27 @@ def compute_pip_layout(
     }
 
 
+def compute_pip_window_origin(
+    work_rect: tuple[int, int, int, int],
+    outer_w: int,
+    outer_h: int,
+    margin: int = PIP_WINDOW_MARGIN,
+) -> tuple[int, int]:
+    """Return the bottom-right PiP window origin within a monitor work rect.
+
+    ``work_rect`` is ``(left, top, width, height)`` in virtual-screen
+    coordinates. The origin is clamped to the work-area origin so tiny or
+    negative-coordinate monitors still yield valid coordinates.
+    """
+    work_left, work_top, work_width, work_height = (int(value) for value in work_rect)
+    outer_w = max(0, int(outer_w))
+    outer_h = max(0, int(outer_h))
+    margin = max(0, int(margin))
+    x = max(work_left, work_left + work_width - outer_w - margin)
+    y = max(work_top, work_top + work_height - outer_h - margin)
+    return (x, y)
+
+
 def compute_offscreen_origin(displays: list[vdd.DisplayDeviceInfo]) -> tuple[int, int]:
     """Compute an off-screen parking origin outside every physical display."""
     max_right = max((int(d.left) + int(d.width) for d in displays), default=1920)
@@ -257,6 +280,22 @@ class _RECT(ctypes.Structure):
         ("top", ctypes.c_int32),
         ("right", ctypes.c_int32),
         ("bottom", ctypes.c_int32),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int32),
+        ("y", ctypes.c_int32),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint32),
     ]
 
 
@@ -409,6 +448,12 @@ class _Win32Runtime:
         u.GetWindowRect.restype = ctypes.c_int
         u.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
         u.GetClientRect.restype = ctypes.c_int
+        u.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+        u.GetCursorPos.restype = ctypes.c_int
+        u.MonitorFromPoint.argtypes = [_POINT, ctypes.c_uint32]
+        u.MonitorFromPoint.restype = ctypes.c_void_p
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+        u.GetMonitorInfoW.restype = ctypes.c_int
         u.SetWindowPos.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -600,6 +645,72 @@ def _get_win32() -> _Win32Runtime:
                 ensure_dpi_aware()
                 _RUNTIME = runtime
     return _RUNTIME
+
+
+def _primary_work_area_rect(runtime: Any) -> tuple[int, int, int, int]:
+    """Primary monitor work rect ``(left, top, width, height)``."""
+    user32 = getattr(runtime, "user32", None)
+    if user32 is not None:
+        try:
+            work = _RECT()
+            if user32.SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                ctypes.cast(ctypes.byref(work), ctypes.c_void_p),
+                0,
+            ):
+                width = int(work.right - work.left)
+                height = int(work.bottom - work.top)
+                if width > 0 and height > 0:
+                    return (int(work.left), int(work.top), width, height)
+        except Exception:
+            pass
+        try:
+            width = int(user32.GetSystemMetrics(0))
+            height = int(user32.GetSystemMetrics(1))
+            if width > 0 and height > 0:
+                return (0, 0, width, height)
+        except Exception:
+            pass
+    return (0, 0, 1920, 1080)
+
+
+def _pointer_value(value: Any) -> int:
+    if value is None:
+        return 0
+    if hasattr(value, "value"):
+        return int(value.value or 0)
+    return int(value or 0)
+
+
+def _active_cursor_work_area(runtime: Any) -> tuple[int, int, int, int]:
+    """Work rect ``(left, top, width, height)`` of the monitor under the cursor.
+
+    Uses ``GetCursorPos`` -> ``MonitorFromPoint`` -> ``GetMonitorInfoW`` and
+    falls back to the primary monitor work area (``SPI_GETWORKAREA``) if any
+    Win32 call fails.
+    """
+    try:
+        user32 = runtime.user32
+        point = _POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            return _primary_work_area_rect(runtime)
+        monitor = _pointer_value(
+            user32.MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+        )
+        if not monitor:
+            return _primary_work_area_rect(runtime)
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+            return _primary_work_area_rect(runtime)
+        width = int(info.rcWork.right - info.rcWork.left)
+        height = int(info.rcWork.bottom - info.rcWork.top)
+        if width <= 0 or height <= 0:
+            return _primary_work_area_rect(runtime)
+        return (int(info.rcWork.left), int(info.rcWork.top), width, height)
+    except Exception:
+        return _primary_work_area_rect(runtime)
 
 
 def _apply_dwm_window_attributes(runtime: _Win32Runtime, hwnd: int) -> None:
@@ -1071,27 +1182,19 @@ class PipPreviewWindow:
             outer_w = max(1, int(frame.right - frame.left))
             outer_h = max(1, int(frame.bottom - frame.top))
 
-            work = _RECT()
-            if runtime.user32.SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                ctypes.cast(ctypes.byref(work), ctypes.c_void_p),
-                0,
-            ):
-                work_left, work_top = int(work.left), int(work.top)
-                work_right, work_bottom = int(work.right), int(work.bottom)
-            else:
-                work_left, work_top = 0, 0
-                work_right = int(runtime.user32.GetSystemMetrics(0)) or 1920
-                work_bottom = int(runtime.user32.GetSystemMetrics(1)) or 1080
-
-            margin = 16
-            work_w = max(1, work_right - work_left)
-            work_h = max(1, work_bottom - work_top)
-            outer_w = min(outer_w, max(120, work_w - 2 * margin))
-            outer_h = min(outer_h, max(100, work_h - 2 * margin))
-            x = max(work_left + margin, work_right - margin - outer_w)
-            y = max(work_top + margin, work_bottom - margin - outer_h)
+            work_left, work_top, work_width, work_height = _active_cursor_work_area(
+                runtime
+            )
+            work_width = max(1, int(work_width))
+            work_height = max(1, int(work_height))
+            outer_w = max(1, min(outer_w, work_width))
+            outer_h = max(1, min(outer_h, work_height))
+            x, y = compute_pip_window_origin(
+                (work_left, work_top, work_width, work_height),
+                outer_w,
+                outer_h,
+                PIP_WINDOW_MARGIN,
+            )
 
             module = runtime.kernel32.GetModuleHandleW(None)
             caption = format_pip_window_title(title)
