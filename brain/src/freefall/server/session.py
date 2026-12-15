@@ -28,6 +28,8 @@ from ..providers import get_provider
 from ..tasks import TaskStore
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
+from .lease import ActionLease, BusyVoiceError, LeaseBusyError
+from .ledger import ActivityLedger
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -63,6 +65,70 @@ def _normalize_workspace_result(reply, op: str) -> dict:
         result.pop("error", None)
     result.setdefault("op", op)
     return result
+
+
+def _subop(op: str, args: dict) -> str:
+    default = {
+        "ui": "tree",
+        "window": "list",
+        "workspace": "status",
+        "clipboard": "read",
+        "browser": "snapshot",
+    }.get(op, "")
+    return str(args.get("subop") or default)
+
+
+def _mutating_owner(op: str, args: dict) -> str | None:
+    """Return the lease owner for a mutating call; read-only ops return None."""
+    if op in ("act", "run_task", "set_mode"):
+        return "mcp"
+    sub = _subop(op, args)
+    if op == "ui" and sub == "act":
+        return "mcp"
+    if op == "window" and sub in ("launch", "focus", "set_target"):
+        return "mcp"
+    if op == "clipboard" and sub == "write":
+        return "mcp"
+    if op == "browser" and sub in ("click", "fill", "press", "navigate", "eval"):
+        return "mcp"
+    if op == "workspace" and sub != "status":
+        return "mcp"
+    return None
+
+
+def _action_summary(op: str, args: dict) -> str:
+    lines = args.get("lines")
+    if isinstance(lines, list) and lines:
+        joined = " | ".join(str(line) for line in lines)
+        return f"{op}: {joined}"[:500]
+    sub = _subop(op, args)
+    summary = f"{op} {sub}".strip()
+    target = args.get("id") or args.get("target") or args.get("ref") or args.get("url")
+    if target:
+        summary += f" {target}"
+    return summary[:500]
+
+
+def _action_lines(op: str, args: dict) -> list[str]:
+    lines = args.get("lines")
+    if isinstance(lines, list):
+        return [str(line) for line in lines]
+    return []
+
+
+def _action_ok(result) -> bool:
+    if isinstance(result, dict):
+        if result.get("ok") is False:
+            return False
+        error = result.get("error")
+        if isinstance(error, str) and error.strip():
+            return False
+    if isinstance(result, list):
+        for item in result:
+            text = str(item).lower()
+            if any(word in text for word in ("denied", "error", "failed", "busy")):
+                return False
+    return True
 
 
 def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
@@ -124,13 +190,17 @@ def _text_summary(ui_summary: list[dict], windows: list[dict], ocr_lines: list[d
 
 
 class Session:
-    def __init__(self, cfg, ws=None):
+    def __init__(self, cfg, ws=None, *, ledger=None, lease=None):
         self.ws = ws
         self.local = ws is None
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self.ledger = ledger if ledger is not None else ActivityLedger()
+        self.lease = lease if lease is not None else ActionLease(self.ledger)
+        if self.lease.ledger is None:
+            self.lease.ledger = self.ledger
         self.tasks = TaskStore()
         self.mode = "dry-run"
         self.modes = {"dry-run"}
@@ -146,6 +216,7 @@ class Session:
         self.held = set()
         self.status = "Listening"
         self.fresh_after = None
+        self._voice_fresh_after = None
         self.capture = None
         self.transcription = None
         self.display = 0
@@ -175,7 +246,69 @@ class Session:
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
+    @property
+    def is_shared_hub(self) -> bool:
+        return not self.local
+
+    def record_activity(
+        self,
+        source: str,
+        kind: str,
+        summary: str,
+        *,
+        lines: list[str] | None = None,
+        ok: bool = True,
+        window: str | None = None,
+        detail: dict | None = None,
+    ) -> dict:
+        return self.ledger.append(
+            source=source,
+            kind=kind,
+            summary=summary,
+            lines=lines or [],
+            ok=ok,
+            window=window if window is not None else self.target_app,
+            detail=detail,
+        )
+
+    def record_voice_utterance(self, text: str, *, ok: bool = True) -> dict:
+        return self.record_activity("voice", "utterance", text[:500], ok=ok)
+
+    def _record_action(
+        self,
+        source: str,
+        op: str,
+        args: dict,
+        result=None,
+        *,
+        error: str | None = None,
+    ) -> None:
+        detail: dict = {"op": op}
+        sub = _subop(op, args)
+        if sub:
+            detail["subop"] = sub
+        if error:
+            detail["error"] = error[:300]
+        try:
+            self.record_activity(
+                source,
+                "action",
+                _action_summary(op, args),
+                lines=_action_lines(op, args),
+                ok=error is None and _action_ok(result),
+                detail=detail,
+            )
+        except Exception:
+            pass
+
     async def emit(self, kind, **data):
+        if kind == "live.transcript" and data.get("role") == "user" and data.get("final"):
+            text = str(data.get("text") or "").strip()
+            if text:
+                try:
+                    self.record_voice_utterance(text)
+                except Exception:
+                    pass
         if self.ws is not None:
             await self.ws.send(
                 json.dumps(
@@ -316,6 +449,7 @@ class Session:
         try:
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
             if text.strip() and not self.guard_tripped():
+                self.record_voice_utterance(text.strip())
                 await self.start(text)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
@@ -528,27 +662,40 @@ class Session:
 
     async def plan(self, b, t):
         try:
-            await self.publish_tasks()
-            await self.label("Thinking")
-            with KeepAwake(getattr(self.cfg, "keep_awake", False)):
-                async with asyncio.timeout(self.cfg.max_seconds):
-                    await self.fresh()
-                    result = await b.run(t.title)
-            self.tasks.note(result.summary or result.status, t.id)
-            if result.status != "done":
-                self.stopped.add(t.id)
-                await self.emit(
-                    "error",
-                    code=result.status,
-                    message="Task ended without verification",
-                )
-        except Exception:
+            token = self.lease.acquire("task")
+        except (BusyVoiceError, LeaseBusyError):
             self.stopped.add(t.id)
-            await self.emit("error", code="task", message="Task failed")
-        self.tasks.done(t.id)
-        self.current = None
-        await self.publish_tasks()
-        await self.label("Listening")
+            self.tasks.done(t.id)
+            if self.current == t.id:
+                self.current = None
+            await self.publish_tasks()
+            await self.label("Listening")
+            return
+        try:
+            try:
+                await self.publish_tasks()
+                await self.label("Thinking")
+                with KeepAwake(getattr(self.cfg, "keep_awake", False)):
+                    async with asyncio.timeout(self.cfg.max_seconds):
+                        await self.fresh()
+                        result = await b.run(t.title)
+                self.tasks.note(result.summary or result.status, t.id)
+                if result.status != "done":
+                    self.stopped.add(t.id)
+                    await self.emit(
+                        "error",
+                        code=result.status,
+                        message="Task ended without verification",
+                    )
+            except Exception:
+                self.stopped.add(t.id)
+                await self.emit("error", code="task", message="Task failed")
+            self.tasks.done(t.id)
+            self.current = None
+            await self.publish_tasks()
+            await self.label("Listening")
+        finally:
+            token.release()
 
     # ------------------------------------------------------------- live mode
     async def live_start(self, provider=None):
@@ -896,16 +1043,66 @@ class Session:
 
     async def live_act(self, lines):
         """Live tool `act`: the same path as MCP act (safety gate, modes)."""
-        if self.job and not self.job.done():
-            return ["busy: a delegated task is running (task stop to cancel it)"]
-        self.validate_mode(self.mode)
-        if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
-            return ["denied: " + DryRunOnly.MESSAGE]
-        await self.fresh()
+        lines = [str(line) for line in (lines or [])]
+        token = self.lease.acquire("voice", preempt_cb=self._preempt_for_voice)
         try:
-            return await self.brain().raw(lines)
+            async with token:
+                # Cover a task job created just before it acquired its task lease.
+                if self.job and not self.job.done() and self.job is not asyncio.current_task():
+                    await self._preempt_for_voice()
+                    self.record_activity(
+                        "voice",
+                        "preempted",
+                        "Voice preempted task action",
+                        detail={"preempted_owner": "task", "preempted_by_user_voice": True},
+                    )
+                self.validate_mode(self.mode)
+                if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
+                    return ["denied: " + DryRunOnly.MESSAGE]
+                # A voice completion invalidates MCP observations, not the next
+                # voice action; only stop/guard freshness still gates voice.
+                if self._voice_fresh_after is not None and self.fresh_after == self._voice_fresh_after:
+                    self.fresh_after = None
+                    self._voice_fresh_after = None
+                await self.fresh()
+                try:
+                    result = await self.brain().raw(lines)
+                except Exception as exc:
+                    self._record_action(
+                        "voice", "act", {"lines": lines}, error=f"{type(exc).__name__}: {exc}"
+                    )
+                    raise
+                finally:
+                    await self.label("Listening")
+                self._record_action("voice", "act", {"lines": lines}, result)
+                return result
         finally:
-            await self.label("Listening")
+            # Voice completed: the Big Model must re-observe before acting.
+            self.fresh_after = self.clock.now()
+            self._voice_fresh_after = self.fresh_after
+
+    async def _preempt_for_voice(self):
+        """Stop an in-flight MCP action or planner task before voice acts."""
+        self.stopping = True
+        try:
+            self.audio.clear()
+            jobs = [
+                job
+                for job in (self.transcription, self.job)
+                if job is not None and not job.done() and job is not asyncio.current_task()
+            ]
+            for job in jobs:
+                job.cancel()
+            if jobs:
+                await asyncio.gather(*jobs, return_exceptions=True)
+            if self.current:
+                self.stopped.add(self.current)
+                self.tasks.done(self.current)
+                self.current = None
+            self.job = None
+            await self.publish_tasks()
+        finally:
+            self.stopping = False
 
     async def stop(self, notify=True):
         self.stopping = True
@@ -913,6 +1110,7 @@ class Session:
         if self.live is not None:
             self.live.cancel_tools()
         self.fresh_after = self.clock.now()
+        self._voice_fresh_after = None
         for job in (self.transcription, self.job):
             if job and not job.done() and job != asyncio.current_task():
                 job.cancel()
@@ -943,6 +1141,19 @@ class Session:
             self.telemetry.close()
 
     async def call(self, op, **args):
+        owner = _mutating_owner(op, args)
+        if owner is None:
+            return await self._call(op, **args)
+        async with self.lease.acquire(owner):
+            try:
+                result = await self._call(op, **args)
+            except Exception as exc:
+                self._record_action(owner, op, args, error=f"{type(exc).__name__}: {exc}")
+                raise
+            self._record_action(owner, op, args, result)
+            return result
+
+    async def _call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
         if (
@@ -984,6 +1195,10 @@ class Session:
                 if view_mode not in ("image", "text", "auto"):
                     raise ValueError(f"unknown observe mode {view_mode!r}")
                 fresh = bool(args.get("fresh", False))
+                if fresh:
+                    self.fresh_after = None
+                    self._voice_fresh_after = None
+                    self.lease.note_fresh_observe()
                 timings: dict[str, float] = {}
 
                 if view_mode in ("text", "auto"):
@@ -1122,6 +1337,25 @@ class Session:
                 return out
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
+            case "ledger":
+                since = int(args.get("since") or 0)
+                limit_arg = args.get("limit")
+                limit = int(limit_arg) if limit_arg is not None else 50
+                sources = args.get("sources")
+                if isinstance(sources, str):
+                    source_set = {sources}
+                elif isinstance(sources, (list, tuple, set)):
+                    source_set = {str(source) for source in sources}
+                else:
+                    source_set = None
+                entries, seq = self.ledger.read_since(
+                    since, sources=source_set, limit=limit
+                )
+                return {
+                    "entries": entries,
+                    "seq": seq,
+                    "latest_seq": self.ledger.latest_seq,
+                }
             case "task_status":
                 return self.describe(self.tasks.get(args["id"]))
             case "set_mode":
