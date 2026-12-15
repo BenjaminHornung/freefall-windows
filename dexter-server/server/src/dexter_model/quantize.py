@@ -1,9 +1,9 @@
 """Weight and activation quantization for Dexter-1 PyTorch policies.
 
 Provides both zero-dependency PyTorch quantized linear layers (``int8``,
-``int4``, ``fp8``) that work across NVIDIA CUDA/Blackwell/Pascal, AMD ROCm,
-and CPU backends, and optional ``torchao`` native kernel dispatch when
-``torchao`` is installed on CUDA.
+``int4``, ``fp8``, ``nvfp4``) that work across NVIDIA CUDA/Blackwell/Pascal,
+AMD ROCm, and CPU backends, and optional ``torchao`` native kernel dispatch
+when ``torchao`` is installed on CUDA.
 
 Sensitive spatial/control heads (``pointer_head``, ``task_status_head``,
 ``step_expert``, ``state_proj``, ``patch_embed``, ``embed_tokens``,
@@ -39,6 +39,7 @@ QUANTIZE_MODES: tuple[str, ...] = (
     "fp8",
     "fp8-dynamic",
     "int4",
+    "nvfp4",
 )
 
 _QUANTIZE_ALIASES: dict[str, str] = {
@@ -51,6 +52,9 @@ _QUANTIZE_ALIASES: dict[str, str] = {
     "w4a16": "int4",
     "float8": "fp8",
     "float8-dynamic": "fp8-dynamic",
+    "fp4": "nvfp4",
+    "w4a4": "nvfp4",
+    "mxfp4": "nvfp4",
 }
 
 
@@ -442,6 +446,195 @@ class Float8WeightOnlyLinear(nn.Module):
         )
 
 
+class Nvfp4WeightOnlyLinear(nn.Module):
+    """NVFP4 E2M1 micro-block weight-only linear layer (2 weights/byte).
+
+    Weights are quantized per 16-element block along ``in_features`` to signed
+    E2M1 FP4 values, with per-block FP8 E4M3 scales and one FP32 tensor scale.
+    Packed 4-bit codes are stored two per ``uint8`` byte, giving a compact
+    pure-PyTorch fallback for Blackwell NVFP4 when ``torchao`` kernels are not
+    available.
+    """
+
+    BLOCK_SIZE: int = 16
+    FP4_MAX: float = 6.0
+    FP8_E4M3_MAX: float = 448.0
+    _E2M1_LEVELS: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+    _E2M1_THRESHOLDS: tuple[float, ...] = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        padded_in_features: int,
+        weight_packed: Tensor,
+        block_scale: Tensor,
+        tensor_scale: Tensor,
+        bias: Tensor | None = None,
+        *,
+        block_size: int = 16,
+    ) -> None:
+        super().__init__()
+        if block_size != self.BLOCK_SIZE:
+            raise ValueError(
+                f"NVFP4 requires block_size={self.BLOCK_SIZE}, got {block_size}"
+            )
+        self.in_features = in_features
+        self.out_features = out_features
+        self.padded_in_features = padded_in_features
+        self.block_size = block_size
+        self.register_buffer("weight_packed", weight_packed.contiguous())
+        self.register_buffer("block_scale", block_scale.contiguous())
+        self.register_buffer(
+            "tensor_scale",
+            tensor_scale.detach().to(dtype=torch.float32).reshape(()).contiguous(),
+        )
+        if bias is not None:
+            self.register_buffer("bias", bias)
+        else:
+            self.register_parameter("bias", None)
+
+    @staticmethod
+    def _supports_float8_e4m3(device: torch.device) -> bool:
+        float8_dtype = getattr(torch, "float8_e4m3fn", None)
+        if float8_dtype is None:
+            return False
+        try:
+            probe = torch.tensor([1.0], dtype=torch.float32, device=device).to(
+                float8_dtype
+            )
+            return bool(torch.isfinite(probe.to(torch.float32)).all().item())
+        except Exception:
+            return False
+
+    @classmethod
+    def _scale_dtype_for(
+        cls, weight_dtype: torch.dtype, device: torch.device
+    ) -> torch.dtype:
+        if cls._supports_float8_e4m3(device):
+            return torch.float8_e4m3fn
+        if weight_dtype in (torch.float16, torch.bfloat16):
+            return weight_dtype
+        return torch.float16
+
+    @classmethod
+    def from_linear(
+        cls, linear: nn.Linear, *, block_size: int = 16
+    ) -> Nvfp4WeightOnlyLinear:
+        if block_size != cls.BLOCK_SIZE:
+            raise ValueError(
+                f"NVFP4 requires block_size={cls.BLOCK_SIZE}, got {block_size}"
+            )
+        device = linear.weight.device
+        with torch.no_grad():
+            w = linear.weight.detach().to(torch.float32)
+            out_features, in_features = w.shape
+            padded_in_features = math.ceil(in_features / block_size) * block_size
+            if padded_in_features > in_features:
+                w = F.pad(w, (0, padded_in_features - in_features))
+            n_blocks = padded_in_features // block_size
+            blocks = w.reshape(out_features, n_blocks, block_size)
+            block_amax = blocks.abs().amax(dim=-1, keepdim=True)
+            global_amax = block_amax.amax().clamp(min=1e-12)
+            tensor_scale = global_amax / (cls.FP4_MAX * cls.FP8_E4M3_MAX)
+            raw_block_scale = (block_amax / (cls.FP4_MAX * tensor_scale)).clamp(
+                max=cls.FP8_E4M3_MAX
+            )
+
+            scale_dtype = cls._scale_dtype_for(linear.weight.dtype, device)
+            is_float8_scale = (
+                hasattr(torch, "float8_e4m3fn")
+                and scale_dtype == torch.float8_e4m3fn
+            )
+            min_nonzero_scale = float(
+                2.0**-9 if is_float8_scale else torch.finfo(scale_dtype).tiny
+            )
+            block_scale_values = raw_block_scale.reshape(out_features, n_blocks)
+            block_scale = block_scale_values.to(scale_dtype)
+            underflow = (block_scale.to(torch.float32) == 0) & (
+                block_scale_values > 0
+            )
+            if bool(underflow.any().item()):
+                block_scale_values = torch.where(
+                    underflow,
+                    torch.full_like(block_scale_values, min_nonzero_scale),
+                    block_scale_values,
+                )
+                block_scale = block_scale_values.to(scale_dtype)
+
+            effective_scale = block_scale.to(torch.float32).unsqueeze(-1)
+            safe_scale = torch.where(
+                effective_scale > 0,
+                effective_scale,
+                torch.ones_like(effective_scale),
+            )
+            normalized = blocks / (tensor_scale * safe_scale)
+            magnitude = normalized.abs().clamp(max=cls.FP4_MAX)
+            magnitude_codes = torch.zeros_like(magnitude, dtype=torch.uint8)
+            for threshold in cls._E2M1_THRESHOLDS:
+                magnitude_codes = magnitude_codes + (magnitude >= threshold).to(
+                    torch.uint8
+                )
+            sign_bits = (normalized < 0).to(torch.uint8) << 3
+            codes = (magnitude_codes | sign_bits).reshape(
+                out_features, padded_in_features
+            )
+            packed = (codes[:, 0::2] & 0x0F) | ((codes[:, 1::2] & 0x0F) << 4)
+
+            bias = linear.bias.detach().clone() if linear.bias is not None else None
+            tensor_scale_buf = tensor_scale.to(
+                dtype=torch.float32, device=device
+            ).reshape(())
+            return cls(
+                in_features,
+                out_features,
+                padded_in_features,
+                packed.to(device=device),
+                block_scale.to(device=device),
+                tensor_scale_buf,
+                bias,
+                block_size=block_size,
+            )
+
+    def dequantize_weight(self, dtype: torch.dtype) -> Tensor:
+        packed = self.weight_packed
+        low = packed & 0x0F
+        high = (packed >> 4) & 0x0F
+        codes = torch.stack((low, high), dim=-1).reshape(
+            self.out_features, self.padded_in_features
+        )
+        levels = torch.tensor(
+            self._E2M1_LEVELS, dtype=dtype, device=packed.device
+        )
+        magnitudes = levels[(codes & 0x07).to(torch.long)]
+        values = torch.where((codes & 0x08) != 0, -magnitudes, magnitudes)
+        n_blocks = self.padded_in_features // self.block_size
+        block_scale = self.block_scale.to(dtype).reshape(
+            self.out_features, n_blocks, 1
+        )
+        weight = (
+            values.reshape(self.out_features, n_blocks, self.block_size)
+            * block_scale
+            * self.tensor_scale.to(dtype)
+        )
+        return weight.reshape(self.out_features, self.padded_in_features)[
+            :, : self.in_features
+        ]
+
+    def forward(self, x: Tensor) -> Tensor:
+        weight = self.dequantize_weight(x.dtype)
+        bias = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, weight, bias)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"block_size={self.block_size}, blocks="
+            f"{self.padded_in_features // self.block_size}, "
+            f"bias={self.bias is not None}, bits=4, format=nvfp4"
+        )
+
+
 @dataclass(frozen=True)
 class QuantizeSummary:
     mode: str
@@ -483,7 +676,13 @@ def estimate_model_memory_mb(model: nn.Module) -> dict[str, float]:
 
     for m in model.modules():
         if isinstance(
-            m, (Int8WeightOnlyLinear, Int4WeightOnlyLinear, Float8WeightOnlyLinear)
+            m,
+            (
+                Int8WeightOnlyLinear,
+                Int4WeightOnlyLinear,
+                Float8WeightOnlyLinear,
+                Nvfp4WeightOnlyLinear,
+            ),
         ):
             num_quantized += 1
 
@@ -514,9 +713,98 @@ def _replace_child(root: nn.Module, dotted_name: str, new_module: nn.Module) -> 
     setattr(parent, child_name, new_module)
 
 
-def _try_torchao_config(mode: str, group_size: int):
-    if os.environ.get("DEXTER_DISABLE_TORCHAO", "").lower() in ("1", "true", "yes"):
+def _torchao_disabled() -> bool:
+    return os.environ.get("DEXTER_DISABLE_TORCHAO", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _cuda_compute_capability(
+    device: torch.device | None = None,
+) -> tuple[int, int] | None:
+    if not torch.cuda.is_available():
         return None
+    if getattr(torch.version, "hip", None) is not None:
+        return None
+    try:
+        if device is None or device.index is None:
+            capability = torch.cuda.get_device_capability()
+        else:
+            capability = torch.cuda.get_device_capability(device)
+        return int(capability[0]), int(capability[1])
+    except Exception:
+        return None
+
+
+def _nvfp4_hardware_capable(device: torch.device | None = None) -> bool:
+    capability = _cuda_compute_capability(device)
+    return capability is not None and capability >= (10, 0)
+
+
+def _torchao_available() -> bool:
+    if _torchao_disabled():
+        return False
+    try:
+        import torchao  # type: ignore[import-not-found]  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def _instantiate_torchao_config(config_cls):
+    for kwargs in ({}, {"group_size": 16}, {"block_size": 16}):
+        try:
+            return config_cls(**kwargs)
+        except Exception:
+            continue
+    return None
+
+
+def _find_torchao_nvfp4_config():
+    """Probe torchao for an NVFP4 config without assuming a specific version."""
+    try:
+        import torchao.quantization as torchao_quantization  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    quantize_fn = getattr(torchao_quantization, "quantize_", None)
+    if quantize_fn is None:
+        return None
+
+    candidates = []
+    for name in (
+        "NVFP4WeightOnlyConfig",
+        "NVFP4DynamicActivationNVFP4WeightConfig",
+        "Float4WeightOnlyConfig",
+    ):
+        config_cls = getattr(torchao_quantization, name, None)
+        if config_cls is not None:
+            candidates.append(config_cls)
+    try:
+        from torchao.prototype.mx_formats import (  # type: ignore[import-not-found]
+            Float4WeightOnlyConfig,
+        )
+    except Exception:
+        pass
+    else:
+        if Float4WeightOnlyConfig not in candidates:
+            candidates.append(Float4WeightOnlyConfig)
+
+    for config_cls in candidates:
+        config = _instantiate_torchao_config(config_cls)
+        if config is not None:
+            return quantize_fn, config
+    return None
+
+
+def _try_torchao_config(mode: str, group_size: int):
+    if _torchao_disabled():
+        return None
+    if mode == "nvfp4":
+        if not _nvfp4_hardware_capable():
+            return None
+        return _find_torchao_nvfp4_config()
     try:
         from torchao.quantization import (  # type: ignore[import-not-found]
             Float8DynamicActivationFloat8WeightConfig,
@@ -543,6 +831,64 @@ def _try_torchao_config(mode: str, group_size: int):
         return quantize_, factory()
     except Exception:
         return None
+
+
+def detect_quantize_capabilities(
+    device: str | torch.device | None = None,
+) -> dict[str, object]:
+    """Report runtime quantization capabilities for the requested device."""
+    cuda_available = bool(torch.cuda.is_available())
+    if device is None:
+        target = torch.device("cuda") if cuda_available else torch.device("cpu")
+    else:
+        target = torch.device(device)
+    if target.type == "cuda" and target.index is None and cuda_available:
+        try:
+            target = torch.device("cuda", torch.cuda.current_device())
+        except Exception:
+            pass
+
+    capability: tuple[int, int] | None = None
+    compute_capability: str | None = None
+    if target.type == "cuda" and cuda_available:
+        capability = _cuda_compute_capability(target)
+        if capability is not None:
+            compute_capability = f"{capability[0]}.{capability[1]}"
+    nvfp4_hw_capable = bool(
+        target.type == "cuda"
+        and capability is not None
+        and capability >= (10, 0)
+    )
+
+    torchao_available = _torchao_available()
+    nvfp4_torchao_available = bool(
+        torchao_available
+        and nvfp4_hw_capable
+        and _find_torchao_nvfp4_config() is not None
+    )
+
+    recommended_mode = "none"
+    if nvfp4_torchao_available:
+        recommended_mode = "nvfp4"
+    elif target.type == "cuda" and cuda_available:
+        try:
+            props = torch.cuda.get_device_properties(target)
+            total_gb = float(props.total_memory) / (1024.0**3)
+        except Exception:
+            total_gb = None
+        if total_gb is not None and total_gb <= 8.0:
+            recommended_mode = "int8"
+
+    return {
+        "device": str(target),
+        "cuda_available": cuda_available,
+        "compute_capability": compute_capability,
+        "torchao_available": torchao_available,
+        "nvfp4_hw_capable": nvfp4_hw_capable,
+        "nvfp4_torchao_available": nvfp4_torchao_available,
+        "supported_modes": list(QUANTIZE_MODES),
+        "recommended_mode": recommended_mode,
+    }
 
 
 def quantize_policy(
@@ -620,6 +966,8 @@ def quantize_policy(
             qmod = Float8WeightOnlyLinear.from_linear(
                 linear, dynamic=(canonical == "fp8-dynamic")
             )
+        elif canonical == "nvfp4":
+            qmod = Nvfp4WeightOnlyLinear.from_linear(linear)
         else:  # pragma: no cover - guarded by normalize_quantize_mode
             raise ValueError(f"Unsupported quantize mode {canonical!r}")
         _replace_child(policy, name, qmod)
