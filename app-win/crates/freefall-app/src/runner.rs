@@ -6,19 +6,20 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient};
+use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient, SessionHandle};
 use freefall_core::commands::{parse_command_line, ParsedCommand};
 use freefall_core::frame_gate::FrameGate;
 use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
 use freefall_core::protocol::{
-    AxActResultData, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem, DisplayInfo,
-    MediaFrameMetaData, OcrResultData, SessionCreateData, WindowOpResultData, WorkspaceResultData,
+    AxActResultData, AxElement, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem,
+    DisplayInfo, MediaFrameMetaData, OcrResultData, SessionCreateData, WindowOpResultData,
+    WorkspaceResultData,
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
-    AxProvider, BackgroundActuator, CaptureTick, Capturer, CredentialStore, InputActuator,
-    KeepAwakeGuard, KeepAwakeProvider, PixelFormat,
+    AxProvider, AxSnapshot, BackgroundActuator, CaptureTick, Capturer, CredentialStore,
+    InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, WindowSummary,
 };
 use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_append, WinCapturer};
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
@@ -43,6 +44,85 @@ pub const KNOWN_CREDENTIAL_KEYS: &[&str] = &[
 
 const GHOST_CURSOR_TTL_MS: u64 = 2600;
 const AX_INK_TTL_MS: u64 = 1200;
+const SETTLE_QUIET_MS: u64 = 120;
+const SETTLE_NO_CHANGE_EARLY_MS: u64 = 150;
+const SETTLE_MAX_MS: u64 = 1200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOutcome {
+    Waiting,
+    Unchanged,
+    Settled,
+    TimedOut { changed: bool },
+}
+
+/// Pure wait_settle state machine. Tracks capture frame sequence changes without any OS deps.
+#[derive(Debug, Clone)]
+pub struct SettleTracker {
+    quiet_ms: u64,
+    no_change_early_ms: u64,
+    max_ms: u64,
+    saw_change: bool,
+    last_change_ms: Option<u64>,
+}
+
+impl Default for SettleTracker {
+    fn default() -> Self {
+        Self {
+            quiet_ms: SETTLE_QUIET_MS,
+            no_change_early_ms: SETTLE_NO_CHANGE_EARLY_MS,
+            max_ms: SETTLE_MAX_MS,
+            saw_change: false,
+            last_change_ms: None,
+        }
+    }
+}
+
+impl SettleTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_timings(quiet_ms: u64, no_change_early_ms: u64, max_ms: u64) -> Self {
+        Self {
+            quiet_ms,
+            no_change_early_ms,
+            max_ms,
+            ..Self::default()
+        }
+    }
+
+    pub fn saw_change(&self) -> bool {
+        self.saw_change
+    }
+
+    pub fn last_change_ms(&self) -> Option<u64> {
+        self.last_change_ms
+    }
+
+    pub fn update(&mut self, elapsed_ms: u64, frame_seq_changed: bool) -> SettleOutcome {
+        if frame_seq_changed {
+            self.saw_change = true;
+            self.last_change_ms = Some(elapsed_ms);
+        }
+        if !self.saw_change && elapsed_ms >= self.no_change_early_ms {
+            return SettleOutcome::Unchanged;
+        }
+        if self.saw_change {
+            if let Some(last_change_ms) = self.last_change_ms {
+                if elapsed_ms.saturating_sub(last_change_ms) >= self.quiet_ms {
+                    return SettleOutcome::Settled;
+                }
+            }
+        }
+        if elapsed_ms >= self.max_ms {
+            return SettleOutcome::TimedOut {
+                changed: self.saw_change,
+            };
+        }
+        SettleOutcome::Waiting
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionRunConfig {
@@ -377,6 +457,229 @@ impl SharedCapture {
     }
 }
 
+type SharedBgActuator = Arc<Mutex<WinBackgroundActuator>>;
+
+async fn run_uia_blocking<T, F>(actuator: &SharedBgActuator, job: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut WinBackgroundActuator) -> Result<T> + Send + 'static,
+{
+    let actuator = Arc::clone(actuator);
+    tokio::task::spawn_blocking(move || {
+        let mut bg = actuator
+            .lock()
+            .map_err(|_| anyhow!("UIA actuator lock poisoned"))?;
+        job(&mut bg)
+    })
+    .await
+    .map_err(|err| anyhow!("UIA blocking task failed: {err}"))?
+}
+
+async fn query_ax_async(
+    actuator: &SharedBgActuator,
+    target_app: Option<String>,
+) -> Result<AxSnapshot> {
+    run_uia_blocking(actuator, move |bg| {
+        // MERGE_HOOK_P4_UIA_CACHE: replace `bg.query(...)` with
+        // `bg.query_cached(target_app.as_deref(), 250, false)` once P4-UIA-Cache merges.
+        bg.query(target_app.as_deref())
+    })
+    .await
+}
+
+async fn act_element_async(
+    actuator: &SharedBgActuator,
+    id: String,
+    action: String,
+    value: Option<String>,
+) -> Result<()> {
+    run_uia_blocking(actuator, move |bg| {
+        bg.act_element(&id, &action, value.as_deref())
+    })
+    .await
+}
+
+async fn execute_background_async(
+    actuator: &SharedBgActuator,
+    parsed: ParsedCommand,
+    target_app: String,
+    mapping: DisplayMapping,
+) -> Result<()> {
+    run_uia_blocking(actuator, move |bg| {
+        bg.execute_background(&parsed, &target_app, &mapping)
+    })
+    .await
+}
+
+async fn wait_for_settle(
+    shared_cap: &SharedCapture,
+    quiet_ms: u64,
+    no_change_early_ms: u64,
+    max_ms: u64,
+) -> SettleOutcome {
+    let started = Instant::now();
+    let mut tracker = SettleTracker::with_timings(quiet_ms, no_change_early_ms, max_ms);
+    let mut last_seq = shared_cap.changed_seq.load(Ordering::Acquire);
+    shared_cap.trigger_now();
+    loop {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let seq = shared_cap.changed_seq.load(Ordering::Acquire);
+        let frame_seq_changed = seq != last_seq;
+        if frame_seq_changed {
+            last_seq = seq;
+        }
+        let outcome = tracker.update(elapsed_ms, frame_seq_changed);
+        if outcome != SettleOutcome::Waiting {
+            return outcome;
+        }
+        let wait_ms = max_ms.saturating_sub(elapsed_ms).clamp(1, 20);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(wait_ms),
+            shared_cap.wire_notify.notified(),
+        )
+        .await;
+    }
+}
+
+async fn flush_latest_wire(
+    shared_cap: &SharedCapture,
+    handle: &SessionHandle,
+    ui_tx: &mpsc::UnboundedSender<UiBridgeEvent>,
+    last_shot: &mut (u32, u32),
+    last_cap_ms: &mut f64,
+) {
+    let wire_ev = shared_cap.latest_wire.lock().unwrap().take();
+    if let Some(wire) = wire_ev {
+        *last_shot = wire.shot_dims;
+        *last_cap_ms = wire.capture_ms;
+        let _ = ui_tx.send(UiBridgeEvent::Metrics(format!("cap {:.1}ms", *last_cap_ms)));
+        let _ = handle.send_jpeg_framed(wire.framed, Some(wire.meta)).await;
+    }
+}
+
+async fn execute_wait_settle(
+    shared_cap: &SharedCapture,
+    handle: &SessionHandle,
+    ui_tx: &mpsc::UnboundedSender<UiBridgeEvent>,
+    last_shot: &mut (u32, u32),
+    last_cap_ms: &mut f64,
+    quiet_ms: u64,
+    max_ms: u64,
+) -> Result<()> {
+    let outcome = wait_for_settle(shared_cap, quiet_ms, SETTLE_NO_CHANGE_EARLY_MS, max_ms).await;
+    flush_latest_wire(shared_cap, handle, ui_tx, last_shot, last_cap_ms).await;
+    let _ = ui_tx.send(UiBridgeEvent::Log(format!(
+        "wait_settle quiet_ms={quiet_ms} max_ms={max_ms} outcome={outcome:?}"
+    )));
+    Ok(())
+}
+
+fn semantic_ax_label(element: &AxElement) -> String {
+    [
+        &element.title,
+        &element.value,
+        &element.description,
+        &element.id,
+    ]
+    .into_iter()
+    .map(|field| field.trim())
+    .find(|field| !field.is_empty())
+    .unwrap_or("")
+    .to_string()
+}
+
+/// Resolve a semantic AX target relative to the AX snapshot's window-local coordinate space.
+/// Returns (center_x, center_y, [x, y, w, h], matched_label). Caller adds window origin for screen px.
+pub fn resolve_semantic_point_from_ax(
+    elements: &[AxElement],
+    query: &str,
+    by_id: bool,
+) -> Option<(i32, i32, [i32; 4], String)> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let needle = needle.as_str();
+    let hit = |element: &AxElement| -> (i32, i32, [i32; 4], String) {
+        let rect = [element.x, element.y, element.w, element.h];
+        (
+            element.x + element.w / 2,
+            element.y + element.h / 2,
+            rect,
+            semantic_ax_label(element),
+        )
+    };
+    let mut substring_hit: Option<&AxElement> = None;
+    for element in elements {
+        if element.w <= 0 || element.h <= 0 {
+            continue;
+        }
+        if by_id {
+            if element.id.trim().eq_ignore_ascii_case(needle) {
+                return Some(hit(element));
+            }
+            continue;
+        }
+        let title = element.title.trim().to_ascii_lowercase();
+        let value = element.value.trim().to_ascii_lowercase();
+        let description = element.description.trim().to_ascii_lowercase();
+        if title == needle || value == needle || description == needle {
+            return Some(hit(element));
+        }
+        if substring_hit.is_none()
+            && (title.contains(needle) || value.contains(needle) || description.contains(needle))
+        {
+            substring_hit = Some(element);
+        }
+    }
+    substring_hit.map(hit)
+}
+
+pub fn check_expect_window(windows: &[WindowSummary], pattern: &str) -> bool {
+    let needle = pattern.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    windows.iter().any(|window| {
+        window.title.to_ascii_lowercase().contains(&needle)
+            || window.exe.to_ascii_lowercase().contains(&needle)
+    })
+}
+
+pub fn check_expect_ax(elements: &[AxElement], pattern: &str) -> bool {
+    let needle = pattern.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    elements.iter().any(|element| {
+        element.title.to_ascii_lowercase().contains(&needle)
+            || element.value.to_ascii_lowercase().contains(&needle)
+            || element.description.to_ascii_lowercase().contains(&needle)
+    })
+}
+
+fn window_diff_entry(window: &WindowSummary) -> serde_json::Value {
+    json!({
+        "id": window.id,
+        "title": window.title,
+        "exe": window.exe,
+    })
+}
+
+pub fn compute_window_diff(before: &[WindowSummary], after: &[WindowSummary]) -> serde_json::Value {
+    let opened: Vec<_> = after
+        .iter()
+        .filter(|window| !before.iter().any(|old| old.id == window.id))
+        .map(window_diff_entry)
+        .collect();
+    let closed: Vec<_> = before
+        .iter()
+        .filter(|window| !after.iter().any(|new| new.id == window.id))
+        .map(window_diff_entry)
+        .collect();
+    json!({ "opened": opened, "closed": closed })
+}
+
 fn spawn_capture_thread(
     mut capturer: WinCapturer,
     shared: Arc<SharedCapture>,
@@ -387,10 +690,11 @@ fn spawn_capture_thread(
     std::thread::Builder::new()
         .name("freefall-capture".into())
         .spawn(move || {
-            let mut gate = FrameGate::new(fps.max(1.0), 1.0);
+            let fps = fps.clamp(1.0, 30.0);
+            let mut gate = FrameGate::new(fps, 1.0);
             let mut watcher = WindowEventWatcher::default();
             let mut scale_buf: Vec<u8> = Vec::new();
-            let period = Duration::from_millis((1000.0 / fps.clamp(1.0, 15.0)).round() as u64);
+            let period = Duration::from_millis((1000.0 / fps).round() as u64);
             let mut first = true;
 
             loop {
@@ -573,7 +877,8 @@ pub async fn run_client_session(
     )));
 
     let mut drive_act = WinDriveActuator;
-    let mut bg_act = WinBackgroundActuator::new();
+    // COM UIA calls run on spawn_blocking workers and never block the Tokio select loop.
+    let bg_act: SharedBgActuator = Arc::new(Mutex::new(WinBackgroundActuator::new()));
     let keep_awake_provider = WinKeepAwake;
     let mut awake_guard: Option<Box<dyn KeepAwakeGuard>> = None;
     let mut held = HeldTracker::default();
@@ -678,13 +983,7 @@ pub async fn run_client_session(
                 if let Some((kind, title, exe)) = win_ev {
                     let _ = handle.send_window_event(&kind, &title, &exe).await;
                 }
-                let wire_ev = shared_cap.latest_wire.lock().unwrap().take();
-                if let Some(wire) = wire_ev {
-                    last_shot = wire.shot_dims;
-                    last_cap_ms = wire.capture_ms;
-                    let _ = ui_tx.send(UiBridgeEvent::Metrics(format!("cap {:.1}ms", last_cap_ms)));
-                    let _ = handle.send_jpeg_framed(wire.framed, Some(wire.meta)).await;
-                }
+                flush_latest_wire(&shared_cap, &handle, &ui_tx, &mut last_shot, &mut last_cap_ms).await;
             }
             Some(intr) = interrupt_rx.recv() => {
                 if working_flag.load(Ordering::Relaxed) || matches!(intr, InputInterrupt::Escape) {
@@ -774,8 +1073,16 @@ pub async fn run_client_session(
                             for cmd in cmds {
                                 let mode = cmd.mode.as_deref().unwrap_or(&config.mode);
                                 let _ = ui_tx.send(UiBridgeEvent::Log(format!("[{mode}] {}", cmd.line)));
+                                let step_started = Instant::now();
+                                let mut explicit_wait = false;
                                 let exec_res = match parse_command_line(&cmd.line) {
                                     Ok(parsed) => {
+                                        explicit_wait = matches!(
+                                            &parsed,
+                                            ParsedCommand::Wait { .. }
+                                                | ParsedCommand::WaitChange { .. }
+                                                | ParsedCommand::WaitUi { .. }
+                                        );
                                         held.observe(&parsed);
                                         let feedback = pointer_feedback_for_command(&parsed, &mapping);
                                         if let Some(point) = feedback.cursor {
@@ -793,55 +1100,65 @@ pub async fn run_client_session(
                                         }
                                         match &parsed {
                                             ParsedCommand::WaitChange { ms } => {
-                                                let before = shared_cap.changed_seq.load(Ordering::Acquire);
-                                                shared_cap.trigger_now();
-                                                let deadline = Instant::now() + Duration::from_millis(*ms as u64);
-                                                while shared_cap.changed_seq.load(Ordering::Acquire) == before
-                                                    && Instant::now() < deadline
-                                                {
-                                                    let rem = deadline.saturating_duration_since(Instant::now());
-                                                    let _ = tokio::time::timeout(
-                                                        rem.min(Duration::from_millis(60)),
-                                                        shared_cap.wire_notify.notified(),
-                                                    )
-                                                    .await;
-                                                }
-                                                let wire_ev = shared_cap.latest_wire.lock().unwrap().take();
-                                                if let Some(wire) = wire_ev {
-                                                    last_shot = wire.shot_dims;
-                                                    last_cap_ms = wire.capture_ms;
-                                                    let _ = ui_tx.send(UiBridgeEvent::Metrics(format!(
-                                                        "cap {:.1}ms",
-                                                        last_cap_ms
-                                                    )));
-                                                    let _ = handle.send_jpeg_framed(wire.framed, Some(wire.meta)).await;
-                                                }
-                                                Ok(())
+                                                execute_wait_settle(
+                                                    &shared_cap,
+                                                    &handle,
+                                                    &ui_tx,
+                                                    &mut last_shot,
+                                                    &mut last_cap_ms,
+                                                    SETTLE_QUIET_MS,
+                                                    *ms as u64,
+                                                )
+                                                .await
                                             }
                                             ParsedCommand::WaitUi { text, ms } => {
-                                                let deadline = Instant::now() + Duration::from_millis(*ms as u64);
+                                                let deadline =
+                                                    Instant::now() + Duration::from_millis(*ms as u64);
+                                                let ocr_index = ocr_worker.index();
+                                                let q_low = text.to_ascii_lowercase();
                                                 let mut matched = false;
                                                 while Instant::now() < deadline {
-                                                    if ocr_worker.contains_text(text) {
+                                                    if !ocr_index.lock().unwrap().find(text).is_empty() {
                                                         matched = true;
                                                         break;
                                                     }
-                                                    if let Ok(snap) = bg_act.query(config.target_app.as_deref()) {
-                                                        let q_low = text.to_ascii_lowercase();
+                                                    // MERGE_HOOK_P4_UIA_CACHE: use query_cached(target, 250, false)
+                                                    // once the P4-UIA-Cache query_cache API merges.
+                                                    if let Ok(snap) = query_ax_async(
+                                                        &bg_act,
+                                                        config.target_app.clone(),
+                                                    )
+                                                    .await
+                                                    {
                                                         if snap.elements.iter().any(|e| {
-                                                            e.title.to_ascii_lowercase().contains(&q_low)
-                                                                || e.value.to_ascii_lowercase().contains(&q_low)
+                                                            e.title
+                                                                .to_ascii_lowercase()
+                                                                .contains(&q_low)
+                                                                || e.value
+                                                                    .to_ascii_lowercase()
+                                                                    .contains(&q_low)
                                                         }) {
                                                             matched = true;
                                                             break;
                                                         }
                                                     }
-                                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                                    let remaining = deadline
+                                                        .saturating_duration_since(Instant::now());
+                                                    if remaining.is_zero() {
+                                                        break;
+                                                    }
+                                                    tokio::time::sleep(
+                                                        remaining.min(Duration::from_millis(60)),
+                                                    )
+                                                    .await;
                                                 }
                                                 if matched {
                                                     Ok(())
                                                 } else {
-                                                    Err(anyhow!("wait_ui timed out waiting for {:?}", text))
+                                                    Err(anyhow!(
+                                                        "wait_ui timed out waiting for {:?}",
+                                                        text
+                                                    ))
                                                 }
                                             }
                                             _ => {
@@ -850,16 +1167,26 @@ pub async fn run_client_session(
                                                     "dry-run" => Ok(()),
                                                     "background" => {
                                                         if let Some(target) = config.target_app.as_deref() {
-                                                            bg_act.execute_background(&parsed, target, &mapping)
+                                                            execute_background_async(
+                                                                &bg_act,
+                                                                parsed.clone(),
+                                                                target.to_string(),
+                                                                mapping,
+                                                            )
+                                                            .await
                                                         } else {
-                                                            Err(anyhow!("background mode requires target_app"))
+                                                            Err(anyhow!(
+                                                                "background mode requires target_app"
+                                                            ))
                                                         }
                                                     }
                                                     "drive" => {
                                                         if config.drive_consent {
                                                             drive_act.execute_drive(&parsed, &mapping, desktop)
                                                         } else {
-                                                            Err(anyhow!("drive mode without explicit consent"))
+                                                            Err(anyhow!(
+                                                                "drive mode without explicit consent"
+                                                            ))
                                                         }
                                                     }
                                                     other => Err(anyhow!("unknown mode {other:?}")),
@@ -869,12 +1196,52 @@ pub async fn run_client_session(
                                     }
                                     Err(e) => Err(anyhow!("{e}")),
                                 };
+                                let total_ms = step_started.elapsed().as_secs_f64() * 1000.0;
+                                let (exec_ms, wait_ms) = if explicit_wait {
+                                    (0.0, total_ms)
+                                } else {
+                                    (total_ms, 0.0)
+                                };
+                                let (ok, error) = match exec_res {
+                                    Ok(()) => (true, String::new()),
+                                    Err(err) => (false, err.to_string()),
+                                };
+                                let _ = ui_tx.send(UiBridgeEvent::Log(format!(
+                                    "step {} [{mode}] {} exec_ms={exec_ms:.1} wait_ms={wait_ms:.1}",
+                                    cmd.cmd_id,
+                                    if ok { "ok" } else { "error" },
+                                )));
+                                let _ = ui_tx.send(UiBridgeEvent::Metrics(format!(
+                                    "exec_ms={exec_ms:.1} | wait_ms={wait_ms:.1}"
+                                )));
                                 results.push(CommandResultItem {
                                     cmd_id: cmd.cmd_id,
                                     at: unix_ts_now(),
-                                    ok: exec_res.is_ok(),
-                                    error: exec_res.err().map(|e| e.to_string()).unwrap_or_default(),
+                                    ok,
+                                    error,
                                 });
+                                // MERGE_HOOK_P4_GRAMMAR: wire semantic commands and fail-fast Expect here.
+                                // - WaitSettle { quiet_ms, max_ms } => execute_wait_settle(
+                                //       &shared_cap, &handle, &ui_tx, &mut last_shot, &mut last_cap_ms,
+                                //       quiet_ms, max_ms).await (set explicit_wait = true).
+                                // - ClickSemantic / TypeSemantic => query_ax_async(&bg_act,
+                                //       config.target_app.clone()).await, resolve_semantic_point_from_ax(
+                                //       &snap.elements, query, by_id), offset center/bbox by
+                                //       snap.windows.first() window origin, then dispatch the concrete
+                                //       click/type through the active mode.
+                                // - Fail-fast Expect: evaluate check_expect_window / check_expect_ax;
+                                //       if the expectation is false, push its failed CommandResultItem and
+                                //       `break;` out of this `for cmd in cmds` loop immediately so no
+                                //       remaining commands in the batch execute:
+                                //       if !expect_ok {
+                                //           results.push(CommandResultItem {
+                                //               cmd_id: cmd.cmd_id,
+                                //               at: unix_ts_now(),
+                                //               ok: false,
+                                //               error: format!("expect failed: {pattern}"),
+                                //           });
+                                //           break;
+                                //       }
                             }
                             let _ = handle.send_client_state(&held.snapshot(), None).await;
                             handle.send_command_results(results).await?;
@@ -883,13 +1250,13 @@ pub async fn run_client_session(
                             }
                         }
                         BrainEvent::AxQuery { query_id } => {
-                            let snap = bg_act.query(config.target_app.as_deref()).unwrap_or_else(|_| {
-                                freefall_core::traits::AxSnapshot {
+                            let snap = query_ax_async(&bg_act, config.target_app.clone())
+                                .await
+                                .unwrap_or_else(|_| AxSnapshot {
                                     windows: Vec::new(),
                                     frame: None,
                                     elements: Vec::new(),
-                                }
-                            });
+                                });
                             last_ax_targets.clear();
                             let win_origin = snap.windows.first().copied().unwrap_or([0, 0, 0, 0]);
                             for el in &snap.elements {
@@ -909,7 +1276,7 @@ pub async fn run_client_session(
                         }
                         BrainEvent::AxAct { req_id, id, action, value } => {
                             let t0 = Instant::now();
-                            let res = bg_act.act_element(&id, &action, value.as_deref());
+                            let res = act_element_async(&bg_act, id.clone(), action, value).await;
                             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                             if res.is_ok() {
                                 if let Some(target) = last_ax_targets.get(&id) {
@@ -1174,6 +1541,41 @@ mod tests {
         }
     }
 
+    fn ax_element(
+        id: &str,
+        title: &str,
+        value: &str,
+        description: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> AxElement {
+        AxElement {
+            id: id.into(),
+            role: "Button".into(),
+            title: title.into(),
+            description: description.into(),
+            value: value.into(),
+            x,
+            y,
+            w,
+            h,
+            patterns: vec!["invoke".into()],
+            enabled: Some(true),
+        }
+    }
+
+    fn window_summary(id: u64, title: &str, exe: &str) -> WindowSummary {
+        WindowSummary {
+            id,
+            pid: id as u32,
+            exe: exe.into(),
+            title: title.into(),
+            rect: [0, 0, 800, 600],
+        }
+    }
+
     #[test]
     fn pointer_feedback_maps_move_click_and_drag_to_physical_points() {
         let mapping = test_mapping();
@@ -1265,6 +1667,137 @@ mod tests {
         assert_eq!(
             format_workspace_op_summary("close", &err),
             "workspace.op close failed: boom"
+        );
+    }
+
+    #[test]
+    fn settle_tracker_settles_after_quiet_period_following_change() {
+        let mut tracker = SettleTracker::new();
+        assert_eq!(tracker.update(0, true), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(60, false), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(119, false), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(120, false), SettleOutcome::Settled);
+        assert!(tracker.saw_change());
+        assert_eq!(tracker.last_change_ms(), Some(0));
+    }
+
+    #[test]
+    fn settle_tracker_does_not_settle_while_changes_keep_arriving() {
+        let mut tracker = SettleTracker::new();
+        assert_eq!(tracker.update(0, true), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(100, true), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(200, true), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(319, false), SettleOutcome::Waiting);
+        assert_eq!(tracker.last_change_ms(), Some(200));
+        assert_eq!(tracker.update(320, false), SettleOutcome::Settled);
+    }
+
+    #[test]
+    fn settle_tracker_returns_early_unchanged_without_any_change() {
+        let mut tracker = SettleTracker::new();
+        assert_eq!(tracker.update(0, false), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(149, false), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(150, false), SettleOutcome::Unchanged);
+        assert!(!tracker.saw_change());
+        assert_eq!(tracker.last_change_ms(), None);
+    }
+
+    #[test]
+    fn settle_tracker_respects_max_ms_cap() {
+        let mut tracker = SettleTracker::new();
+        assert_eq!(tracker.update(0, true), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(100, true), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(200, true), SettleOutcome::Waiting);
+        assert_eq!(
+            tracker.update(1200, true),
+            SettleOutcome::TimedOut { changed: true }
+        );
+
+        let mut no_change = SettleTracker::with_timings(120, 1500, 1000);
+        assert_eq!(no_change.update(999, false), SettleOutcome::Waiting);
+        assert_eq!(
+            no_change.update(1000, false),
+            SettleOutcome::TimedOut { changed: false }
+        );
+    }
+
+    #[test]
+    fn semantic_resolution_matches_by_id_and_name_with_centers_and_bboxes() {
+        let elements = vec![
+            ax_element("e1", "Save As", "", "FileSaveAs", 10, 20, 100, 40),
+            ax_element("e2", "Cancel", "", "CancelButton", 200, 10, 80, 30),
+            ax_element("e3", "", "Open", "OpenDocument", 30, 80, 60, 20),
+        ];
+
+        assert_eq!(
+            resolve_semantic_point_from_ax(&elements, "e2", true),
+            Some((240, 25, [200, 10, 80, 30], "Cancel".into()))
+        );
+        assert_eq!(
+            resolve_semantic_point_from_ax(&elements, "SAVE AS", false),
+            Some((60, 40, [10, 20, 100, 40], "Save As".into()))
+        );
+        assert_eq!(
+            resolve_semantic_point_from_ax(&elements, "cancelbutton", false),
+            Some((240, 25, [200, 10, 80, 30], "Cancel".into()))
+        );
+        assert_eq!(
+            resolve_semantic_point_from_ax(&elements, "open", false),
+            Some((60, 90, [30, 80, 60, 20], "Open".into()))
+        );
+        assert_eq!(resolve_semantic_point_from_ax(&elements, "e9", true), None);
+        assert_eq!(
+            resolve_semantic_point_from_ax(&elements, "Print", false),
+            None
+        );
+        assert_eq!(
+            resolve_semantic_point_from_ax(&elements, "   ", false),
+            None
+        );
+    }
+
+    #[test]
+    fn expect_checks_match_windows_and_ax_text_case_insensitively() {
+        let windows = vec![
+            window_summary(1, "Untitled - Notepad", "notepad.exe"),
+            window_summary(2, "Calculator", "calc.exe"),
+        ];
+        assert!(check_expect_window(&windows, "notepad"));
+        assert!(check_expect_window(&windows, "CALC.EXE"));
+        assert!(!check_expect_window(&windows, "paint"));
+        assert!(!check_expect_window(&windows, "  "));
+
+        let elements = vec![
+            ax_element("e1", "Save As", "", "FileSaveAs", 0, 0, 10, 10),
+            ax_element("e2", "", "ready", "StatusText", 0, 0, 10, 10),
+        ];
+        assert!(check_expect_ax(&elements, "save as"));
+        assert!(check_expect_ax(&elements, "READY"));
+        assert!(check_expect_ax(&elements, "filesaveas"));
+        assert!(!check_expect_ax(&elements, "missing"));
+        assert!(!check_expect_ax(&elements, ""));
+    }
+
+    #[test]
+    fn window_diff_reports_opened_and_closed_windows_compactly() {
+        let before = vec![
+            window_summary(1, "Untitled - Notepad", "notepad.exe"),
+            window_summary(2, "Calculator", "calc.exe"),
+        ];
+        let after = vec![
+            window_summary(2, "Calculator", "calc.exe"),
+            window_summary(3, "Paint", "mspaint.exe"),
+        ];
+        assert_eq!(
+            compute_window_diff(&before, &after),
+            json!({
+                "opened": [{ "id": 3, "title": "Paint", "exe": "mspaint.exe" }],
+                "closed": [{ "id": 1, "title": "Untitled - Notepad", "exe": "notepad.exe" }],
+            })
+        );
+        assert_eq!(
+            compute_window_diff(&before, &before),
+            json!({ "opened": [], "closed": [] })
         );
     }
 }
