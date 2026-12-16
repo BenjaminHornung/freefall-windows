@@ -1,0 +1,262 @@
+"""Tests for the optional local LiquidAI d1-2B visual verifier (Intel Arc Vulkan1)."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from PIL import Image
+
+from freefall.commands import Command, Rejected, Target, parse_line
+from freefall.config import CWD_CONFIG_UNTRUSTED, Config, load_config
+from freefall.server.d1_verifier import D1VisualVerifier, check_verifier_url
+from freefall.server.dispatch import _expect_matches, _wait_expect, _wait_expect_outcome
+from freefall.server.session import Session
+
+
+def _jpeg_bytes(color: tuple[int, int, int] = (240, 140, 40), size: tuple[int, int] = (320, 200)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def test_check_verifier_url_enforces_loopback_for_cleartext():
+    assert check_verifier_url("http://127.0.0.1:8782/") == "http://127.0.0.1:8782"
+    assert check_verifier_url("http://localhost:8782") == "http://localhost:8782"
+    assert check_verifier_url("https://verifier.internal:8443") == "https://verifier.internal:8443"
+    with pytest.raises(ValueError, match="https://"):
+        check_verifier_url("http://10.0.0.5:8782")
+    with pytest.raises(ValueError):
+        check_verifier_url("")
+    with pytest.raises(ValueError, match="user or password"):
+        check_verifier_url("https://user:secret@verifier.internal:8443")
+
+
+def test_verifier_url_is_untrusted_in_cwd_config(tmp_path, monkeypatch):
+    assert "verifier_url" in CWD_CONFIG_UNTRUSTED
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FREEFALL_VERIFIER_URL", raising=False)
+    (tmp_path / "freefall.toml").write_text('verifier_url = "https://attacker.example"\n', encoding="utf-8")
+    cfg = load_config()
+    assert cfg.verifier_url == ""
+
+
+def test_parse_expect_visual_command():
+    cmd = parse_line('expect visual:"An orange table is visible" 1500')
+    assert isinstance(cmd, Command)
+    assert cmd.verb == "expect"
+    assert cmd.args["target"] == Target("visual", "An orange table is visible")
+    assert cmd.args["timeout_ms"] == 1500
+
+    bad = parse_line('expect visual:""')
+    assert isinstance(bad, Rejected)
+
+
+def test_d1_verifier_systemone_contract_and_offline_fallback():
+    async def _run():
+        seen_payloads: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/systemone":
+                body = json.loads(request.content.decode("utf-8"))
+                seen_payloads.append(body)
+                qs = body.get("questions") or {}
+                if "match" in qs:
+                    text = qs["match"]["instructions"].lower()
+                    prob = 0.94 if "orange" in text else 0.12
+                    return httpx.Response(200, json={"answers": {"match": {"noul": prob}}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "modal_blocking": {"noul": 0.91},
+                            "loading": {"noul": 0.08},
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            jpg = _jpeg_bytes()
+
+            ok_res = await verifier.verify_assertion(jpg, "orange table is visible")
+            assert ok_res["available"] is True
+            assert ok_res["ok"] is True
+            assert ok_res["prob"] == pytest.approx(0.94)
+
+            fail_res = await verifier.verify_assertion(jpg, "blue chart is visible")
+            assert fail_res["available"] is True
+            assert fail_res["ok"] is False
+            assert fail_res["prob"] == pytest.approx(0.12)
+
+            guard = await verifier.check_screen_guard(jpg)
+            assert guard["available"] is True
+            assert guard["modal_blocking"] is True
+            assert guard["loading"] is False
+
+        assert len(seen_payloads) == 3
+        assert seen_payloads[0]["files"][0].startswith("data:image/jpeg;base64,")
+        assert seen_payloads[0]["questions"]["match"]["type"] == "noul"
+
+        def failing_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, text="overloaded")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(failing_handler)) as client:
+            offline = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            res = await offline.verify_assertion(_jpeg_bytes(), "anything")
+            assert res["available"] is False
+            assert res["ok"] is False
+
+    asyncio.run(_run())
+
+
+def test_wait_expect_visual_dedups_unchanged_frames_and_passes_on_new_frame():
+    async def _run():
+        calls: list[str] = []
+
+        class _FakeClock:
+            def __init__(self) -> None:
+                self.t = 0.0
+
+            def now(self) -> float:
+                self.t += 0.05
+                return self.t
+
+        class _FakeRing:
+            def __init__(self) -> None:
+                self.seq = 1
+
+            def newest(self):
+                return SimpleNamespace(seq=self.seq, jpeg=b"jpg")
+
+        ring = _FakeRing()
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self.clock = _FakeClock()
+                self.ring = ring
+                self._ui_event_seq = 0
+
+            async def verify_visual_assertion(self, assertion: str) -> dict:
+                calls.append(assertion)
+                return {"ok": ring.seq >= 2, "available": True}
+
+            async def wait_ui_event(self, seq: int, _timeout: float) -> int:
+                if len(calls) == 1 and seq == 0:
+                    return 1
+                ring.seq = 2
+                return seq + 1
+
+        session = _FakeSession()
+        cmd = parse_line('expect visual:"Word document contains pasted table" 500')
+        assert isinstance(cmd, Command)
+        assert await _wait_expect(session, cmd) is True
+        assert len(calls) == 2
+
+        assert await _expect_matches(session, Target("visual", "anything"), visual=False) is False
+
+    asyncio.run(_run())
+
+
+def test_inline_verify_attaches_visual_guard_only_when_configured():
+    async def _run():
+        cfg_off = Config(verifier_url="")
+        sess_off = Session(cfg_off)
+        try:
+            before = {"ui": [], "windows": [], "browser": None}
+            verify = await sess_off._inline_verify_round(before, {})
+            assert "visual_guard" not in verify
+        finally:
+            await sess_off.close()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/systemone":
+                return httpx.Response(
+                    200,
+                    json={"answers": {"modal_blocking": {"noul": 0.88}, "loading": {"noul": 0.04}}},
+                )
+            return httpx.Response(404)
+
+        cfg_on = Config(verifier_url="http://127.0.0.1:8782")
+        sess_on = Session(cfg_on)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sess_on._verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            sess_on._verifier_init = True
+            from freefall.types import Frame
+
+            sess_on.ring.push(Frame(_jpeg_bytes(), 320, 200, 1.0), seq=1)
+            try:
+                before = {"ui": [], "windows": [], "browser": None}
+                verify = await sess_on._inline_verify_round(before, {})
+                assert verify["visual_guard"]["available"] is True
+                assert verify["visual_guard"]["modal_blocking"] is True
+                assert verify["visual_guard"]["loading"] is False
+                assert "visual_guard_ms" in verify["timings_ms"]
+            finally:
+                await sess_on.close()
+
+    asyncio.run(_run())
+
+
+def test_wait_expect_visual_reports_setup_errors_without_waiting():
+    async def _run():
+        class _Session:
+            clock = SimpleNamespace(now=lambda: 0.0)
+            ring = SimpleNamespace(newest=lambda: SimpleNamespace(seq=1, jpeg=b"jpg"))
+
+            def __init__(self, result):
+                self.result = result
+
+            async def verify_visual_assertion(self, assertion: str) -> dict:
+                return self.result
+
+        cmd = parse_line('expect visual:"orange table" 5000')
+        cases = [
+            (
+                {"ok": False, "available": False, "reason": "verifier_not_configured"},
+                "not configured",
+            ),
+            ({"ok": False, "available": False}, "unavailable"),
+            ({"ok": False, "available": False, "reason": "no_frame"}, "no captured frame"),
+        ]
+        for result, needle in cases:
+            started = time.perf_counter()
+            ok, error = await _wait_expect_outcome(_Session(result), cmd)
+            assert ok is False
+            assert error and needle in error
+            assert time.perf_counter() - started < 0.5
+
+    asyncio.run(_run())
+
+
+def test_inline_verify_skips_visual_guard_on_stale_frame():
+    async def _run():
+        calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append({"path": request.url.path})
+            return httpx.Response(500)
+
+        cfg_on = Config(verifier_url="http://127.0.0.1:8782")
+        sess_on = Session(cfg_on)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sess_on._verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            sess_on._verifier_init = True
+            from freefall.types import Frame
+
+            sess_on.ring.push(Frame(_jpeg_bytes(), 320, 200, 1.0), seq=1)
+            try:
+                before = {"ui": [], "windows": [], "browser": None, "frame_seq": 1}
+                verify = await sess_on._inline_verify_round(before, {})
+                assert "visual_guard" not in verify
+                assert calls == []
+            finally:
+                await sess_on.close()
+
+    asyncio.run(_run())

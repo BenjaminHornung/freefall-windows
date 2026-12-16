@@ -523,6 +523,8 @@ class Session:
         self.guard_refresh = None
         self.guard_stopped = False
         self._pointer = None
+        self._verifier = None
+        self._verifier_init = False
         self._cdp = None
         self._workspace_manager = None
         self._voice_mode = getattr(cfg, "voice_mode", "off") or "off"
@@ -1726,7 +1728,13 @@ class Session:
         that replaces a follow-up `observe` turn.
         """
         started = self.clock.now()
-        state: dict = {"ui": None, "windows": None, "browser": None}
+        frame = self.ring.newest()
+        state: dict = {
+            "ui": None,
+            "windows": None,
+            "browser": None,
+            "frame_seq": frame.seq if frame is not None else None,
+        }
         if "ax.query" in self.capabilities:
             state["ui"] = format_ui_tree_compact(await self.ax_query() or [])
         try:
@@ -1774,7 +1782,46 @@ class Session:
         }
         if browser_after is not None:
             verify["browser"] = {**browser_after, "changed": browser_changed}
+        verifier = self.verifier()
+        frame = self.ring.newest()
+        before_seq = before.get("frame_seq")
+        frame_is_new = before_seq is None or (
+            frame is not None and frame.seq > before_seq
+        )
+        if verifier is not None and frame is not None and frame.jpeg and frame_is_new:
+            try:
+                guard = await verifier.check_screen_guard(frame.jpeg)
+            except Exception:
+                guard = {"available": False}
+            if isinstance(guard, dict) and guard.get("available"):
+                verify["visual_guard"] = guard
+                if isinstance(guard.get("ms"), (int, float)):
+                    verify["timings_ms"]["visual_guard_ms"] = float(guard["ms"])
         return verify
+
+    def verifier(self):
+        """Return the optional local LiquidAI d1-2B visual verifier if configured."""
+        if self._verifier_init:
+            return self._verifier
+        self._verifier_init = True
+        url = str(getattr(self.cfg, "verifier_url", "") or "").strip()
+        if not url:
+            return None
+        from .d1_verifier import verifier_from_env
+
+        self._verifier = verifier_from_env(url)
+        return self._verifier
+
+    async def verify_visual_assertion(
+        self, assertion: str, *, threshold: float | None = None
+    ) -> dict:
+        verifier = self.verifier()
+        if verifier is None:
+            return {"ok": False, "available": False, "reason": "verifier_not_configured"}
+        frame = self.ring.newest()
+        if frame is None or not frame.jpeg:
+            return {"ok": False, "available": False, "reason": "no_frame"}
+        return await verifier.verify_assertion(frame.jpeg, assertion, threshold=threshold)
 
     async def _window_list_live(self) -> list[dict]:
         if not self.local and "window.op" in self.capabilities:
@@ -2362,6 +2409,9 @@ class Session:
         if self._pointer is not None and hasattr(self._pointer, "close"):
             await self._pointer.close()
             self._pointer = None
+        if self._verifier is not None and hasattr(self._verifier, "close"):
+            await self._verifier.close()
+            self._verifier = None
         await self._close_workspace()
         if self.capture:
             self.capture.stop()
@@ -2897,7 +2947,16 @@ class Session:
                                     bg_before, bg_verify_timings
                                 )
                                 bg_timings["verify_ms"] = self._elapsed_ms(t_verify)
-                                bg_trace.add_ms("inline_verify_ms", bg_timings["verify_ms"])
+                                guard_ms = float(
+                                    (bg_out["verify"].get("timings_ms") or {}).get(
+                                        "visual_guard_ms"
+                                    )
+                                    or 0.0
+                                )
+                                bg_trace.add_ms(
+                                    "inline_verify_ms",
+                                    max(0.0, bg_timings["verify_ms"] - guard_ms),
+                                )
                             bg_steering = self.consume_steering()
                             if bg_steering:
                                 bg_out["steering"] = bg_steering
@@ -3011,7 +3070,16 @@ class Session:
                     out["verify"] = await self._inline_verify_round(before_state, verify_timings)
                     timings["verify_ms"] = self._elapsed_ms(t_verify)
                     if trace is not None:
-                        trace.add_ms("inline_verify_ms", timings["verify_ms"])
+                        guard_ms = float(
+                            (out["verify"].get("timings_ms") or {}).get(
+                                "visual_guard_ms"
+                            )
+                            or 0.0
+                        )
+                        trace.add_ms(
+                            "inline_verify_ms",
+                            max(0.0, timings["verify_ms"] - guard_ms),
+                        )
                 if steering:
                     out["steering"] = steering
                 timings["total_ms"] = self._elapsed_ms(t_total)

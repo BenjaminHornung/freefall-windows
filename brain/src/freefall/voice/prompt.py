@@ -33,6 +33,7 @@ MICRO-PROGRAM GRAMMAR (Windows)
 - expect ui:"Saved" [timeout_ms] verify a UIA element appears before continuing
 - expect text:"Saved" [timeout_ms] verify OCR text appears before continuing
 - expect window:"Title" [timeout_ms] verify the active window title
+- expect visual:"..." [timeout_ms] verify a visual assertion via the local verifier (needs FREEFALL_VERIFIER_URL)
 - scroll X Y DX DY               scroll at screenshot pixel X Y; positive DY scrolls down
 - say "short reply"              optional short spoken reply (or emit a single SAY: line)
 

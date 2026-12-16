@@ -1,0 +1,218 @@
+"""Local Intel Arc iGPU visual verifier backed by LiquidAI d1-2B (`/v1/systemone`).
+
+Runs strictly off the discrete GPU (typically `llama-server --device Vulkan1`
+on Intel Arc Pro 140T -> 0 MB RTX VRAM) so visual assertions (`expect
+visual:"..."`) and modal-popup checks execute in ~350 ms with zero cloud
+vision tokens. Plain HTTP is accepted only for loopback endpoints; a remote
+`https://` endpoint is allowed only when the user configures it explicitly
+(then screenshots leave the machine and cloud-token counts do not apply).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import logging
+import os
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from PIL import Image
+
+from ..capture.gate import downscale, encode_jpeg
+from ..point.dexter import is_loopback
+
+log = logging.getLogger(__name__)
+
+DEFAULT_TIMEOUT_S = 3.0
+DEFAULT_MAX_EDGE = 640
+DEFAULT_THRESHOLD = 0.65
+
+
+def check_verifier_url(url: str) -> str:
+    raw = str(url or "").strip().rstrip("/")
+    if not raw:
+        raise ValueError("empty verifier url")
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        raise ValueError("invalid verifier url") from None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("verifier url must not carry a user or password")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"invalid verifier url scheme {parsed.scheme or 'none'!r}")
+    if parsed.scheme == "http" and not is_loopback(parsed.hostname.lower()):
+        raise ValueError("non-loopback verifier url must use https://")
+    return raw
+
+
+def _frame_to_data_uri(jpeg: bytes, max_edge: int = DEFAULT_MAX_EDGE) -> str:
+    with Image.open(io.BytesIO(jpeg)) as im:
+        rgb = downscale(im.convert("RGB"), max_edge)
+        encoded = encode_jpeg(rgb, quality=70)
+    return "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii")
+
+
+def _extract_noul_prob(item: Any) -> float | None:
+    if not isinstance(item, dict):
+        return None
+    for key in ("noul", "probability", "confidence", "prob", "yes"):
+        val = item.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    val = item.get("value")
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    return None
+
+
+class D1VisualVerifier:
+    """Async client for a local `llama-server /v1/systemone` LiquidAI d1-2B endpoint."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        max_edge: int = DEFAULT_MAX_EDGE,
+        threshold: float = DEFAULT_THRESHOLD,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.url = check_verifier_url(url)
+        self.timeout_s = float(timeout_s)
+        self.max_edge = int(max_edge)
+        self.threshold = float(threshold)
+        self._client = client
+        self._owns_client = client is None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self.timeout_s, trust_env=False)
+        return self._client
+
+    async def close(self) -> None:
+        if self._owns_client and self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+
+    async def health(self) -> bool:
+        try:
+            resp = await self._http().get(f"{self.url}/health", timeout=min(1.5, self.timeout_s))
+            return resp.status_code == 200
+        except Exception as exc:
+            log.debug("d1 verifier health request failed: %s", type(exc).__name__)
+            return False
+
+    async def ask(
+        self,
+        jpeg: bytes,
+        *,
+        state: str,
+        questions: dict[str, str],
+    ) -> tuple[dict[str, float], float]:
+        """Run a single-forward-pass batch of yes/no (`noul`) questions on one frame."""
+        if not jpeg or not questions:
+            return {}, 0.0
+        started = time.perf_counter()
+        uri = _frame_to_data_uri(jpeg, max_edge=self.max_edge)
+        payload = {
+            "state": state or "Inspect the current Windows desktop screenshot.",
+            "files": [uri],
+            "questions": {
+                key: {"type": "noul", "instructions": text}
+                for key, text in questions.items()
+            },
+        }
+        try:
+            resp = await self._http().post(
+                f"{self.url}/v1/systemone",
+                json=payload,
+                timeout=self.timeout_s,
+            )
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            if resp.status_code != 200:
+                log.debug("d1 verifier answered HTTP %s", resp.status_code)
+                return {}, elapsed_ms
+            body = resp.json()
+        except Exception as exc:
+            log.debug("d1 verifier request failed: %s", type(exc).__name__)
+            return {}, round((time.perf_counter() - started) * 1000.0, 1)
+
+        root = body.get("answers") if isinstance(body, dict) and isinstance(body.get("answers"), dict) else body
+        if not isinstance(root, dict):
+            return {}, elapsed_ms
+        probs: dict[str, float] = {}
+        for key in questions:
+            p = _extract_noul_prob(root.get(key))
+            if p is not None:
+                probs[key] = round(p, 4)
+        return probs, elapsed_ms
+
+    async def verify_assertion(
+        self,
+        jpeg: bytes,
+        assertion: str,
+        *,
+        threshold: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate `expect visual:"<assertion>"` locally in ~350 ms (0 cloud tokens)."""
+        text = str(assertion or "").strip()
+        if not text:
+            return {"ok": False, "prob": 0.0, "ms": 0.0, "available": False}
+        cutoff = self.threshold if threshold is None else float(threshold)
+        probs, elapsed_ms = await self.ask(
+            jpeg,
+            state=f"Verify visual state on Windows desktop: {text}",
+            questions={
+                "match": f"Does the screenshot clearly show or satisfy: {text}?",
+            },
+        )
+        if "match" not in probs:
+            return {"ok": False, "prob": None, "ms": elapsed_ms, "available": False}
+        prob = probs["match"]
+        return {
+            "ok": prob >= cutoff,
+            "prob": prob,
+            "threshold": cutoff,
+            "ms": elapsed_ms,
+            "available": True,
+        }
+
+    async def check_screen_guard(self, jpeg: bytes, goal: str = "") -> dict[str, Any]:
+        """Detect blocking modal dialogs or loading screens in one forward pass."""
+        probs, elapsed_ms = await self.ask(
+            jpeg,
+            state=goal or "Check if a blocking dialog or loading indicator is visible.",
+            questions={
+                "modal_blocking": "Is a modal popup, confirmation dialog, or error dialog currently blocking the main application?",
+                "loading": "Is the application currently showing a loading spinner, progress bar, or splash screen?",
+            },
+        )
+        if not probs:
+            return {"available": False, "ms": elapsed_ms}
+        modal_p = probs.get("modal_blocking", 0.0)
+        load_p = probs.get("loading", 0.0)
+        return {
+            "available": True,
+            "modal_blocking": modal_p >= self.threshold,
+            "modal_prob": modal_p,
+            "loading": load_p >= self.threshold,
+            "loading_prob": load_p,
+            "ms": elapsed_ms,
+        }
+
+
+def verifier_from_env(url: str | None = None) -> D1VisualVerifier | None:
+    resolved = str(url or os.environ.get("FREEFALL_VERIFIER_URL") or "").strip()
+    if not resolved:
+        return None
+    try:
+        return D1VisualVerifier(resolved)
+    except ValueError as exc:
+        log.warning("ignoring invalid FREEFALL_VERIFIER_URL: %s", exc)
+        return None

@@ -423,6 +423,18 @@ def test_async_background_act_with_non_interrupting_live_steer_and_hard_stop():
             assert obs["last_batch"]["steering"] == ["Mach Spalte B noch fett"]
             assert obs["last_batch"]["verify"]["changed"] is True
 
+            # Default background act without verify_inline must also complete cleanly.
+            started_default = await act(
+                lines=["wait 10", "wait 10"],
+                background=True,
+                wait_change_ms=0,
+            )
+            assert started_default["state"] == "running"
+            await sess.job
+            obs = await sess.call("observe", mode="text")
+            assert obs["last_batch"]["state"] == "done"
+            assert "verify" not in obs["last_batch"]
+
             # Hard stop word in auto mode MUST interrupt an active background batch.
             started2 = await act(
                 lines=["wait 10", "wait 10", "wait 10"],

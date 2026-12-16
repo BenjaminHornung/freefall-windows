@@ -19,6 +19,7 @@ pub enum ExpectTarget {
     Ui(String),
     Text(String),
     Window(String),
+    Visual(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,8 +296,11 @@ fn parse_expect_target(raw: &str) -> Result<ExpectTarget, CommandParseError> {
     if let Some(value) = raw.strip_prefix("window:") {
         return Ok(ExpectTarget::Window(non_empty_target_value(value, "window")?));
     }
+    if let Some(value) = raw.strip_prefix("visual:") {
+        return Ok(ExpectTarget::Visual(non_empty_target_value(value, "visual")?));
+    }
     Err(CommandParseError::Invalid(format!(
-        "expected expect target ui:\"...\", text:\"...\", or window:\"...\" (got {raw:?})"
+        "expected expect target ui:\"...\", text:\"...\", window:\"...\", or visual:\"...\" (got {raw:?})"
     )))
 }
 
@@ -797,6 +801,13 @@ mod tests {
                 timeout_ms: 250,
             }
         );
+        assert_eq!(
+            parse_command_line("expect visual:\"Orange table is visible\" 1500").unwrap(),
+            ParsedCommand::Expect {
+                target: ExpectTarget::Visual("Orange table is visible".into()),
+                timeout_ms: 1500,
+            }
+        );
     }
 
     #[test]
@@ -811,6 +822,7 @@ mod tests {
             "expect ui:\"\"",
             "expect text:",
             "expect window:",
+            "expect visual:\"\"",
             "expect bogus:\"value\"",
             "expect text:\"Done\" -5",
             "expect text:\"Done\" later",

@@ -5,7 +5,7 @@ One command per line; a line is executed as soon as its newline arrives.
     move X Y            click X Y [left|right|middle] [xN]     double X Y
     drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
-    wait_settle [QUIET_MS] [MAX_MS]    expect ui:".."|text:".."|window:".." [MS]
+    wait_settle [QUIET_MS] [MAX_MS]    expect ui:".."|text:".."|window:".."|visual:".." [MS]
     click ui:"Name" | ui#e12 | text:"OK"    type ui:"Name" "value"
     hold mouse [left|right|middle] | release mouse
     clipboard "text"            focus "window title"
@@ -88,9 +88,9 @@ class Command:
 
 @dataclass(frozen=True)
 class Target:
-    """A semantic target: ui:"Save", ui#e12, text:"OK", or window:"Title"."""
+    """A semantic target: ui:"Save", ui#e12, text:"OK", window:"Title", or visual:"..."."""
 
-    kind: str  # ui | ui_id | text | window
+    kind: str  # ui | ui_id | text | window | visual
     value: str
 
     def __str__(self) -> str:
@@ -227,7 +227,11 @@ def _parse_expect_target(token: str) -> Target:
         return Target("text", _non_empty_target(token[5:], "text"))
     if token.startswith("window:"):
         return Target("window", _non_empty_target(token[7:], "window"))
-    raise ValueError(f'expected expect target ui:"...", text:"...", or window:"..." (got {token!r})')
+    if token.startswith("visual:"):
+        return Target("visual", _non_empty_target(token[7:], "visual"))
+    raise ValueError(
+        f'expected expect target ui:"...", text:"...", window:"...", or visual:"..." (got {token!r})'
+    )
 
 
 def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0) -> Parsed | None:

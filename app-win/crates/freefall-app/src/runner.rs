@@ -2057,6 +2057,7 @@ pub async fn run_client_session(
                                                 }
                                             }
                                             ParsedCommand::Expect { target, timeout_ms } => {
+                                                let visual = matches!(target, ExpectTarget::Visual(_));
                                                 let deadline = Instant::now()
                                                     + Duration::from_millis(*timeout_ms);
                                                 let ocr_index = ocr_worker.index();
@@ -2089,8 +2090,10 @@ pub async fn run_client_session(
                                                             check_expect_ax(&snap.elements, pat)
                                                         })
                                                         .unwrap_or(false),
+                                                        ExpectTarget::Visual(_) => false,
                                                     };
                                                     if satisfied
+                                                        || visual
                                                         || *timeout_ms == 0
                                                         || Instant::now() >= deadline
                                                     {
@@ -2110,7 +2113,13 @@ pub async fn run_client_session(
                                                     Ok(())
                                                 } else {
                                                     abort_batch = true;
-                                                    Err(anyhow!("expect failed: {target:?}"))
+                                                    if visual {
+                                                        Err(anyhow!(
+                                                            "expect visual requires the Brain d1-2B verifier and cannot run in the native runner"
+                                                        ))
+                                                    } else {
+                                                        Err(anyhow!("expect failed: {target:?}"))
+                                                    }
                                                 }
                                             }
                                             ParsedCommand::ClickSemantic { target }

@@ -336,7 +336,7 @@ async def _ui_snapshot_reader(session):
     return snap
 
 
-async def _expect_matches(session, target_value, *, ocr: bool = True) -> bool:
+async def _expect_matches(session, target_value, *, ocr: bool = True, visual: bool = True) -> bool:
     if not isinstance(target_value, Target):
         return False
     needle = target_value.value.strip().lower()
@@ -367,10 +367,35 @@ async def _expect_matches(session, target_value, *, ocr: bool = True) -> bool:
                 return True
         windows = await session.window_list()
         return any(needle in str(w.get("title") or "").lower() for w in windows if isinstance(w, dict))
+    if target_value.kind == "visual":
+        if not visual:
+            return False  # an unchanged frame evaluates identically
+        ok, _error = await _visual_expect_match(session, target_value.value)
+        return ok
     return False
 
 
-async def _wait_expect(session, cmd: Command) -> bool:
+async def _visual_expect_match(session, assertion: str) -> tuple[bool, str | None]:
+    """Evaluate a visual assertion; return (matched, setup_error)."""
+    verify_fn = getattr(session, "verify_visual_assertion", None)
+    if not callable(verify_fn):
+        return False, "visual verifier is not configured"
+    res = await verify_fn(assertion)
+    if not isinstance(res, dict):
+        return False, "visual verifier returned an invalid result"
+    if res.get("ok") is True:
+        return True, None
+    if res.get("available") is False:
+        reason = str(res.get("reason") or "")
+        if reason == "verifier_not_configured":
+            return False, "visual verifier is not configured"
+        if reason == "no_frame":
+            return False, "no captured frame is available for the visual verifier"
+        return False, "visual verifier is unavailable (request failed)"
+    return False, None
+
+
+async def _wait_expect_outcome(session, cmd: Command) -> tuple[bool, str | None]:
     target_value = cmd.args.get("target")
     timeout_ms = int(cmd.args.get("timeout_ms") or 0) or 2000
     deadline = session.clock.now() + timeout_ms / 1000.0
@@ -382,17 +407,34 @@ async def _wait_expect(session, cmd: Command) -> bool:
         # The UIA and window probes always run; the OCR probe only for a
         # frame this loop has not read, since an unchanged screen reads the
         # same. The deadline is unchanged, so nothing fails earlier.
-        if await _expect_matches(session, target_value, ocr=seq is None or seq != seen):
-            return True
+        frame_fresh = seq is None or seq != seen
+        if isinstance(target_value, Target) and target_value.kind == "visual":
+            if frame_fresh:
+                matched, error = await _visual_expect_match(session, target_value.value)
+                if error:
+                    return False, error
+            else:
+                matched = False
+        else:
+            matched = await _expect_matches(
+                session, target_value, ocr=frame_fresh, visual=frame_fresh
+            )
+        if matched:
+            return True, None
         seen = seq
         remaining = deadline - session.clock.now()
         if remaining <= 0:
-            return False
+            return False, None
         wait_ev = getattr(session, "wait_ui_event", None)
         if callable(wait_ev):
             ev_seq = await wait_ev(ev_seq, min(0.06, remaining))
         else:
             await asyncio.sleep(min(0.06, remaining))
+
+
+async def _wait_expect(session, cmd: Command) -> bool:
+    ok, _error = await _wait_expect_outcome(session, cmd)
+    return ok
 
 
 def stale(cmd, frame, latest, now):
@@ -841,8 +883,19 @@ class WireSink(Executor):
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
             return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb == "expect":
-            if await _wait_expect(s, cmd):
+            ok, visual_error = await _wait_expect_outcome(s, cmd)
+            if ok:
                 return ExecResult(cmd, posted_t=s.clock.now())
+            if visual_error:
+                failure = action_failure(
+                    "error",
+                    visual_error,
+                    hint=(
+                        "Configure or start the local d1-2B verifier with "
+                        "FREEFALL_VERIFIER_URL (e.g. http://127.0.0.1:8782)."
+                    ),
+                )
+                return self._failure_result(cmd, failure)
             failure = action_failure(
                 "timeout", f"expect timed out waiting for {cmd.args.get('target')}"
             )

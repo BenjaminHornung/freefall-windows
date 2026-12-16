@@ -24,8 +24,8 @@ Always pick the highest reliable tier:
 1. **Web / Browser pages -> `freefall_browser`** (CDP `snapshot`, `click`, `fill`, `press`, `navigate`). Deterministic, 0 vision tokens.
 2. **Bulk data / tables -> `clipboard` + `press ctrl+v`** inside one `freefall_act` batch (e.g. `clipboard "Col1\tCol2\n1\t2"`, `press ctrl+v`). Never type spreadsheets cell-by-cell.
 3. **Keyboard navigation & shortcuts -> `press`** inside a bundled `freefall_act` (`f5` / `ctrl+g` in Excel to select ranges like `A1:D11`, `ctrl+t` for Excel Tables, `ctrl+shift+l` for Autofilter, `ctrl+b` for bold, `alt+f4` to close). Prefer keyboard over fragile mouse drags.
-4. **Named buttons, tabs, menu items -> `click ui:"Name"` or `click text:"Label"`** inside `freefall_act` (or `freefall_ui(op="act")` for known UIA IDs). Semantic clicks self-heal locally through **UIA -> Windows OCR (~25 ms) -> local Deixis-0.8B (~150 ms, 0 cloud tokens)**.
-5. **Unlabelled icons / ribbon swatches / canvas targets -> `point "Click the ..."`** (local Deixis-0.8B). Use short, visual descriptions. Do not guess raw pixel coordinates when a semantic or `point` target is clearer.
+4. **Named buttons, tabs, menu items -> `click ui:"Name"` or `click text:"Label"`** inside `freefall_act` (or `freefall_ui(op="act")` for known UIA IDs). Semantic clicks self-heal locally through **UIA -> Windows OCR (~25 ms) -> local ground lane (~150 ms, 0 cloud tokens)**. The ground lane defaults to Deixis-0.8B; `--ground-model gui-owl-1.5-2b` opts into the slower, more accurate GUI-Owl-1.5-2B.
+5. **Unlabelled icons / ribbon swatches / canvas targets -> `point "Click the ..."`** (local ground lane, Deixis-0.8B default). Use short, visual descriptions. Do not guess raw pixel coordinates when a semantic or `point` target is clearer.
 6. **Raw pixel clicks (`click X Y`) -> last resort.** Screenshots, UIA boxes, OCR boxes, Set-of-Mark, and clicks share the **exact same `full_width x full_height` coordinate space** (1:1 at `960x600` in default `detail="brief"`). If an image ever reports `crop_rect` or `coord_note`, follow that note or use `click ui:"..."` / `point "..."` instead of manual scaling.
 7. **Checkboxes, tabs & expandable controls -> read UIA `value` first (`0` vision tokens).** `freefall_ui(op="tree")` reports `"checked"`, `"unchecked"`, `"indeterminate"`, `"selected"`, `"expanded"`, and `"collapsed"` directly in each element's `value` field — no screenshot needed just to verify a checkbox. Modal dialog buttons (like `"Weitere Farben..."` or `"Formatieren..."`) invoke safely without blocking follow-up UIA queries.
 
@@ -44,6 +44,7 @@ Always pick the highest reliable tier:
   press enter
   ```
 - **Keep `wait_settle` quiet_ms small (`100` to `250` ms)**, e.g. `wait_settle 120 1500`. High `quiet_ms` (like `1500-3000`) adds pure idle waiting after every step.
+- **Visual assertions:** `expect visual:"Orange table is visible" 4000` checks a visual claim locally through the optional d1-2B verifier (~350 ms, 0 cloud vision tokens) when `FREEFALL_VERIFIER_URL` is configured; without a verifier it fails fast with a configuration error.
 - **Skip separate `freefall_observe` turns after `freefall_act`:**
   - Use `verify_inline=True` on `freefall_act` for cheap UIA/window diff verification (**0 vision tokens**).
   - Use `return_frame="diff"` on `freefall_act` when you need visual confirmation of a localized change like a dropdown or dialog (**~80% fewer vision tokens**, 0 tokens if unchanged). Remember: when `diff_crop=True`, click coordinates still use `full_width x full_height` (add `crop_rect[0]`, `crop_rect[1]` to crop-local pixels, or use `click ui:"..."` / `point "..."`).
