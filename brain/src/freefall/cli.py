@@ -202,8 +202,8 @@ def _cdp_browser_candidates() -> list[tuple[str, str]]:
     return unique
 
 
-def _cdp_browser_row() -> tuple[str, str, str]:
-    info = _cdp_browser_probe()
+def _cdp_browser_row(timeout: float = 0.3) -> tuple[str, str, str]:
+    info = _cdp_browser_probe(timeout=timeout)
     found = _cdp_browser_candidates()
     if info:
         browser = str(info.get("Browser") or info.get("browser") or "CDP endpoint")
@@ -345,6 +345,57 @@ def _windows_capabilities() -> list[tuple[str, str, str]]:
         _cdp_browser_row(),
         _workspace_row(),
     ]
+
+
+def lane_health(cfg: Config, capabilities: set[str] | tuple[str, ...] = ()) -> dict[str, str]:
+    """Compact health for optional lanes, reusing the doctor checks.
+
+    Runs off the event loop (it may open one local CDP probe) so a session's
+    first observe can report it without blocking session creation.
+    """
+    caps = set(capabilities or ())
+    try:
+        try:
+            cdp_row = _cdp_browser_row(timeout=0.12)
+        except TypeError:
+            cdp_row = _cdp_browser_row()
+        cdp_status, cdp_detail = cdp_row[1:]
+    except Exception:
+        cdp_status, cdp_detail = "error", ""
+    if cdp_status == "ok":
+        cdp = "ok" if "live CDP at" in cdp_detail else "degraded"
+    else:
+        cdp = "down"
+
+    try:
+        perms = _perm_checks()
+        mic_row = next((row for row in perms if row[0] == "Microphone"), None)
+        status = mic_row[1] if mic_row else "unknown"
+    except Exception:
+        status = "unknown"
+    if status == "ok":
+        mic = "ok"
+    elif status in ("not checked", "unknown"):
+        mic = "off"
+    elif status in ("DENIED", "MISSING", "error"):
+        mic = "down"
+    else:
+        mic = "degraded"
+
+    if "ocr.query" in caps:
+        ocr = "ok"
+    else:
+        try:
+            if sys.platform == "win32":
+                ocr = "ok" if _windows_ocr_row()[1] == "ok" else "down"
+                if ocr == "ok":
+                    # Windows supports OCR but this session has no OCR lane.
+                    ocr = "degraded"
+            else:
+                ocr = "off"
+        except Exception:
+            ocr = "degraded"
+    return {"cdp": cdp, "mic": mic, "ocr": ocr}
 
 
 async def _ping(spec: str, cfg: Config) -> str:

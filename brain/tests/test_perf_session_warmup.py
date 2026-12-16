@@ -262,3 +262,113 @@ def test_dexter_warm_handshakes_without_frames_and_closes():
 
     assert msgpack.unpackb(fake.sent[0], raw=False)["type"] == "config"
     assert fake.closed is True
+
+
+def test_startup_facts_line_is_computed_once_and_sent_on_first_observe(monkeypatch):
+    monkeypatch.setattr(
+        "freefall.cli.lane_health",
+        lambda cfg, caps=(): {"cdp": "degraded", "mic": "ok", "ocr": "ok"},
+    )
+    server = _WarmServer()
+    try:
+        async def run():
+            ws = _RecordingWs()
+            sess = Session(
+                Config(decider="local", pointer="ground", ground_url=server.url), ws=ws
+            )
+            try:
+                await sess.create({
+                    "modes": ["background"],
+                    "displays": [],
+                    "mode": "background",
+                    "target_app": "Notepad",
+                })
+                assert sess._startup_task is not None
+                await asyncio.wait_for(sess._startup_task, 3.0)
+                assert sess._startup_line == (
+                    "lanes ground=ok dexter=off cdp=degraded mic=ok ocr=ok"
+                )
+                sess.ring.push(Frame(_jpeg(320, 240), 320, 240, sess.clock.now()), seq=1)
+                first = await sess.call("observe", mode="text")
+                assert first["startup"] == sess._startup_line
+                second = await sess.call("observe", mode="text")
+                assert "startup" not in second
+            finally:
+                await sess.close()
+
+        asyncio.run(run())
+    finally:
+        server.stop()
+
+
+def test_startup_facts_report_failed_lane_and_never_block_or_fail_observe(monkeypatch):
+    monkeypatch.setattr(
+        "freefall.cli.lane_health",
+        lambda cfg, caps=(): {"cdp": "down", "mic": "off", "ocr": "degraded"},
+    )
+    server = _WarmServer(health_status=500)
+    try:
+        async def run():
+            ws = _RecordingWs()
+            sess = Session(
+                Config(decider="local", pointer="ground", ground_url=server.url), ws=ws
+            )
+            try:
+                await sess.create({
+                    "modes": ["background"],
+                    "displays": [],
+                    "mode": "background",
+                    "target_app": "Notepad",
+                })
+                await asyncio.wait_for(sess._startup_task, 3.0)
+                assert sess._startup_line is not None
+                assert "ground=down" in sess._startup_line
+                assert "dexter=off" in sess._startup_line
+                assert "cdp=down" in sess._startup_line and "ocr=degraded" in sess._startup_line
+                sess.ring.push(Frame(_jpeg(320, 240), 320, 240, sess.clock.now()), seq=1)
+                observed = await sess.call("observe", mode="text")
+                assert observed["startup"] == sess._startup_line
+                assert "error" not in ws.kinds()
+            finally:
+                await sess.close()
+
+        asyncio.run(run())
+    finally:
+        server.stop()
+
+
+def test_lane_health_reuses_doctor_checks(monkeypatch):
+    import freefall.cli as cli
+
+    monkeypatch.setattr(
+        cli,
+        "_cdp_browser_row",
+        lambda timeout=0.3: (
+            "CDP Browser",
+            "ok",
+            "Chrome binary found; no live CDP on 127.0.0.1:9222",
+        ),
+    )
+    monkeypatch.setattr(
+        cli, "_perm_checks", lambda: [("Microphone", "ok", "voice extra")]
+    )
+    monkeypatch.setattr(
+        cli, "_windows_ocr_row", lambda: ("Windows OCR", "ok", "native")
+    )
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    caps = {"ocr.query"}
+    assert cli.lane_health(Config(decider="local"), caps) == {
+        "cdp": "degraded",
+        "mic": "ok",
+        "ocr": "ok",
+    }
+    monkeypatch.setattr(
+        cli,
+        "_cdp_browser_row",
+        lambda timeout=0.3: ("CDP Browser", "ok", "live CDP at 127.0.0.1:9222 (Chrome)"),
+    )
+    assert cli.lane_health(Config(decider="local"), set()) == {
+        "cdp": "ok",
+        "mic": "ok",
+        "ocr": "degraded",
+    }
