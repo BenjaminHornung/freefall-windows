@@ -936,8 +936,8 @@ mod win_uia {
         UIA_ValuePatternId, UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, GetWindowRect, IsWindow, PostMessageW, CWP_SKIPDISABLED,
-        CWP_SKIPINVISIBLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        ChildWindowFromPointEx, GetWindow, GetWindowRect, IsWindow, PostMessageW, CWP_SKIPDISABLED,
+        CWP_SKIPINVISIBLE, GW_OWNER, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
@@ -1286,7 +1286,7 @@ mod win_uia {
         state: &mut WorkerState,
         target_app: Option<&str>,
     ) -> Result<UiaQueryResult> {
-        let Some((hwnd, rect)) = state.resolve_hwnd(target_app) else {
+        let Some((mut hwnd, mut rect)) = state.resolve_hwnd(target_app) else {
             return Ok(UiaQueryResult {
                 snapshot: AxSnapshot {
                     windows: Vec::new(),
@@ -1296,16 +1296,65 @@ mod win_uia {
                 hwnd: 0,
             });
         };
-        let root = uia.ElementFromHandle(hwnd)?;
         let cond = match state.interactive_cond.as_ref() {
             Some(c) => c.clone(),
             None => uia.CreateTrueCondition()?,
         };
-        let (array, used_cache) = if let Some(req) = state.cache_req.as_ref() {
+        let mut root = uia.ElementFromHandle(hwnd)?;
+        let (mut array, mut used_cache) = if let Some(req) = state.cache_req.as_ref() {
             (root.FindAllBuildCache(TreeScope_Descendants, &cond, req)?, true)
         } else {
             (root.FindAll(TreeScope_Descendants, &cond)?, false)
         };
+        // Office ribbon popups / flyouts (e.g. Excel Table Styles gallery) can
+        // take focus while exposing 0 interactive UIA children on the popup HWND
+        // itself. Fall back to walking the owning top-level window when empty.
+        if array.Length().unwrap_or(0) == 0 && super::is_foreground_target(target_app) {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if !owner.0.is_null() && IsWindow(owner).as_bool() && owner != hwnd {
+                    if let Ok(owner_root) = uia.ElementFromHandle(owner) {
+                        let owner_res = if let Some(req) = state.cache_req.as_ref() {
+                            owner_root
+                                .FindAllBuildCache(TreeScope_Descendants, &cond, req)
+                                .map(|a| (a, true))
+                        } else {
+                            owner_root
+                                .FindAll(TreeScope_Descendants, &cond)
+                                .map(|a| (a, false))
+                        };
+                        if let Ok((owner_arr, owner_cached)) = owner_res {
+                            if owner_arr.Length().unwrap_or(0) > 0 {
+                                hwnd = owner;
+                                root = owner_root;
+                                let _ = &root;
+                                array = owner_arr;
+                                used_cache = owner_cached;
+                                if let Some(owner_rect) = {
+                                    let mut rc = RECT::default();
+                                    let ok_dwm = DwmGetWindowAttribute(
+                                        owner,
+                                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                                        (&mut rc as *mut RECT).cast(),
+                                        std::mem::size_of::<RECT>() as u32,
+                                    )
+                                    .is_ok();
+                                    if (ok_dwm || GetWindowRect(owner, &mut rc).is_ok())
+                                        && rc.right > rc.left
+                                        && rc.bottom > rc.top
+                                    {
+                                        Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
+                                    } else {
+                                        None
+                                    }
+                                } {
+                                    rect = owner_rect;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let total = array.Length().unwrap_or(0).min(512);
         let mut elements = Vec::with_capacity(total as usize);
 

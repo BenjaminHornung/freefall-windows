@@ -238,10 +238,13 @@ async def _ocr_center(session, needle: str) -> tuple[int, int] | None:
 
 
 def _semantic_strategies(target_value: Target) -> list[str]:
+    # Try zero-GPU local strategies (UIA, OCR) and the already-resident
+    # lightweight grounder (Deixis-0.8B) before waking Dexter, so one-shot
+    # semantic clicks never thrash the single-resident GPU slot.
     if target_value.kind in ("ui", "ui_id"):
-        return ["uia", "dexter", "ocr", "ground"]
+        return ["uia", "ocr", "ground", "dexter"]
     if target_value.kind == "text":
-        return ["ocr", "uia", "dexter", "ground"]
+        return ["ocr", "uia", "ground", "dexter"]
     return []
 
 

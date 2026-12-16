@@ -310,6 +310,20 @@ class VramMemory:
         except Exception:
             return 0.0
 
+    def release_cache(self) -> None:
+        """Flush PyTorch's CUDA caching allocator after a lane sleeps."""
+        index = self._index()
+        if index is None:
+            return
+        try:
+            import gc
+
+            gc.collect()
+            with torch.cuda.device(index):
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
 def vram_report(cap_mb: int, reserved_mb: float) -> dict[str, float | int]:
     """The vram block of /v1/health and of the doctor report."""
     cap = int(cap_mb)
@@ -445,6 +459,16 @@ class ResidentSlot:
                 old.sleep()
             slept = (previous,)
             reserved = float(self.memory.reserved_mb())
+            if reserved >= self.reserved_floor_mb:
+                release = getattr(self.memory, "release_cache", None)
+                if callable(release):
+                    deadline = time.monotonic() + 1.2
+                    while reserved >= self.reserved_floor_mb and time.monotonic() < deadline:
+                        release()
+                        reserved = float(self.memory.reserved_mb())
+                        if reserved < self.reserved_floor_mb:
+                            break
+                        time.sleep(0.05)
             if reserved >= self.reserved_floor_mb:
                 with self._state:
                     self._resident = None

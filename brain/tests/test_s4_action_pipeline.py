@@ -390,9 +390,9 @@ def test_low_risk_verbs_rely_on_frame_diff_without_ui_snapshot():
     assert result.verify_method == "frame" and result.verified is True
 
 
-def test_semantic_click_retry_cascade_uia_then_dexter_wins_without_ocr():
+def test_semantic_click_retry_cascade_uia_then_ocr_wins_without_dexter():
     base = _jpeg(320, 240, (40, 90, 180))
-    changed = _jpeg(320, 240, (40, 90, 180), patch=(50, 60, 80, 90, (250, 250, 250)))
+    changed = _jpeg(320, 240, (40, 90, 180), patch=(210, 100, 250, 125, (250, 250, 250)))
     dexter = _FakeDexter("click 60 70")
 
     def on_command(line: str, count: int, session: Session):
@@ -423,10 +423,11 @@ def test_semantic_click_retry_cascade_uia_then_dexter_wins_without_ocr():
     result, ws = asyncio.run(run())
     assert len(result) == 1
     assert "(ok)" in result[0]
-    assert "strategy=dexter" in result[0] and "attempts=2" in result[0]
-    assert ws.commands == ["click 90 35", "click 60 70"]
-    assert dexter.calls == ['Click "Save"']
-    assert ws.ocr_queries == 0
+    assert "strategy=ocr" in result[0] and "attempts=2" in result[0]
+    assert ws.commands == ["click 90 35", "click 230 110"]
+    # Zero-GPU OCR resolves the retry without waking Dexter or thrashing the GPU slot.
+    assert dexter.calls == []
+    assert ws.ocr_queries >= 1
 
 
 def test_semantic_click_deny_stops_the_retry_cascade():
