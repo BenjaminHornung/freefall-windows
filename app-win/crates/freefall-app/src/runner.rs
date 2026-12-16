@@ -476,6 +476,22 @@ impl SharedCapture {
 
 type SharedBgActuator = Arc<Mutex<WinBackgroundActuator>>;
 
+/// Resolves an optional configured target into the string passed to the UIA
+/// actuator. `""` means "use the active foreground window".
+fn resolved_ui_target(target_app: Option<&str>) -> String {
+    match target_app.map(str::trim) {
+        None => String::new(),
+        Some(target)
+            if target.is_empty()
+                || target.eq_ignore_ascii_case("foreground")
+                || target.eq_ignore_ascii_case("active") =>
+        {
+            String::new()
+        }
+        Some(target) => target.to_string(),
+    }
+}
+
 async fn run_uia_blocking<T, F>(actuator: &SharedBgActuator, job: F) -> Result<T>
 where
     T: Send + 'static,
@@ -494,21 +510,21 @@ where
 
 async fn query_ax_cached_async(
     actuator: &SharedBgActuator,
-    target_app: Option<String>,
+    target_app: String,
     max_age_ms: u64,
     fresh: bool,
 ) -> Result<(AxSnapshot, u64, u64)> {
     run_uia_blocking(actuator, move |bg| {
-        let cached = bg.query_cached(target_app.as_deref(), max_age_ms, fresh)?;
+        let cached = bg.query_cached(Some(target_app.as_str()), max_age_ms, fresh)?;
         let windows: Vec<[i32; 4]> = list_visible_windows()
             .unwrap_or_default()
             .into_iter()
             .filter(|w| {
-                target_app.as_deref().map_or(true, |t| {
-                    let tl = t.to_ascii_lowercase();
+                target_app.trim().is_empty() || {
+                    let tl = target_app.trim().to_ascii_lowercase();
                     w.exe.to_ascii_lowercase().contains(&tl)
                         || w.title.to_ascii_lowercase().contains(&tl)
-                })
+                }
             })
             .map(|w| w.rect)
             .collect();
@@ -528,7 +544,7 @@ async fn query_ax_cached_async(
 
 async fn query_ax_async(
     actuator: &SharedBgActuator,
-    target_app: Option<String>,
+    target_app: String,
 ) -> Result<AxSnapshot> {
     query_ax_cached_async(actuator, target_app, 250, false)
         .await
@@ -1258,7 +1274,9 @@ pub async fn run_client_session(
                                                     }
                                                     if let Ok(snap) = query_ax_async(
                                                         &bg_act,
-                                                        config.target_app.clone(),
+                                                        resolved_ui_target(
+                                                            config.target_app.as_deref(),
+                                                        ),
                                                     )
                                                     .await
                                                     {
@@ -1312,7 +1330,9 @@ pub async fn run_client_session(
                                                             .is_empty(),
                                                         ExpectTarget::Ui(pat) => query_ax_async(
                                                             &bg_act,
-                                                            config.target_app.clone(),
+                                                            resolved_ui_target(
+                                                                config.target_app.as_deref(),
+                                                            ),
                                                         )
                                                         .await
                                                         .map(|snap| {
@@ -1379,7 +1399,9 @@ pub async fn run_client_session(
                                                             );
                                                             let snap = query_ax_async(
                                                                 &bg_act,
-                                                                config.target_app.clone(),
+                                                                resolved_ui_target(
+                                                                    config.target_app.as_deref(),
+                                                                ),
                                                             )
                                                             .await?;
                                                             if let Some((cx, cy, bbox, matched_id)) =
@@ -1614,7 +1636,7 @@ pub async fn run_client_session(
                         } => {
                             let (snap, age_ms, seq) = query_ax_cached_async(
                                 &bg_act,
-                                config.target_app.clone(),
+                                resolved_ui_target(config.target_app.as_deref()),
                                 max_age_ms.unwrap_or(500),
                                 fresh,
                             )
@@ -1653,6 +1675,8 @@ pub async fn run_client_session(
                         }
                         BrainEvent::AxAct { req_id, id, action, value } => {
                             let t0 = Instant::now();
+                            // Element ids come from the last UIA query cache, which is keyed by
+                            // the resolved foreground HWND when no target_app is configured.
                             let res = act_element_async(&bg_act, id.clone(), action, value).await;
                             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                             if res.is_ok() {
@@ -1954,6 +1978,16 @@ mod tests {
             title: title.into(),
             rect: [0, 0, 800, 600],
         }
+    }
+
+    #[test]
+    fn ui_target_resolution_maps_missing_and_foreground_aliases_to_empty_target() {
+        assert_eq!(resolved_ui_target(None), "");
+        assert_eq!(resolved_ui_target(Some("")), "");
+        assert_eq!(resolved_ui_target(Some("   ")), "");
+        assert_eq!(resolved_ui_target(Some("foreground")), "");
+        assert_eq!(resolved_ui_target(Some(" ACTIVE ")), "");
+        assert_eq!(resolved_ui_target(Some("  Notepad.EXE ")), "Notepad.EXE");
     }
 
     #[test]

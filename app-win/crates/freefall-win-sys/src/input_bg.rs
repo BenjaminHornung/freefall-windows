@@ -26,6 +26,7 @@ pub struct CachedUiaSnapshot {
 
 const BACKGROUND_REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
 const FIND_CACHE_MAX_AGE_MS: u64 = 2_000;
+const FOREGROUND_TARGET_KEY: &str = "__foreground__";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct UiaCacheKey {
@@ -50,8 +51,22 @@ struct UiaCacheState {
     last_query_target: Option<Option<String>>,
 }
 
+fn is_foreground_target(target_app: Option<&str>) -> bool {
+    target_app.map_or(true, |target| {
+        let target = target.trim();
+        target.is_empty()
+            || target.eq_ignore_ascii_case("foreground")
+            || target.eq_ignore_ascii_case("active")
+            || target.eq_ignore_ascii_case(FOREGROUND_TARGET_KEY)
+    })
+}
+
 fn normalize_target_app(target_app: Option<&str>) -> Option<String> {
-    target_app.map(|target| target.trim().to_ascii_lowercase())
+    if is_foreground_target(target_app) {
+        Some(FOREGROUND_TARGET_KEY.to_string())
+    } else {
+        target_app.map(|target| target.trim().to_ascii_lowercase())
+    }
 }
 
 fn lock_cache(cache: &Mutex<UiaCacheState>) -> MutexGuard<'_, UiaCacheState> {
@@ -106,33 +121,37 @@ fn store_fresh_snapshot(
 }
 
 #[cfg(windows)]
+fn resolve_foreground_hwnd() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(foreground, GA_ROOT) };
+    let hwnd = if root.0.is_null() { foreground } else { root };
+    Some(hwnd.0 as isize)
+}
+
+#[cfg(windows)]
 fn current_hwnd_for_cache(cache: &UiaCacheState, target_app: &Option<String>) -> Option<isize> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
-    match target_app {
-        Some(_) => {
-            let hwnd = cache
-                .entries
-                .iter()
-                .filter(|(key, _)| key.target_app == *target_app)
-                .max_by_key(|(_, entry)| entry.seq)
-                .map(|(key, _)| key.hwnd)?;
-            let window = HWND(hwnd as *mut core::ffi::c_void);
-            if !window.0.is_null() && unsafe { IsWindow(window).as_bool() } {
-                Some(hwnd)
-            } else {
-                None
-            }
-        }
-        None => {
-            let hwnd = unsafe { GetForegroundWindow() };
-            if hwnd.0.is_null() {
-                None
-            } else {
-                Some(hwnd.0 as isize)
-            }
-        }
+    if is_foreground_target(target_app.as_deref()) {
+        return resolve_foreground_hwnd();
+    }
+    let hwnd = cache
+        .entries
+        .iter()
+        .filter(|(key, _)| key.target_app == *target_app)
+        .max_by_key(|(_, entry)| entry.seq)
+        .map(|(key, _)| key.hwnd)?;
+    let window = HWND(hwnd as *mut core::ffi::c_void);
+    if !window.0.is_null() && unsafe { IsWindow(window).as_bool() } {
+        Some(hwnd)
+    } else {
+        None
     }
 }
 
@@ -294,30 +313,15 @@ impl WinBackgroundActuator {
         let now = Instant::now();
         let cache = lock_cache(&self.cache);
         let hwnd = current_hwnd_for_cache(&cache, &normalized)?;
-        let entry = cache.entries.get(&UiaCacheKey {
-            target_app: normalized,
-            hwnd,
-        })?;
-        if entry.dirty {
-            return None;
-        }
-        let age_ms = now.saturating_duration_since(entry.captured_at).as_millis() as u64;
-        if age_ms > max_age_ms {
-            return None;
-        }
-        Some(CachedUiaSnapshot {
-            seq: entry.seq,
-            age_ms,
-            elements: entry.elements.clone(),
-            from_cache: true,
-        })
+        lookup_cached_snapshot(&cache, normalized, hwnd, now, max_age_ms)
     }
 
     fn query_fresh_snapshot(&self, target_app: Option<&str>) -> Result<(AxSnapshot, u64)> {
+        let normalized = normalize_target_app(target_app);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(ComJob::Query {
-                target_app: target_app.map(ToString::to_string),
+                target_app: normalized,
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("UIA COM worker stopped"))?;
@@ -330,6 +334,32 @@ impl WinBackgroundActuator {
     fn last_query_target(&self) -> Option<Option<String>> {
         lock_cache(&self.cache).last_query_target.clone()
     }
+}
+
+fn lookup_cached_snapshot(
+    cache: &UiaCacheState,
+    normalized: Option<String>,
+    hwnd: isize,
+    now: Instant,
+    max_age_ms: u64,
+) -> Option<CachedUiaSnapshot> {
+    let entry = cache.entries.get(&UiaCacheKey {
+        target_app: normalized,
+        hwnd,
+    })?;
+    if entry.dirty {
+        return None;
+    }
+    let age_ms = now.saturating_duration_since(entry.captured_at).as_millis() as u64;
+    if age_ms > max_age_ms {
+        return None;
+    }
+    Some(CachedUiaSnapshot {
+        seq: entry.seq,
+        age_ms,
+        elements: entry.elements.clone(),
+        from_cache: true,
+    })
 }
 
 impl AxProvider for WinBackgroundActuator {
@@ -478,9 +508,9 @@ mod win_uia {
         UIA_ValuePatternId, UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, GetForegroundWindow, GetWindowRect, IsWindow, PostMessageW,
-        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        ChildWindowFromPointEx, GetWindowRect, IsWindow, PostMessageW, CWP_SKIPDISABLED,
+        CWP_SKIPINVISIBLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     struct CachedEl {
@@ -539,7 +569,10 @@ mod win_uia {
                 Some([rc.left, rc.top, w, h])
             };
 
-            if let Some(target) = target_app {
+            if !is_foreground_target(target_app) {
+                let Some(target) = target_app else {
+                    return None;
+                };
                 let key = target.trim().to_ascii_lowercase();
                 if let Some((cached_key, cached_hwnd)) = &self.last_hwnd {
                     if *cached_key == key && IsWindow(*cached_hwnd).as_bool() {
@@ -558,11 +591,9 @@ mod win_uia {
                 return None;
             }
 
-            let fg = GetForegroundWindow();
-            if fg.0.is_null() {
-                return None;
-            }
-            window_rect(fg).map(|rc| (fg, rc))
+            let hwnd_raw = resolve_foreground_hwnd()?;
+            let hwnd = HWND(hwnd_raw as usize as *mut core::ffi::c_void);
+            window_rect(hwnd).map(|rc| (hwnd, rc))
         }
     }
 
@@ -1314,6 +1345,144 @@ mod tests {
             .expect("post-invalidation query");
         assert!(!after_invalidate.from_cache);
         assert!(after_invalidate.elements.iter().all(|e| e.title != "Stale"));
+    }
+
+    #[test]
+    fn foreground_target_aliases_cache_by_hwnd_and_miss_after_foreground_switch() {
+        let actuator = WinBackgroundActuator::new();
+        let expected_key = Some(FOREGROUND_TARGET_KEY.to_string());
+        for alias in [None, Some(""), Some("   "), Some("foreground"), Some(" ACTIVE ")] {
+            assert_eq!(normalize_target_app(alias), expected_key);
+        }
+
+        let first = AxSnapshot {
+            windows: vec![[0, 0, 800, 600]],
+            frame: Some([800, 600]),
+            elements: vec![sample_element("e1", "Button", "First Window")],
+        };
+        let second = AxSnapshot {
+            windows: vec![[0, 0, 1024, 768]],
+            frame: Some([1024, 768]),
+            elements: vec![sample_element("e2", "Button", "Second Window")],
+        };
+
+        store_fresh_snapshot(&actuator.cache, None, 0x1001, &first);
+        let now = Instant::now();
+        {
+            let cache = lock_cache(&actuator.cache);
+            let hit = lookup_cached_snapshot(
+                &cache,
+                normalize_target_app(Some("")),
+                0x1001,
+                now,
+                60_000,
+            )
+            .expect("foreground cache hit for current hwnd");
+            assert!(hit.from_cache);
+            assert_eq!(hit.elements[0].title, "First Window");
+            assert!(
+                lookup_cached_snapshot(
+                    &cache,
+                    normalize_target_app(Some("foreground")),
+                    0x2002,
+                    now,
+                    60_000,
+                )
+                .is_none(),
+                "switching foreground hwnd must miss the stale snapshot"
+            );
+        }
+
+        store_fresh_snapshot(&actuator.cache, Some("active"), 0x2002, &second);
+        let cache = lock_cache(&actuator.cache);
+        let switched = lookup_cached_snapshot(
+            &cache,
+            normalize_target_app(None),
+            0x2002,
+            now,
+            60_000,
+        )
+        .expect("foreground cache hit for new hwnd");
+        assert_eq!(switched.elements[0].title, "Second Window");
+        assert!(
+            lookup_cached_snapshot(
+                &cache,
+                normalize_target_app(Some("")),
+                0x1001,
+                now,
+                60_000,
+            )
+            .is_none(),
+            "old foreground hwnd snapshot must be invalidated"
+        );
+    }
+
+    #[test]
+    fn explicit_target_cache_remains_separate_from_foreground_cache() {
+        let actuator = WinBackgroundActuator::new();
+        assert_eq!(
+            normalize_target_app(Some("  Notepad.EXE ")),
+            Some("notepad.exe".to_string())
+        );
+
+        let explicit = AxSnapshot {
+            windows: vec![[10, 20, 300, 200]],
+            frame: Some([300, 200]),
+            elements: vec![sample_element("e2", "Button", "Notepad Save")],
+        };
+        let foreground = AxSnapshot {
+            windows: vec![[0, 0, 800, 600]],
+            frame: Some([800, 600]),
+            elements: vec![sample_element("e1", "Button", "Foreground Save")],
+        };
+
+        store_fresh_snapshot(&actuator.cache, Some(" Notepad.exe "), 0x1234, &explicit);
+        store_fresh_snapshot(&actuator.cache, Some(""), 0x5678, &foreground);
+        let now = Instant::now();
+        let cache = lock_cache(&actuator.cache);
+
+        let explicit_hit = lookup_cached_snapshot(
+            &cache,
+            normalize_target_app(Some("notepad.exe")),
+            0x1234,
+            now,
+            60_000,
+        )
+        .expect("explicit target cache hit");
+        assert_eq!(explicit_hit.elements[0].title, "Notepad Save");
+
+        let foreground_hit = lookup_cached_snapshot(
+            &cache,
+            normalize_target_app(Some("foreground")),
+            0x5678,
+            now,
+            60_000,
+        )
+        .expect("foreground cache hit");
+        assert_eq!(foreground_hit.elements[0].title, "Foreground Save");
+
+        assert!(
+            lookup_cached_snapshot(
+                &cache,
+                normalize_target_app(Some("notepad.exe")),
+                0x5678,
+                now,
+                60_000,
+            )
+            .is_none(),
+            "explicit targets must not resolve the foreground hwnd"
+        );
+        assert!(
+            lookup_cached_snapshot(
+                &cache,
+                normalize_target_app(None),
+                0x1234,
+                now,
+                60_000,
+            )
+            .is_none(),
+            "foreground queries must not reuse an explicit target snapshot"
+        );
     }
 
     #[test]
