@@ -473,6 +473,8 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
 
         // Last resort when UIPI blocks AttachThreadInput: brief Alt pulse satisfies
         // Windows' foreground-lock input check, then focus target immediately.
+        // Tag with OUR_TAG so Freefall's own WH_KEYBOARD_LL hook never mistakes
+        // this synthetic pulse for user input and self-pauses Drive mode.
         let inputs = [
             INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -480,6 +482,7 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
                     ki: KEYBDINPUT {
                         wVk: VK_MENU,
                         dwFlags: KEYEVENTF_EXTENDEDKEY,
+                        dwExtraInfo: freefall_core::safety::OUR_TAG,
                         ..Default::default()
                     },
                 },
@@ -490,6 +493,7 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
                     ki: KEYBDINPUT {
                         wVk: VK_MENU,
                         dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        dwExtraInfo: freefall_core::safety::OUR_TAG,
                         ..Default::default()
                     },
                 },

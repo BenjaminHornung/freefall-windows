@@ -2115,23 +2115,27 @@ class Session:
                 self.validate_mode(self.mode)
                 lines = list(args["lines"])
                 background = bool(args.get("background", False))
+                annotate_ui = bool(args.get("annotate_ui", False))
                 raw_return_frame = args.get("return_frame", False)
                 if isinstance(raw_return_frame, str):
                     rf_mode = raw_return_frame.strip().lower()
                     if rf_mode in ("", "false", "none", "off"):
                         return_frame_mode: str | None = None
-                    elif rf_mode in ("true", "image"):
+                    elif rf_mode == "image":
                         return_frame_mode = "image"
-                    elif rf_mode in ("diff", "text", "auto"):
+                    elif rf_mode in ("true", "diff"):
+                        return_frame_mode = "image" if annotate_ui else "diff"
+                    elif rf_mode in ("text", "auto"):
                         return_frame_mode = rf_mode
                     else:
                         raise ValueError(f"unknown return_frame mode {raw_return_frame!r}")
                 else:
-                    return_frame_mode = "image" if bool(raw_return_frame) else None
+                    # Boolean return_frame=True automatically uses smart diff-crop (~80% fewer
+                    # vision tokens on localized changes; full 1024px frame on large changes).
+                    return_frame_mode = ("image" if annotate_ui else "diff") if bool(raw_return_frame) else None
                 return_frame = return_frame_mode is not None
                 verify_inline = bool(args.get("verify_inline", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
-                annotate_ui = bool(args.get("annotate_ui", False))
 
                 if background:
                     from ..commands import Command, parse_line
@@ -2219,8 +2223,9 @@ class Session:
                     }
 
                 verify_timings: dict[str, float] = {}
-                before_frame_obj = self.ring.newest() if return_frame_mode == "diff" else None
+                before_frame_obj = self.ring.newest() if return_frame else None
                 before_jpeg = before_frame_obj.jpeg if before_frame_obj is not None else None
+                before_seq = before_frame_obj.seq if before_frame_obj is not None else None
                 before_state = (
                     await self._inline_verify_state(verify_timings, "before")
                     if verify_inline
@@ -2259,6 +2264,17 @@ class Session:
                 out: dict = dict(results=results)
                 if return_frame:
                     t_obs = self.clock.now()
+                    # Ensure we never return a stale pre-act frame when capture lags by a tick.
+                    if (
+                        before_seq is not None
+                        and wait_change_ms > 0
+                        and self.ring.newest() is not None
+                        and self.ring.newest().seq == before_seq
+                    ):
+                        await self.ring.wait_for(
+                            lambda f, prev=before_seq: f.seq > prev,
+                            min(wait_change_ms / 1000.0, 0.35),
+                        )
                     obs_kwargs: dict = {
                         "mode": return_frame_mode or "image",
                         "annotate_ui": annotate_ui,
