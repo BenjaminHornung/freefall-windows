@@ -4,9 +4,9 @@ Two lanes share one CUDA context: ``dexter`` serves the session model and
 ``ground`` runs the click grounder. On a 6 GB card both at once is what triggers
 the WHEA reset, so this module owns the three rules that keep the process alive:
 
-* :data:`PEAK_RESERVED_MB`, the measured peak reserved memory per model and
-  quantize mode, and the budget built from it, so a lane is refused *before*
-  anything is allocated,
+* :data:`dexter_model.grounder.PEAK_ESTIMATES_MB`, the measured peak reserved
+  memory per model and quantize mode, and the budget built from it, so a lane is
+  refused *before* anything is allocated,
 * :class:`ResidentSlot`, which lets exactly one lane be resident and unloads the
   old lane before it wakes the new one,
 * :func:`apply_vram_cap`, which pins the process to the cap through torch.
@@ -21,14 +21,22 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from concurrent.futures import Executor
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import torch
 
-from dexter_server.config import DEXTER_LANE, GROUND_LANE
+from dexter_model.grounder import PEAK_ESTIMATES_MB
+from dexter_server.config import (
+    DEFAULT_GROUND_MODEL,
+    DEFAULT_GROUND_QUANTIZE,
+    DEXTER_LANE,
+    DEXTER_MODEL,
+    GROUND_LANE,
+)
 
 log = logging.getLogger(__name__)
 
@@ -41,28 +49,22 @@ CONTEXT_OVERHEAD_MB = 300
 RESERVED_FLOOR_MB = 200.0
 DEFAULT_TIMEOUT_S = 2.0
 POLL_S = 0.01
+AUTO_QUANTIZE = "auto"
+AUTO_QUANTIZE_MODE = "fp8_w8a8"
+# A "6 GB" card reports a little over 6144 MB, so the auto row has slack.
+AUTO_QUANTIZE_TOTAL_MB = 6500
 SYSMEM_NOTE = (
     "set the NVIDIA setting 'CUDA Sysmem Fallback Policy' to "
     "'Prefer No Sysmem Fallback', so a lane that outgrows the cap fails "
     "instead of spilling into system memory"
 )
 
-# Measured peak reserved memory on an RTX PRO 500, in MiB. `none` means the
-# checkpoint keeps its own precision (bf16/fp16), so it is the expensive row.
-PEAK_RESERVED_MB: dict[tuple[str, str], int] = {
-    ("holo-0.8b", "none"): 2740,
-    ("holo-0.8b", "int8"): 2120,
-    ("ui-venus-2b", "int8"): 3780,
-    ("ui-venus-2b", "none"): 5504,
-    ("dexter", "fp8_w8a8"): 3400,
-    ("dexter", "int8"): 3200,
-    ("dexter", "none"): 3800,
-}
+Held = TypeVar("Held")
 
 # What each lane loads when nobody says otherwise, used for the estimates.
 LANE_DEFAULTS: dict[str, tuple[str, str]] = {
-    DEXTER_LANE: ("dexter", "fp8_w8a8"),
-    GROUND_LANE: ("holo-0.8b", "none"),
+    DEXTER_LANE: (DEXTER_MODEL, AUTO_QUANTIZE_MODE),
+    GROUND_LANE: (DEFAULT_GROUND_MODEL, DEFAULT_GROUND_QUANTIZE),
 }
 
 
@@ -115,7 +117,7 @@ def normalize_quantize(quantize: str | None) -> str:
 
 def peak_reserved_mb(model: str, quantize: str | None = None) -> int | None:
     """The measured peak of one model, or None when it was never measured."""
-    return PEAK_RESERVED_MB.get((model.strip().lower(), normalize_quantize(quantize)))
+    return PEAK_ESTIMATES_MB.get((model.strip().lower(), normalize_quantize(quantize)))
 
 
 def lane_models(lane: str) -> tuple[str, str]:
@@ -229,6 +231,25 @@ def read_device(device: object) -> torch.device | None:
         return None
 
 
+def resolve_quantize(
+    device: object, quantize: str | None, total_mb: float | None
+) -> str:
+    """`auto` picks fp8 on a small card, where bf16 does not fit the cap.
+
+    ``total_mb`` is the VRAM the budget was read from, so a CPU-only or large-GPU
+    run keeps the checkpoint's own precision.
+    """
+    name = normalize_quantize(quantize)
+    if name != AUTO_QUANTIZE:
+        return name
+    target = read_device(device)
+    if target is None or target.type != "cuda" or total_mb is None:
+        return "none"
+    if float(total_mb) > AUTO_QUANTIZE_TOTAL_MB:
+        return "none"
+    return AUTO_QUANTIZE_MODE
+
+
 def device_total_mb(device: object) -> float | None:
     target = read_device(device)
     index = None if target is None else _device_index(target)
@@ -303,9 +324,10 @@ def vram_report(cap_mb: int, reserved_mb: float) -> dict[str, float | int]:
 class ResidentSlot:
     """Lets exactly one lane be resident on the GPU at a time.
 
-    A lane takes the slot with :meth:`acquire` (threads) or
-    :meth:`acquire_async` (the event loop). While it holds the slot no other
-    lane can wake: whoever comes next waits up to ``timeout_s`` and then gets a
+    A lane takes the slot with :meth:`run_in_executor` (GPU work driven from the
+    event loop), :meth:`acquire` (threads) or :meth:`acquire_async` (the event
+    loop, for a lease without work). While it holds the slot no other lane can
+    wake: whoever comes next waits up to ``timeout_s`` and then gets a
     :class:`SlotBusyError`, which the HTTP layer turns into a 503.
     """
 
@@ -481,11 +503,51 @@ class ResidentSlot:
             if time.monotonic() >= deadline:
                 raise SlotBusyError(self.active)
             await asyncio.sleep(POLL_S)
-        lease = self._enter(name)
+        lease = await self._enter_off_loop(name)
         try:
             yield lease
         finally:
             self._release(name)
+
+    async def run_in_executor(
+        self,
+        lane: str,
+        executor: Executor | None,
+        call: Callable[..., Held],
+        *args: Any,
+    ) -> tuple[LaneLease, Held]:
+        """Runs ``call`` on ``executor`` while its thread holds the slot.
+
+        The lock is taken and released inside the worker thread, around
+        ``call``, so cancelling the awaiting task cannot hand the slot to
+        another lane while the GPU work is still running.
+        """
+        name = normalize_lane(lane)
+        self._require_lane(name)
+        return await asyncio.get_running_loop().run_in_executor(
+            executor, self._hold, name, call, *args
+        )
+
+    def _hold(
+        self, lane: str, call: Callable[..., Held], *args: Any
+    ) -> tuple[LaneLease, Held]:
+        with self.acquire(lane) as lease:
+            return lease, call(*args)
+
+    async def _enter_off_loop(self, lane: str) -> LaneLease:
+        """Wakes a lane off the event loop: sleep and wake cost 300-400 ms."""
+        work = asyncio.ensure_future(asyncio.to_thread(self._enter, lane))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # Nobody awaits the lease now, so hand the lock back once the lane
+            # has finished waking: _enter drops it itself when it fails.
+            def hand_back(_: asyncio.Future[LaneLease]) -> None:
+                if not work.cancelled() and work.exception() is None:
+                    self._release(lane)
+
+            work.add_done_callback(hand_back)
+            raise
 
     def sleep_idle(self, idle_s: float) -> list[str]:
         """Unloads the resident lane after it has been idle for ``idle_s``.

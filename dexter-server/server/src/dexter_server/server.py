@@ -29,6 +29,7 @@ from dexter_server.config import (
     DEFAULT_GROUND_QUANTIZE,
     DEFAULT_LANES,
     DEXTER_LANE,
+    DEXTER_MODEL,
     GROUND_LANE,
     GROUND_MODELS,
     GROUND_QUANTIZE_MODES,
@@ -39,6 +40,7 @@ from dexter_server.config import (
     KEY_VARIABLE,
     LANES,
     LOG_FORMAT,
+    MAX_HTTP_BODY_BYTES,
     MAX_MESSAGE_BYTES,
     MLX_DEVICE,
     NOT_FOUND,
@@ -50,12 +52,14 @@ from dexter_server.config import (
     WRONG_KEY,
 )
 from dexter_server.gpu_slot import (
+    AUTO_QUANTIZE,
     ResidentSlot,
     SlotBusyError,
     VramBudget,
     VramBudgetError,
     apply_vram_cap,
     device_total_mb,
+    resolve_quantize,
     validate_lane_budget,
 )
 from dexter_server.runner import ModelDirError, ModelRunner, Runner, download_model_dir
@@ -358,17 +362,16 @@ async def serve_ground(request: web.Request) -> web.Response:
     except (TypeError, ValueError):
         return bad_request("min_confidence must be a number")
     request_cls = app[GROUND_REQUEST]
+    prepared = request_cls(
+        instruction=instruction,
+        image_jpeg=jpeg,
+        model=model,
+        min_confidence=min_confidence,
+    )
     try:
-        async with app[SLOT].acquire_async(GROUND_LANE) as lease:
-            prepared = request_cls(
-                instruction=instruction,
-                image_jpeg=jpeg,
-                model=model,
-                min_confidence=min_confidence,
-            )
-            result = await asyncio.get_running_loop().run_in_executor(
-                app[EXECUTOR], ground.run, prepared
-            )
+        lease, result = await app[SLOT].run_in_executor(
+            GROUND_LANE, app[EXECUTOR], ground.run, prepared
+        )
     except SlotBusyError as error:
         log.info("ground request refused: %s", error)
         return busy_response(str(error))
@@ -404,7 +407,7 @@ def build_http_app(
     ground_request: Callable[..., object] | None = None,
 ) -> web.Application:
     """The loopback HTTP front of the server: /v1/ground and /v1/health."""
-    app = web.Application()
+    app = web.Application(client_max_size=MAX_HTTP_BODY_BYTES)
     app[SLOT] = slot
     app[GROUND] = ground
     app[SESSION_KEY] = key
@@ -526,10 +529,14 @@ def main() -> None:
 @click.option(
     "--quantize",
     envvar="DEXTER_QUANTIZE",
-    type=click.Choice(quantize_choices(), case_sensitive=False),
-    default="none",
+    type=click.Choice([AUTO_QUANTIZE, *quantize_choices()], case_sensitive=False),
+    default=AUTO_QUANTIZE,
     show_default=True,
-    help="Optional weight quantization (torchao on CUDA or PyTorch fallback; excludes pointer_head).",
+    help=(
+        "Optional weight quantization (torchao on CUDA or PyTorch fallback; "
+        f"excludes pointer_head). {AUTO_QUANTIZE} is fp8_w8a8 on a small card, "
+        "else none."
+    ),
 )
 @click.option(
     "--idle-unload-s",
@@ -606,10 +613,14 @@ def serve(
     graphs = resolve_cuda_graphs(device, use_cuda_graphs)
     try:
         budget = resolve_vram_budget(device, vram_cap_mb, i_accept_vram_risk)
-        if GROUND_LANE in served:
-            validate_lane_budget(
-                GROUND_LANE, ground_model, ground_quantize, budget.cap_mb
-            )
+        quantize = resolve_quantize(device, quantize, budget.total_mb)
+        # The cap only binds a measured card, and /ws always serves dexter.
+        if budget.total_mb is not None:
+            validate_lane_budget(DEXTER_LANE, DEXTER_MODEL, quantize, budget.cap_mb)
+            if GROUND_LANE in served:
+                validate_lane_budget(
+                    GROUND_LANE, ground_model, ground_quantize, budget.cap_mb
+                )
     except VramBudgetError as error:
         raise click.ClickException(str(error)) from error
     fraction = apply_vram_cap(device, budget.cap_mb, budget.total_mb)
