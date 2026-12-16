@@ -2251,30 +2251,34 @@ pub async fn run_client_session(
                                             .into_iter()
                                             .map(|w| w.id)
                                             .collect();
-                                        let pid = launch_app(&exe_str, &launch_args, false)?;
-                                        let settled = tokio::task::spawn_blocking(move || {
-                                            wait_and_normalize_launched_window(
-                                                pid,
-                                                &exe_str,
-                                                &before_ids,
-                                                work,
-                                                Duration::from_millis(1800),
-                                            )
-                                        })
-                                        .await
-                                        .ok()
-                                        .flatten();
-                                        if let Some(w) = settled {
-                                            Ok(json!({
-                                                "pid": pid,
-                                                "id": w.id,
-                                                "exe": w.exe,
-                                                "title": w.title,
-                                                "rect": w.rect,
-                                                "focused": true,
-                                            }))
-                                        } else {
-                                            Ok(json!({ "pid": pid }))
+                                        match launch_app(&exe_str, &launch_args, false) {
+                                            Ok(pid) => {
+                                                let settled = tokio::task::spawn_blocking(move || {
+                                                    wait_and_normalize_launched_window(
+                                                        pid,
+                                                        &exe_str,
+                                                        &before_ids,
+                                                        work,
+                                                        Duration::from_millis(1800),
+                                                    )
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                                if let Some(w) = settled {
+                                                    Ok(json!({
+                                                        "pid": pid,
+                                                        "id": w.id,
+                                                        "exe": w.exe,
+                                                        "title": w.title,
+                                                        "rect": w.rect,
+                                                        "focused": true,
+                                                    }))
+                                                } else {
+                                                    Ok(json!({ "pid": pid }))
+                                                }
+                                            }
+                                            Err(err) => Err(err),
                                         }
                                     } else {
                                         launch_app(&exe_str, &launch_args, true)
