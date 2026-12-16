@@ -239,8 +239,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return_frame: bool = False,
         wait_change_ms: int = 800,
         annotate_ui: bool = False,
+        verify_inline: bool = False,
     ):
-        """Run validated command lines in order through safety in the current mode. Set return_frame=True to auto-observe in one turn."""
+        """Run validated command lines in order through safety in the current mode. Set return_frame=True to auto-observe in one turn; verify_inline=True adds a compact UIA/window/CDP diff."""
         t0 = time.perf_counter()
         res = await bridge.call(
             "act",
@@ -248,12 +249,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             return_frame=return_frame,
             wait_change_ms=wait_change_ms,
             annotate_ui=annotate_ui,
+            verify_inline=verify_inline,
         )
         if not return_frame:
             return res
         frame = res.pop("frame")
         jpeg = frame.pop("jpeg", None)
         payload = {"results": res["results"], "frame": frame}
+        if "verify" in res:
+            payload["verify"] = res["verify"]
         timings = res.get("timings")
         if not isinstance(timings, dict):
             timings = {}

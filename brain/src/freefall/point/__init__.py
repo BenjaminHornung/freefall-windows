@@ -19,12 +19,17 @@ from typing import Protocol
 
 from ..config import Config, split_spec
 from .dexter import DexterPointer, PointerError, PointResult, check_url, cleartext_remote
-from .grounder import GroundPointer, check_ground_url
+from .grounder import (
+    GroundPointer,
+    check_ground_url,
+    local_click_region_changed,
+    local_click_region_mad,
+)
 from .router import DualLanePointer
 
 __all__ = [
     "Pointer", "PointResult", "PointerError", "get_pointer", "pointer_url", "pointer_urls",
-    "guard_for",
+    "guard_for", "local_click_region_changed", "local_click_region_mad",
 ]
 
 

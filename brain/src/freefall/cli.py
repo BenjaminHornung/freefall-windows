@@ -489,7 +489,8 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
                 )
             else:
                 hint = (
-                    "dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16"
+                    "dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 "
+                    "--quantize fp8_w8a8 --cuda-graphs"
                     if sys.platform == "win32"
                     else "dexter-server serve --host 127.0.0.1 --port 8770 --device mlx"
                 )

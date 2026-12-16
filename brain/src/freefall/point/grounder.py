@@ -20,9 +20,12 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from io import BytesIO
 from urllib.parse import urlsplit
 
 import httpx
+from PIL import Image
 
 from .dexter import PointResult, PointerError, is_loopback
 
@@ -33,6 +36,76 @@ HEALTH_TIMEOUT_S = 3.0
 
 _DOUBLE = re.compile(r"\b(?:double[-\s]?click|double|doppelklick(?:en)?)\b", re.IGNORECASE)
 _RIGHT = re.compile(r"\b(?:right[-\s]?click|right[-\s]?klick|rechtsklick(?:en)?)\b", re.IGNORECASE)
+
+LOCAL_RADIUS_PX = 48
+LOCAL_MAD_THRESHOLD = 3.5
+_LOCAL_SAMPLE_LONG_EDGE = 48
+
+
+@dataclass
+class GroundPointResult(PointResult):
+    """PointResult with the clicked frame pixel for local change verification."""
+
+    x: int | None = None
+    y: int | None = None
+
+
+def _decode_rgb(jpeg: bytes) -> tuple[bytes, int, int]:
+    with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
+        im.load()
+        rgb = im if im.mode == "RGB" else im.convert("RGB")
+        return rgb.tobytes(), rgb.width, rgb.height
+
+
+def _luma(rgb: bytes, index: int) -> float:
+    return 0.299 * rgb[index] + 0.587 * rgb[index + 1] + 0.114 * rgb[index + 2]
+
+
+def local_click_region_mad(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    x: int,
+    y: int,
+    radius_px: int = LOCAL_RADIUS_PX,
+) -> float | None:
+    """BT.601 luma MAD in the clamped click box, sampled on a <=48x48 grid."""
+    before, width, height = _decode_rgb(before_jpeg)
+    after, after_width, after_height = _decode_rgb(after_jpeg)
+    if (width, height) != (after_width, after_height) or width <= 0 or height <= 0:
+        return None
+    radius = max(0, int(radius_px))
+    x0 = max(0, int(x) - radius)
+    y0 = max(0, int(y) - radius)
+    x1 = min(width - 1, int(x) + radius)
+    y1 = min(height - 1, int(y) + radius)
+    if x1 < x0 or y1 < y0:
+        return None
+    step_x = max(1, math.ceil((x1 - x0 + 1) / _LOCAL_SAMPLE_LONG_EDGE))
+    step_y = max(1, math.ceil((y1 - y0 + 1) / _LOCAL_SAMPLE_LONG_EDGE))
+    total = 0.0
+    samples = 0
+    for yy in range(y0, y1 + 1, step_y):
+        row = yy * width * 3
+        for xx in range(x0, x1 + 1, step_x):
+            index = row + xx * 3
+            total += abs(_luma(before, index) - _luma(after, index))
+            samples += 1
+    if samples == 0:
+        return None
+    return max(0.0, min(255.0, total / samples))
+
+
+def local_click_region_changed(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    x: int,
+    y: int,
+    radius_px: int = LOCAL_RADIUS_PX,
+    threshold: float = LOCAL_MAD_THRESHOLD,
+) -> bool:
+    """True when the click region changed by more than threshold luma levels."""
+    mad = local_click_region_mad(before_jpeg, after_jpeg, x, y, radius_px)
+    return mad is not None and mad > threshold
 
 
 def check_ground_url(url: str) -> str:
@@ -287,11 +360,12 @@ class GroundPointer:
         if isinstance(inference_ms, bool) or not isinstance(inference_ms, (int, float)):
             inference_ms = elapsed_ms
         if not ok:
-            return PointResult(
+            return GroundPointResult(
                 "stopped", "command not run", steps=1, step_ms=[elapsed_ms],
                 inference_ms=[float(inference_ms)], lines=[line], lane="ground",
+                x=x, y=y,
             )
-        return PointResult(
+        return GroundPointResult(
             "done",
             steps=1,
             step_ms=[elapsed_ms],
@@ -299,4 +373,6 @@ class GroundPointer:
             lines=[line],
             first_press_ms=elapsed_ms,
             lane="ground",
+            x=x,
+            y=y,
         )

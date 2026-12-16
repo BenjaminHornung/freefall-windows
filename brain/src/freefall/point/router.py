@@ -18,20 +18,65 @@ import re
 from collections.abc import Awaitable, Callable
 
 from .dexter import PointResult
+from .grounder import local_click_region_changed
 
 logger = logging.getLogger(__name__)
 
+_QUOTED_LABEL = re.compile(
+    r'"[^"]*"|\'[^\']*\'|\u201c[^\u201d]*\u201d|\u2018[^\u2019]*\u2019'
+    r'|\u201e[^\u201c]*\u201c|\u201a[^\u2018]*\u2018'
+)
 SERVO = re.compile(
-    r"\b(?:drag|slider|resize|draw|zeichne|hold)\b|\bhover\s+then\b|\bscroll\s+(?:until|bis)\b",
+    r"\b(?:"
+    r"scroll|scrolle|hover|schwebe|move\s+(?:the\s+)?mouse|bewege\s+(?:die\s+)?maus|"
+    r"drag|ziehe|zieh|verschiebe|slide|slider|schieberegler|resize|"
+    r"draw|zeichne|male|scrub|pan|hold|halte|keep|until|bis|while|w\u00e4hrend|"
+    r"continuously|follow|trace|lasso|freehand|freihand"
+    r")\b",
+    re.IGNORECASE,
+)
+_PAINT_VERB = re.compile(r"(?:^|[.!?]\s+)[Pp]aint\b|\bpaint\b")
+CLICK_VERB = re.compile(
+    r"\b(?:"
+    r"click|double[-\s]?click|right[-\s]?click|middle[-\s]?click|"
+    r"tap|press|hit|select|open|close|toggle|check|uncheck|focus|activate|"
+    r"klick|klicke|doppelklick|rechtsklick|tippe|dr\u00fcck|dr\u00fccke|"
+    r"w\u00e4hle|ausw\u00e4hlen|\u00f6ffne|schlie\u00dfe|schliesse|"
+    r"aktiviere|deaktiviere|markiere"
+    r")\b",
     re.IGNORECASE,
 )
 PRESS_VERBS = {"click", "double", "drag", "right"}
 VERIFY_TIMEOUT_S = 0.8
 
 
+def _strip_quoted_labels(instruction: str) -> str:
+    """Drop quoted UI labels so a tab called Draw/Scroll is not a verb."""
+    return _QUOTED_LABEL.sub(" ", str(instruction))
+
+
+def _has_servo_action(text: str) -> bool:
+    # Mid-sentence capital "Paint" usually names the Windows app, as in
+    # `Double-click the Paint icon`; sentence-initial or lowercase is the verb.
+    return bool(SERVO.search(text) or _PAINT_VERB.search(text))
+
+
+def _is_ground_eligible(instruction: str) -> bool:
+    """Two-step auto rule: reject continuous actions, then require a click verb."""
+    text = _strip_quoted_labels(instruction)
+    if _has_servo_action(text):
+        return False
+    return bool(CLICK_VERB.search(text))
+
+
+def route_instruction(instruction: str) -> str:
+    """Route auto mode to Ground only for discrete click/tap/select verbs."""
+    return "ground" if _is_ground_eligible(instruction) else "dexter"
+
+
 def wants_dexter(instruction: str) -> bool:
-    """True for continuous/servo instructions that need Dexter's closed loop."""
-    return bool(SERVO.search(str(instruction)))
+    """True for continuous or non-click instructions that need Dexter's loop."""
+    return not _is_ground_eligible(instruction)
 
 
 def _is_press(line: str) -> bool:
@@ -168,7 +213,7 @@ class DualLanePointer:
         if choice == "ground":
             return await call_ground(dispatch)
 
-        if wants_dexter(instruction):
+        if route_instruction(instruction) == "dexter":
             return await call_dexter(dispatch)
 
         if self.ground is None:
@@ -192,16 +237,30 @@ class DualLanePointer:
             self.verify_change
             and clicked
             and not stop_after_press
-            and not await self._frame_changed(frames, before_frame)
+            and not await self._click_verified(frames, before_frame, ground_result)
         ):
             if self.fallback == "dexter" and self.dexter is not None and presses < self.max_presses and not should_stop():
                 return await call_dexter(dispatch, ground_result, reason="ground click changed no frame")
             return ground_result
         return ground_result
 
-    async def _frame_changed(self, frames, before) -> bool:
-        if before is None:
+    async def _click_verified(self, frames, before, result: PointResult) -> bool:
+        after = await self._changed_frame(frames, before)
+        if after is None or before is None:
             return False
+        x = getattr(result, "x", None)
+        y = getattr(result, "y", None)
+        if x is None or y is None:
+            return True  # coordinates unavailable: global change check already passed
+        try:
+            return local_click_region_changed(before.jpeg, after.jpeg, int(x), int(y))
+        except Exception:
+            logger.debug("local click verification failed; using global change", exc_info=True)
+            return True
+
+    async def _changed_frame(self, frames, before):
+        if before is None:
+            return None
         before_seq = getattr(before, "seq", 0)
 
         def changed(frame) -> bool:
@@ -219,15 +278,20 @@ class DualLanePointer:
             try:
                 found = await wait_for(changed, self.verify_timeout_s)
                 if found is not None:
-                    return True
-                return changed(frames.newest())
+                    return found
+                newest = frames.newest()
+                return newest if changed(newest) else None
             except Exception:
                 pass
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.verify_timeout_s
         while True:
-            if changed(frames.newest()):
-                return True
+            newest = frames.newest()
+            if changed(newest):
+                return newest
             if loop.time() >= deadline:
-                return False
+                return None
             await asyncio.sleep(0.02)
+
+    async def _frame_changed(self, frames, before) -> bool:
+        return await self._changed_frame(frames, before) is not None
