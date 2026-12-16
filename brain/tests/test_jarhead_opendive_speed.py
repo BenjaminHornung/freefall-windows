@@ -565,3 +565,107 @@ def test_wait_settle_cap_batch_error_detail_and_acting_label_lifecycle():
             await sess.close()
 
     asyncio.run(_run())
+
+
+def test_levers_1_2_3_diff_crop_self_healing_click_and_one_turn_act():
+    from PIL import Image, ImageDraw
+    from freefall.mcp import build
+    from freefall.point import PointResult
+
+    def _frame_with_popup(popup: bool) -> bytes:
+        im = Image.new("RGB", (1024, 640), (245, 245, 245))
+        if popup:
+            draw = ImageDraw.Draw(im)
+            draw.rectangle([240, 120, 420, 320], fill=(255, 110, 40), outline=(20, 20, 20), width=3)
+        buf = BytesIO()
+        im.save(buf, "JPEG", quality=80)
+        return buf.getvalue()
+
+    class _LocalBridge:
+        def __init__(self, session: Session):
+            self.session = session
+
+        async def call(self, op, **args):
+            return await self.session.call(op, **args)
+
+        async def close(self):
+            pass
+
+    class _FakeGrounder:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def point(self, instruction: str, *, frames, dispatch, **_kw):
+            self.calls.append(instruction)
+            ok = await dispatch("click 330 220")
+            return PointResult("done" if ok else "error", "ok", lane="ground")
+
+    async def _run():
+        base_jpg = _frame_with_popup(False)
+        popup_jpg = _frame_with_popup(True)
+        sess, ws = _online_session([[_swatch("Excel")]])
+        sess.ring.push(Frame(base_jpg, 1024, 640, 1.0), seq=1)
+        sess.mode = "drive"
+        sess.consent = True
+        sess.approval_mode = "auto"
+
+        # Inject a fake grounder so UIA+OCR miss heals via local Deixis lane.
+        fake_grounder = _FakeGrounder()
+        sess.cfg.pointer = "auto"
+        sess._pointer = fake_grounder
+
+        # Intercept act so the screen pops open the small color box on click.
+        orig_send = ws.send
+        sent_lines: list[str] = []
+
+        async def _send_with_popup(payload: str):
+            ev = json.loads(payload)
+            if ev.get("type") == "computer.commands":
+                for item in ev.get("data", {}).get("cmds", []):
+                    sent_lines.append(str(item.get("line") or ""))
+                sess.ring.push(Frame(popup_jpg, 1024, 640, 1.2), seq=2)
+            await orig_send(payload)
+
+        ws.send = _send_with_popup  # type: ignore[assignment]
+
+        server = build(_LocalBridge(sess))
+        assert len(server._tool_manager._tools) == 14
+        obs_fn = server._tool_manager._tools["freefall_observe"].fn
+        act_fn = server._tool_manager._tools["freefall_act"].fn
+        try:
+            # Lever 1a: default freefall_observe() is text-first ("auto") = 0 vision tokens when UIA present.
+            obs_auto = await obs_fn()
+            meta_auto = json.loads(obs_auto[0].text)
+            assert meta_auto["observe_mode"] == "auto"
+            assert meta_auto["image_included"] is False
+            assert len(obs_auto) == 1
+
+            # Lever 2 + Lever 3: click ui:"Weitere Farben" misses UIA+OCR -> self-heals via local grounder,
+            # and return_frame="diff" returns ONLY the compact popup crop in the same single turn!
+            res = await act_fn(
+                lines=['click ui:"Weitere Farben"'],
+                return_frame="diff",
+                wait_change_ms=0,
+            )
+            payload = json.loads(res[0].text)
+            assert any("(ok)" in item for item in payload["results"])
+            assert fake_grounder.calls == ['Click "Weitere Farben"']
+            assert "click 330 220" in sent_lines
+            frame_meta = payload["frame"]
+            assert frame_meta["observe_mode"] == "diff"
+            assert frame_meta["diff_crop"] is True
+            assert frame_meta["image_included"] is True
+            assert frame_meta["width"] < 400 and frame_meta["height"] < 400
+            assert "coord_note" in frame_meta
+            assert len(res) == 2 and res[1].mimeType == "image/jpeg"
+
+            # Lever 1b: repeated observe(mode="diff") with no new screen change sends 0 vision tokens!
+            obs_same = await obs_fn(mode="diff")
+            meta_same = json.loads(obs_same[0].text)
+            assert meta_same["unchanged"] is True
+            assert meta_same["image_included"] is False
+            assert len(obs_same) == 1
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())

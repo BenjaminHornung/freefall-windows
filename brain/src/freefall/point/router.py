@@ -17,6 +17,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 
+from ..trace import current_trace
 from .dexter import PointResult
 
 # local_click_region_changed stays importable from here for existing callers.
@@ -237,6 +238,7 @@ class DualLanePointer:
             return PointResult("error", "no pointer lanes configured", lane="auto")
 
         presses_before = presses
+        trace = current_trace()
         want_ui = (
             self.verify_change
             and not stop_after_press
@@ -245,9 +247,12 @@ class DualLanePointer:
         # Both snapshots belong to the state before the click; take them
         # concurrently so the UI query is not paid on top of the frame read.
         if want_ui:
+            verify_mark = trace.mark() if trace is not None else None
             before_frame, before_ui = await asyncio.gather(
                 _read_frame(frames), self._safe_ui_snapshot(fresh=False)
             )
+            if trace is not None:
+                trace.add_since("verify_ms", verify_mark)
         else:
             before_frame = await _read_frame(frames)
             before_ui = None
@@ -261,15 +266,15 @@ class DualLanePointer:
             return ground_result
 
         clicked = presses > presses_before or any(_is_press(line) for line in ground_result.lines)
-        if (
-            self.verify_change
-            and clicked
-            and not stop_after_press
-            and not await self._click_verified(frames, before_frame, ground_result, before_ui)
-        ):
-            if self.fallback == "dexter" and self.dexter is not None and presses < self.max_presses and not should_stop():
-                return await call_dexter(dispatch, ground_result, reason="ground click changed no frame")
-            return ground_result
+        if self.verify_change and clicked and not stop_after_press:
+            verify_mark = trace.mark() if trace is not None else None
+            matched = await self._click_verified(frames, before_frame, ground_result, before_ui)
+            if trace is not None:
+                trace.add_since("verify_ms", verify_mark)
+            if not matched:
+                if self.fallback == "dexter" and self.dexter is not None and presses < self.max_presses and not should_stop():
+                    return await call_dexter(dispatch, ground_result, reason="ground click changed no frame")
+                return ground_result
         return ground_result
 
     async def _safe_ui_snapshot(self, *, fresh: bool) -> object | None:

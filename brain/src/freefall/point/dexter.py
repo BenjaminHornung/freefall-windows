@@ -33,6 +33,7 @@ from PIL import Image, ImageDraw
 from . import wire
 from .gestures import Lane, classify, presses_twice, to_px
 from .wire import Rect
+from ..trace import current_trace
 
 _LEFT_CLICK = re.compile(r"\bleft[-\s]click(s|ed|ing)?\b", re.IGNORECASE)
 _LEFT_BUTTON = re.compile(r"\s+(?:with|using) the left (?:mouse )?button\b", re.IGNORECASE)
@@ -242,6 +243,23 @@ class DexterPointer:
             except Exception:
                 pass
 
+    async def warm(self, timeout: float = 3.0) -> str:
+        """One WS config handshake, no frames: proves the lane is reachable."""
+
+        async def handshake() -> str:
+            ws = await self._open()
+            try:
+                await ws.send(wire.config(self.package_version))
+                _, cfg = await self._expect(ws, {"server_config"}, timeout)
+                return f"ws ok, model {cfg.model or 'unnamed'}, {cfg.control_hz} Hz"
+            finally:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+        return await asyncio.wait_for(handshake(), timeout)
+
     # ------------------------------------------------------------ frames
     def _source(self, frame) -> Image.Image:
         """Decode one ring frame after the guard passed it."""
@@ -351,16 +369,32 @@ class DexterPointer:
         """
         self._stop_after_press = stop_after_press
         clean_instruction = normalize_instruction(instruction)
+        trace = current_trace()
+        dexter_mark: float | None = None
+        if trace is not None:
+            trace.note(lane="dexter")
+
+        def traced(result: PointResult) -> PointResult:
+            if trace is not None:
+                if dexter_mark is not None:
+                    trace.add_since("dexter_ms", dexter_mark)
+                trace.note(dexter_steps=result.steps)
+            return result
+
         if not clean_instruction.strip():
-            return PointResult("error", "empty instruction")
+            return traced(PointResult("error", "empty instruction"))
         t_start = time.perf_counter()
         frame = frames.newest()
         if frame is None:
-            return PointResult("error", "no frame")
+            return traced(PointResult("error", "no frame"))
+        prep_mark = trace.mark() if trace is not None else None
         try:
             img = await asyncio.to_thread(self._source, frame)
         except Exception as exc:
-            return PointResult("error", f"frame guard: {exc}")
+            return traced(PointResult("error", f"frame guard: {exc}"))
+        if trace is not None:
+            trace.add_since("prep_ms", prep_mark)
+            dexter_mark = trace.mark()
 
         size = (frame.width, frame.height)
         reused = self.persistent and self._pool_ws is not None and self._pool_size == size
@@ -372,7 +406,7 @@ class DexterPointer:
             try:
                 ws = await self._open()
             except Exception as exc:
-                return PointResult("error", f"cannot reach dexter-server at {self.url}: {type(exc).__name__}")
+                return traced(PointResult("error", f"cannot reach dexter-server at {self.url}: {type(exc).__name__}"))
         try:
             result = await self._session(
                 ws,
@@ -391,19 +425,19 @@ class DexterPointer:
                 self._pool_size = size
             else:
                 await self._close_ws(ws)
-            return result
+            return traced(result)
         except (PointerError, wire.WireError) as exc:
             await self.close()
             await self._close_ws(ws)
-            return PointResult("error", str(exc)[:300])
+            return traced(PointResult("error", str(exc)[:300]))
         except (OSError, TimeoutError) as exc:
             await self.close()
             await self._close_ws(ws)
-            return PointResult("error", f"dexter-server connection: {type(exc).__name__}")
+            return traced(PointResult("error", f"dexter-server connection: {type(exc).__name__}"))
         except Exception as exc:  # websockets.ConnectionClosed and friends
             await self.close()
             await self._close_ws(ws)
-            return PointResult("error", f"dexter-server: {type(exc).__name__}: {str(exc)[:200]}")
+            return traced(PointResult("error", f"dexter-server: {type(exc).__name__}: {str(exc)[:200]}"))
 
     @staticmethod
     async def _close_ws(ws) -> None:
