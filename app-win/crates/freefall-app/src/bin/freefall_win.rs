@@ -2253,6 +2253,17 @@ mod win_gui {
         let _ = InvalidateRect(hwnd, None, true);
     }
 
+    unsafe fn sync_drive_border(state: &GuiRuntime) {
+        let paused = matches!(
+            state.hud_label.trim().to_ascii_lowercase().as_str(),
+            "paused" | "offline" | "idle"
+        );
+        let active = state.session_active && state.mode_index == 1 && !paused;
+        if let Some(ov) = state.overlay.as_ref() {
+            ov.set_drive_border(active);
+        }
+    }
+
     unsafe fn set_connect_state(state: &mut GuiRuntime, connected: bool) {
         state.session_active = connected;
         set_window_string(
@@ -2266,6 +2277,7 @@ mod win_gui {
         );
         let _ = InvalidateRect(state.controls.connect_btn, None, true);
         set_button_flag(state.controls.stop_btn, connected);
+        sync_drive_border(state);
         let _ = InvalidateRect(state.controls.panel, None, false);
         if let Some(hud) = state.controls.hud {
             let _ = InvalidateRect(hud, None, false);
@@ -2492,6 +2504,7 @@ mod win_gui {
                         };
                         ov.set_status(display_word, buddy);
                     }
+                    sync_drive_border(state);
                     if let Some(hud) = state.controls.hud {
                         let _ = InvalidateRect(hud, None, false);
                     }
@@ -2518,6 +2531,11 @@ mod win_gui {
                 }
             }
             UiBridgeEvent::GhostCursor { x, y, ttl_ms } => {
+                // In Drive mode the real Windows mouse cursor already moves; skip
+                // the second Freefall Drop cursor so the user never sees double pointers.
+                if state.mode_index == 1 {
+                    return;
+                }
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.move_cursor(x, y, ttl_ms);
                 } else if let Some(ghost) = state.controls.ghost {

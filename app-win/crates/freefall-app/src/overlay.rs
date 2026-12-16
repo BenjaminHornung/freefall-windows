@@ -1225,6 +1225,8 @@ mod platform {
     const WM_APP_WAKE: u32 = WM_APP + 51;
     const WM_APP_DEMO: u32 = WM_APP + 52;
     const WM_APP_SHUTDOWN: u32 = WM_APP + 53;
+    const WM_APP_DRIVE_BORDER: u32 = WM_APP + 54;
+    const DRIVE_BORDER_THICKNESS: i32 = 5;
     const TIMER_ANIM_ID: usize = 1;
     const TIMER_INTERVAL_MS: u32 = 16;
     const CURSOR_SPRITE_SIZE: u32 = 56;
@@ -1308,6 +1310,8 @@ mod platform {
         hud_hwnd: HWND,
         effect_hwnd: HWND,
         ink_hwnd: HWND,
+        drive_border_hwnds: Vec<HWND>,
+        drive_border_active: bool,
         timer_active: bool,
         hud_visible: bool,
         effect_visible: bool,
@@ -1587,7 +1591,78 @@ mod platform {
             }
         }
 
+        fn set_drive_border(&mut self, active: bool) {
+            if self.drive_border_active == active {
+                return;
+            }
+            self.drive_border_active = active;
+            self.clear_drive_borders();
+            if !active {
+                return;
+            }
+            let displays = freefall_win_sys::displays::enumerate_display_details()
+                .unwrap_or_default();
+            let monitors: Vec<[i32; 4]> = if displays.is_empty() {
+                let wa = primary_work_area();
+                vec![[wa[0], wa[1], (wa[2] - wa[0]).max(1), (wa[3] - wa[1]).max(1)]]
+            } else {
+                displays
+                    .into_iter()
+                    .map(|d| [d.left, d.top, d.width_px.max(1), d.height_px.max(1)])
+                    .collect()
+            };
+            let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+                Ok(m) => m.into(),
+                Err(_) => return,
+            };
+            let t = DRIVE_BORDER_THICKNESS;
+            for [ml, mt, mw, mh] in monitors {
+                // 4 subtle inward-fading Canopy-Orange glow strips per monitor:
+                // top, bottom, left, right (0% CPU static layered windows, click-through,
+                // excluded from screen capture).
+                let edges: [(i32, i32, i32, i32, u8); 4] = [
+                    (ml, mt, mw, t, 0),                           // top -> fades down
+                    (ml, mt + mh - t, mw, t, 1),                  // bottom -> fades up
+                    (ml, mt + t, t, (mh - t * 2).max(1), 2),      // left -> fades right
+                    (ml + mw - t, mt + t, t, (mh - t * 2).max(1), 3), // right -> fades left
+                ];
+                for (ex, ey, ew, eh, dir) in edges {
+                    if ew <= 0 || eh <= 0 {
+                        continue;
+                    }
+                    let Ok(hwnd) =
+                        (unsafe { create_overlay_window(hinstance, w!("Freefall Drive Border")) })
+                    else {
+                        continue;
+                    };
+                    let pixels = build_drive_border_strip_bgra(ew, eh, dir);
+                    if unsafe { update_layered_bgra(hwnd, ex, ey, ew, eh, &pixels) }.is_ok() {
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
+                        self.drive_border_hwnds.push(hwnd);
+                    } else {
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn clear_drive_borders(&mut self) {
+            unsafe {
+                for hwnd in self.drive_border_hwnds.drain(..) {
+                    if !hwnd.0.is_null() {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            }
+        }
+
         fn shutdown_windows(&mut self) {
+            self.clear_drive_borders();
+            self.drive_border_active = false;
             unsafe {
                 if self.timer_active {
                     let _ = KillTimer(self.hud_hwnd, TIMER_ANIM_ID);
@@ -2193,6 +2268,36 @@ mod platform {
         Ok(hwnd)
     }
 
+    fn build_drive_border_strip_bgra(width: i32, height: i32, dir: u8) -> Vec<u8> {
+        let w = width.max(1) as usize;
+        let h = height.max(1) as usize;
+        let mut pixels = vec![0u8; w * h * 4];
+        let (cr, cg, cb) = CANOPY_ORANGE;
+        // Soft inward-fading orange edge glow (~78% alpha on the outer pixel down to ~12%).
+        let span = if dir <= 1 { h } else { w }.max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let dist = match dir {
+                    0 => y,
+                    1 => h - 1 - y,
+                    2 => x,
+                    _ => w - 1 - x,
+                };
+                let t = 1.0 - (dist as f32 / span as f32);
+                let alpha = (0.78 * t * t * 255.0).round().clamp(16.0, 210.0) as u32;
+                let r = ((cr as u32 * alpha + 127) / 255).min(alpha) as u8;
+                let g = ((cg as u32 * alpha + 127) / 255).min(alpha) as u8;
+                let b = ((cb as u32 * alpha + 127) / 255).min(alpha) as u8;
+                let idx = (y * w + x) * 4;
+                pixels[idx] = b;
+                pixels[idx + 1] = g;
+                pixels[idx + 2] = r;
+                pixels[idx + 3] = alpha as u8;
+            }
+        }
+        pixels
+    }
+
     unsafe fn create_thread_ui(shared: Arc<OverlayShared>) -> Result<OverlayThreadUi> {
         let hinstance: HINSTANCE = GetModuleHandleW(None)
             .context("GetModuleHandleW failed")?
@@ -2221,6 +2326,8 @@ mod platform {
             hud_hwnd,
             effect_hwnd,
             ink_hwnd,
+            drive_border_hwnds: Vec::new(),
+            drive_border_active: false,
             timer_active: false,
             hud_visible: false,
             effect_visible: false,
@@ -2266,6 +2373,11 @@ mod platform {
             }
             WM_APP_DEMO => {
                 let _ = with_thread_ui(|ui| ui.start_demo());
+                LRESULT(0)
+            }
+            WM_APP_DRIVE_BORDER => {
+                let active = wparam.0 != 0;
+                let _ = with_thread_ui(|ui| ui.set_drive_border(active));
                 LRESULT(0)
             }
             WM_APP_SHUTDOWN => {
@@ -2414,6 +2526,27 @@ mod platform {
         /// and the "Ready on Windows 11" speech line).
         pub fn play_demo(&self) {
             self.post(WM_APP_DEMO);
+        }
+
+        /// Shows or hides a subtle Canopy-Orange edge glow across all monitors
+        /// while Drive mode is active.
+        pub fn set_drive_border(&self, active: bool) {
+            if !self.enabled || self.shared.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let raw = self.shared.hud_hwnd.load(Ordering::SeqCst);
+            if raw == 0 {
+                return;
+            }
+            let hwnd = HWND(raw as usize as *mut c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_APP_DRIVE_BORDER,
+                    WPARAM(if active { 1 } else { 0 }),
+                    LPARAM(0),
+                );
+            }
         }
 
         pub fn shutdown(&self) {
@@ -2631,6 +2764,8 @@ mod platform {
                 stub.animator.trigger_click(0, 0, now);
             });
         }
+
+        pub fn set_drive_border(&self, _active: bool) {}
 
         pub fn shutdown(&self) {
             let mut state = self

@@ -475,3 +475,48 @@ def test_multistep_batch_refreshes_frame_between_steps_without_false_stale():
             await sess.close()
 
     asyncio.run(_run())
+
+
+def test_drive_mode_enables_pointer_without_target_app_and_skips_pip():
+    async def _run():
+        sess, ws = _online_session([[_swatch("Excel")]])
+        sess.cfg.pointer = "auto"
+        sess.capabilities.add("workspace.vdd_pip")
+        sess.target_app = None
+        try:
+            # Background without target_app: pointer stays disabled.
+            sess.mode = "background"
+            sess.consent = False
+            assert sess.pointer() is None
+
+            # Drive without consent: pointer stays disabled.
+            sess.mode = "drive"
+            sess.consent = False
+            assert sess.pointer() is None
+
+            # Consented Drive without target_app: pointer lane activates.
+            sess.consent = True
+            assert sess.pointer() is not None
+
+            # Drive workspace launch must NOT open PiP or park off-screen.
+            res = await sess.call(
+                "workspace",
+                subop="launch",
+                mode="pip",
+                exe="excel.exe",
+                offscreen=True,
+            )
+            assert res["ok"] is True
+            assert res["mode"] == "drive"
+            assert res["pip_open"] is False
+            assert res["parked_offscreen"] is False
+            assert any(
+                q.get("op") == "launch"
+                and q.get("exe") == "excel.exe"
+                and q.get("background") is False
+                for q in ws.window_queries
+            )
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())

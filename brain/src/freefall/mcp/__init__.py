@@ -384,11 +384,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         exe: str | None = None,
         args: list[str] | None = None,
         display_id: int | None = None,
-        width: int = 640,
-        height: int = 400,
+        width: int = 720,
+        height: int = 450,
         offscreen: bool = True,
     ) -> dict:
-        """Manage parallel Windows Virtual Display (VDD) and live Picture-in-Picture (PiP) workspaces."""
+        """Manage parallel Windows Virtual Display (VDD) and live Picture-in-Picture (PiP) workspaces. Use offscreen=True PiP in background mode; in drive mode use offscreen=False (or freefall_window launch) so Drive clicks land on-screen without opening PiP."""
         return await bridge.call(
             "workspace",
             subop=op,

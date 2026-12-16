@@ -696,8 +696,13 @@ class Session:
         )
 
     def pointer(self):
-        """The pointer lane, only for a session scoped to one target app."""
-        if not self.cfg.pointer or not self.target_app or (self.local and not self.consent):
+        """The pointer lane (Deixis/Holo + Dexter).
+
+        Available when scoped to a target app OR in consented live Drive mode
+        (full-display control), so `point "..."` works in both Background and Drive.
+        """
+        drive_allowed = self.mode == "drive" and self.consent
+        if not self.cfg.pointer or (not self.target_app and not drive_allowed) or (self.local and not self.consent):
             return None
         if self._pointer is None:
             from ..point import get_pointer
@@ -2039,6 +2044,41 @@ class Session:
                 return await self._local_window_op(sub, **args)
             case "workspace":
                 sub = str(args.get("subop") or "status")
+                if self.mode == "drive" and sub in {"launch", "attach", "pip_open", "start"}:
+                    if sub == "launch" and args.get("exe"):
+                        win_res = await self._call(
+                            "window",
+                            subop="launch",
+                            exe=args.get("exe"),
+                            args=list(args.get("args") or []),
+                            background=False,
+                            display_id=args.get("display_id"),
+                        )
+                        out = {
+                            "ok": bool(win_res.get("ok")),
+                            "op": sub,
+                            "mode": "drive",
+                            "pip_open": False,
+                            "parked_offscreen": False,
+                            "note": "Drive mode active: launched visibly on screen without PiP.",
+                            "data": win_res.get("data") or {},
+                        }
+                        if win_res.get("error"):
+                            out["error"] = win_res["error"]
+                        return out
+                    focus_data = {}
+                    if args.get("target"):
+                        focus_res = await self._call("window", subop="focus", target=args.get("target"))
+                        focus_data = focus_res.get("data") or {}
+                    return {
+                        "ok": True,
+                        "op": sub,
+                        "mode": "drive",
+                        "pip_open": False,
+                        "parked_offscreen": False,
+                        "note": "Drive mode active: kept target visible on screen without PiP.",
+                        "data": focus_data,
+                    }
                 if "workspace.vdd_pip" in self.capabilities and not self.local:
                     key = "wsp_" + uuid.uuid4().hex
                     reply = await self.request(
@@ -2052,8 +2092,8 @@ class Session:
                         exe=args.get("exe"),
                         args=list(args.get("args") or []),
                         display_id=args.get("display_id"),
-                        width=int(args.get("width") or 640),
-                        height=int(args.get("height") or 400),
+                        width=int(args.get("width") or 720),
+                        height=int(args.get("height") or 450),
                         offscreen=bool(args.get("offscreen", True)),
                     )
                     return _normalize_workspace_result(reply, sub)

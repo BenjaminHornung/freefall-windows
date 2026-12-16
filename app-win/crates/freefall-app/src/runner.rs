@@ -1969,6 +1969,19 @@ pub async fn run_client_session(
                                             }))
                                         }
                                     } else {
+                                        // In Drive mode, auto-unpark any off-screen target window first so
+                                        // real Drive mouse clicks land on-screen instead of off-screen.
+                                        if let Ok(windows) = list_visible_windows() {
+                                            if let Some(matched) = match_target_window(&windows, t) {
+                                                if freefall_win_sys::workspace::is_window_parked(
+                                                    matched.id as isize,
+                                                ) {
+                                                    let _ = freefall_win_sys::workspace::unpark_window(
+                                                        matched.id as isize,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         focus_window(t).map(|w| json!({
                                             "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
                                         }))
