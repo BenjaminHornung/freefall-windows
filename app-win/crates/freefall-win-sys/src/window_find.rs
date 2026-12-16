@@ -1,7 +1,7 @@
 use anyhow::Result;
 use freefall_core::traits::{WindowFinder, WindowSummary};
 
-fn is_freefall_pip_window(w: &WindowSummary) -> bool {
+pub fn is_freefall_pip_window(w: &WindowSummary) -> bool {
     let title_low = w.title.trim().to_ascii_lowercase();
     title_low.starts_with("freefall pip") || title_low.starts_with("freefall rdp")
 }
@@ -151,17 +151,56 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
     }
 }
 
+fn is_chromium_exe(exe: &str) -> bool {
+    let low = exe.trim().to_ascii_lowercase();
+    let name = low.rsplit(['\\', '/']).next().unwrap_or(&low);
+    matches!(
+        name,
+        "chrome" | "chrome.exe" | "msedge" | "msedge.exe" | "chromium" | "chromium.exe" | "brave" | "brave.exe"
+    )
+}
+
+fn augment_launch_args_for_position(
+    exe: &str,
+    args: &[String],
+    position: Option<(i32, i32, i32, i32)>,
+) -> Vec<String> {
+    let mut out = args.to_vec();
+    let Some((x, y, w, h)) = position else {
+        return out;
+    };
+    if is_chromium_exe(exe) {
+        if !out.iter().any(|a| a.starts_with("--window-position=")) {
+            out.push(format!("--window-position={x},{y}"));
+        }
+        if w > 0 && h > 0 && !out.iter().any(|a| a.starts_with("--window-size=")) {
+            out.push(format!("--window-size={w},{h}"));
+        }
+    }
+    out
+}
+
 pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
+    launch_app_at(exe, args, background, None)
+}
+
+pub fn launch_app_at(
+    exe: &str,
+    args: &[String],
+    background: bool,
+    position: Option<(i32, i32, i32, i32)>,
+) -> Result<u32> {
     let trimmed = exe.trim();
     anyhow::ensure!(!trimmed.is_empty(), "exe must not be empty");
+    let effective_args = augment_launch_args_for_position(trimmed, args, position);
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PWSTR;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{
-            CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-            STARTUPINFOW,
+            CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USEPOSITION,
+            STARTF_USESHOWWINDOW, STARTF_USESIZE, STARTUPINFOW,
         };
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
 
@@ -173,7 +212,7 @@ pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
             }
         }
         let mut cmdline = quote_arg(trimmed);
-        for a in args {
+        for a in &effective_args {
             cmdline.push(' ');
             cmdline.push_str(&quote_arg(a));
         }
@@ -189,6 +228,16 @@ pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
         } else {
             SW_SHOWNORMAL.0 as u16
         };
+        if let Some((x, y, w, h)) = position {
+            si.dwFlags |= STARTF_USEPOSITION;
+            si.dwX = x as u32;
+            si.dwY = y as u32;
+            if w > 0 && h > 0 {
+                si.dwFlags |= STARTF_USESIZE;
+                si.dwXSize = w as u32;
+                si.dwYSize = h as u32;
+            }
+        }
         let mut pi = PROCESS_INFORMATION::default();
         unsafe {
             CreateProcessW(
@@ -214,7 +263,7 @@ pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (args, background);
+        let _ = (effective_args, background, position);
         anyhow::bail!("launch_app only runs on Windows")
     }
 }
@@ -402,5 +451,23 @@ mod tests {
             },
         ];
         assert_eq!(match_target_window(&wins, "Paint").unwrap().id, 20);
+    }
+
+    #[test]
+    fn augment_launch_args_adds_window_position_for_chromium_only() {
+        let chrome_args = augment_launch_args_for_position(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            &["https://example.com".into()],
+            Some((12_000, 0, 1280, 900)),
+        );
+        assert!(chrome_args.contains(&"--window-position=12000,0".to_string()));
+        assert!(chrome_args.contains(&"--window-size=1280,900".to_string()));
+
+        let paint_args = augment_launch_args_for_position(
+            "mspaint.exe",
+            &[],
+            Some((12_000, 0, 1280, 900)),
+        );
+        assert!(paint_args.is_empty());
     }
 }

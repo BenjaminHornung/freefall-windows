@@ -914,7 +914,7 @@ fn wait_for_launched_window(
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1128,13 +1128,19 @@ pub fn handle_workspace_op_ex(
             )?;
             let (x, y, w, h) = fit_window_rect(&display, width, height);
             let display_rect = [x, y, w, h];
+            let should_park = should_park_offscreen(&effective_mode, offscreen);
+            let launch_pos = if should_park {
+                let (off_x, off_y) = compute_offscreen_origin(displays::virtual_desktop_bounds());
+                Some((off_x, off_y, w, h))
+            } else {
+                Some((x, y, w, h))
+            };
             let before_ids: HashSet<u64> = window_find::list_visible_windows()
                 .map(|windows| windows.into_iter().map(|window| window.id).collect())
                 .unwrap_or_default();
-            let pid = window_find::launch_app(exe_path, args, true)?;
+            let pid = window_find::launch_app_at(exe_path, args, true, launch_pos)?;
             let window =
                 wait_for_launched_window(pid, exe_path, &before_ids, Duration::from_millis(5000));
-            let should_park = should_park_offscreen(&effective_mode, offscreen);
             let mut placed = false;
             let mut parked = false;
             let mut rect = display_rect;

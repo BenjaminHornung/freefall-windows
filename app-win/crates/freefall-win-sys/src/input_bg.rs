@@ -218,6 +218,60 @@ fn is_rect_inside_window(
     el_left < w_right && el_right > w_left && el_top < w_bottom && el_bottom > w_top
 }
 
+fn find_click_hit_id<'a, I>(elements: I, px: i32, py: i32, max_edge_pad: i32) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, [i32; 4])>,
+{
+    let mut exact_id: Option<&'a str> = None;
+    let mut exact_area: i64 = i64::MAX;
+    let mut near_id: Option<&'a str> = None;
+    let mut near_dist_sq: i64 = i64::MAX;
+    let mut near_area: i64 = i64::MAX;
+    let pad_sq = (max_edge_pad.max(0) as i64) * (max_edge_pad.max(0) as i64);
+
+    for (id, [ex, ey, ew, eh]) in elements {
+        if ew <= 0 || eh <= 0 {
+            continue;
+        }
+        let area = (ew as i64) * (eh as i64);
+        let right = ex.saturating_add(ew);
+        let bottom = ey.saturating_add(eh);
+        if px >= ex && px < right && py >= ey && py < bottom {
+            if area < exact_area {
+                exact_area = area;
+                exact_id = Some(id);
+            }
+            continue;
+        }
+        if max_edge_pad > 0 {
+            let dx = if px < ex {
+                (ex - px) as i64
+            } else if px >= right {
+                (px - (right - 1)) as i64
+            } else {
+                0
+            };
+            let dy = if py < ey {
+                (ey - py) as i64
+            } else if py >= bottom {
+                (py - (bottom - 1)) as i64
+            } else {
+                0
+            };
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= pad_sq
+                && (dist_sq < near_dist_sq || (dist_sq == near_dist_sq && area < near_area))
+            {
+                near_dist_sq = dist_sq;
+                near_area = area;
+                near_id = Some(id);
+            }
+        }
+    }
+
+    exact_id.or(near_id).map(ToString::to_string)
+}
+
 fn find_element_in_elements(elements: &[AxElement], query: &str, by_id: bool) -> Option<AxElement> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -553,7 +607,7 @@ mod win_uia {
         IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationRangeValuePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
         IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
-        ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TreeScope_Descendants,
+        ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TreeScope_Descendants, TreeScope_Element,
         UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
         UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
         UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
@@ -659,7 +713,10 @@ mod win_uia {
 
     unsafe fn build_cache_request(uia: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
         let req = uia.CreateCacheRequest()?;
-        req.SetTreeScope(TreeScope_Descendants)?;
+        // TreeScope_Element caches properties/patterns on each element matched by
+        // FindAllBuildCache(TreeScope_Descendants, ...). TreeScope_Descendants alone
+        // omits the matched element itself and causes Cached* reads to fail.
+        req.SetTreeScope(TreeScope_Element)?;
         for prop in [
             UIA_NamePropertyId,
             UIA_ControlTypePropertyId,
@@ -1102,20 +1159,14 @@ mod win_uia {
                         {
                             let _ = run_uia_query(auto, state, Some(target_app));
                         }
-                        let mut best_id: Option<String> = None;
-                        let mut best_area: i64 = i64::MAX;
-                        for id in &state.element_order {
-                            if let Some(c) = state.elements.get(id) {
-                                let [ex, ey, ew, eh] = c.screen_rect;
-                                if px >= ex && px < ex + ew && py >= ey && py < ey + eh {
-                                    let area = (ew as i64) * (eh as i64);
-                                    if area < best_area {
-                                        best_area = area;
-                                        best_id = Some(id.clone());
-                                    }
-                                }
-                            }
-                        }
+                        let best_id = super::find_click_hit_id(
+                            state.element_order.iter().filter_map(|id| {
+                                state.elements.get(id).map(|c| (id.as_str(), c.screen_rect))
+                            }),
+                            px,
+                            py,
+                            8,
+                        );
                         if let Some(id) = best_id {
                             if let Some(c) = state.elements.get(&id) {
                                 let el = c.el.clone();
@@ -1673,5 +1724,30 @@ mod tests {
         assert!(is_rect_inside_window(parked, 13_050, 100, 24, 24));
         assert!(!is_rect_inside_window(parked, 100, 100, 24, 24));
         assert!(!is_rect_inside_window(parked, 13_050, 100, 0, 24));
+    }
+
+    #[test]
+    fn find_click_hit_id_prefers_smallest_exact_match_and_allows_small_edge_padding() {
+        let els = [
+            ("group", [12_921, 98, 412, 117]),
+            ("dark_red", [13_034, 99, 30, 30]),
+            ("green", [13_154, 99, 30, 30]),
+        ];
+        // Exact hit inside nested swatch picks swatch over enclosing group.
+        assert_eq!(
+            find_click_hit_id(els, 13_050, 110, 8).as_deref(),
+            Some("dark_red")
+        );
+        // 1px past right edge of Green (from DWM border rounding) still resolves Green when no inner box owns it.
+        let swatches_only = [
+            ("dark_red", [13_034, 99, 30, 30]),
+            ("green", [13_154, 99, 30, 30]),
+        ];
+        assert_eq!(
+            find_click_hit_id(swatches_only, 13_185, 115, 8).as_deref(),
+            Some("green")
+        );
+        // Far away click does not match.
+        assert_eq!(find_click_hit_id(swatches_only, 13_300, 115, 8), None);
     }
 }

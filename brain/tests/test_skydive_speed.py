@@ -498,3 +498,34 @@ def test_dexter_decode_and_cursor_reencode_run_off_event_loop():
     jpeg = pointer._encode(img, Rect(40, 30, 160, 120), (100, 80))
     assert jpeg[:2] == b"\xff\xd8"
     assert img.tobytes() == before
+
+
+def test_cdp_browser_launch_offscreen_passes_window_position(monkeypatch):
+    from freefall.browser import cdp as cdp_mod
+
+    launched_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(cdp_mod, "_find_browser_binary", lambda _browser="auto": "chrome.exe")
+    monkeypatch.setattr(
+        cdp_mod.subprocess,
+        "Popen",
+        lambda cmd, **kw: (launched_cmds.append(list(cmd)), _FakeProc())[1],
+    )
+
+    async def _run():
+        browser = cdp_mod.CdpBrowser()
+        monkeypatch.setattr(browser, "list_tabs", lambda _url=None: asyncio.sleep(0, result=[{"id": "t1", "title": "", "url": "about:blank", "ws_url": "ws://127.0.0.1:9222/t1"}]))
+        await browser.launch(browser="chrome", port=9222, headless=False, offscreen=True, url="https://example.com")
+        await browser.launch(browser="chrome", port=9222, headless=False, offscreen=False, url="https://example.com")
+
+    asyncio.run(_run())
+    assert len(launched_cmds) == 2
+    assert any(arg.startswith("--window-position=") for arg in launched_cmds[0])
+    assert any(arg.startswith("--window-size=") for arg in launched_cmds[0])
+    assert not any(arg.startswith("--window-position=") for arg in launched_cmds[1])

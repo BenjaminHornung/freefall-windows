@@ -519,6 +519,7 @@ async fn query_ax_cached_async(
         let windows: Vec<[i32; 4]> = list_visible_windows()
             .unwrap_or_default()
             .into_iter()
+            .filter(|w| !freefall_win_sys::window_find::is_freefall_pip_window(w))
             .filter(|w| {
                 target_app.trim().is_empty() || {
                     let tl = target_app.trim().to_ascii_lowercase();

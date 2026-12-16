@@ -155,6 +155,9 @@ class CdpBrowser:
         port: int = 9222,
         headless: bool = False,
         url: str | None = None,
+        offscreen: bool = False,
+        window_position: tuple[int, int] | None = None,
+        window_size: tuple[int, int] | None = None,
     ) -> dict:
         exe = _find_browser_binary(browser)
         if not exe:
@@ -174,6 +177,24 @@ class CdpBrowser:
         ]
         if headless:
             cmd.append("--headless=new")
+        else:
+            pos = window_position
+            if pos is None and offscreen:
+                try:
+                    from ..workspace import vdd as _vdd
+                    from ..workspace.pip import compute_offscreen_origin
+
+                    pos = compute_offscreen_origin(_vdd.detect_displays())
+                except Exception:
+                    pos = (12000, 0)
+            if pos is not None:
+                cmd.append(f"--window-position={int(pos[0])},{int(pos[1])}")
+                w, h = window_size if window_size is not None else (1280, 900)
+                cmd.append(f"--window-size={max(320, int(w))},{max(240, int(h))}")
+            elif window_size is not None:
+                cmd.append(
+                    f"--window-size={max(320, int(window_size[0]))},{max(240, int(window_size[1]))}"
+                )
         cmd.append(url or "about:blank")
         self.base_url = f"http://127.0.0.1:{int(port)}"
         self._proc = subprocess.Popen(

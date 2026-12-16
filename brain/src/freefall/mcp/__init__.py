@@ -408,6 +408,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         browser: str = "auto",
         port: int = 9222,
         headless: bool = False,
+        offscreen: bool = False,
     ):
         """Fast CDP DOM/AX lane for Chrome, Edge, or Lightpanda (10x fewer tokens than screenshots). Use snapshot -> @eN refs -> click/fill."""
         res = await bridge.call(
@@ -423,6 +424,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             browser=browser,
             port=port,
             headless=headless,
+            offscreen=offscreen,
         )
         if op == "screenshot" and isinstance(res, dict) and res.get("jpeg"):
             jpeg = res.pop("jpeg")

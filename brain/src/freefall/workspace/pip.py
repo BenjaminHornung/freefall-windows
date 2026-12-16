@@ -13,6 +13,7 @@ for deterministic cross-platform tests.
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import sys
 import threading
@@ -2260,11 +2261,29 @@ class _WindowsWorkspaceBackend:
         args: list[str] | None = None,
         *,
         timeout_s: float = 5.0,
+        initial_rect: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
         exe_text = str(exe or "").strip()
         if not exe_text:
             raise ValueError("exe is required")
-        command = [exe_text, *(str(arg) for arg in (args or []))]
+        arg_list = [str(arg) for arg in (args or [])]
+        exe_leaf = os.path.basename(exe_text).lower()
+        if initial_rect is not None and exe_leaf in {
+            "chrome",
+            "chrome.exe",
+            "msedge",
+            "msedge.exe",
+            "chromium",
+            "chromium.exe",
+            "brave",
+            "brave.exe",
+        }:
+            ix, iy, iw, ih = (int(initial_rect[0]), int(initial_rect[1]), int(initial_rect[2]), int(initial_rect[3]))
+            if not any(a.startswith("--window-position=") for a in arg_list):
+                arg_list.append(f"--window-position={ix},{iy}")
+            if iw > 0 and ih > 0 and not any(a.startswith("--window-size=") for a in arg_list):
+                arg_list.append(f"--window-size={iw},{ih}")
+        command = [exe_text, *arg_list]
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = SW_SHOWNOACTIVATE
@@ -2279,10 +2298,22 @@ class _WindowsWorkspaceBackend:
                 runtime, int(process.pid), exe_text, before_hwnds
             )
             if hwnd is not None:
+                if initial_rect is not None:
+                    try:
+                        self.move_window(
+                            int(hwnd),
+                            int(initial_rect[0]),
+                            int(initial_rect[1]),
+                            max(1, int(initial_rect[2])),
+                            max(1, int(initial_rect[3])),
+                            no_activate=True,
+                        )
+                    except Exception:
+                        pass
                 break
             if time.monotonic() >= deadline:
                 break
-            time.sleep(0.05)
+            time.sleep(0.01)
 
         if hwnd is None:
             return {"pid": int(process.pid), "hwnd": None, "title": "", "rect": None}
@@ -2968,8 +2999,9 @@ class VirtualWorkspaceManager:
         args: list[str] | None = None,
         *,
         timeout_s: float = 5.0,
+        offscreen: bool | None = None,
     ) -> dict[str, Any]:
-        """Launch an app without activation and move its first window into the workspace."""
+        """Launch an app without activation directly at off-screen/workspace bounds."""
         with self._lock:
             rect = self.workspace_rect
         if rect is None:
@@ -2980,9 +3012,33 @@ class VirtualWorkspaceManager:
                 rect = self.workspace_rect
         assert rect is not None
 
-        result = dict(
-            self._backend.launch_app(exe, list(args) if args else None, timeout_s=timeout_s)
+        should_park = (
+            self._should_park_offscreen(offscreen)
+            if offscreen is not None
+            else False
         )
+        initial_rect: tuple[int, int, int, int] = rect
+        if should_park:
+            try:
+                off_x, off_y = compute_offscreen_origin(vdd.detect_displays())
+            except Exception:
+                off_x, off_y = (12000, 0)
+            initial_rect = (off_x, off_y, max(800, int(rect[2])), max(600, int(rect[3])))
+
+        arg_copy = list(args) if args else None
+        try:
+            result = dict(
+                self._backend.launch_app(
+                    exe,
+                    arg_copy,
+                    timeout_s=timeout_s,
+                    initial_rect=initial_rect,
+                )
+            )
+        except TypeError:
+            result = dict(
+                self._backend.launch_app(exe, arg_copy, timeout_s=timeout_s)
+            )
         hwnd = result.get("hwnd")
         if not hwnd:
             return {
@@ -2993,6 +3049,17 @@ class VirtualWorkspaceManager:
             }
 
         hwnd_int = int(hwnd)
+        if should_park:
+            parked_rect = self.park_window_offscreen(
+                hwnd_int, width=int(rect[2]), height=int(rect[3])
+            )
+            title = str(result.get("title") or "") or self._backend_window_title(hwnd_int)
+            return {
+                "pid": int(result.get("pid", 0) or 0),
+                "hwnd": hwnd_int,
+                "title": title,
+                "rect": parked_rect or result.get("rect"),
+            }
         placed = self.place_window_in_workspace(hwnd_int, rect, no_activate=True)
         actual_rect = self._backend_window_rect(hwnd_int) if placed else None
         title = str(result.get("title") or "") or self._backend_window_title(hwnd_int)
@@ -3245,7 +3312,9 @@ class VirtualWorkspaceManager:
             if failure is not None:
                 return failure
             try:
-                launched = self.launch_app_in_workspace(exe, args, timeout_s=5.0)
+                launched = self.launch_app_in_workspace(
+                    exe, args, timeout_s=5.0, offscreen=offscreen
+                )
             except Exception as exc:
                 return {
                     "ok": False,

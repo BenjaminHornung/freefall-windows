@@ -57,6 +57,9 @@ jobs:
             torch torchvision -e . pytest pytest-asyncio
       - name: Run dexter-server and dexter-interfaces tests + synthetic bench
         working-directory: dexter-server/server
+        env:
+          DNNL_MAX_CPU_ISA: AVX2
+          MKL_ENABLE_INSTRUCTIONS: AVX2
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then

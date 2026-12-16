@@ -1703,6 +1703,7 @@ class Session:
                         port=int(args.get("port") or 9222),
                         headless=bool(args.get("headless", False)),
                         url=args.get("url"),
+                        offscreen=bool(args.get("offscreen", False)),
                     )
                 if sub == "navigate":
                     return await cdp.navigate(
