@@ -18,7 +18,9 @@ import re
 from collections.abc import Awaitable, Callable
 
 from .dexter import PointResult
-from .grounder import local_click_region_changed
+
+# local_click_region_changed stays importable from here for existing callers.
+from .grounder import local_click_region_changed, local_click_region_changed_async
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,17 @@ def wants_dexter(instruction: str) -> bool:
 def _is_press(line: str) -> bool:
     parts = str(line).strip().split()
     return bool(parts) and parts[0].lower() in PRESS_VERBS
+
+
+async def _read_frame(frames) -> object | None:
+    """Current frame; rings answer synchronously, async sources are awaited."""
+    newest = getattr(frames, "newest", None)
+    if newest is None:
+        return None
+    frame = newest()
+    if inspect.isawaitable(frame):
+        return await frame
+    return frame
 
 
 async def _call_lane(
@@ -224,12 +237,20 @@ class DualLanePointer:
             return PointResult("error", "no pointer lanes configured", lane="auto")
 
         presses_before = presses
-        before_frame = frames.newest()
-        before_ui = (
-            await self._safe_ui_snapshot(fresh=False)
-            if (self.verify_change and not stop_after_press and self.ui_snapshot_fn is not None)
-            else None
+        want_ui = (
+            self.verify_change
+            and not stop_after_press
+            and self.ui_snapshot_fn is not None
         )
+        # Both snapshots belong to the state before the click; take them
+        # concurrently so the UI query is not paid on top of the frame read.
+        if want_ui:
+            before_frame, before_ui = await asyncio.gather(
+                _read_frame(frames), self._safe_ui_snapshot(fresh=False)
+            )
+        else:
+            before_frame = await _read_frame(frames)
+            before_ui = None
         ground_result = await call_ground(dispatch)
 
         if ground_result.status not in ("done", "pressed"):
@@ -268,7 +289,9 @@ class DualLanePointer:
             if x is None or y is None:
                 return True  # coordinates unavailable: global change check already passed
             try:
-                if local_click_region_changed(before.jpeg, after.jpeg, int(x), int(y)):
+                if await local_click_region_changed_async(
+                    before.jpeg, after.jpeg, int(x), int(y)
+                ):
                     return True
             except Exception:
                 logger.debug("local click verification failed; using global change", exc_info=True)

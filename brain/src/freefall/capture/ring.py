@@ -13,6 +13,7 @@ class FrameRing:
         self._frames: deque[Frame] = deque(maxlen=size)
         self._lock = threading.Lock()
         self._seq = 0
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self.last_changed_t: float | None = None
 
     def push(self, frame: Frame, *, seq: int | None = None) -> Frame:
@@ -22,6 +23,14 @@ class FrameRing:
             self._frames.append(frame)
             if frame.changed:
                 self.last_changed_t = frame.t
+            waiters = tuple(self._waiters)
+        # Wake waiting readers instead of making them poll; push usually runs
+        # on the capture thread, so hop back to each reader's loop.
+        for loop, event in waiters:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:  # the loop of that waiter is gone
+                continue
         return frame
 
     def latest(self, n: int = 1) -> list[Frame]:
@@ -44,17 +53,56 @@ class FrameRing:
                     return f
         return None
 
+    def _matching(self, predicate) -> Frame | None:
+        with self._lock:
+            frames = tuple(self._frames)
+        for frame in frames:
+            if predicate(frame):
+                return frame
+        return None
+
+    def _register(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        waiter = (loop, asyncio.Event())
+        with self._lock:
+            self._waiters.append(waiter)
+        return waiter
+
+    def _unregister(
+        self, waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event]
+    ) -> None:
+        with self._lock:
+            try:
+                self._waiters.remove(waiter)
+            except ValueError:
+                pass
+
     async def wait_for(self, predicate, timeout: float, poll: float = 0.015) -> Frame | None:
+        """First kept frame matching predicate, else None after timeout seconds.
+
+        Awaiting callers are woken by push(); ``poll`` is accepted for callers
+        that tuned the old sleep interval and is no longer used.
+        """
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while True:
-            with self._lock:
-                for f in self._frames:
-                    if predicate(f):
-                        return f
-            if loop.time() >= deadline:
-                return None
-            await asyncio.sleep(poll)
+        waiter = self._register(loop)
+        event = waiter[1]
+        try:
+            deadline = loop.time() + timeout
+            while True:
+                found = self._matching(predicate)
+                if found is not None:
+                    return found
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return None
+                try:
+                    await asyncio.wait_for(event.wait(), remaining)
+                except TimeoutError:
+                    pass
+                event.clear()
+        finally:
+            self._unregister(waiter)
 
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)

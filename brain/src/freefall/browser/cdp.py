@@ -90,6 +90,7 @@ class _TabConn:
     pending: dict[int, asyncio.Future]
     next_id: int = 1
     enabled_domains: set[str] = field(default_factory=set)
+    base_url: str = ""
 
 
 class CdpBrowser:
@@ -213,10 +214,44 @@ class CdpBrowser:
                 await asyncio.sleep(0.15)
         return {"pid": self._proc.pid, "cdp_url": self.base_url, "tabs": []}
 
+    def _cached_tab(self, tab_id: str | None, cdp_url: str | None) -> tuple[str, _TabConn] | None:
+        """Warm connection for the requested (or active) tab, if it is still alive."""
+        want = tab_id or self._active_tab_id
+        if not want:
+            return None
+        conn = self._tabs.get(want)
+        if conn is None or conn.reader_task.done():
+            return None
+        if conn.base_url != _default_cdp_url(cdp_url or self.base_url):
+            return None  # a different CDP endpoint was requested
+        return want, conn
+
+    async def _drop_tab(self, tab_id: str, conn: _TabConn) -> None:
+        """Forget one cached connection so the next lookup lists and reconnects."""
+        if self._tabs.get(tab_id) is conn:
+            self._tabs.pop(tab_id, None)
+        conn.reader_task.cancel()
+        try:
+            await conn.ws.close()
+        except Exception:
+            pass
+
     async def _ensure_tab(
-        self, tab_id: str | None = None, cdp_url: str | None = None
+        self,
+        tab_id: str | None = None,
+        cdp_url: str | None = None,
+        *,
+        refresh: bool = False,
     ) -> tuple[str, _TabConn]:
         from websockets.asyncio.client import connect
+
+        if not refresh:
+            cached = self._cached_tab(tab_id, cdp_url)
+            if cached is not None:
+                tid, conn = cached
+                self._active_tab_id = tid
+                self._enabled_domains = conn.enabled_domains
+                return tid, conn
 
         tabs = await self.list_tabs(cdp_url)
         if not tabs:
@@ -264,6 +299,7 @@ class CdpBrowser:
             reader_task=task,
             pending=pending,
             enabled_domains=enabled_domains,
+            base_url=_default_cdp_url(cdp_url or self.base_url),
         )
         self._tabs[tid] = conn
         self._enabled_domains = enabled_domains
@@ -290,18 +326,36 @@ class CdpBrowser:
         cdp_url: str | None = None,
         timeout: float = 8.0,
     ) -> tuple[str, Any]:
-        tid, conn = await self._ensure_tab(tab_id=tab_id, cdp_url=cdp_url)
-        mid = conn.next_id
-        conn.next_id += 1
-        fut = asyncio.get_running_loop().create_future()
-        conn.pending[mid] = fut
-        try:
-            await conn.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-            res = await asyncio.wait_for(fut, timeout)
-            return tid, res
-        except Exception:
-            conn.pending.pop(mid, None)
-            raise
+        payload = params or {}
+        refresh = False
+        retried = False
+        while True:
+            tid, conn = await self._ensure_tab(
+                tab_id=tab_id, cdp_url=cdp_url, refresh=refresh
+            )
+            mid = conn.next_id
+            conn.next_id += 1
+            fut = asyncio.get_running_loop().create_future()
+            conn.pending[mid] = fut
+            try:
+                await conn.ws.send(json.dumps({"id": mid, "method": method, "params": payload}))
+            except Exception:
+                conn.pending.pop(mid, None)
+                if retried:
+                    raise
+                # A warm socket can die between clicks: list the targets once,
+                # reconnect, and resend. Only the send is retried, never a
+                # command that may already have reached the browser.
+                retried = True
+                refresh = True
+                await self._drop_tab(tid, conn)
+                continue
+            try:
+                res = await asyncio.wait_for(fut, timeout)
+                return tid, res
+            except Exception:
+                conn.pending.pop(mid, None)
+                raise
 
     async def navigate(
         self, url: str, *, tab_id: str | None = None, cdp_url: str | None = None

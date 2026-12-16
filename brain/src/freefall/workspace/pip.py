@@ -2300,12 +2300,14 @@ class _WindowsWorkspaceBackend:
             if hwnd is not None:
                 if initial_rect is not None:
                     try:
-                        self.move_window(
+                        self.place_window(
                             int(hwnd),
-                            int(initial_rect[0]),
-                            int(initial_rect[1]),
-                            max(1, int(initial_rect[2])),
-                            max(1, int(initial_rect[3])),
+                            (
+                                int(initial_rect[0]),
+                                int(initial_rect[1]),
+                                max(1, int(initial_rect[2])),
+                                max(1, int(initial_rect[3])),
+                            ),
                             no_activate=True,
                         )
                     except Exception:
