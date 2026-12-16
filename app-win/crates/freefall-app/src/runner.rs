@@ -3175,3 +3175,7 @@ mod settle_sampling_tests {
         assert_eq!(tracker.update(181, false), SettleOutcome::Settled);
     }
 }
+
+#[cfg(test)]
+#[path = "settle_race_tests.rs"]
+mod settle_race_tests;
