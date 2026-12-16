@@ -88,6 +88,8 @@ pub enum BuddyVisualState {
     Hold,
     Error,
     Landed,
+    Recording,
+    Transcribing,
 }
 
 impl BuddyVisualState {
@@ -97,8 +99,11 @@ impl BuddyVisualState {
         let normalized = label.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "listening" => Self::Listening,
+            "listening · mic" | "listening - mic" | "listening mic" => Self::Recording,
             "thinking" => Self::Thinking,
             "working" | "acting" | "executing" => Self::Acting,
+            "recording" | "recording..." | "record" => Self::Recording,
+            "transcribing" | "transcribing..." | "transcribe" => Self::Transcribing,
             "waiting for you" | "waiting" | "paused" | "hold" | "hold on" => Self::Hold,
             "error" | "failed" | "failure" => Self::Error,
             "done" | "landed" | "complete" | "completed" => Self::Landed,
@@ -112,6 +117,8 @@ impl BuddyVisualState {
             Self::Hold => colors::HOLD,
             Self::Error => colors::CUTAWAY,
             Self::Landed => colors::LANDED,
+            Self::Recording => colors::CUTAWAY,
+            Self::Transcribing => colors::SKY,
             Self::Idle | Self::Listening | Self::Thinking | Self::Acting => colors::CANOPY_ORANGE,
         }
     }
@@ -126,20 +133,22 @@ impl BuddyVisualState {
             Self::Hold => "Waiting for you",
             Self::Error => "Error",
             Self::Landed => "Done",
+            Self::Recording => "Recording",
+            Self::Transcribing => "Transcribing",
         }
     }
 }
 
 /// Base client size of the macOS-popover-inspired Windows panel.
 pub const POPOVER_WIDTH: i32 = 440;
-pub const POPOVER_HEIGHT: i32 = 680;
+pub const POPOVER_HEIGHT: i32 = 752;
 
 /// Non-overlapping rectangles for the popover, each stored as `[x, y, w, h]`.
 ///
-/// `header`, `ask_card`, `mode_track`, `workspace_card`, `provider_row` and
-/// `activity_log_card` are containers: their child rects are guaranteed to be
-/// contained within them and not to overlap one another. All top-level bands
-/// are disjoint.
+/// `header`, `ask_card`, `mode_track`, `voice_card`, `workspace_card`,
+/// `provider_row` and `activity_log_card` are containers: their child rects
+/// are guaranteed to be contained within them and not to overlap one another.
+/// All top-level bands are disjoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PopoverLayout {
     /// Full panel bounds.
@@ -163,6 +172,11 @@ pub struct PopoverLayout {
     pub checkboxes_row: [i32; 4],
     pub drive_consent: [i32; 4],
     pub keep_awake: [i32; 4],
+    /// Live-voice strip: PTT/mic toggle, CLI profile selector and keycap hint.
+    pub voice_card: [i32; 4],
+    pub voice_hint: [i32; 4],
+    pub voice_toggle: [i32; 4],
+    pub voice_profile_combo: [i32; 4],
     /// Workspace / PiP card; its controls live inside this rect.
     pub workspace_card: [i32; 4],
     pub status_badge: [i32; 4],
@@ -192,8 +206,9 @@ pub fn compute_popover_layout(width: i32, height: i32) -> PopoverLayout {
     let viewport_h = height.max(0);
     let map = |rect: [i32; 4]| map_rect(rect, viewport_w, viewport_h);
 
-    // Design-space layout on a 440 x 680 grid: 16 px outer margin, 12 px card
-    // padding, 8 px control radius rhythm.
+    // Design-space layout on a 440 x 752 grid: 16 px outer margin, 12 px card
+    // padding, 8 px control radius rhythm. The compact voice strip adds 64 px
+    // plus its 8 px rhythm gap above the workspace card.
     PopoverLayout {
         panel: [0, 0, viewport_w, viewport_h],
         header: map([16, 12, 408, 28]),
@@ -214,19 +229,23 @@ pub fn compute_popover_layout(width: i32, height: i32) -> PopoverLayout {
         checkboxes_row: map([16, 202, 408, 22]),
         drive_consent: map([18, 202, 140, 22]),
         keep_awake: map([166, 202, 130, 22]),
-        workspace_card: map([16, 236, 408, 162]),
-        status_badge: map([112, 248, 220, 24]),
-        refresh_button: map([340, 248, 72, 24]),
-        target_combo: map([28, 284, 384, 34]),
-        open_pip_button: map([28, 328, 128, 32]),
-        unpark_button: map([162, 328, 118, 32]),
-        close_pip_button: map([286, 328, 126, 32]),
-        offscreen_hint: map([28, 368, 276, 22]),
-        offscreen_toggle: map([312, 368, 100, 22]),
-        provider_row: map([16, 410, 408, 34]),
-        provider_input: map([96, 410, 216, 34]),
-        activity_log_card: map([16, 456, 408, 212]),
-        activity_log: map([30, 490, 380, 166]),
+        voice_card: map([16, 232, 408, 64]),
+        voice_hint: map([262, 242, 150, 16]),
+        voice_toggle: map([28, 262, 108, 28]),
+        voice_profile_combo: map([144, 262, 268, 28]),
+        workspace_card: map([16, 308, 408, 162]),
+        status_badge: map([112, 320, 220, 24]),
+        refresh_button: map([340, 320, 72, 24]),
+        target_combo: map([28, 356, 384, 34]),
+        open_pip_button: map([28, 400, 128, 32]),
+        unpark_button: map([162, 400, 118, 32]),
+        close_pip_button: map([286, 400, 126, 32]),
+        offscreen_hint: map([28, 440, 276, 22]),
+        offscreen_toggle: map([312, 440, 100, 22]),
+        provider_row: map([16, 482, 408, 34]),
+        provider_input: map([96, 482, 216, 34]),
+        activity_log_card: map([16, 528, 408, 212]),
+        activity_log: map([30, 562, 380, 166]),
     }
 }
 
@@ -1259,6 +1278,10 @@ mod tests {
             layout.checkboxes_row,
             layout.drive_consent,
             layout.keep_awake,
+            layout.voice_card,
+            layout.voice_hint,
+            layout.voice_toggle,
+            layout.voice_profile_combo,
             layout.workspace_card,
             layout.status_badge,
             layout.refresh_button,
@@ -1296,6 +1319,7 @@ mod tests {
             layout.ask_card,
             layout.mode_track,
             layout.checkboxes_row,
+            layout.voice_card,
             layout.workspace_card,
             layout.provider_row,
             layout.activity_log_card,
@@ -1321,6 +1345,14 @@ mod tests {
         );
         assert_children(layout.mode_track, &layout.mode_pills);
         assert_children(layout.checkboxes_row, &[layout.drive_consent, layout.keep_awake]);
+        assert_children(
+            layout.voice_card,
+            &[
+                layout.voice_hint,
+                layout.voice_toggle,
+                layout.voice_profile_combo,
+            ],
+        );
         assert_children(
             layout.workspace_card,
             &[
@@ -1392,6 +1424,10 @@ mod tests {
             BuddyVisualState::Listening
         );
         assert_eq!(
+            BuddyVisualState::from_label("Listening · Mic"),
+            BuddyVisualState::Recording
+        );
+        assert_eq!(
             BuddyVisualState::from_label("Thinking"),
             BuddyVisualState::Thinking
         );
@@ -1416,6 +1452,22 @@ mod tests {
             BuddyVisualState::Landed
         );
         assert_eq!(
+            BuddyVisualState::from_label("Recording"),
+            BuddyVisualState::Recording
+        );
+        assert_eq!(
+            BuddyVisualState::from_label("Recording..."),
+            BuddyVisualState::Recording
+        );
+        assert_eq!(
+            BuddyVisualState::from_label("Transcribing"),
+            BuddyVisualState::Transcribing
+        );
+        assert_eq!(
+            BuddyVisualState::from_label("Transcribing..."),
+            BuddyVisualState::Transcribing
+        );
+        assert_eq!(
             BuddyVisualState::from_label("  thinking  "),
             BuddyVisualState::Thinking
         );
@@ -1433,6 +1485,8 @@ mod tests {
             BuddyVisualState::Hold,
             BuddyVisualState::Error,
             BuddyVisualState::Landed,
+            BuddyVisualState::Recording,
+            BuddyVisualState::Transcribing,
         ] {
             assert!(!state.display_name().is_empty());
             assert_eq!(BuddyVisualState::from_label(state.display_name()), state);
@@ -1452,12 +1506,14 @@ mod tests {
         assert_eq!(BuddyVisualState::Hold.accent_colorref(), colors::HOLD);
         assert_eq!(BuddyVisualState::Error.accent_colorref(), colors::CUTAWAY);
         assert_eq!(BuddyVisualState::Landed.accent_colorref(), colors::LANDED);
+        assert_eq!(BuddyVisualState::Recording.accent_colorref(), colors::CUTAWAY);
+        assert_eq!(BuddyVisualState::Transcribing.accent_colorref(), colors::SKY);
     }
 
     #[test]
     fn popover_layout_is_clean_at_design_size() {
         let layout = compute_popover_layout(POPOVER_WIDTH, POPOVER_HEIGHT);
-        assert_eq!(layout.panel, [0, 0, 440, 680]);
+        assert_eq!(layout.panel, [0, 0, 440, 752]);
         assert_all_inside_panel(&layout, POPOVER_WIDTH, POPOVER_HEIGHT);
         assert_hierarchy_and_non_overlap(&layout);
         for rect in all_rects(&layout) {
@@ -1466,6 +1522,31 @@ mod tests {
                 "collapsed rect at design size: {rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn voice_strip_is_compact_and_non_overlapping() {
+        let layout = compute_popover_layout(POPOVER_WIDTH, POPOVER_HEIGHT);
+        assert_eq!(layout.voice_card, [16, 232, 408, 64]);
+        assert_eq!(layout.voice_toggle, [28, 262, 108, 28]);
+        assert_eq!(layout.voice_profile_combo, [144, 262, 268, 28]);
+        assert_eq!(layout.voice_hint, [262, 242, 150, 16]);
+        // The strip sits on the same card rhythm as the rest of the panel.
+        assert_eq!(
+            layout.voice_card[1] - (layout.checkboxes_row[1] + layout.checkboxes_row[3]),
+            8
+        );
+        assert_eq!(
+            layout.workspace_card[1] - (layout.voice_card[1] + layout.voice_card[3]),
+            12
+        );
+        assert_eq!(
+            layout.panel[3] - (layout.activity_log_card[1] + layout.activity_log_card[3]),
+            12
+        );
+        assert!(!rects_overlap(layout.voice_hint, layout.voice_toggle));
+        assert!(!rects_overlap(layout.voice_hint, layout.voice_profile_combo));
+        assert!(!rects_overlap(layout.voice_toggle, layout.voice_profile_combo));
     }
 
     #[test]

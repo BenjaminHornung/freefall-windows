@@ -121,6 +121,8 @@ mod win_gui {
     const ID_PIP_UNPARK: usize = 116;
     const ID_PIP_CLOSE: usize = 117;
     const ID_OFFSCREEN: usize = 118;
+    const ID_VOICE_TOGGLE: usize = 119;
+    const ID_VOICE_PROFILE: usize = 120;
 
     const ID_CONFIRM_APPROVE: usize = 201;
     const ID_CONFIRM_DENY: usize = 202;
@@ -135,8 +137,16 @@ mod win_gui {
     const ID_TRAY_CREDS: usize = 403;
     const ID_TRAY_EXIT: usize = 404;
 
-    const PANEL_W: i32 = 440;
-    const PANEL_H: i32 = 680;
+    const PANEL_W: i32 = theme::POPOVER_WIDTH;
+    const PANEL_H: i32 = theme::POPOVER_HEIGHT;
+
+    const VOICE_PROFILES: [&str; 5] = [
+        "Fast-Lane Only (0 Quota)",
+        "Claude Haiku (CLI Sub)",
+        "AGY Hydrogen (CLI Sub)",
+        "Pi Fast (RPC)",
+        "Dictate to Active Chat",
+    ];
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -169,6 +179,40 @@ mod win_gui {
         hwnd: Option<u64>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(usize)]
+    enum VoiceMicMode {
+        Off = 0,
+        Ptt = 1,
+        Live = 2,
+    }
+
+    impl VoiceMicMode {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Off => "Mic · Off",
+                Self::Ptt => "Mic · PTT",
+                Self::Live => "Mic · Live",
+            }
+        }
+
+        fn next(self) -> Self {
+            match self {
+                Self::Off => Self::Ptt,
+                Self::Ptt => Self::Live,
+                Self::Live => Self::Off,
+            }
+        }
+
+        fn from_userdata(value: isize) -> Self {
+            match value {
+                1 => Self::Ptt,
+                2 => Self::Live,
+                _ => Self::Off,
+            }
+        }
+    }
+
     struct PanelControls {
         panel: HWND,
         hud: Option<HWND>,
@@ -178,6 +222,8 @@ mod win_gui {
         creds_win: Option<HWND>,
         mode_buttons: [HWND; 3],
         target_combo: HWND,
+        voice_toggle: HWND,
+        voice_profile_combo: HWND,
         provider_edit: HWND,
         connect_btn: HWND,
         stop_btn: HWND,
@@ -205,6 +251,9 @@ mod win_gui {
         cred_edits: Vec<HWND>,
         cred_present: Vec<bool>,
         mode_index: usize,
+        // MERGE_HOOK_P5A_VOICE: PttHotkeyHook and MicCapture state live here.
+        voice_mode: VoiceMicMode,
+        voice_profile_index: usize,
         drive_consent: bool,
         keep_awake: bool,
         offscreen: bool,
@@ -514,10 +563,11 @@ mod win_gui {
         let mut canvas = Canvas::new(PANEL_W, PANEL_H, pal().surface);
         canvas.draw_card(layout.ask_card, 12.0, pal().card, pal().card_border);
         canvas.draw_card(layout.mode_track, 10.0, pal().track, pal().track_border);
+        canvas.draw_card(layout.voice_card, 12.0, pal().card, pal().card_border);
         canvas.draw_card(layout.workspace_card, 12.0, pal().card, pal().card_border);
         canvas.draw_card(layout.activity_log_card, 12.0, pal().card, pal().card_border);
         canvas.draw_card(layout.status_badge, 12.0, pal().field, pal().field_border);
-        for keycap in shortcut_keycaps(layout) {
+        for keycap in shortcut_keycaps(layout).into_iter().chain(voice_keycaps(layout)) {
             canvas.fill_round_rect(
                 [keycap[0], keycap[1] + 1, keycap[2], keycap[3]],
                 5.0,
@@ -536,6 +586,23 @@ mod win_gui {
         let space = [right - 46, y, 46, h];
         let ctrl = [space[0] - 6 - 34, y, 34, h];
         [ctrl, space]
+    }
+
+    /// "Ctrl", "Shift" and "Space" keycaps right-aligned inside the voice hint.
+    fn voice_keycaps(layout: &PopoverLayout) -> [[i32; 4]; 3] {
+        let [x, y, w, h] = layout.voice_hint;
+        if w <= 0 || h <= 0 {
+            return [[0, 0, 0, 0]; 3];
+        }
+        let scale = (w as f32 / 150.0).min(h as f32 / 16.0);
+        let ctrl_w = (30.0 * scale).round() as i32;
+        let shift_w = (34.0 * scale).round() as i32;
+        let space_w = (42.0 * scale).round() as i32;
+        let gap = (4.0 * scale).round() as i32;
+        let space = [x + w - space_w, y, space_w, h];
+        let shift = [space[0] - gap - shift_w, y, shift_w, h];
+        let ctrl = [shift[0] - gap - ctrl_w, y, ctrl_w, h];
+        [ctrl, shift, space]
     }
 
     fn panel_chrome_crop(rect: [i32; 4]) -> Canvas {
@@ -661,6 +728,92 @@ mod win_gui {
         });
     }
 
+    unsafe fn paint_voice_toggle(
+        hdc: HDC,
+        origin: [i32; 2],
+        mut canvas: Canvas,
+        label: &str,
+        mode: VoiceMicMode,
+        pressed: bool,
+        disabled: bool,
+    ) {
+        let (width, height) = (canvas.width(), canvas.height());
+        let backdrop = canvas.pixel(width / 2, height / 2).unwrap_or(pal().surface);
+        let style = match mode {
+            VoiceMicMode::Off => ButtonStyle::Secondary,
+            VoiceMicMode::Ptt => ButtonStyle::Tinted,
+            VoiceMicMode::Live => ButtonStyle::Danger,
+        };
+        let palette = style.colors(pressed, disabled, backdrop, pal());
+        theme::paint_button_body(
+            &mut canvas,
+            [0, 0, width, height],
+            height as f32 / 2.0,
+            palette,
+        );
+        let text_color = palette.text;
+        let cy = height as f32 * 0.5;
+        let icon_cx = 17.0_f32.min(width as f32 * 0.22);
+
+        // Crisp anti-aliased mic glyph: capsule, cradle arc, stem and foot.
+        canvas.fill_round_rect_edges(
+            [icon_cx - 2.3, cy - 5.9, icon_cx + 2.3, cy + 0.9],
+            2.3,
+            text_color,
+            1.0,
+        );
+        let arc_center_y = cy - 0.7;
+        let radius = 4.1;
+        let mut cradle = Vec::with_capacity(9);
+        for step in 0..=8 {
+            let t = step as f32 / 8.0;
+            let angle = std::f32::consts::PI * (0.10 + 0.80 * t);
+            cradle.push((
+                icon_cx + radius * angle.cos(),
+                arc_center_y + radius * angle.sin(),
+            ));
+        }
+        canvas.stroke_polyline(&cradle, 1.35, text_color, 1.0);
+        let stem_top = arc_center_y + radius - 0.3;
+        canvas.stroke_polyline(
+            &[(icon_cx, stem_top), (icon_cx, stem_top + 2.2)],
+            1.35,
+            text_color,
+            1.0,
+        );
+        canvas.stroke_polyline(
+            &[(icon_cx - 2.7, stem_top + 2.2), (icon_cx + 2.7, stem_top + 2.2)],
+            1.35,
+            text_color,
+            1.0,
+        );
+
+        let dot_cx = (width as f32 - 13.0).max(icon_cx + 8.0);
+        let dot_color = if disabled {
+            pal().placeholder
+        } else {
+            match mode {
+                VoiceMicMode::Off => pal().placeholder,
+                VoiceMicMode::Ptt => CANOPY_ORANGE,
+                VoiceMicMode::Live => WHITE,
+            }
+        };
+        canvas.fill_circle(dot_cx, cy, 2.4, dot_color, 1.0);
+
+        let text_x = (icon_cx + 10.0).round() as i32;
+        let text_w = (dot_cx - 8.0 - text_x as f32).max(0.0).round() as i32;
+        theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
+            draw_text(
+                dc,
+                label,
+                [text_x, 0, text_w, height],
+                text_color,
+                cached_font(-12, FW_SEMIBOLD.0 as i32),
+                TEXT_LEFT,
+            );
+        });
+    }
+
     unsafe fn draw_owner_button(dis: &DrawItemStruct) {
         let rect = rect_array(dis.rc_item);
         if rect[2] <= 0 || rect[3] <= 0 {
@@ -679,6 +832,17 @@ mod win_gui {
             }
             ID_MODE_DRY_RUN | ID_MODE_BACKGROUND | ID_MODE_DRIVE => {
                 paint_segment(dis.hdc, origin, canvas, &label, userdata != 0, pressed);
+            }
+            ID_VOICE_TOGGLE => {
+                paint_voice_toggle(
+                    dis.hdc,
+                    origin,
+                    canvas,
+                    &label,
+                    VoiceMicMode::from_userdata(userdata),
+                    pressed,
+                    disabled,
+                );
             }
             _ => {
                 let (style, text_override) = button_style_for(ctl_id, userdata);
@@ -910,6 +1074,45 @@ mod win_gui {
                     cached_font(-10, FW_SEMIBOLD.0 as i32),
                     TEXT_CENTER,
                 );
+            }
+
+            let voice = layout.voice_card;
+            let voice_hint = layout.voice_hint;
+            draw_caption(
+                dc,
+                "LIVE VOICE",
+                [
+                    voice[0] + 14,
+                    voice_hint[1],
+                    (voice_hint[0] - voice[0] - 24).max(0),
+                    voice_hint[3],
+                ],
+                pal().caption_ink,
+                DT_LEFT,
+            );
+            let voice_keys = voice_keycaps(&layout);
+            let hold_width = (voice_keys[0][0] - voice_hint[0] - 4).max(0);
+            if hold_width > 12 {
+                draw_text(
+                    dc,
+                    "Hold",
+                    [voice_hint[0], voice_hint[1], hold_width, voice_hint[3]],
+                    pal().caption_ink,
+                    cached_font(-11, FW_NORMAL.0 as i32),
+                    TEXT_RIGHT,
+                );
+            }
+            for (keycap, label) in voice_keys.iter().zip(["Ctrl", "Shift", "Space"]) {
+                if keycap[2] > 0 && keycap[3] > 0 {
+                    draw_text(
+                        dc,
+                        label,
+                        *keycap,
+                        pal().muted_ink,
+                        cached_font(-10, FW_SEMIBOLD.0 as i32),
+                        TEXT_CENTER,
+                    );
+                }
             }
 
             let workspace = layout.workspace_card;
@@ -1339,13 +1542,14 @@ mod win_gui {
             1.0,
         );
         let text = combo_selection_text(hwnd, old_proc);
+        let font_height = if height < 32 { -12 } else { -13 };
         theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
             draw_text(
                 dc,
                 &text,
                 [12, 0, (width - 40).max(0), height],
                 pal().ink,
-                cached_font(-13, FW_NORMAL.0 as i32),
+                cached_font(font_height, FW_NORMAL.0 as i32),
                 TEXT_LEFT,
             );
         });
@@ -1398,6 +1602,67 @@ mod win_gui {
             combo_subclass_proc;
         let _ = SetWindowLongPtrW(combo, GWLP_WNDPROC, new_proc as usize as isize);
         let _ = InvalidateRect(combo, None, true);
+    }
+
+    unsafe fn create_owner_combo(
+        hinstance: HINSTANCE,
+        parent: HWND,
+        id: usize,
+        rect: [i32; 4],
+        dropdown_height: i32,
+        font_height: i32,
+    ) -> windows::core::Result<HWND> {
+        let combo = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("COMBOBOX"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WINDOW_STYLE(
+                    (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+                ),
+            rect[0],
+            rect[1],
+            rect[2],
+            dropdown_height,
+            parent,
+            HMENU(id as isize as *mut c_void),
+            hinstance,
+            None,
+        )?;
+        set_control_font(combo, font_height, FW_NORMAL.0 as i32);
+        // The selection field height fixes the closed combo height; the combo
+        // adds 6 px of frame, which the subclass paints as the field.
+        SendMessageW(
+            combo,
+            CB_SETITEMHEIGHT_MSG,
+            WPARAM((-1isize) as usize),
+            LPARAM((rect[3] - 6) as isize),
+        );
+        SendMessageW(combo, CB_SETITEMHEIGHT_MSG, WPARAM(0), LPARAM(28));
+        SendMessageW(
+            combo,
+            CB_SETDROPPEDWIDTH_MSG,
+            WPARAM(0),
+            LPARAM(rect[2] as isize),
+        );
+        install_combo_subclass(combo);
+        Ok(combo)
+    }
+
+    unsafe fn populate_voice_profiles(combo: HWND) {
+        SendMessageW(combo, CB_RESETCONTENT_MSG, WPARAM(0), LPARAM(0));
+        for label in VOICE_PROFILES {
+            let wide = to_wide(label);
+            SendMessageW(
+                combo,
+                CB_ADDSTRING_MSG,
+                WPARAM(0),
+                LPARAM(wide.as_ptr() as isize),
+            );
+        }
+        SendMessageW(combo, CB_SETCURSEL_MSG, WPARAM(0), LPARAM(0));
     }
 
     unsafe fn toggle_panel(hwnd: HWND) {
@@ -1468,6 +1733,45 @@ mod win_gui {
             let _ = SetWindowLongPtrW(button, GWLP_USERDATA, value);
             let _ = InvalidateRect(button, None, false);
         }
+    }
+
+    unsafe fn sync_voice_toggle(state: &GuiRuntime) {
+        let button = state.controls.voice_toggle;
+        set_window_string(button, state.voice_mode.label());
+        let _ = SetWindowLongPtrW(
+            button,
+            GWLP_USERDATA,
+            state.voice_mode as usize as isize,
+        );
+        let _ = InvalidateRect(button, None, false);
+    }
+
+    unsafe fn cycle_voice_mode(state: &mut GuiRuntime) {
+        state.voice_mode = state.voice_mode.next();
+        sync_voice_toggle(state);
+        append_log(state, &format!("Voice mode: {}", state.voice_mode.label()));
+        // MERGE_HOOK_P5A_VOICE: send UiCommand::VoicePttStart / VoicePttStop /
+        // UiCommand::VoiceSetMode through state.cmd_tx here once the mic and
+        // hotkey modules are merged.
+    }
+
+    unsafe fn handle_voice_profile_change(state: &mut GuiRuntime) {
+        let index = SendMessageW(
+            state.controls.voice_profile_combo,
+            CB_GETCURSEL_MSG,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .0;
+        let index = if index < 0 { 0 } else { index as usize };
+        state.voice_profile_index = index;
+        let label = VOICE_PROFILES
+            .get(state.voice_profile_index)
+            .copied()
+            .unwrap_or(VOICE_PROFILES[0]);
+        append_log(state, &format!("Voice profile: {label}"));
+        // MERGE_HOOK_P5A_VOICE: send UiCommand::VoiceSetMode with the selected
+        // subscription CLI profile through state.cmd_tx here.
     }
 
     unsafe fn push_target_choice(
@@ -1621,6 +1925,7 @@ mod win_gui {
                 let _ = ShowWindow(ghost, SW_HIDE);
             }
             set_connect_state(state, false);
+            // MERGE_HOOK_P5A_VOICE: stop/join MicCapture with UiCommand::VoicePttStop here.
             append_log(state, "Disconnected session and stopped Brain.");
             return;
         }
@@ -1779,6 +2084,8 @@ mod win_gui {
     }
 
     unsafe fn handle_ui_event(state: &mut GuiRuntime, event: UiBridgeEvent) {
+        // MERGE_HOOK_P5A_VOICE: map UiBridgeEvent::VoiceState to the overlay
+        // Recording / Transcribing states and keep the voice bar in sync here.
         match event {
             UiBridgeEvent::Connected {
                 session_id,
@@ -2052,6 +2359,8 @@ mod win_gui {
                 if wparam.0 as i32 == HOTKEY_TOGGLE_PANEL {
                     toggle_panel(hwnd);
                 }
+                // MERGE_HOOK_P5A_VOICE: route Hold Ctrl+Shift+Space edges
+                // through PttHotkeyHook (UiCommand::VoicePttStart/Stop).
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -2202,6 +2511,10 @@ mod win_gui {
                                         ID_TARGET_COMBO if code == CBN_SELCHANGE_CODE => {
                                             sync_pip_open_emphasis(state);
                                         }
+                                        ID_VOICE_PROFILE if code == CBN_SELCHANGE_CODE => {
+                                            handle_voice_profile_change(state);
+                                        }
+                                        ID_VOICE_TOGGLE => cycle_voice_mode(state),
                                         ID_REFRESH_APPS => {
                                             populate_targets(state);
                                             refresh_workspace_status(state);
@@ -2285,7 +2598,9 @@ mod win_gui {
             }
             WM_DRAWITEM => {
                 let dis = &*(lparam.0 as *const DrawItemStruct);
-                if dis.ctl_id as usize == ID_TARGET_COMBO {
+                if dis.ctl_id as usize == ID_TARGET_COMBO
+                    || dis.ctl_id as usize == ID_VOICE_PROFILE
+                {
                     draw_combo_item(dis);
                 } else {
                     draw_owner_button(dis);
@@ -2314,6 +2629,8 @@ mod win_gui {
             }
             WM_DESTROY => {
                 let taken = STATE.with(|cell| cell.borrow_mut().take());
+                // MERGE_HOOK_P5A_VOICE: stop, join and drop PttHotkeyHook and
+                // MicCapture before tearing down the panel window.
                 let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_PANEL);
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -2700,47 +3017,23 @@ mod win_gui {
             let _ = SetWindowLongPtrW(keep_awake, GWLP_USERDATA, 1);
 
             let combo_rect = layout.target_combo;
-            let target_combo = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("COMBOBOX"),
-                w!(""),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_TABSTOP
-                    | WINDOW_STYLE(
-                        (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
-                    ),
-                combo_rect[0],
-                combo_rect[1],
-                combo_rect[2],
-                280,
-                panel,
-                HMENU(ID_TARGET_COMBO as isize as *mut c_void),
-                hinstance,
-                None,
+            let target_combo =
+                create_owner_combo(hinstance, panel, ID_TARGET_COMBO, combo_rect, 280, -13)?;
+
+            let voice_toggle = button(
+                ID_VOICE_TOGGLE,
+                VoiceMicMode::Off.label(),
+                layout.voice_toggle,
             )?;
-            set_control_font(target_combo, -13, FW_NORMAL.0 as i32);
-            // The selection field height fixes the closed combo height; the
-            // combo adds 6 px of frame, which the subclass paints as the field.
-            SendMessageW(
-                target_combo,
-                CB_SETITEMHEIGHT_MSG,
-                WPARAM((-1isize) as usize),
-                LPARAM((combo_rect[3] - 6) as isize),
-            );
-            SendMessageW(
-                target_combo,
-                CB_SETITEMHEIGHT_MSG,
-                WPARAM(0),
-                LPARAM(28),
-            );
-            SendMessageW(
-                target_combo,
-                CB_SETDROPPEDWIDTH_MSG,
-                WPARAM(0),
-                LPARAM(combo_rect[2] as isize),
-            );
-            install_combo_subclass(target_combo);
+            let voice_profile_combo = create_owner_combo(
+                hinstance,
+                panel,
+                ID_VOICE_PROFILE,
+                layout.voice_profile_combo,
+                168,
+                -12,
+            )?;
+            populate_voice_profiles(voice_profile_combo);
 
             let _ = button(ID_REFRESH_APPS, "Refresh", layout.refresh_button)?;
             let pip_open_btn = button(ID_PIP_OPEN, "Open PiP", layout.open_pip_button)?;
@@ -2928,6 +3221,8 @@ mod win_gui {
                         creds_win: None,
                         mode_buttons: [mode_dry, mode_background, mode_drive],
                         target_combo,
+                        voice_toggle,
+                        voice_profile_combo,
                         provider_edit,
                         connect_btn,
                         stop_btn,
@@ -2952,6 +3247,8 @@ mod win_gui {
                     cred_edits: Vec::new(),
                     cred_present: Vec::new(),
                     mode_index: 0,
+                    voice_mode: VoiceMicMode::Off,
+                    voice_profile_index: 0,
                     drive_consent: false,
                     keep_awake: true,
                     offscreen: true,
@@ -3003,6 +3300,9 @@ mod win_gui {
                 ..Default::default()
             };
             let _ = Shell_NotifyIconW(NIM_ADD, &mut notify_data);
+            // MERGE_HOOK_P5A_VOICE: register PttHotkeyHook (Hold Ctrl+Shift+Space)
+            // and start MicCapture here; wire them to UiCommand::VoicePtt* and
+            // UiBridgeEvent::VoiceState on merge.
             let _ = RegisterHotKey(
                 panel,
                 HOTKEY_TOGGLE_PANEL,
@@ -3020,6 +3320,38 @@ mod win_gui {
                 DispatchMessageW(&message);
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn voice_mic_mode_cycles_off_ptt_live() {
+            assert_eq!(VoiceMicMode::Off.label(), "Mic · Off");
+            assert_eq!(VoiceMicMode::Ptt.label(), "Mic · PTT");
+            assert_eq!(VoiceMicMode::Live.label(), "Mic · Live");
+            assert_eq!(VoiceMicMode::Off.next(), VoiceMicMode::Ptt);
+            assert_eq!(VoiceMicMode::Ptt.next(), VoiceMicMode::Live);
+            assert_eq!(VoiceMicMode::Live.next(), VoiceMicMode::Off);
+            assert_eq!(VoiceMicMode::from_userdata(0), VoiceMicMode::Off);
+            assert_eq!(VoiceMicMode::from_userdata(1), VoiceMicMode::Ptt);
+            assert_eq!(VoiceMicMode::from_userdata(2), VoiceMicMode::Live);
+        }
+
+        #[test]
+        fn voice_profiles_match_subscription_cli_options() {
+            assert_eq!(
+                VOICE_PROFILES,
+                [
+                    "Fast-Lane Only (0 Quota)",
+                    "Claude Haiku (CLI Sub)",
+                    "AGY Hydrogen (CLI Sub)",
+                    "Pi Fast (RPC)",
+                    "Dictate to Active Chat",
+                ]
+            );
         }
     }
 }
