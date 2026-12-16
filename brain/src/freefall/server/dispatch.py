@@ -12,6 +12,7 @@ from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import MUTATING, POINTER, Command, Target, parse_line
 from ..safety.gate import SafetyGate
+from ..trace import current_trace
 
 
 def target(cmd, frame):
@@ -538,6 +539,11 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
+        trace = current_trace()
+        if trace is not None:
+            now = self.clock.now()
+            trace.note(frame_seq=frame.seq, frame_t=round(frame.t, 3))
+            trace.add_ms("frame_age_ms", max(0.0, (now - frame.t) * 1000.0))
         commands = [
             parse_line(line, width=frame.width, height=frame.height) for line in lines
         ]
