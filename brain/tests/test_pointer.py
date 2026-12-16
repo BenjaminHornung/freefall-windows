@@ -1118,3 +1118,75 @@ def test_doctor_dexter_hint_uses_fp8_and_cuda_graphs(monkeypatch):
     assert "--quantize fp8_w8a8 --cuda-graphs" in fix
     assert "bf16" not in fix
 
+
+def test_router_accepts_ground_click_when_uia_changes_outside_click_box():
+    from freefall.point.router import DualLanePointer
+
+    def solid_jpeg(width=240, height=160, color=(40, 40, 40), patch=None):
+        img = Image.new("RGB", (width, height), color)
+        if patch is not None:
+            x0, y0, x1, y1, pcolor = patch
+            for px in range(x0, x1):
+                for py in range(y0, y1):
+                    img.putpixel((px, py), pcolor)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    class CoordGround:
+        def __init__(self, x: int, y: int):
+            self.x = x
+            self.y = y
+            self.calls = 0
+
+        async def point(self, instruction, *, frames, dispatch, should_stop=lambda: False, stop_after_press=False):
+            self.calls += 1
+            await dispatch(f"click {self.x} {self.y}")
+            res = PointResult("done", "", lines=[f"click {self.x} {self.y}"], lane="ground")
+            res.x = self.x
+            res.y = self.y
+            return res
+
+    before_jpg = solid_jpeg()
+    after_jpg = solid_jpeg(patch=(10, 60, 40, 90, (220, 20, 20)))
+
+    ring1 = FrameRing()
+    ring1.push(Frame(before_jpg, 240, 160, 0.0, changed=True))
+    ui_calls = []
+
+    async def ui_changed(fresh: bool):
+        ui_calls.append(fresh)
+        return (("e1", "Farbe 1: Schwarz"),) if not fresh else (("e1", "Farbe 1: Dunkelrot"),)
+
+    ground1 = CoordGround(200, 80)
+    dexter1 = FakeLane(lines=["click 200 80"], lane="dexter")
+    router1 = DualLanePointer(ground1, dexter1, verify_change=True, verify_timeout_s=0.1, ui_snapshot_fn=ui_changed)
+
+    async def dispatch1(line):
+        ring1.push(Frame(after_jpg, 240, 160, 0.1, changed=True))
+        return True
+
+    res1 = asyncio.run(router1.point("Click the dark red swatch", frames=ring1, dispatch=dispatch1))
+    assert res1.lane == "ground"
+    assert dexter1.calls == []
+    assert ui_calls == [False, True]
+
+    ring2 = FrameRing()
+    ring2.push(Frame(before_jpg, 240, 160, 0.0, changed=True))
+
+    async def ui_unchanged(fresh: bool):
+        return (("e1", "Farbe 1: Schwarz"),)
+
+    ground2 = CoordGround(200, 80)
+    dexter2 = FakeLane(lines=["click 200 80"], lane="dexter")
+    router2 = DualLanePointer(ground2, dexter2, verify_change=True, verify_timeout_s=0.1, ui_snapshot_fn=ui_unchanged)
+
+    async def dispatch2(line):
+        ring2.push(Frame(after_jpg, 240, 160, 0.1, changed=True))
+        return True
+
+    res2 = asyncio.run(router2.point("Click the dark red swatch", frames=ring2, dispatch=dispatch2))
+    assert res2.lane == "dexter"
+    assert len(dexter2.calls) == 1
+
+

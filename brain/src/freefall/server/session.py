@@ -667,6 +667,24 @@ class Session:
         for t in self.tasks.list():
             await self.emit("task.updated", **self.describe(t))
 
+    async def _pointer_ui_snapshot(self, fresh: bool = False) -> tuple[tuple[str, str, str, str], ...] | None:
+        """Compact UIA fingerprint for verifying clicks that update a remote control (e.g. Paint Color 1)."""
+        try:
+            elements = await self.ax_query(fresh=fresh)
+        except Exception:
+            return None
+        if not elements:
+            return None
+        return tuple(
+            (
+                str(e.get("id") or ""),
+                str(e.get("role") or ""),
+                str(e.get("title") or ""),
+                str(e.get("value") or ""),
+            )
+            for e in elements
+        )
+
     def pointer(self):
         """The pointer lane, only for a session scoped to one target app."""
         if not self.cfg.pointer or not self.target_app or (self.local and not self.consent):
@@ -675,6 +693,8 @@ class Session:
             from ..point import get_pointer
 
             self._pointer = get_pointer(self.cfg.pointer, self.cfg, persistent=True)
+            if self._pointer is not None and hasattr(self._pointer, "ui_snapshot_fn"):
+                self._pointer.ui_snapshot_fn = self._pointer_ui_snapshot
         return self._pointer
 
     def brain(self, provider=None, decider=None, planning=False):

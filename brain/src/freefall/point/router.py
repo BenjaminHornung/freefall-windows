@@ -120,6 +120,7 @@ class DualLanePointer:
         fallback: str = "dexter",
         verify_change: bool = True,
         verify_timeout_s: float = VERIFY_TIMEOUT_S,
+        ui_snapshot_fn: Callable[[bool], Awaitable[object]] | None = None,
     ):
         self.ground = ground
         self.dexter = dexter
@@ -127,6 +128,7 @@ class DualLanePointer:
         self.fallback = (fallback or "off").strip().lower()
         self.verify_change = bool(verify_change)
         self.verify_timeout_s = float(verify_timeout_s)
+        self.ui_snapshot_fn = ui_snapshot_fn
 
     async def close(self) -> None:
         for lane in (self.ground, self.dexter):
@@ -223,6 +225,11 @@ class DualLanePointer:
 
         presses_before = presses
         before_frame = frames.newest()
+        before_ui = (
+            await self._safe_ui_snapshot(fresh=False)
+            if (self.verify_change and not stop_after_press and self.ui_snapshot_fn is not None)
+            else None
+        )
         ground_result = await call_ground(dispatch)
 
         if ground_result.status not in ("done", "pressed"):
@@ -237,26 +244,40 @@ class DualLanePointer:
             self.verify_change
             and clicked
             and not stop_after_press
-            and not await self._click_verified(frames, before_frame, ground_result)
+            and not await self._click_verified(frames, before_frame, ground_result, before_ui)
         ):
             if self.fallback == "dexter" and self.dexter is not None and presses < self.max_presses and not should_stop():
                 return await call_dexter(dispatch, ground_result, reason="ground click changed no frame")
             return ground_result
         return ground_result
 
-    async def _click_verified(self, frames, before, result: PointResult) -> bool:
-        after = await self._changed_frame(frames, before)
-        if after is None or before is None:
-            return False
-        x = getattr(result, "x", None)
-        y = getattr(result, "y", None)
-        if x is None or y is None:
-            return True  # coordinates unavailable: global change check already passed
+    async def _safe_ui_snapshot(self, *, fresh: bool) -> object | None:
+        if self.ui_snapshot_fn is None:
+            return None
         try:
-            return local_click_region_changed(before.jpeg, after.jpeg, int(x), int(y))
+            return await asyncio.wait_for(self.ui_snapshot_fn(fresh), timeout=0.6)
         except Exception:
-            logger.debug("local click verification failed; using global change", exc_info=True)
-            return True
+            logger.debug("pointer UI snapshot failed; continuing without UI diff", exc_info=True)
+            return None
+
+    async def _click_verified(self, frames, before, result: PointResult, before_ui: object | None = None) -> bool:
+        after = await self._changed_frame(frames, before)
+        if after is not None and before is not None:
+            x = getattr(result, "x", None)
+            y = getattr(result, "y", None)
+            if x is None or y is None:
+                return True  # coordinates unavailable: global change check already passed
+            try:
+                if local_click_region_changed(before.jpeg, after.jpeg, int(x), int(y)):
+                    return True
+            except Exception:
+                logger.debug("local click verification failed; using global change", exc_info=True)
+                return True
+        if before_ui is not None:
+            after_ui = await self._safe_ui_snapshot(fresh=True)
+            if after_ui is not None and after_ui != before_ui:
+                return True
+        return False
 
     async def _changed_frame(self, frames, before):
         if before is None:
