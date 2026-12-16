@@ -28,7 +28,12 @@ from freefall.point import PointerError, get_pointer, guard_for, pointer_url
 from freefall.point.dexter import DexterPointer, PointResult, cleartext_remote, normalize_instruction, probe
 from freefall.point.gestures import Gesture, Lane, classify
 from freefall.point.grounder import GroundPointer, check_ground_url, click_line
-from freefall.point.router import DualLanePointer, wants_dexter
+from freefall.point.router import (
+    DualLanePointer,
+    local_click_region_changed,
+    route_instruction,
+    wants_dexter,
+)
 from freefall.point.wire import Rect, WireError, decode
 from freefall.privacy import box_around
 from freefall.providers.fake import FakeProvider
@@ -636,6 +641,139 @@ def test_auto_routes_servo_instructions_to_dexter_without_touching_ground(instru
     assert result.status == "done" and lines == ["drag 10 10 50 50"]
 
 
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "scroll down",
+        "scroll bis Ende",
+        "Scrolle nach unten",
+        "hover over the File menu",
+        "Move the mouse to the Save icon",
+        "Ziehe den Regler nach rechts",
+        "Verschiebe das Fenster",
+        "Schieberegler auf 50",
+        "drag the slider",
+        "draw a house",
+    ],
+)
+def test_auto_rejects_continuous_nonclick_instructions_to_dexter(instruction):
+    ground = FakeLane(["click 10 10"], lane="ground")
+    dexter = FakeLane(["click 40 50"], lane="dexter")
+    router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    result = asyncio.run(
+        router.point(instruction, frames=ring_with(masked_jpeg()), dispatch=dispatch)
+    )
+    assert wants_dexter(instruction) and route_instruction(instruction) == "dexter"
+    assert ground.calls == [] and dexter.calls == [instruction]
+    assert lines == ["click 40 50"] and result.lane == "dexter"
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        'Click the "Draw" tab',
+        'Click the "Connect" button',
+        'Click the "Scroll" button',
+        'Klicke auf "Speichern"',
+        "Double-click the Paint icon",
+        "Rechtsklick auf die Taskleiste",
+        "\u00d6ffne Einstellungen",
+    ],
+)
+def test_auto_accepts_discrete_click_verbs_and_strips_quoted_labels(instruction):
+    ground = FakeLane(["click 20 30"], lane="ground")
+    dexter = FakeLane(["click 40 50"], lane="dexter")
+    router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+    ring = ring_with(masked_jpeg())
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        if len(lines) == 1:
+            ring.push(Frame(masked_jpeg(), W, H, 1.0), seq=2)
+        return True
+
+    result = asyncio.run(router.point(instruction, frames=ring, dispatch=dispatch))
+    assert route_instruction(instruction) == "ground" and not wants_dexter(instruction)
+    assert ground.calls == [instruction] and dexter.calls == []
+    assert lines == ["click 20 30"] and result.lane == "ground"
+
+
+def _jpeg(im: Image.Image, quality: int = 85) -> bytes:
+    buf = BytesIO()
+    im.save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def test_local_click_region_changed_ignores_distant_clock_tick_and_sees_click_box():
+    base = Image.new("RGB", (320, 240), (40, 90, 180))
+    far = base.copy()
+    far.paste((250, 250, 250), (0, 0, 24, 24))  # ticking corner clock
+    local = base.copy()
+    local.paste((250, 250, 250), (140, 100, 180, 140))  # inside +/-48 px of (160, 120)
+
+    before, distant, changed = _jpeg(base), _jpeg(far), _jpeg(local)
+    assert local_click_region_changed(before, distant, 160, 120) is False
+    assert local_click_region_changed(before, changed, 160, 120) is True
+
+
+def test_dual_lane_verifies_click_box_not_global_frame_changes():
+    base = Image.new("RGB", (W, H), (40, 90, 180))
+    far = base.copy()
+    far.paste((250, 250, 250), (0, 0, 24, 24))
+    local = base.copy()
+    local.paste((250, 250, 250), (150, 110, 175, 135))
+    before, distant, changed = _jpeg(base), _jpeg(far), _jpeg(local)
+
+    class ClickLane(FakeLane):
+        def __init__(self, lines=()):
+            super().__init__(lines, lane="ground")
+            self.x = 160
+            self.y = 120
+
+        async def point(self, instruction, *, frames, dispatch, should_stop=lambda: False,
+                        stop_after_press=False):
+            result = await super().point(
+                instruction,
+                frames=frames,
+                dispatch=dispatch,
+                should_stop=should_stop,
+                stop_after_press=stop_after_press,
+            )
+            result.x, result.y = self.x, self.y
+            return result
+
+    async def verify(after_jpeg):
+        ground = ClickLane(["click 160 120"])
+        dexter = FakeLane(["click 40 50"], lane="dexter")
+        router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+        ring = ring_with(before)
+        lines = []
+
+        async def dispatch(line):
+            lines.append(line)
+            if len(lines) == 1:
+                ring.push(Frame(after_jpeg, W, H, 1.0), seq=2)
+            return True
+
+        result = await router.point("Click Save", frames=ring, dispatch=dispatch)
+        return ground, dexter, lines, result
+
+    ground, dexter, lines, result = asyncio.run(verify(distant))
+    assert ground.calls == ["Click Save"] and dexter.calls == ["Click Save"]
+    assert lines == ["click 160 120", "click 40 50"] and result.lane == "dexter"
+
+    ground, dexter, lines, result = asyncio.run(verify(changed))
+    assert ground.calls == ["Click Save"] and dexter.calls == []
+    assert lines == ["click 160 120"] and result.lane == "ground"
+
+
 def test_auto_click_routes_to_ground_and_skips_dexter_when_frame_changes():
     ground = FakeLane(["click 20 30"], lane="ground")
     dexter = FakeLane(["click 40 50"], lane="dexter")
@@ -814,9 +952,13 @@ def test_ground_pointer_posts_authenticated_frame_and_infers_click(monkeypatch):
     result = asyncio.run(go())
     assert len(seen) == 1
     assert result.status == "done" and result.lane == "ground"
+    assert result.x == 25 and result.y == 35
     assert lines == ["double 25 35"] and result.lines == ["double 25 35"]
     assert result.steps == 1 and result.inference_ms == [12.5]
     assert click_line("Right-click the row", 4, 5) == "click 4 5 right"
+    assert click_line("right-click the row", 4, 5) == "click 4 5 right"
+    assert click_line("Doppelklick auf das Symbol", 7, 8) == "double 7 8"
+    assert click_line("Rechtsklick auf die Taskleiste", 9, 10) == "click 9 10 right"
 
 
 def test_ground_pointer_maps_failure_responses_and_guard_refusal():
@@ -959,4 +1101,20 @@ def test_mcp_point_lane_parameter_emits_via_prefix_and_keeps_default_line():
     assert bridge.calls[0][0] == "act"
     assert bridge.calls[0][1]["lines"] == ['point via=ground "Click \\"Save\\""']
     assert bridge.calls[1][1]["lines"] == ['point "Click \\"Save\\""']
+
+
+def test_doctor_dexter_hint_uses_fp8_and_cuda_graphs(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    async def down(url, key):
+        raise PointerError("cannot reach it")
+
+    line, fix = pointer_check(
+        Config(pointer="dexter", dexter_url="ws://127.0.0.1:8770/ws"), probe=down
+    )
+    assert "NOT REACHABLE" in line and fix is not None
+    assert "--quantize fp8_w8a8 --cuda-graphs" in fix
+    assert "bf16" not in fix
 

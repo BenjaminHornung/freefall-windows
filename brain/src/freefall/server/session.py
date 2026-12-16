@@ -1295,23 +1295,27 @@ class Session:
             await self.publish_tasks()
 
     async def steer(self, text: str) -> dict:
-        """Queue a mid-flight correction and interrupt the batch in flight.
+        """Queue a correction and cancel the active batch, if there is one.
 
-        The queued text is consumed by the next `brain()` build, so "use the
-        other window" reaches the very next step instead of waiting for the
-        running plan to finish on its own.
+        Steering never auto-restarts a cancelled batch. The note stays queued
+        even when no task was running, and the next `brain()` build consumes
+        it as a prompt hint so "use the other window" reaches the next step.
         """
         instruction = str(text or "").strip()
         if not instruction:
             raise ValueError("steer requires text")
         queued = instruction[:500]
         self._pending_steer.append(queued)
-        interrupted = await self._cancel_active_job()
-        self._record_steer(queued, interrupted)
+        cancelled_active = await self._cancel_active_job()
+        self._record_steer(queued, cancelled_active)
         return {
             "ok": True,
+            "queued": True,
+            "restarted": False,
+            "cancelled_active": cancelled_active,
+            # Backward-compatible names for existing control-socket callers.
             "steered": queued,
-            "interrupted": interrupted,
+            "interrupted": cancelled_active,
             "pending": len(self._pending_steer),
         }
 
@@ -1345,8 +1349,14 @@ class Session:
         finally:
             self.stopping = False
 
-    def _record_steer(self, instruction: str, interrupted: bool) -> None:
-        detail = {"op": "steer", "steer": instruction, "interrupted": interrupted}
+    def _record_steer(self, instruction: str, cancelled_active: bool) -> None:
+        detail = {
+            "op": "steer",
+            "steer": instruction,
+            "interrupted": cancelled_active,
+            "cancelled_active": cancelled_active,
+            "restarted": False,
+        }
         summary = f"steer: {instruction}"
         try:
             self.record_activity("system", "steer", summary, detail=detail)

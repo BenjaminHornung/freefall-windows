@@ -222,6 +222,9 @@ def test_steer_interrupts_the_active_batch_queues_text_and_records_the_ledger():
             result = await sess.call("steer", text="use the other window")
 
             assert result["ok"] is True
+            assert result["queued"] is True
+            assert result["restarted"] is False
+            assert result["cancelled_active"] is True
             assert result["interrupted"] is True
             assert result["steered"] == "use the other window"
             assert result["pending"] == 1
@@ -241,7 +244,11 @@ def test_steer_interrupts_the_active_batch_queues_text_and_records_the_ledger():
 
             # A second steer reaches the next brain build as a prompt hint.
             second = await sess.call("steer", text="nimm das andere Fenster")
+            assert second["queued"] is True
+            assert second["restarted"] is False
+            assert second["cancelled_active"] is False
             assert second["interrupted"] is False, "nothing was running any more"
+            assert sess._pending_steer == ["nimm das andere Fenster"], "queued note survives idle steer"
             brain = sess.brain()
             assert any("nimm das andere Fenster" in hint for hint in brain.hints)
             assert sess.consume_steering() == []
@@ -268,6 +275,50 @@ def test_steer_needs_no_action_lease_while_a_job_holds_it():
             assert sess.consume_steering() == ["stop using that menu"]
         finally:
             token.release()
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_mcp_act_forwards_verify_inline_and_keeps_exactly_14_tools():
+    from freefall.mcp import build
+
+    class LocalBridge:
+        def __init__(self, session: Session):
+            self.session = session
+            self.calls: list[tuple[str, dict]] = []
+
+        async def call(self, op, **args):
+            self.calls.append((op, dict(args)))
+            return await self.session.call(op, **args)
+
+        async def close(self):
+            pass
+
+    async def _run():
+        sess, _ = _online_session(
+            [[_swatch("Farbe 1: Schwarz")], [_swatch("Farbe 1: Gr\u00fcn")]]
+        )
+        bridge = LocalBridge(sess)
+        server = build(bridge)
+        try:
+            assert len(server._tool_manager._tools) == 14
+            act = server._tool_manager._tools["freefall_act"].fn
+
+            payload = await act(lines=["wait 10"], verify_inline=True, wait_change_ms=0)
+            assert bridge.calls[-1][0] == "act"
+            assert bridge.calls[-1][1]["verify_inline"] is True
+            assert isinstance(payload, dict)
+            assert payload["results"] == ["wait 10 (ok)"]
+            assert payload["verify"]["changed"] is True
+            assert payload["verify"]["ui_diff"]["changed"] == [
+                "Farbe 1: Schwarz -> Farbe 1: Gr\u00fcn"
+            ]
+
+            plain = await act(lines=["wait 10"], wait_change_ms=0)
+            assert bridge.calls[-1][1]["verify_inline"] is False
+            assert plain == ["wait 10 (ok)"]
+        finally:
             await sess.close()
 
     asyncio.run(_run())
