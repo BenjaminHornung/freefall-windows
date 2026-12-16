@@ -68,6 +68,16 @@ PEAK_ESTIMATES_MB: dict[tuple[str, str], int] = {
     ("dexter", "fp8_w8a8"): 3400,
     ("dexter", "int8"): 3200,
     ("dexter", "none"): 3800,
+    # Deixis runs in a supervised llama-server child, so the row is the whole
+    # VRAM the lane costs: Q4_K_M weights plus the Q8_0 vision projector. The
+    # parent process never allocates it, which is why every quantize mode of the
+    # same GGUF reports one number; `q4_k_m` is the file the lane actually loads.
+    ("deixis-0.8b", "none"): 1150,
+    ("deixis-0.8b", "int8"): 1150,
+    ("deixis-0.8b", "q4_k_m"): 1150,
+    ("deixis", "none"): 1150,
+    ("deixis", "int8"): 1150,
+    ("deixis", "q4_k_m"): 1150,
 }
 
 HOLO_FORCED_PREFIX = '{"x":'
