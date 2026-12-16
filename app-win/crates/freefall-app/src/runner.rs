@@ -285,6 +285,94 @@ pub fn read_all_credential_statuses() -> Vec<(&'static str, bool)> {
         .collect()
 }
 
+fn effective_capture_screen_rect(
+    screen_rect: Option<[i32; 4]>,
+    fallback: &DisplayMapping,
+) -> [i32; 4] {
+    if let Some(sr) = screen_rect {
+        if sr[2] > 0 && sr[3] > 0 {
+            return sr;
+        }
+    }
+    let scale = fallback.scale.max(0.1);
+    [
+        (fallback.origin_x * scale).round() as i32,
+        (fallback.origin_y * scale).round() as i32,
+        (fallback.width_pt * scale).round().max(1.0) as i32,
+        (fallback.height_pt * scale).round().max(1.0) as i32,
+    ]
+}
+
+/// Builds a `DisplayMapping` whose origin and physical dimensions match the exact
+/// screen rect covered by the current captured frame (`[0..shot_w, 0..shot_h]`).
+/// When `target_app` window capture is active (`screen_rect = Some(win_rect)`),
+/// Drive clicks and Deixis `point` clicks map directly into that window rect
+/// instead of the full monitor.
+fn mapping_for_captured_frame(
+    active_display_id: u32,
+    screen_rect: Option<[i32; 4]>,
+    fallback: DisplayMapping,
+    shot_w: u32,
+    shot_h: u32,
+) -> DisplayMapping {
+    if let Some([sx, sy, sw, sh]) = screen_rect {
+        if sw > 0 && sh > 0 {
+            return DisplayMapping {
+                display_id: active_display_id,
+                origin_x: f64::from(sx),
+                origin_y: f64::from(sy),
+                width_pt: f64::from(sw),
+                height_pt: f64::from(sh),
+                scale: 1.0,
+                shot_w: shot_w.max(1),
+                shot_h: shot_h.max(1),
+            };
+        }
+    }
+    DisplayMapping {
+        shot_w: shot_w.max(1),
+        shot_h: shot_h.max(1),
+        ..fallback
+    }
+}
+
+/// Scales physical window-relative UIA element boxes into the current captured
+/// frame's pixel space (`shot_w x shot_h`) so UIA, OCR, Set-of-Mark, `click ui:`,
+/// and Deixis-0.8B all share one exact coordinate space.
+fn scale_ax_elements_to_frame(
+    elements: &mut [AxElement],
+    win_origin: [i32; 4],
+    screen_rect: [i32; 4],
+    shot_w: u32,
+    shot_h: u32,
+) {
+    if screen_rect[2] <= 0 || screen_rect[3] <= 0 || shot_w == 0 || shot_h == 0 {
+        return;
+    }
+    let scale_x = f64::from(shot_w) / f64::from(screen_rect[2]);
+    let scale_y = f64::from(shot_h) / f64::from(screen_rect[3]);
+    let offset_x = win_origin[0] - screen_rect[0];
+    let offset_y = win_origin[1] - screen_rect[1];
+    for el in elements.iter_mut() {
+        let fx = (f64::from(offset_x + el.x) * scale_x).round() as i32;
+        let fy = (f64::from(offset_y + el.y) * scale_y).round() as i32;
+        let fw = if el.w > 0 {
+            (f64::from(el.w) * scale_x).round().max(1.0) as i32
+        } else {
+            0
+        };
+        let fh = if el.h > 0 {
+            (f64::from(el.h) * scale_y).round().max(1.0) as i32
+        } else {
+            0
+        };
+        el.x = fx;
+        el.y = fy;
+        el.w = fw;
+        el.h = fh;
+    }
+}
+
 fn display_work_area(display_id: Option<u32>, active_display_id: u32) -> (i32, i32, i32, i32) {
     let target_id = display_id.unwrap_or(active_display_id);
     if let Some(d) = freefall_win_sys::displays::cached_display_details()
@@ -1754,7 +1842,7 @@ pub async fn run_client_session(
                             let _ = ui_tx.send(UiBridgeEvent::Label(label));
                         }
                         BrainEvent::Commands { cmds, .. } => {
-                            let mapping = freefall_win_sys::displays::cached_display_mapping(
+                            let display_fallback = freefall_win_sys::displays::cached_display_mapping(
                                 active_display.id,
                                 last_shot.0,
                                 last_shot.1,
@@ -1769,6 +1857,18 @@ pub async fn run_client_session(
                                 shot_w: last_shot.0.max(1),
                                 shot_h: last_shot.1.max(1),
                             });
+                            let captured_rect = shared_cap
+                                .latest_raw_for_ocr
+                                .lock()
+                                .ok()
+                                .and_then(|slot| slot.as_ref().and_then(|f| f.screen_rect));
+                            let mapping = mapping_for_captured_frame(
+                                active_display.id,
+                                captured_rect,
+                                display_fallback,
+                                last_shot.0,
+                                last_shot.1,
+                            );
                             let mut results = Vec::with_capacity(cmds.len());
                             let mut any_input = false;
                             for cmd in cmds {
@@ -2342,12 +2442,45 @@ pub async fn run_client_session(
                                     );
                                 }
                             }
+                            let mut wire_elements = snap.elements;
+                            if last_shot.0 > 0 && last_shot.1 > 0 && !wire_elements.is_empty() {
+                                let display_fallback =
+                                    freefall_win_sys::displays::cached_display_mapping(
+                                        active_display.id,
+                                        last_shot.0,
+                                        last_shot.1,
+                                    )
+                                    .unwrap_or_else(|| DisplayMapping {
+                                        display_id: active_display.id,
+                                        origin_x: active_display.origin[0],
+                                        origin_y: active_display.origin[1],
+                                        width_pt: active_display.width_pt,
+                                        height_pt: active_display.height_pt,
+                                        scale: active_display.scale,
+                                        shot_w: last_shot.0.max(1),
+                                        shot_h: last_shot.1.max(1),
+                                    });
+                                let captured_rect = shared_cap
+                                    .latest_raw_for_ocr
+                                    .lock()
+                                    .ok()
+                                    .and_then(|slot| slot.as_ref().and_then(|f| f.screen_rect));
+                                let sr =
+                                    effective_capture_screen_rect(captured_rect, &display_fallback);
+                                scale_ax_elements_to_frame(
+                                    &mut wire_elements,
+                                    win_origin,
+                                    sr,
+                                    last_shot.0,
+                                    last_shot.1,
+                                );
+                            }
                             handle
                                 .send_ax_result(AxResultData {
                                     query_id,
                                     windows: snap.windows,
                                     frame: snap.frame,
-                                    elements: snap.elements,
+                                    elements: wire_elements,
                                     age_ms: Some(age_ms),
                                     seq: Some(seq),
                                 })
@@ -3553,6 +3686,86 @@ mod settle_sampling_tests {
         assert_eq!(tracker.update(150, false), SettleOutcome::Waiting);
         assert_eq!(tracker.update(179, false), SettleOutcome::Waiting);
         assert_eq!(tracker.update(181, false), SettleOutcome::Settled);
+    }
+
+    #[test]
+    fn window_scoped_capture_maps_drive_clicks_into_window_rect_not_full_display() {
+        let display_fallback = DisplayMapping {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width_pt: 1536.0,
+            height_pt: 960.0,
+            scale: 1.25,
+            shot_w: 1024,
+            shot_h: 640,
+        };
+        let win_rect = [240, 126, 1440, 900];
+        let mapping = mapping_for_captured_frame(1, Some(win_rect), display_fallback, 1024, 640);
+
+        // Top-left of window-captured frame must land at window origin (240, 126), not display (0, 0).
+        let (tl_x, tl_y) = mapping.to_physical_px(0.0, 0.0);
+        assert!((tl_x - 241).abs() <= 2, "expected ~240, got {tl_x}");
+        assert!((tl_y - 127).abs() <= 2, "expected ~126, got {tl_y}");
+
+        // Center of 1024x640 frame must land at window center (240 + 720 = 960, 126 + 450 = 576).
+        let (cx, cy) = mapping.to_physical_px(512.0, 320.0);
+        assert!((cx - 960).abs() <= 2, "expected ~960, got {cx}");
+        assert!((cy - 576).abs() <= 2, "expected ~576, got {cy}");
+
+        // Full-display capture (screen_rect = None) retains display mapping.
+        let full_mapping = mapping_for_captured_frame(1, None, display_fallback, 1024, 640);
+        let (fx, fy) = full_mapping.to_physical_px(512.0, 320.0);
+        assert!((fx - 960).abs() <= 2, "expected ~960, got {fx}");
+        assert!((fy - 600).abs() <= 2, "expected ~600, got {fy}");
+    }
+
+    #[test]
+    fn ax_query_scales_physical_uia_boxes_into_frame_space_and_roundtrips_drive_click() {
+        let mut el = AxElement {
+            id: "e1".into(),
+            role: "Button".into(),
+            title: "Als Tabelle formatieren".into(),
+            description: String::new(),
+            value: String::new(),
+            x: 914,
+            y: 134,
+            w: 60,
+            h: 48,
+            patterns: vec!["invoke".into()],
+            enabled: Some(true),
+        };
+        let win_rect = [240, 126, 1440, 900];
+        let full_screen = [0, 0, 1920, 1200];
+
+        // Case 1: full-display capture (1920x1200 -> 1024x640) with centered Excel window.
+        let mut full_els = vec![el.clone()];
+        scale_ax_elements_to_frame(&mut full_els, win_rect, full_screen, 1024, 640);
+        let full_cx = full_els[0].x + full_els[0].w / 2;
+        let full_cy = full_els[0].y + full_els[0].h / 2;
+        let full_mapping = DisplayMapping {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width_pt: 1536.0,
+            height_pt: 960.0,
+            scale: 1.25,
+            shot_w: 1024,
+            shot_h: 640,
+        };
+        let (phys_x, phys_y) = full_mapping.to_physical_px(f64::from(full_cx), f64::from(full_cy));
+        let expected_phys_x = win_rect[0] + el.x + el.w / 2;
+        let expected_phys_y = win_rect[1] + el.y + el.h / 2;
+        assert!((phys_x - expected_phys_x).abs() <= 3, "full roundtrip x: {phys_x} vs {expected_phys_x}");
+        assert!((phys_y - expected_phys_y).abs() <= 3, "full roundtrip y: {phys_y} vs {expected_phys_y}");
+
+        // Case 2: window-scoped capture (1920x1140 -> 1024x608) scales by 1024/1920 = 0.5333.
+        let xl_rect = [0, 0, 1920, 1140];
+        scale_ax_elements_to_frame(std::slice::from_mut(&mut el), xl_rect, xl_rect, 1024, 608);
+        assert!((el.x - 487).abs() <= 1, "expected ~487, got {}", el.x);
+        assert!((el.y - 71).abs() <= 1, "expected ~71, got {}", el.y);
+        assert!((el.w - 32).abs() <= 1, "expected ~32, got {}", el.w);
+        assert!((el.h - 26).abs() <= 1, "expected ~26, got {}", el.h);
     }
 }
 
