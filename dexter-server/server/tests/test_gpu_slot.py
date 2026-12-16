@@ -10,6 +10,7 @@ import base64
 import contextlib
 import socket
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -22,6 +23,8 @@ from aiohttp import web
 from click.testing import CliRunner
 
 import dexter_server
+from dexter_model import grounder as grounder_module
+from dexter_server import gpu_slot as gpu_slot_module
 from dexter_server import runner as runner_module
 from dexter_server import server as cli
 from dexter_server.config import GROUND_ROUTE, HEALTH_ROUTE
@@ -34,6 +37,7 @@ from dexter_server.gpu_slot import (
     device_total_mb,
     lane_peak_estimates_mb,
     peak_reserved_mb,
+    resolve_quantize,
     validate_lane_budget,
 )
 from dexter_server.runner import Fire, FireResult, ModelDirError, ModelRunner, Runner
@@ -309,6 +313,49 @@ def test_a_dexter_fire_holds_the_slot_until_its_step_is_done():
     asyncio.run(scenario())
 
 
+def test_a_cancelled_step_keeps_the_slot_until_its_thread_returns():
+    slot, log, dexter, ground = two_lane_slot(timeout_s=0.01)
+    entered = threading.Event()
+    release = threading.Event()
+    steps: list[str] = []
+
+    def slow_step() -> str:
+        steps.append("running")
+        entered.set()
+        assert release.wait(timeout=10.0)
+        return "actions"
+
+    async def scenario() -> None:
+        executor = ThreadPoolExecutor(max_workers=1)
+        step = asyncio.create_task(slot.run_in_executor("dexter", executor, slow_step))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            assert slot.active == "dexter"
+            step.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await step
+            # The worker thread is still inside the step, so ground must neither
+            # take the slot nor sleep dexter while its kernel is running.
+            with pytest.raises(SlotBusyError):
+                with slot.acquire("ground"):
+                    pass
+            assert log == ["dexter.wake"]
+
+            release.set()
+            deadline = time.monotonic() + 5.0
+            while slot.active is not None and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            with slot.acquire("ground") as lease:
+                assert lease.slept == ("dexter",)
+        finally:
+            release.set()
+            executor.shutdown(wait=True)
+        assert steps == ["running"]
+        assert log == ["dexter.wake", "dexter.sleep", "ground.wake"]
+
+    asyncio.run(scenario())
+
+
 def test_ui_venus_bf16_is_refused_before_anything_is_woken():
     log: list[str] = []
     ground = RecordingRunner("ground", log)
@@ -445,6 +492,20 @@ def test_lane_peak_estimates_follow_the_lane_defaults():
     }
 
 
+def test_the_slot_and_the_grounder_read_one_peak_table():
+    assert gpu_slot_module.PEAK_ESTIMATES_MB is grounder_module.PEAK_ESTIMATES_MB
+
+
+def test_quantize_auto_picks_fp8_only_on_a_small_cuda_card():
+    assert resolve_quantize("cuda:0", "auto", 6144.0) == "fp8_w8a8"
+    assert resolve_quantize("auto", "auto", 6000.0) == "fp8_w8a8"
+    assert resolve_quantize("cuda:0", "auto", 24564.0) == "none"
+    assert resolve_quantize("cuda:0", "auto", None) == "none"
+    assert resolve_quantize("cpu", "auto", 6144.0) == "none"
+    assert resolve_quantize("cuda:0", "int8", 6144.0) == "int8"
+    assert resolve_quantize("cuda:0", "none", 6144.0) == "none"
+
+
 def test_an_unknown_lane_is_refused():
     slot, log, dexter, ground = two_lane_slot()
     with pytest.raises(ValueError, match="is not served"):
@@ -540,6 +601,63 @@ def test_ground_refuses_a_bad_request_without_waking_anything():
                 )
                 assert bad_confidence.status == 400
         assert fake.requests == []
+
+    asyncio.run(scenario())
+
+
+def test_ground_holds_the_slot_while_its_inference_thread_runs():
+    class SlowGround(FakeGroundRunner):
+        def __init__(self) -> None:
+            super().__init__(result=ground_result())
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def run(self, request):
+            self.entered.set()
+            assert self.release.wait(timeout=10.0)
+            return super().run(request)
+
+    async def scenario() -> None:
+        slot, log, dexter, ground = two_lane_slot(timeout_s=0.01)
+        fake = SlowGround()
+        slot.register("ground", fake)
+        app = build_app(slot, fake)
+        port = free_port()
+        url = f"http://127.0.0.1:{port}{GROUND_ROUTE}"
+        async with running_app(app, port):
+            async with aiohttp.ClientSession() as session:
+                call = asyncio.create_task(session.post(url, json=ground_body()))
+                try:
+                    assert await asyncio.to_thread(fake.entered.wait, 5.0)
+                    with pytest.raises(SlotBusyError):
+                        with slot.acquire("dexter"):
+                            pass
+                finally:
+                    fake.release.set()
+                reply = await asyncio.wait_for(call, timeout=5.0)
+                assert reply.status == 200
+        assert len(fake.requests) == 1
+
+    asyncio.run(scenario())
+
+
+def test_ground_takes_a_screenshot_above_the_one_mib_default():
+    async def scenario() -> None:
+        slot, log, dexter, ground = two_lane_slot()
+        fake = FakeGroundRunner(result=ground_result())
+        slot.register("ground", fake)
+        app = build_app(slot, fake)
+        port = free_port()
+        url = f"http://127.0.0.1:{port}{GROUND_ROUTE}"
+        jpeg = b"\xff\xd8" + b"x" * 1_100_000 + b"\xff\xd9"
+        async with running_app(app, port):
+            async with aiohttp.ClientSession() as session:
+                reply = await session.post(
+                    url,
+                    json=ground_body(image_jpeg_b64=base64.b64encode(jpeg).decode()),
+                )
+                assert reply.status == 200, await reply.text()
+        assert fake.requests[0].fields["image_jpeg"] == jpeg
 
     asyncio.run(scenario())
 
@@ -663,29 +781,53 @@ def test_an_unknown_or_empty_lane_list_is_refused(lanes):
         cli.parse_lanes(lanes)
 
 
-def test_serve_refuses_the_ui_venus_lane_before_it_downloads_anything(monkeypatch):
-    downloads: list[str] = []
-    monkeypatch.setattr(cli, "download_model_dir", lambda: downloads.append("now"))
-    result = CliRunner().invoke(
-        cli.main,
-        [
-            "serve",
-            "--host",
-            "h",
-            "--port",
-            "1",
-            "--device",
-            "cpu",
-            "--lanes",
-            "ground",
-            "--ground-model",
-            "ui-venus-2b",
-        ],
+def invoke_serve(*arguments: str):
+    return CliRunner().invoke(
+        cli.main, ["serve", "--host", "h", "--port", "1", *arguments]
     )
+
+
+def test_serve_validates_the_dexter_lane_before_it_downloads_anything(monkeypatch):
+    downloads: list[str] = []
+    monkeypatch.setattr(cli, "device_total_mb", lambda device: 6000.0)
+    monkeypatch.setattr(cli, "download_model_dir", lambda: downloads.append("now"))
+    result = invoke_serve("--device", "cuda:0", "--vram-cap-mb", "2000")
     assert result.exit_code == 1, result.output
     assert "vram_cap" in result.output
-    assert "5504" in result.output
+    assert "peaks at 3400 MB" in result.output
     assert downloads == []
+
+
+def test_serve_reads_the_dexter_quantize_from_the_card_and_the_risk_flag(monkeypatch):
+    loaded: list[dict[str, object]] = []
+
+    def refuse(model_dir, device, **keywords):
+        loaded.append(keywords)
+        raise ModelDirError("no model here")
+
+    monkeypatch.setattr(cli, "device_total_mb", lambda device: 6000.0)
+    monkeypatch.setattr(cli, "download_model_dir", lambda: Path("."))
+    monkeypatch.setattr(cli, "load_runner", refuse)
+    lanes = ["--device", "cuda:0", "--lanes", "dexter"]
+
+    automatic = invoke_serve(*lanes)
+    assert automatic.exit_code == 1, automatic.output
+    assert loaded[0]["quantize"] == "fp8_w8a8"
+
+    refused = invoke_serve(*lanes, "--quantize", "none")
+    assert refused.exit_code == 1, refused.output
+    assert "peaks at 3800 MB" in refused.output
+
+    accepted = invoke_serve(
+        *lanes,
+        "--quantize",
+        "none",
+        "--vram-cap-mb",
+        "5000",
+        "--i-accept-vram-risk",
+    )
+    assert "no model here" in accepted.output
+    assert [keywords["quantize"] for keywords in loaded] == ["fp8_w8a8", "none"]
 
 
 def test_serve_refuses_a_cap_above_the_default_on_a_small_card(monkeypatch):

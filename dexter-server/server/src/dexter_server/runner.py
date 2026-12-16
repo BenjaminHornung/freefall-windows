@@ -265,8 +265,10 @@ class Runner:
         try:
             if self.slot is None:
                 return await self._run_in_executor(fire)
-            async with self.slot.acquire_async(self.lane):
-                return await self._run_in_executor(fire)
+            _, result = await self.slot.run_in_executor(
+                self.lane, self.executor, self.run, fire
+            )
+            return result
         finally:
             self.last_activity_monotonic = time.monotonic()
 

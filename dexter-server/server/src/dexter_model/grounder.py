@@ -56,11 +56,18 @@ MODEL_LABELS: dict[str, str] = {
     "ui-venus-2b": "ui-venus-1.5-2b",
 }
 
+# Measured peak reserved memory on an RTX PRO 500, in MiB, for every model a lane
+# can load. `none` keeps the checkpoint's own precision (bf16/fp16), so it is the
+# expensive row. `dexter_server.gpu_slot` imports this table, so the lane budget
+# and the grounder agree on one set of numbers.
 PEAK_ESTIMATES_MB: dict[tuple[str, str], int] = {
     ("holo-0.8b", "none"): 2740,
     ("holo-0.8b", "int8"): 2120,
     ("ui-venus-2b", "int8"): 3780,
     ("ui-venus-2b", "none"): 5504,
+    ("dexter", "fp8_w8a8"): 3400,
+    ("dexter", "int8"): 3200,
+    ("dexter", "none"): 3800,
 }
 
 HOLO_FORCED_PREFIX = '{"x":'
