@@ -50,6 +50,8 @@ fn capture_tick(
 }
 
 fn test_shared_capture() -> SharedCapture {
+    let activity = Arc::new(ActivityGate::new());
+    activity.set_session_connected(true);
     SharedCapture {
         ctrl: (
             Mutex::new(CaptureControl {
@@ -68,6 +70,7 @@ fn test_shared_capture() -> SharedCapture {
         wire_notify: Notify::new(),
         changed_seq: AtomicU64::new(0),
         start_instant: Instant::now(),
+        activity,
     }
 }
 
