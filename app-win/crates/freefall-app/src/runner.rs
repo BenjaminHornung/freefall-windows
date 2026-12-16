@@ -32,7 +32,9 @@ use freefall_win_sys::input_bg::{
 };
 use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, WinDriveActuator};
 use freefall_win_sys::ocr::OcrWorker;
-use freefall_win_sys::window_find::{focus_window, launch_app, list_visible_windows};
+use freefall_win_sys::window_find::{
+    focus_window, launch_app, list_visible_windows, match_target_window,
+};
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
@@ -1927,9 +1929,50 @@ pub async fn run_client_session(
                                 }
                                 "focus" => {
                                     let t = target.as_deref().unwrap_or_default();
-                                    focus_window(t).map(|w| json!({
-                                        "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect
-                                    }))
+                                    let is_background = config.mode == "background";
+                                    if is_background {
+                                        if let Ok(windows) = list_visible_windows() {
+                                            if let Some(matched) = match_target_window(&windows, t) {
+                                                if freefall_win_sys::workspace::is_window_parked(
+                                                    matched.id as isize,
+                                                ) {
+                                                    let next_target = Some(matched.title.clone());
+                                                    config.target_app = next_target.clone();
+                                                    shared_cap.set_target_app(next_target);
+                                                    let _ = ui_tx.send(UiBridgeEvent::Log(format!(
+                                                        "Kept keyboard focus untouched in Background mode (target {:?} is parked off-screen)",
+                                                        matched.title
+                                                    )));
+                                                    Ok(json!({
+                                                        "id": matched.id,
+                                                        "pid": matched.pid,
+                                                        "exe": matched.exe,
+                                                        "title": matched.title,
+                                                        "rect": matched.rect,
+                                                        "focused": false,
+                                                        "parked_offscreen": true,
+                                                        "note": "window is parked off-screen; kept keyboard focus untouched in background mode (switch to Drive or unpark to focus)"
+                                                    }))
+                                                } else {
+                                                    focus_window(t).map(|w| json!({
+                                                        "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                                    }))
+                                                }
+                                            } else {
+                                                focus_window(t).map(|w| json!({
+                                                    "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                                }))
+                                            }
+                                        } else {
+                                            focus_window(t).map(|w| json!({
+                                                "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                            }))
+                                        }
+                                    } else {
+                                        focus_window(t).map(|w| json!({
+                                            "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                        }))
+                                    }
                                 }
                                 "set_target" => {
                                     let next = target

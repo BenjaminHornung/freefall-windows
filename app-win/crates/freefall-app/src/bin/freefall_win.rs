@@ -12,11 +12,10 @@ mod win_gui {
     use std::time::{Duration, Instant};
 
     use freefall_app::hotkey::{HotkeyConfig, HotkeyEvent, PttHotkeyHook};
-    use freefall_app::mic::PcmMicCapture;
+    use freefall_app::mic::{LiveVadGate, PcmMicCapture, VadAction};
     use freefall_app::overlay::{state_from_label, OverlayBuddyState, OverlayManager};
     use freefall_app::theme::{
-        self, colors, colors::*, compute_popover_layout, ButtonStyle, Canvas, Palette,
-        PopoverLayout, ThemeMode,
+        self, colors, colors::*, ButtonStyle, Canvas, Palette, PopoverLayout, ThemeMode,
     };
     use freefall_app::{
         read_all_credential_statuses, run_client_session, spawn_brain_process, SessionRunConfig,
@@ -54,21 +53,22 @@ mod win_gui {
         CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
         GetClientRect, GetCursorPos, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongPtrW,
         GetWindowTextLengthW, GetWindowTextW, HideCaret, IsIconic, IsWindowVisible, LoadCursorW,
-        LoadIconW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-        SetWindowPos, SetWindowTextW, ShowCaret, ShowWindow, SystemParametersInfoW,
-        TrackPopupMenu, TranslateMessage, BS_OWNERDRAW, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
-        CBS_OWNERDRAWFIXED, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-        ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU,
-        HWND_TOPMOST, ICONINFO, IDC_ARROW, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY, MF_STRING, MSG,
-        SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-        WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_MEASUREITEM, WM_NCACTIVATE, WM_NCPAINT,
-        WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        LoadIconW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowCaret, ShowWindow,
+        SystemParametersInfoW, TrackPopupMenu, TranslateMessage, BS_OWNERDRAW, CBS_DROPDOWNLIST,
+        CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
+        ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, HICON,
+        HMENU, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY,
+        MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+        WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_MEASUREITEM,
+        WM_NCACTIVATE, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+        WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+        WS_VISIBLE,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -100,15 +100,14 @@ mod win_gui {
     const ODS_COMBOBOXEDIT_VAL: u32 = 0x1000;
     const WM_GETFONT_MSG: u32 = 0x0031;
     const WM_SETTINGCHANGE_MSG: u32 = 0x001A;
+    const WM_DPICHANGED_MSG: u32 = 0x02E0;
     const WM_SETFOCUS_MSG: u32 = 0x0007;
     const WM_KILLFOCUS_MSG: u32 = 0x0008;
     const WM_NCDESTROY_MSG: u32 = 0x0082;
     const CBN_SELCHANGE_CODE: u32 = 1;
 
-    const ID_MODE_DRY_RUN: usize = 101;
     const ID_MODE_BACKGROUND: usize = 102;
     const ID_MODE_DRIVE: usize = 103;
-    const ID_DRIVE_CONSENT: usize = 104;
     const ID_KEEP_AWAKE: usize = 105;
     const ID_TARGET_COMBO: usize = 106;
     const ID_REFRESH_APPS: usize = 107;
@@ -234,6 +233,21 @@ mod win_gui {
         }
     }
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDpiForWindow(hwnd: HWND) -> u32;
+        fn GetDpiForSystem() -> u32;
+        fn AdjustWindowRectExForDpi(
+            lprect: *mut RECT,
+            dwstyle: u32,
+            bmenu: i32,
+            dwexstyle: u32,
+            dpi: u32,
+        ) -> i32;
+    }
+
+    const DEFAULT_PROVIDER_SPEC: &str = "mcp:external";
+
     struct PanelControls {
         panel: HWND,
         hud: Option<HWND>,
@@ -241,15 +255,22 @@ mod win_gui {
         confirm_win: HWND,
         confirm_label: HWND,
         creds_win: Option<HWND>,
-        mode_buttons: [HWND; 3],
+        mode_buttons: [HWND; 2],
+        keep_awake_btn: HWND,
+        auto_approve_btn: HWND,
         target_combo: HWND,
         voice_toggle: HWND,
         voice_profile_combo: HWND,
         provider_edit: HWND,
         connect_btn: HWND,
+        creds_btn: HWND,
+        send_btn: HWND,
         stop_btn: HWND,
+        refresh_btn: HWND,
         pip_open_btn: HWND,
+        pip_unpark_btn: HWND,
         pip_close_btn: HWND,
+        offscreen_btn: HWND,
         prompt_edit: HWND,
         log_edit: HWND,
     }
@@ -276,6 +297,7 @@ mod win_gui {
         ptt_rx: Option<std::sync::mpsc::Receiver<HotkeyEvent>>,
         mic_capture: Option<PcmMicCapture>,
         mic_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+        vad: LiveVadGate,
         ptt_recording: bool,
         voice_mode: VoiceMicMode,
         voice_profile_index: usize,
@@ -299,7 +321,29 @@ mod win_gui {
         static THEME_MODE: std::cell::Cell<ThemeMode> =
             const { std::cell::Cell::new(ThemeMode::Dark) };
         static PANEL_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        static PANEL_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(theme::BASE_DPI) };
         static EDIT_SUBCLASSES: RefCell<HashMap<isize, EditSubclass>> = RefCell::new(HashMap::new());
+    }
+
+    fn current_dpi() -> u32 {
+        PANEL_DPI.with(|dpi| dpi.get()).clamp(72, 384)
+    }
+
+    fn spx(design_px: i32) -> i32 {
+        theme::scale_px(design_px, current_dpi())
+    }
+
+    fn spf(design_px: f32) -> f32 {
+        design_px * (current_dpi() as f32 / theme::BASE_DPI as f32)
+    }
+
+    unsafe fn query_window_dpi(hwnd: HWND) -> u32 {
+        let dpi = if !hwnd.0.is_null() {
+            GetDpiForWindow(hwnd)
+        } else {
+            GetDpiForSystem()
+        };
+        if dpi >= 72 { dpi } else { theme::BASE_DPI }
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -340,11 +384,12 @@ mod win_gui {
     }
 
     unsafe fn cached_font(height: i32, weight: i32) -> HFONT {
-        let key = (height, weight);
+        let scaled_height = spx(height);
+        let key = (scaled_height, weight);
         if let Some(raw) = FONT_CACHE.with(|cache| cache.borrow().get(&key).copied()) {
             return HFONT(raw as *mut c_void);
         }
-        let font = theme::create_ui_font(height, weight);
+        let font = theme::create_ui_font(scaled_height, weight);
         if font.0.is_null() {
             let stock = GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT);
             return HFONT(stock.0);
@@ -419,7 +464,7 @@ mod win_gui {
     }
 
     fn panel_layout() -> PopoverLayout {
-        compute_popover_layout(PANEL_W, PANEL_H)
+        theme::compute_popover_layout_for_dpi(current_dpi())
     }
 
     unsafe fn set_control_font(hwnd: HWND, height: i32, weight: i32) {
@@ -586,21 +631,23 @@ mod win_gui {
     /// this canvas, so anti-aliased corners blend into the real parent pixels
     /// instead of a mismatched rectangle.
     fn build_panel_chrome(layout: &PopoverLayout) -> Canvas {
-        let mut canvas = Canvas::new(PANEL_W, PANEL_H, pal().surface);
-        canvas.draw_card(layout.ask_card, 12.0, pal().card, pal().card_border);
-        canvas.draw_card(layout.mode_track, 10.0, pal().track, pal().track_border);
-        canvas.draw_card(layout.voice_card, 12.0, pal().card, pal().card_border);
-        canvas.draw_card(layout.workspace_card, 12.0, pal().card, pal().card_border);
-        canvas.draw_card(layout.activity_log_card, 12.0, pal().card, pal().card_border);
-        canvas.draw_card(layout.status_badge, 12.0, pal().field, pal().field_border);
+        let mut canvas = Canvas::new(layout.panel[2].max(1), layout.panel[3].max(1), pal().surface);
+        canvas.draw_card(layout.ask_card, spf(12.0), pal().card, pal().card_border);
+        canvas.draw_card(layout.mode_track, spf(10.0), pal().track, pal().track_border);
+        canvas.draw_card(layout.voice_card, spf(12.0), pal().card, pal().card_border);
+        canvas.draw_card(layout.workspace_card, spf(12.0), pal().card, pal().card_border);
+        canvas.draw_card(layout.activity_log_card, spf(12.0), pal().card, pal().card_border);
+        canvas.draw_card(layout.status_badge, spf(12.0), pal().field, pal().field_border);
+        let keycap_r = spf(5.0);
+        let keycap_drop = spx(1).max(1);
         for keycap in shortcut_keycaps(layout).into_iter().chain(voice_keycaps(layout)) {
             canvas.fill_round_rect(
-                [keycap[0], keycap[1] + 1, keycap[2], keycap[3]],
-                5.0,
+                [keycap[0], keycap[1] + keycap_drop, keycap[2], keycap[3]],
+                keycap_r,
                 pal().track,
                 1.0,
             );
-            canvas.draw_card(keycap, 5.0, pal().button, pal().button_border);
+            canvas.draw_card(keycap, keycap_r, pal().button, pal().button_border);
         }
         canvas
     }
@@ -609,8 +656,11 @@ mod win_gui {
     fn shortcut_keycaps(layout: &PopoverLayout) -> [[i32; 4]; 2] {
         let [x, y, w, h] = layout.shortcut_hint;
         let right = x + w;
-        let space = [right - 46, y, 46, h];
-        let ctrl = [space[0] - 6 - 34, y, 34, h];
+        let space_w = spx(46);
+        let ctrl_w = spx(34);
+        let gap = spx(6);
+        let space = [right - space_w, y, space_w, h];
+        let ctrl = [space[0] - gap - ctrl_w, y, ctrl_w, h];
         [ctrl, space]
     }
 
@@ -669,21 +719,27 @@ mod win_gui {
 
     unsafe fn paint_checkbox(hdc: HDC, origin: [i32; 2], mut canvas: Canvas, label: &str, checked: bool) {
         let height = canvas.height();
-        let size = 16;
-        let box_rect = [1, (height - size) / 2, size, size];
+        let size = spx(16).min(height.saturating_sub(2)).max(12);
+        let box_rect = [spx(1), (height - size) / 2, size, size];
+        let s = size as f32 / 16.0;
         if checked {
-            canvas.fill_round_rect(box_rect, 4.5, CANOPY_PRIMARY, 1.0);
+            canvas.fill_round_rect(box_rect, 4.5 * s, CANOPY_PRIMARY, 1.0);
             let (x, y) = (box_rect[0] as f32, box_rect[1] as f32);
             canvas.stroke_polyline(
-                &[(x + 4.3, y + 8.4), (x + 7.0, y + 11.0), (x + 11.8, y + 5.4)],
-                1.8,
+                &[
+                    (x + 4.3 * s, y + 8.4 * s),
+                    (x + 7.0 * s, y + 11.0 * s),
+                    (x + 11.8 * s, y + 5.4 * s),
+                ],
+                1.8 * s,
                 WHITE,
                 1.0,
             );
         } else {
-            canvas.draw_card(box_rect, 4.5, pal().field, pal().button_border);
+            canvas.draw_card(box_rect, 4.5 * s, pal().field, pal().button_border);
         }
-        let label_rect = [size + 9, 0, (canvas.width() - size - 9).max(0), height];
+        let gap = spx(9);
+        let label_rect = [size + gap, 0, (canvas.width() - size - gap).max(0), height];
         theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
             draw_text(dc, label, label_rect, pal().ink, cached_font(-12, FW_NORMAL.0 as i32), TEXT_LEFT);
         });
@@ -698,12 +754,13 @@ mod win_gui {
         pressed: bool,
     ) {
         let (width, height) = (canvas.width(), canvas.height());
+        let rad = spf(8.0);
         if active {
-            canvas.draw_card([0, 0, width, height], 8.0, pal().segment_active, pal().segment_active_border);
+            canvas.draw_card([0, 0, width, height], rad, pal().segment_active, pal().segment_active_border);
         } else if pressed {
             canvas.fill_round_rect(
                 [0, 0, width, height],
-                8.0,
+                rad,
                 colors::mix(pal().track, pal().segment_active, 0.55),
                 1.0,
             );
@@ -711,17 +768,18 @@ mod win_gui {
         let weight = if active { FW_SEMIBOLD.0 } else { FW_MEDIUM.0 };
         let font = cached_font(-12, weight as i32);
         let text_width = theme::measure_text(hdc, label, font);
-        let dot = 6;
-        let gap = 7;
+        let dot = spx(6);
+        let gap = spx(7);
         let total = if active { dot + gap + text_width } else { text_width };
         let start = ((width - total) / 2).max(0);
         if active {
-            canvas.fill_circle(start as f32 + 3.0, height as f32 / 2.0, 3.0, CANOPY_ORANGE, 1.0);
+            let r = spf(3.0);
+            canvas.fill_circle(start as f32 + r, height as f32 / 2.0, r, CANOPY_ORANGE, 1.0);
         }
         let text_x = if active { start + dot + gap } else { start };
         let color = if active { pal().segment_active_text } else { pal().muted_ink };
         theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
-            draw_text(dc, label, [text_x, 0, text_width + 4, height], color, font, TEXT_LEFT);
+            draw_text(dc, label, [text_x, 0, text_width + spx(4), height], color, font, TEXT_LEFT);
         });
     }
 
@@ -739,14 +797,15 @@ mod win_gui {
         let (width, height) = (canvas.width(), canvas.height());
         let backdrop = canvas.pixel(width / 2, height / 2).unwrap_or(pal().surface);
         let palette = style.colors(pressed, disabled, backdrop, pal());
-        let radius = if height >= 30 { 8.0 } else { 7.0 };
+        let radius = if height >= spx(30) { spf(8.0) } else { spf(7.0) };
         theme::paint_button_body(&mut canvas, [0, 0, width, height], radius, palette);
         let text_color = text_override.unwrap_or(palette.text);
+        let pad = spx(4);
         theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
             draw_text(
                 dc,
                 label,
-                [4, 0, (width - 8).max(0), height],
+                [pad, 0, (width - pad * 2).max(0), height],
                 text_color,
                 cached_font(-12, FW_SEMIBOLD.0 as i32),
                 TEXT_CENTER,
@@ -779,17 +838,18 @@ mod win_gui {
         );
         let text_color = palette.text;
         let cy = height as f32 * 0.5;
-        let icon_cx = 17.0_f32.min(width as f32 * 0.22);
+        let s = (current_dpi() as f32 / theme::BASE_DPI as f32).max(0.75);
+        let icon_cx = (17.0 * s).min(width as f32 * 0.22);
 
         // Crisp anti-aliased mic glyph: capsule, cradle arc, stem and foot.
         canvas.fill_round_rect_edges(
-            [icon_cx - 2.3, cy - 5.9, icon_cx + 2.3, cy + 0.9],
-            2.3,
+            [icon_cx - 2.3 * s, cy - 5.9 * s, icon_cx + 2.3 * s, cy + 0.9 * s],
+            2.3 * s,
             text_color,
             1.0,
         );
-        let arc_center_y = cy - 0.7;
-        let radius = 4.1;
+        let arc_center_y = cy - 0.7 * s;
+        let radius = 4.1 * s;
         let mut cradle = Vec::with_capacity(9);
         for step in 0..=8 {
             let t = step as f32 / 8.0;
@@ -799,22 +859,22 @@ mod win_gui {
                 arc_center_y + radius * angle.sin(),
             ));
         }
-        canvas.stroke_polyline(&cradle, 1.35, text_color, 1.0);
-        let stem_top = arc_center_y + radius - 0.3;
+        canvas.stroke_polyline(&cradle, 1.35 * s, text_color, 1.0);
+        let stem_top = arc_center_y + radius - 0.3 * s;
         canvas.stroke_polyline(
-            &[(icon_cx, stem_top), (icon_cx, stem_top + 2.2)],
-            1.35,
+            &[(icon_cx, stem_top), (icon_cx, stem_top + 2.2 * s)],
+            1.35 * s,
             text_color,
             1.0,
         );
         canvas.stroke_polyline(
-            &[(icon_cx - 2.7, stem_top + 2.2), (icon_cx + 2.7, stem_top + 2.2)],
-            1.35,
+            &[(icon_cx - 2.7 * s, stem_top + 2.2 * s), (icon_cx + 2.7 * s, stem_top + 2.2 * s)],
+            1.35 * s,
             text_color,
             1.0,
         );
 
-        let dot_cx = (width as f32 - 13.0).max(icon_cx + 8.0);
+        let dot_cx = (width as f32 - 13.0 * s).max(icon_cx + 8.0 * s);
         let dot_color = if disabled {
             pal().placeholder
         } else {
@@ -824,10 +884,10 @@ mod win_gui {
                 VoiceMicMode::Live => WHITE,
             }
         };
-        canvas.fill_circle(dot_cx, cy, 2.4, dot_color, 1.0);
+        canvas.fill_circle(dot_cx, cy, 2.4 * s, dot_color, 1.0);
 
-        let text_x = (icon_cx + 10.0).round() as i32;
-        let text_w = (dot_cx - 8.0 - text_x as f32).max(0.0).round() as i32;
+        let text_x = (icon_cx + 10.0 * s).round() as i32;
+        let text_w = (dot_cx - 8.0 * s - text_x as f32).max(0.0).round() as i32;
         theme::present_canvas(hdc, origin[0], origin[1], &canvas, |dc| {
             draw_text(
                 dc,
@@ -853,10 +913,10 @@ mod win_gui {
         let label = get_window_string(dis.hwnd_item);
         let userdata = GetWindowLongPtrW(dis.hwnd_item, GWLP_USERDATA);
         match ctl_id {
-            ID_DRIVE_CONSENT | ID_KEEP_AWAKE | ID_AUTO_APPROVE | ID_OFFSCREEN => {
+            ID_KEEP_AWAKE | ID_AUTO_APPROVE | ID_OFFSCREEN => {
                 paint_checkbox(dis.hdc, origin, canvas, &label, userdata != 0);
             }
-            ID_MODE_DRY_RUN | ID_MODE_BACKGROUND | ID_MODE_DRIVE => {
+            ID_MODE_BACKGROUND | ID_MODE_DRIVE => {
                 paint_segment(dis.hdc, origin, canvas, &label, userdata != 0, pressed);
             }
             ID_VOICE_TOGGLE => {
@@ -952,6 +1012,7 @@ mod win_gui {
     struct PanelPaintSnapshot {
         status_word: &'static str,
         status_color: u32,
+        control_active: bool,
         workspace_text: String,
         workspace_active: bool,
         workspace_ok: bool,
@@ -959,34 +1020,49 @@ mod win_gui {
         provider_focused: bool,
     }
 
-    fn status_presentation(state: &GuiRuntime) -> (&'static str, u32) {
+    fn status_presentation(state: &GuiRuntime) -> (&'static str, u32, bool) {
         if state.demo_overlay && !state.session_active {
-            return ("Listening", LANDED);
+            return ("Hands-Free · Listening", LANDED, false);
         }
         if !state.session_active {
-            return ("Paused", pal().muted_ink);
+            return ("Offline", pal().muted_ink, false);
         }
+        let drive_mode = state.mode_index == 1;
         match state.hud_label.trim().to_ascii_lowercase().as_str() {
-            "working" | "acting" | "executing" => ("Acting", CANOPY_ORANGE),
-            "thinking" => ("Thinking", HOLD),
-            "error" | "failed" | "failure" => ("Paused", CUTAWAY),
-            "paused" | "idle" | "hold" => ("Paused", pal().muted_ink),
-            _ => ("Listening", LANDED),
+            "recording" | "recording..." => ("Recording...", CUTAWAY, false),
+            "transcribing" | "transcribing..." => ("Transcribing...", SKY, false),
+            "working" | "acting" | "executing" | "thinking" => {
+                if drive_mode {
+                    ("CONTROL ACTIVE · Esc×2", CUTAWAY, true)
+                } else {
+                    ("Hands-Free · Working", LANDED, false)
+                }
+            }
+            "waiting for you" | "confirm" => ("Waiting for you", HOLD, false),
+            "error" | "failed" | "failure" => ("Error", CUTAWAY, false),
+            "paused" | "idle" | "hold" => ("Paused", pal().muted_ink, false),
+            _ => {
+                if drive_mode {
+                    ("Drive · Listening", HOLD, false)
+                } else {
+                    ("Hands-Free · Listening", LANDED, false)
+                }
+            }
         }
     }
 
     fn hud_presentation(state: &GuiRuntime) -> (&'static str, u32, String) {
         if state.demo_overlay && !state.session_active {
             return (
-                "Listening",
+                "Hands-Free · Listening",
                 LANDED,
                 "demo · 60 fps".to_string(),
             );
         }
         if !state.session_active {
-            return ("Paused", pal().muted_ink, String::new());
+            return ("Offline", pal().muted_ink, String::new());
         }
-        let (word, color) = status_presentation(state);
+        let (word, color, _) = status_presentation(state);
         (word, color, state.hud_metrics.clone())
     }
 
@@ -995,10 +1071,11 @@ mod win_gui {
         STATE.with(|cell| {
             let guard = cell.try_borrow().ok();
             if let Some(state) = guard.as_ref().and_then(|guard| guard.as_ref()) {
-                let (status_word, status_color) = status_presentation(state);
+                let (status_word, status_color, control_active) = status_presentation(state);
                 PanelPaintSnapshot {
                     status_word,
                     status_color,
+                    control_active,
                     workspace_text: state.workspace_text.clone(),
                     workspace_active: state.workspace_active,
                     workspace_ok: state.workspace_ok,
@@ -1007,8 +1084,9 @@ mod win_gui {
                 }
             } else {
                 PanelPaintSnapshot {
-                    status_word: "Paused",
+                    status_word: "Offline",
                     status_color: pal().muted_ink,
+                    control_active: false,
                     workspace_text: "Checking workspace...".to_string(),
                     workspace_active: false,
                     workspace_ok: false,
@@ -1029,24 +1107,32 @@ mod win_gui {
 
     unsafe fn paint_panel(hdc: HDC, snapshot: &PanelPaintSnapshot) {
         let layout = panel_layout();
-        let mut canvas = panel_chrome_crop([0, 0, PANEL_W, PANEL_H]);
+        let mut canvas = panel_chrome_crop([0, 0, layout.panel[2], layout.panel[3]]);
 
-        // Header: live status pill sized to its word.
+        // Header: live status pill sized to its text, capped safely before Connect button.
         let status_font = cached_font(-12, FW_SEMIBOLD.0 as i32);
         let status_width = theme::measure_text(hdc, snapshot.status_word, status_font);
         let [header_x, header_y, _, header_h] = layout.header;
-        let pill = [header_x, header_y + 1, 36 + status_width, header_h - 2];
-        canvas.draw_card(pill, (pill[3] / 2) as f32, pal().card, pal().card_border);
+        let max_pill_w = (layout.connect_button[0] - header_x - spx(8)).max(spx(80));
+        let pill_w = (spx(34) + status_width).min(max_pill_w);
+        let pill = [header_x, header_y + spx(1), pill_w, (header_h - spx(2)).max(1)];
+        let (pill_fill, pill_border, pill_text_color, dot_color) = if snapshot.control_active {
+            (CUTAWAY_ACTIVE, CUTAWAY, WHITE, WHITE)
+        } else {
+            (pal().card, pal().card_border, pal().ink, snapshot.status_color)
+        };
+        canvas.draw_card(pill, (pill[3] / 2) as f32, pill_fill, pill_border);
         let dot_cx = (layout.status_dot[0] + layout.status_dot[2] / 2) as f32;
         let dot_cy = pill[1] as f32 + pill[3] as f32 / 2.0;
-        canvas.fill_circle(dot_cx, dot_cy, 6.0, snapshot.status_color, 0.22);
-        canvas.fill_circle(dot_cx, dot_cy, 3.5, snapshot.status_color, 1.0);
+        canvas.fill_circle(dot_cx, dot_cy, spf(6.0), dot_color, 0.22);
+        canvas.fill_circle(dot_cx, dot_cy, spf(3.5), dot_color, 1.0);
 
         // Input fields with a Canopy focus ring.
-        canvas.draw_card(layout.ask_input, 8.0, pal().field, field_border(snapshot.prompt_focused));
+        let field_rad = spf(8.0);
+        canvas.draw_card(layout.ask_input, field_rad, pal().field, field_border(snapshot.prompt_focused));
         canvas.draw_card(
             layout.provider_input,
-            8.0,
+            field_rad,
             pal().field,
             field_border(snapshot.provider_focused),
         );
@@ -1061,14 +1147,16 @@ mod win_gui {
             LANDED
         };
         let chip_cy = chip[1] as f32 + chip[3] as f32 / 2.0;
-        canvas.fill_circle(chip[0] as f32 + 13.0, chip_cy, 3.5, chip_dot, 1.0);
+        canvas.fill_circle(chip[0] as f32 + spf(13.0), chip_cy, spf(3.5), chip_dot, 1.0);
 
         theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
+            let text_left = pill[0] + spx(24);
+            let text_avail = (pill[0] + pill[2] - text_left - spx(8)).max(0);
             draw_text(
                 dc,
                 snapshot.status_word,
-                [pill[0] + 26, pill[1], status_width + 4, pill[3]],
-                pal().ink,
+                [text_left, pill[1], text_avail, pill[3]],
+                pill_text_color,
                 status_font,
                 TEXT_LEFT,
             );
@@ -1078,7 +1166,7 @@ mod win_gui {
             draw_caption(
                 dc,
                 "ASK FREEFALL",
-                [card[0] + 14, hint[1], 160, hint[3]],
+                [card[0] + spx(14), hint[1], spx(160), hint[3]],
                 pal().caption_ink,
                 DT_LEFT,
             );
@@ -1086,7 +1174,7 @@ mod win_gui {
             draw_text(
                 dc,
                 "Toggle",
-                [keycaps[0][0] - 64, hint[1], 58, hint[3]],
+                [keycaps[0][0] - spx(64), hint[1], spx(58), hint[3]],
                 pal().caption_ink,
                 cached_font(-11, FW_NORMAL.0 as i32),
                 TEXT_RIGHT,
@@ -1108,17 +1196,17 @@ mod win_gui {
                 dc,
                 "LIVE VOICE",
                 [
-                    voice[0] + 14,
+                    voice[0] + spx(14),
                     voice_hint[1],
-                    (voice_hint[0] - voice[0] - 24).max(0),
+                    (voice_hint[0] - voice[0] - spx(24)).max(0),
                     voice_hint[3],
                 ],
                 pal().caption_ink,
                 DT_LEFT,
             );
             let voice_keys = voice_keycaps(&layout);
-            let hold_width = (voice_keys[0][0] - voice_hint[0] - 4).max(0);
-            if hold_width > 12 {
+            let hold_width = (voice_keys[0][0] - voice_hint[0] - spx(4)).max(0);
+            if hold_width > spx(12) {
                 draw_text(
                     dc,
                     "Hold",
@@ -1145,14 +1233,14 @@ mod win_gui {
             draw_caption(
                 dc,
                 "WORKSPACE",
-                [workspace[0] + 14, chip[1], chip[0] - workspace[0] - 14, chip[3]],
+                [workspace[0] + spx(14), chip[1], chip[0] - workspace[0] - spx(14), chip[3]],
                 pal().caption_ink,
                 DT_LEFT,
             );
             draw_text(
                 dc,
                 &snapshot.workspace_text,
-                [chip[0] + 23, chip[1], chip[2] - 31, chip[3]],
+                [chip[0] + spx(23), chip[1], chip[2] - spx(31), chip[3]],
                 if snapshot.workspace_ok { pal().ink } else { pal().muted_ink },
                 cached_font(-11, FW_MEDIUM.0 as i32),
                 TEXT_LEFT,
@@ -1171,22 +1259,22 @@ mod win_gui {
             draw_caption(
                 dc,
                 "PROVIDER",
-                [provider[0] + 2, provider[1], field[0] - provider[0] - 4, provider[3]],
+                [provider[0] + spx(2), provider[1], field[0] - provider[0] - spx(4), provider[3]],
                 pal().caption_ink,
                 DT_LEFT,
             );
-            let hint_x = field[0] + field[2] + 8;
+            let hint_x = field[0] + field[2] + spx(8);
             draw_text(
                 dc,
-                "no API key needed",
-                [hint_x, provider[1], provider[0] + provider[2] - hint_x, provider[3]],
+                "Paseo / MCP",
+                [hint_x, provider[1], (provider[0] + provider[2] - hint_x).max(0), provider[3]],
                 pal().caption_ink,
                 cached_font(-11, FW_NORMAL.0 as i32),
                 TEXT_RIGHT,
             );
 
             let log_card = layout.activity_log_card;
-            let caption_row = [log_card[0] + 14, log_card[1] + 10, log_card[2] - 28, 18];
+            let caption_row = [log_card[0] + spx(14), log_card[1] + spx(10), log_card[2] - spx(28), spx(18)];
             draw_caption(dc, "ACTIVITY", caption_row, pal().caption_ink, DT_LEFT);
             draw_text(
                 dc,
@@ -1464,11 +1552,12 @@ mod win_gui {
         }
     }
 
-    unsafe fn window_outer_size(
+    unsafe fn window_outer_size_for_dpi(
         style: WINDOW_STYLE,
         exstyle: WINDOW_EX_STYLE,
         client_w: i32,
         client_h: i32,
+        dpi: u32,
     ) -> (i32, i32) {
         let mut rect = RECT {
             left: 0,
@@ -1476,11 +1565,22 @@ mod win_gui {
             right: client_w,
             bottom: client_h,
         };
-        let _ = AdjustWindowRectEx(&mut rect, style, false, exstyle);
+        if AdjustWindowRectExForDpi(&mut rect, style.0, 0, exstyle.0, dpi.clamp(72, 384)) == 0 {
+            let _ = AdjustWindowRectEx(&mut rect, style, false, exstyle);
+        }
         (
             (rect.right - rect.left).max(client_w),
             (rect.bottom - rect.top).max(client_h),
         )
+    }
+
+    unsafe fn window_outer_size(
+        style: WINDOW_STYLE,
+        exstyle: WINDOW_EX_STYLE,
+        client_w: i32,
+        client_h: i32,
+    ) -> (i32, i32) {
+        window_outer_size_for_dpi(style, exstyle, client_w, client_h, current_dpi())
     }
 
     unsafe fn exclude_from_capture(hwnd: HWND) {
@@ -1554,26 +1654,27 @@ mod win_gui {
         let width = client.right.max(1);
         let height = client.bottom.max(1);
         let mut canvas = control_backdrop(hwnd, width, height);
-        canvas.draw_card([0, 0, width, height], 8.0, pal().field, field_border(GetFocus() == hwnd));
-        let chevron_x = (width - 18) as f32;
+        canvas.draw_card([0, 0, width, height], spf(8.0), pal().field, field_border(GetFocus() == hwnd));
+        let chevron_x = (width - spx(18)) as f32;
         let chevron_y = height as f32 / 2.0;
+        let cs = spf(1.0);
         canvas.stroke_polyline(
             &[
-                (chevron_x - 4.0, chevron_y - 2.0),
-                (chevron_x, chevron_y + 2.0),
-                (chevron_x + 4.0, chevron_y - 2.0),
+                (chevron_x - 4.0 * cs, chevron_y - 2.0 * cs),
+                (chevron_x, chevron_y + 2.0 * cs),
+                (chevron_x + 4.0 * cs, chevron_y - 2.0 * cs),
             ],
-            1.6,
+            1.6 * cs,
             pal().muted_ink,
             1.0,
         );
         let text = combo_selection_text(hwnd, old_proc);
-        let font_height = if height < 32 { -12 } else { -13 };
+        let font_height = if height < spx(32) { -12 } else { -13 };
         theme::present_canvas(hdc, 0, 0, &canvas, |dc| {
             draw_text(
                 dc,
                 &text,
-                [12, 0, (width - 40).max(0), height],
+                [spx(12), 0, (width - spx(40)).max(0), height],
                 pal().ink,
                 cached_font(font_height, FW_NORMAL.0 as i32),
                 TEXT_LEFT,
@@ -1664,9 +1765,9 @@ mod win_gui {
             combo,
             CB_SETITEMHEIGHT_MSG,
             WPARAM((-1isize) as usize),
-            LPARAM((rect[3] - 6) as isize),
+            LPARAM((rect[3] - 6).max(16) as isize),
         );
-        SendMessageW(combo, CB_SETITEMHEIGHT_MSG, WPARAM(0), LPARAM(28));
+        SendMessageW(combo, CB_SETITEMHEIGHT_MSG, WPARAM(0), LPARAM(spx(28).max(20) as isize));
         SendMessageW(
             combo,
             CB_SETDROPPEDWIDTH_MSG,
@@ -1867,6 +1968,7 @@ mod win_gui {
 
     unsafe fn cycle_voice_mode(state: &mut GuiRuntime) {
         state.voice_mode = state.voice_mode.next();
+        state.vad.reset();
         sync_voice_toggle(state);
         append_log(state, &format!("Voice mode: {}", state.voice_mode.label()));
         send_voice_mode(state);
@@ -1882,13 +1984,24 @@ mod win_gui {
             }
             VoiceMicMode::Live => {
                 if state.cmd_tx.is_some() {
-                    let _ = start_mic_capture(state);
+                    if start_mic_capture(state) {
+                        append_log(
+                            state,
+                            "Live Voice armed (VAD + local Cohere Nano on Arc 140T): speak anytime.",
+                        );
+                    }
+                } else {
+                    append_log(
+                        state,
+                        "Live Voice selected — click Connect to activate microphone & local STT.",
+                    );
                 }
             }
             VoiceMicMode::Ptt => {
                 if !state.ptt_recording {
                     stop_mic_capture(state, false);
                 }
+                append_log(state, "PTT armed: hold Ctrl+Shift+Space to speak.");
             }
         }
     }
@@ -1938,7 +2051,7 @@ mod win_gui {
         push_target_choice(
             combo,
             &mut state.target_choices,
-            "(Full Display · Drive / Dry-Run)",
+            "(Full Display · Drive)",
             None,
             None,
         );
@@ -2005,8 +2118,76 @@ mod win_gui {
         unsafe { set_button_flag(state.controls.pip_close_btn, state.workspace_active) };
     }
 
+    unsafe fn relayout_panel_for_dpi(panel: HWND, state: &GuiRuntime) {
+        let dpi = current_dpi();
+        let layout = panel_layout();
+        let pills = theme::two_mode_pills(layout.mode_track, dpi);
+        let checks = theme::two_checkbox_rects(layout.checkboxes_row, dpi);
+        let place = |hwnd: HWND, r: [i32; 4]| {
+            let _ = MoveWindow(hwnd, r[0], r[1], r[2], r[3], true);
+        };
+        place(state.controls.connect_btn, layout.connect_button);
+        place(state.controls.creds_btn, layout.creds_button);
+        set_control_font(state.controls.prompt_edit, -14, FW_NORMAL.0 as i32);
+        let prompt_font = cached_font(-14, FW_NORMAL.0 as i32);
+        place(state.controls.prompt_edit, field_edit_rect(layout.ask_input, prompt_font, spx(12)));
+        place(state.controls.send_btn, layout.send_button);
+        place(state.controls.stop_btn, layout.stop_button);
+        place(state.controls.mode_buttons[0], pills[0]);
+        place(state.controls.mode_buttons[1], pills[1]);
+        place(state.controls.keep_awake_btn, checks[0]);
+        place(state.controls.auto_approve_btn, checks[1]);
+        place(state.controls.voice_toggle, layout.voice_toggle);
+        set_control_font(state.controls.voice_profile_combo, -12, FW_NORMAL.0 as i32);
+        let vp = layout.voice_profile_combo;
+        let _ = MoveWindow(state.controls.voice_profile_combo, vp[0], vp[1], vp[2], spx(168), true);
+        SendMessageW(
+            state.controls.voice_profile_combo,
+            CB_SETITEMHEIGHT_MSG,
+            WPARAM((-1isize) as usize),
+            LPARAM((vp[3] - 6).max(16) as isize),
+        );
+        SendMessageW(state.controls.voice_profile_combo, CB_SETITEMHEIGHT_MSG, WPARAM(0), LPARAM(spx(28).max(20) as isize));
+        SendMessageW(state.controls.voice_profile_combo, CB_SETDROPPEDWIDTH_MSG, WPARAM(0), LPARAM(vp[2] as isize));
+
+        place(state.controls.refresh_btn, layout.refresh_button);
+        set_control_font(state.controls.target_combo, -13, FW_NORMAL.0 as i32);
+        let tc = layout.target_combo;
+        let _ = MoveWindow(state.controls.target_combo, tc[0], tc[1], tc[2], spx(280), true);
+        SendMessageW(
+            state.controls.target_combo,
+            CB_SETITEMHEIGHT_MSG,
+            WPARAM((-1isize) as usize),
+            LPARAM((tc[3] - 6).max(16) as isize),
+        );
+        SendMessageW(state.controls.target_combo, CB_SETITEMHEIGHT_MSG, WPARAM(0), LPARAM(spx(28).max(20) as isize));
+        SendMessageW(state.controls.target_combo, CB_SETDROPPEDWIDTH_MSG, WPARAM(0), LPARAM(tc[2] as isize));
+
+        place(state.controls.pip_open_btn, layout.open_pip_button);
+        place(state.controls.pip_unpark_btn, layout.unpark_button);
+        place(state.controls.pip_close_btn, layout.close_pip_button);
+        place(state.controls.offscreen_btn, layout.offscreen_toggle);
+
+        set_control_font(state.controls.provider_edit, -13, FW_NORMAL.0 as i32);
+        let provider_font = cached_font(-13, FW_NORMAL.0 as i32);
+        place(state.controls.provider_edit, field_edit_rect(layout.provider_input, provider_font, spx(12)));
+
+        set_control_font(state.controls.log_edit, -12, FW_NORMAL.0 as i32);
+        place(state.controls.log_edit, layout.activity_log);
+
+        PANEL_CHROME.with(|chrome| chrome.borrow_mut().take());
+        let _ = RedrawWindow(
+            panel,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
+
     unsafe fn select_mode(state: &mut GuiRuntime, index: usize) {
+        let index = index.min(1);
         state.mode_index = index;
+        state.drive_consent = index == 1;
         for (idx, button) in state.controls.mode_buttons.iter().enumerate() {
             let _ = SetWindowLongPtrW(
                 *button,
@@ -2015,13 +2196,23 @@ mod win_gui {
             );
             let _ = InvalidateRect(*button, None, true);
         }
+        let _ = InvalidateRect(state.controls.panel, None, false);
+        if state.session_active {
+            append_log(
+                state,
+                if index == 1 {
+                    "Mode set to Drive (Full Control). Reconnect or start next task to apply."
+                } else {
+                    "Mode set to Background (Hands-Free). Reconnect or start next task to apply."
+                },
+            );
+        }
     }
 
     unsafe fn toggle_checkbox(state: &mut GuiRuntime, hwnd: HWND, id: usize) {
         let next = GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0;
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, if next { 1 } else { 0 });
         match id {
-            ID_DRIVE_CONSENT => state.drive_consent = next,
             ID_KEEP_AWAKE => state.keep_awake = next,
             ID_AUTO_APPROVE => {
                 state.auto_approve = next;
@@ -2083,17 +2274,20 @@ mod win_gui {
         }
 
         let mode = match state.mode_index {
-            1 => "background",
-            2 => "drive",
-            _ => "dry-run",
+            1 => "drive",
+            _ => "background",
         }
         .to_string();
+        state.drive_consent = state.mode_index == 1;
         let target_app = current_target_choice(state).and_then(|choice| choice.session_target);
         let provider = get_window_string(state.controls.provider_edit);
-        let provider = if provider.trim().is_empty() {
-            "fake:demo".to_string()
+        let provider_trimmed = provider.trim();
+        let spawn_provider = if provider_trimmed.is_empty()
+            || provider_trimmed.eq_ignore_ascii_case(DEFAULT_PROVIDER_SPEC)
+        {
+            "openrouter:google/gemini-3.1-flash-lite".to_string()
         } else {
-            provider.trim().to_string()
+            provider_trimmed.to_string()
         };
 
         let store = WinCredentialStore::default();
@@ -2103,13 +2297,13 @@ mod win_gui {
         )
         .is_ok();
         if !brain_running {
-            match spawn_brain_process(8765, &provider, "local", None, None, &store) {
+            match spawn_brain_process(8765, &spawn_provider, "local", None, None, &store) {
                 Ok(child) => {
                     state.brain_child = Some(child);
                     append_log(
                         state,
                         &format!(
-                            "Started Freefall Brain (provider={provider}) on 127.0.0.1:8765"
+                            "Started Freefall Brain (provider={spawn_provider}) on 127.0.0.1:8765"
                         ),
                     );
                     std::thread::sleep(Duration::from_millis(650));
@@ -2248,18 +2442,38 @@ mod win_gui {
             } => {
                 state.hud_label = "Listening".to_string();
                 if let Some(ov) = state.overlay.as_ref() {
-                    ov.set_status("Listening", OverlayBuddyState::Listening);
+                    let label = if state.mode_index == 1 {
+                        "Drive · Listening"
+                    } else {
+                        "Hands-Free · Listening"
+                    };
+                    ov.set_status(label, OverlayBuddyState::Listening);
                 }
                 set_connect_state(state, true);
                 send_voice_mode(state);
+                if state.voice_mode == VoiceMicMode::Live {
+                    state.vad.reset();
+                    if start_mic_capture(state) {
+                        append_log(
+                            state,
+                            "Live Voice armed (VAD + local Cohere Nano on Arc 140T): speak anytime.",
+                        );
+                    }
+                }
                 append_log(state, &format!("Connected ({session_id}, {provider})"));
             }
             UiBridgeEvent::Label(label) => {
                 if state.hud_label != label {
+                    state.hud_label = label.clone();
+                    let (display_word, _, control_active) = status_presentation(state);
                     if let Some(ov) = state.overlay.as_ref() {
-                        ov.set_status(&label, state_from_label(&label));
+                        let buddy = if control_active {
+                            OverlayBuddyState::Acting
+                        } else {
+                            state_from_label(&label)
+                        };
+                        ov.set_status(display_word, buddy);
                     }
-                    state.hud_label = label;
                     if let Some(hud) = state.controls.hud {
                         let _ = InvalidateRect(hud, None, false);
                     }
@@ -2547,6 +2761,46 @@ mod win_gui {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_DPICHANGED_MSG => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if new_dpi >= 72 {
+                    PANEL_DPI.with(|d| d.set(new_dpi));
+                    let suggested = if lparam.0 != 0 {
+                        Some(*(lparam.0 as *const RECT))
+                    } else {
+                        None
+                    };
+                    let panel_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+                    let client_w = theme::scale_px(PANEL_W, new_dpi);
+                    let client_h = theme::scale_px(PANEL_H, new_dpi);
+                    let (outer_w, outer_h) = window_outer_size_for_dpi(
+                        panel_style,
+                        WINDOW_EX_STYLE(0),
+                        client_w,
+                        client_h,
+                        new_dpi,
+                    );
+                    if let Some(rect) = suggested {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND::default(),
+                            rect.left,
+                            rect.top,
+                            outer_w,
+                            outer_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    STATE.with(|cell| {
+                        if let Ok(guard) = cell.try_borrow() {
+                            if let Some(state) = guard.as_ref() {
+                                relayout_panel_for_dpi(hwnd, state);
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE_MSG => {
                 if lparam.0 != 0 {
                     let area = PCWSTR(lparam.0 as *const u16).to_string().unwrap_or_default();
@@ -2601,8 +2855,44 @@ mod win_gui {
                                     handle_ui_event(state, event);
                                 }
                                 for chunk in mic_chunks {
-                                    if let Some(tx) = state.cmd_tx.as_ref() {
-                                        let _ = tx.send(UiCommand::VoiceAudioPcm(chunk));
+                                    if state.voice_mode == VoiceMicMode::Live {
+                                        match state.vad.push_chunk(chunk) {
+                                            VadAction::Idle => {}
+                                            VadAction::SpeechStarted(pre_chunks) => {
+                                                state.ptt_recording = true;
+                                                state.hud_label = "Recording".to_string();
+                                                if let Some(tx) = state.cmd_tx.as_ref() {
+                                                    let _ = tx.send(UiCommand::VoicePttStart);
+                                                    for c in pre_chunks {
+                                                        let _ = tx.send(UiCommand::VoiceAudioPcm(c));
+                                                    }
+                                                }
+                                                if let Some(ov) = state.overlay.as_ref() {
+                                                    ov.set_status("Recording...", OverlayBuddyState::Recording);
+                                                }
+                                                let _ = InvalidateRect(state.controls.panel, None, false);
+                                            }
+                                            VadAction::SpeechChunk(c) => {
+                                                if let Some(tx) = state.cmd_tx.as_ref() {
+                                                    let _ = tx.send(UiCommand::VoiceAudioPcm(c));
+                                                }
+                                            }
+                                            VadAction::SpeechEnded => {
+                                                state.ptt_recording = false;
+                                                state.hud_label = "Transcribing".to_string();
+                                                if let Some(tx) = state.cmd_tx.as_ref() {
+                                                    let _ = tx.send(UiCommand::VoicePttStop);
+                                                }
+                                                if let Some(ov) = state.overlay.as_ref() {
+                                                    ov.set_status("Transcribing...", OverlayBuddyState::Transcribing);
+                                                }
+                                                let _ = InvalidateRect(state.controls.panel, None, false);
+                                            }
+                                        }
+                                    } else if state.ptt_recording {
+                                        if let Some(tx) = state.cmd_tx.as_ref() {
+                                            let _ = tx.send(UiCommand::VoiceAudioPcm(chunk));
+                                        }
                                     }
                                 }
                                 for h_ev in hotkey_events {
@@ -2772,11 +3062,9 @@ mod win_gui {
                                                 append_log(state, "Stop requested.");
                                             }
                                         }
-                                        ID_MODE_DRY_RUN => select_mode(state, 0),
-                                        ID_MODE_BACKGROUND => select_mode(state, 1),
-                                        ID_MODE_DRIVE => select_mode(state, 2),
-                                        ID_DRIVE_CONSENT
-                                        | ID_KEEP_AWAKE
+                                        ID_MODE_BACKGROUND => select_mode(state, 0),
+                                        ID_MODE_DRIVE => select_mode(state, 1),
+                                        ID_KEEP_AWAKE
                                         | ID_AUTO_APPROVE
                                         | ID_OFFSCREEN => {
                                             toggle_checkbox(state, control_hwnd, id);
@@ -2832,7 +3120,7 @@ mod win_gui {
             WM_MEASUREITEM => {
                 let mis = &mut *(lparam.0 as *mut MeasureItemStruct);
                 if mis.ctl_type == ODT_COMBOBOX_VAL {
-                    mis.item_height = 28;
+                    mis.item_height = spx(28).max(20) as u32;
                 }
                 LRESULT(1)
             }
@@ -3170,13 +3458,22 @@ mod win_gui {
             register(w!("FreefallCredsClass"), creds_wnd_proc, pal().surface);
 
             let (work_l, work_t, work_r, work_b) = primary_work_area();
+            let startup_dpi = query_window_dpi(HWND::default());
+            PANEL_DPI.with(|d| d.set(startup_dpi));
             // Only a close button: the panel hides on close and is toggled with
             // Ctrl+Space or the tray icon, so min/max boxes would be noise.
             let panel_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-            let (panel_w, panel_h) =
-                window_outer_size(panel_style, WINDOW_EX_STYLE(0), PANEL_W, PANEL_H);
-            let panel_x = (work_r - panel_w - 16).max(work_l);
-            let panel_y = (work_b - panel_h - 16).max(work_t);
+            let init_client_w = theme::scale_px(PANEL_W, startup_dpi);
+            let init_client_h = theme::scale_px(PANEL_H, startup_dpi);
+            let (panel_w, panel_h) = window_outer_size_for_dpi(
+                panel_style,
+                WINDOW_EX_STYLE(0),
+                init_client_w,
+                init_client_h,
+                startup_dpi,
+            );
+            let panel_x = (work_r - panel_w - spx(16)).max(work_l);
+            let panel_y = (work_b - panel_h - spx(16)).max(work_t);
             let panel = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("FreefallPanelClass"),
@@ -3191,20 +3488,45 @@ mod win_gui {
                 hinstance,
                 None,
             )?;
+            let actual_dpi = query_window_dpi(panel);
+            if actual_dpi != startup_dpi {
+                PANEL_DPI.with(|d| d.set(actual_dpi));
+                let cw = theme::scale_px(PANEL_W, actual_dpi);
+                let ch = theme::scale_px(PANEL_H, actual_dpi);
+                let (ow, oh) = window_outer_size_for_dpi(
+                    panel_style,
+                    WINDOW_EX_STYLE(0),
+                    cw,
+                    ch,
+                    actual_dpi,
+                );
+                let _ = SetWindowPos(
+                    panel,
+                    HWND::default(),
+                    (work_r - ow - spx(16)).max(work_l),
+                    (work_b - oh - spx(16)).max(work_t),
+                    ow,
+                    oh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             PANEL_HWND.with(|cell| cell.set(panel.0 as isize));
             theme::apply_win11_chrome(panel, pal().panel_border, pal());
 
+            let dpi = current_dpi();
             let layout = panel_layout();
+            let mode_pills = theme::two_mode_pills(layout.mode_track, dpi);
+            let check_rects = theme::two_checkbox_rects(layout.checkboxes_row, dpi);
             let button = |id: usize, text: &str, rect: [i32; 4]| {
                 create_owner_button(hinstance, panel, id, text, rect[0], rect[1], rect[2], rect[3])
             };
 
             let connect_btn = button(ID_CONNECT_BTN, "Connect", layout.connect_button)?;
-            let _ = button(ID_CREDS_BTN, "Keys", layout.creds_button)?;
+            let creds_btn = button(ID_CREDS_BTN, "Keys", layout.creds_button)?;
 
             let prompt_font = cached_font(-14, FW_NORMAL.0 as i32);
             let [prompt_x, prompt_y, prompt_w, prompt_h] =
-                field_edit_rect(layout.ask_input, prompt_font, 12);
+                field_edit_rect(layout.ask_input, prompt_font, spx(12));
             let prompt_edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
@@ -3226,24 +3548,20 @@ mod win_gui {
             set_edit_margins(prompt_edit, 0, 0);
             install_edit_placeholder(prompt_edit, "Ask Freefall…");
 
-            let _ = button(ID_SEND_BTN, "Send", layout.send_button)?;
+            let send_btn = button(ID_SEND_BTN, "Send", layout.send_button)?;
             let stop_btn = button(ID_STOP_BTN, "Stop", layout.stop_button)?;
 
-            let mode_dry = button(ID_MODE_DRY_RUN, "Dry-Run", layout.mode_pills[0])?;
-            let mode_background = button(ID_MODE_BACKGROUND, "Background", layout.mode_pills[1])?;
-            let mode_drive = button(ID_MODE_DRIVE, "Drive", layout.mode_pills[2])?;
-            let _ = SetWindowLongPtrW(mode_dry, GWLP_USERDATA, 1);
-            let _ = SetWindowLongPtrW(mode_background, GWLP_USERDATA, 0);
+            let mode_background = button(ID_MODE_BACKGROUND, "Background (Hands-Free)", mode_pills[0])?;
+            let mode_drive = button(ID_MODE_DRIVE, "Drive (Full Control)", mode_pills[1])?;
+            let _ = SetWindowLongPtrW(mode_background, GWLP_USERDATA, 1);
             let _ = SetWindowLongPtrW(mode_drive, GWLP_USERDATA, 0);
 
-            let drive_consent = button(ID_DRIVE_CONSENT, "Drive Consent", layout.drive_consent)?;
-            let _ = SetWindowLongPtrW(drive_consent, GWLP_USERDATA, 0);
-            let keep_awake = button(ID_KEEP_AWAKE, "Keep Awake", layout.keep_awake)?;
-            let _ = SetWindowLongPtrW(keep_awake, GWLP_USERDATA, 1);
+            let keep_awake_btn = button(ID_KEEP_AWAKE, "Keep Awake", check_rects[0])?;
+            let _ = SetWindowLongPtrW(keep_awake_btn, GWLP_USERDATA, 1);
             let initial_auto_approve = std::env::var("FREEFALL_APPROVAL_MODE")
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "auto" | "auto-approve" | "all"))
                 .unwrap_or(false);
-            let auto_approve_btn = button(ID_AUTO_APPROVE, "Auto-Approve", layout.auto_approve)?;
+            let auto_approve_btn = button(ID_AUTO_APPROVE, "Auto-Approve", check_rects[1])?;
             let _ = SetWindowLongPtrW(
                 auto_approve_btn,
                 GWLP_USERDATA,
@@ -3252,7 +3570,7 @@ mod win_gui {
 
             let combo_rect = layout.target_combo;
             let target_combo =
-                create_owner_combo(hinstance, panel, ID_TARGET_COMBO, combo_rect, 280, -13)?;
+                create_owner_combo(hinstance, panel, ID_TARGET_COMBO, combo_rect, spx(280), -13)?;
 
             let voice_toggle = button(
                 ID_VOICE_TOGGLE,
@@ -3264,25 +3582,25 @@ mod win_gui {
                 panel,
                 ID_VOICE_PROFILE,
                 layout.voice_profile_combo,
-                168,
+                spx(168),
                 -12,
             )?;
             populate_voice_profiles(voice_profile_combo);
 
-            let _ = button(ID_REFRESH_APPS, "Refresh", layout.refresh_button)?;
+            let refresh_btn = button(ID_REFRESH_APPS, "Refresh", layout.refresh_button)?;
             let pip_open_btn = button(ID_PIP_OPEN, "Open PiP", layout.open_pip_button)?;
-            let _ = button(ID_PIP_UNPARK, "Unpark", layout.unpark_button)?;
+            let pip_unpark_btn = button(ID_PIP_UNPARK, "Unpark", layout.unpark_button)?;
             let pip_close_btn = button(ID_PIP_CLOSE, "Close PiP", layout.close_pip_button)?;
-            let offscreen_check = button(ID_OFFSCREEN, "Off-Screen", layout.offscreen_toggle)?;
-            let _ = SetWindowLongPtrW(offscreen_check, GWLP_USERDATA, 1);
+            let offscreen_btn = button(ID_OFFSCREEN, "Off-Screen", layout.offscreen_toggle)?;
+            let _ = SetWindowLongPtrW(offscreen_btn, GWLP_USERDATA, 1);
 
             let provider_font = cached_font(-13, FW_NORMAL.0 as i32);
             let [provider_x, provider_y, provider_w, provider_h] =
-                field_edit_rect(layout.provider_input, provider_font, 12);
+                field_edit_rect(layout.provider_input, provider_font, spx(12));
             let provider_edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
-                w!("fake:demo"),
+                w!("mcp:external"),
                 WS_CHILD
                     | WS_VISIBLE
                     | WS_TABSTOP
@@ -3298,7 +3616,7 @@ mod win_gui {
             )?;
             set_control_font(provider_edit, -13, FW_NORMAL.0 as i32);
             set_edit_margins(provider_edit, 0, 0);
-            install_edit_placeholder(provider_edit, "fake:demo");
+            install_edit_placeholder(provider_edit, DEFAULT_PROVIDER_SPEC);
 
             let log_rect = layout.activity_log;
             let log_edit = CreateWindowExW(
@@ -3453,15 +3771,22 @@ mod win_gui {
                         confirm_win,
                         confirm_label,
                         creds_win: None,
-                        mode_buttons: [mode_dry, mode_background, mode_drive],
+                        mode_buttons: [mode_background, mode_drive],
+                        keep_awake_btn,
+                        auto_approve_btn,
                         target_combo,
                         voice_toggle,
                         voice_profile_combo,
                         provider_edit,
                         connect_btn,
+                        creds_btn,
+                        send_btn,
                         stop_btn,
+                        refresh_btn,
                         pip_open_btn,
+                        pip_unpark_btn,
                         pip_close_btn,
+                        offscreen_btn,
                         prompt_edit,
                         log_edit,
                     },
@@ -3472,12 +3797,12 @@ mod win_gui {
                     brain_child: None,
                     target_choices: Vec::new(),
                     session_active: false,
-                    hud_label: "Paused".to_string(),
+                    hud_label: "Offline".to_string(),
                     hud_metrics: String::new(),
                     last_telemetry_at: None,
                     ghost_hide_at: None,
                     pending_confirm: None,
-                    logs: "Freefall ready. Ctrl+Space toggles the panel.".to_string(),
+                    logs: "Freefall ready (Background · Hands-Free). Ctrl+Space toggles the panel.".to_string(),
                     cred_edits: Vec::new(),
                     cred_present: Vec::new(),
                     mode_index: 0,
@@ -3485,6 +3810,7 @@ mod win_gui {
                     ptt_rx: None,
                     mic_capture: None,
                     mic_rx: None,
+                    vad: LiveVadGate::new(),
                     ptt_recording: false,
                     voice_mode: VoiceMicMode::Off,
                     voice_profile_index: 0,

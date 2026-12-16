@@ -32,6 +32,51 @@ COHERE_NANO_MODEL = "CohereLabs/cohere-transcribe-2.0-nano"
 DEFAULT_FASTER_WHISPER_MODEL = "small"
 LOCAL_FAKE_SPEC = "local:fake"
 
+_DEFAULT_TRANSCRIBE_PY = Path(r"C:\IFI_SourceCode\Utils\transcribe-cpp-py")
+_DEFAULT_TRANSCRIBE_VULKAN_LIB = Path(
+    r"C:\IFI_SourceCode\Utils\transcribe-cpp-vulkan\transcribe-native-windows-x86_64-cpu-vulkan\transcribe.dll"
+)
+_DEFAULT_COHERE_GGUF_PATHS = (
+    Path(r"C:\IFI_SourceCode\models\cohere-nano\cohere-transcribe-2.0-nano-Q4_K_M.gguf"),
+    Path(r"C:\IFI_SourceCode\models\cohere-nano\cohere-transcribe-2.0-nano-Q8_0.gguf"),
+)
+
+
+def resolve_cohere_cpp_paths() -> tuple[Path | None, Path | None, Path | None]:
+    """Return `(py_dir, lib_path, gguf_path)` for local transcribe.cpp Cohere Nano."""
+    py_env = os.environ.get("FREEFALL_TRANSCRIBE_PY", "").strip()
+    py_dir = Path(py_env) if py_env else _DEFAULT_TRANSCRIBE_PY
+    if not py_dir.is_dir():
+        py_dir = None
+
+    lib_env = (
+        os.environ.get("FREEFALL_TRANSCRIBE_LIB", "").strip()
+        or os.environ.get("TRANSCRIBE_LIBRARY", "").strip()
+    )
+    lib_path = Path(lib_env) if lib_env else _DEFAULT_TRANSCRIBE_VULKAN_LIB
+    if not lib_path.is_file():
+        lib_path = None
+
+    gguf_env = os.environ.get("FREEFALL_COHERE_GGUF", "").strip()
+    if gguf_env:
+        cand = Path(gguf_env)
+        gguf_path = cand if cand.is_file() else None
+    else:
+        gguf_path = next((p for p in _DEFAULT_COHERE_GGUF_PATHS if p.is_file()), None)
+    return py_dir, lib_path, gguf_path
+
+
+def cohere_transcribe_cpp_available() -> bool:
+    """True when the local transcribe.cpp DLL + Cohere Nano GGUF weights exist."""
+    py_dir, lib_path, gguf_path = resolve_cohere_cpp_paths()
+    return lib_path is not None and gguf_path is not None and (py_dir is not None or _has_transcribe_cpp_module())
+
+
+def _has_transcribe_cpp_module() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("transcribe_cpp") is not None
+
 
 class LocalSTTUnavailable(RuntimeError):
     """Optional local runtime or model weights are not available yet."""
@@ -52,6 +97,26 @@ def normalize_language(language: str | None) -> str | None:
         "englisch": "en",
         "english": "en",
     }.get(value, value)
+
+
+def _pcm16_to_float32_std(pcm_bytes: bytes, sample_rate: int, target_rate: int = 16000):
+    """Convert mono PCM16LE bytes to a float32 buffer without requiring numpy."""
+    import array as _array
+    import sys as _sys
+
+    pcm = pcm_bytes[: len(pcm_bytes) // 2 * 2]
+    if sample_rate != target_rate:
+        pcm = resample(pcm, sample_rate, target_rate)
+    try:
+        import numpy as np
+
+        return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    except ImportError:
+        samples = _array.array("h")
+        samples.frombytes(pcm)
+        if _sys.byteorder != "little":  # pragma: no cover
+            samples.byteswap()
+        return _array.array("f", (s / 32768.0 for s in samples))
 
 
 def _pcm16_to_float32(pcm_bytes: bytes, sample_rate: int, target_rate: int = 16000):
@@ -398,6 +463,122 @@ class CohereNanoSTT(_LocalSTTBase):
             self._loaded = False
 
 
+class CohereTranscribeCppSTT(_LocalSTTBase):
+    """Fast local Cohere Transcribe 2 Nano (GGUF) via transcribe.cpp.
+
+    Prefers Intel Arc iGPU via Vulkan (`0 MB` NVIDIA RTX VRAM, ~106 ms p50)
+    and falls back automatically to CPU when no Intel Vulkan device is present.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_path: str | Path | None = None,
+        lib_path: str | Path | None = None,
+        py_dir: str | Path | None = None,
+        backend: str | None = None,
+        device_substr: str = "Intel",
+        language: str | None = None,
+        transcript_style: str = "clean",
+    ) -> None:
+        super().__init__()
+        auto_py, auto_lib, auto_gguf = resolve_cohere_cpp_paths()
+        self.py_dir = Path(py_dir) if py_dir else auto_py
+        self.lib_path = Path(lib_path) if lib_path else auto_lib
+        self.model_path = Path(model_path) if model_path else auto_gguf
+        self.backend = (
+            (backend or os.environ.get("FREEFALL_COHERE_BACKEND") or "vulkan").strip().lower()
+        )
+        self.device_substr = os.environ.get("FREEFALL_COHERE_DEVICE", device_substr)
+        self.language = normalize_language(
+            language or os.environ.get("FREEFALL_VOICE_LANGUAGE") or "de"
+        ) or "de"
+        self.transcript_style = transcript_style
+        self.chosen_device: str = self.backend
+        self._model: Any | None = None
+        self._session: Any | None = None
+        self.name = "local:cohere-cpp"
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        with self._load_lock:
+            if self._loaded:
+                return
+            if self.lib_path is None or not self.lib_path.is_file():
+                raise LocalSTTUnavailable(
+                    "local:cohere-cpp requires transcribe.dll (set FREEFALL_TRANSCRIBE_LIB)."
+                )
+            if self.model_path is None or not self.model_path.is_file():
+                raise LocalSTTUnavailable(
+                    "local:cohere-cpp requires a Cohere Transcribe 2 Nano GGUF file "
+                    "(set FREEFALL_COHERE_GGUF)."
+                )
+            import sys
+
+            if self.py_dir is not None and str(self.py_dir) not in sys.path:
+                sys.path.insert(0, str(self.py_dir))
+            os.environ["TRANSCRIBE_LIBRARY"] = str(self.lib_path)
+            try:
+                import transcribe_cpp
+            except ImportError as exc:
+                raise LocalSTTUnavailable(
+                    f"Could not import transcribe_cpp (FREEFALL_TRANSCRIBE_PY): {exc}"
+                ) from exc
+
+            model_kw: dict[str, Any] = {"backend": self.backend}
+            chosen = None
+            if self.backend == "vulkan":
+                try:
+                    for dev in transcribe_cpp.backends():
+                        if self.device_substr and self.device_substr.lower() in str(dev).lower():
+                            chosen = dev
+                            break
+                except Exception:
+                    chosen = None
+                if chosen is not None:
+                    model_kw["device"] = chosen
+                    self.chosen_device = str(chosen)
+                else:
+                    # Never silently take NVIDIA RTX VRAM when Intel Arc isn't present.
+                    model_kw["backend"] = "cpu"
+                    self.chosen_device = "cpu"
+            else:
+                self.chosen_device = self.backend
+
+            model = transcribe_cpp.Model(str(self.model_path), **model_kw)
+            session = model.session()
+            self._model = model
+            self._session = session
+            self._loaded = True
+
+    def _transcribe_sync(self, pcm_bytes: bytes, sample_rate: int, language: str | None) -> str:
+        if not pcm_bytes:
+            return ""
+        self._ensure_loaded()
+        audio = _pcm16_to_float32_std(pcm_bytes, sample_rate, target_rate=16000)
+        lang = normalize_language(language) or self.language
+        with self._load_lock:
+            res = self._session.run(
+                audio, language=lang, transcript_style=self.transcript_style
+            )
+        return str(getattr(res, "text", res) or "").strip()
+
+    def _release(self) -> None:
+        with self._load_lock:
+            for handle in (self._session, self._model):
+                if handle is not None:
+                    close = getattr(handle, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
+            self._session = None
+            self._model = None
+            self._loaded = False
+
+
 def make_local_stt(spec: str) -> _LocalSTTBase:
     """Create a local STT adapter from a ``local:...`` spec.
 
@@ -412,6 +593,8 @@ def make_local_stt(spec: str) -> _LocalSTTBase:
     tail = tail.strip()
     if kind == "fake":
         return LocalFakeSTT(tail if separator else "")
+    if kind == "cohere-cpp":
+        return CohereTranscribeCppSTT(language=tail or None)
     if kind == "cohere-nano":
         if tail:
             raise ValueError(f"local:cohere-nano takes no extra argument (got {tail!r})")
@@ -420,7 +603,7 @@ def make_local_stt(spec: str) -> _LocalSTTBase:
         model = tail or DEFAULT_FASTER_WHISPER_MODEL
         return FasterWhisperSTT(model)
     raise ValueError(
-        f"unknown local STT {spec!r}; supported specs: local:cohere-nano, "
+        f"unknown local STT {spec!r}; supported specs: local:cohere-cpp, local:cohere-nano, "
         "local:faster-whisper[:<model>], local:fake[:<text>]"
     )
 
@@ -428,11 +611,14 @@ def make_local_stt(spec: str) -> _LocalSTTBase:
 __all__ = [
     "COHERE_NANO_MODEL",
     "CohereNanoSTT",
+    "CohereTranscribeCppSTT",
     "DEFAULT_FASTER_WHISPER_MODEL",
     "FasterWhisperSTT",
     "LOCAL_FAKE_SPEC",
     "LocalFakeSTT",
     "LocalSTTUnavailable",
+    "cohere_transcribe_cpp_available",
     "make_local_stt",
     "normalize_language",
+    "resolve_cohere_cpp_paths",
 ]

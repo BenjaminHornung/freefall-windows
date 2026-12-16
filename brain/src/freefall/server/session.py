@@ -1444,7 +1444,14 @@ class Session:
         from ..voice.reflex import create_reflex_brain
         from ..voice.router import VoiceRouter
 
-        stt_spec = getattr(self.cfg, "voice_stt", "") or self.cfg.stt
+        stt_spec = getattr(self.cfg, "voice_stt", "") or ""
+        if not stt_spec:
+            from ..audio.stt_local import cohere_transcribe_cpp_available
+
+            if cohere_transcribe_cpp_available():
+                stt_spec = "local:cohere-cpp"
+            else:
+                stt_spec = self.cfg.stt
         stt = make_stt(stt_spec, self.cfg)
         profile = (self._voice_profile or "fastlane-only").strip().lower()
         router_mode = "dictate_to_chat" if profile == "dictate-to-chat" else "ptt"
@@ -1519,7 +1526,18 @@ class Session:
         try:
             router = await self._get_voice_router()
             result = await router.process_audio(pcm, sample_rate=16000)
-            detail = result.utterance or result.reason or result.kind
+            if result.kind == "handoff" and result.utterance:
+                try:
+                    await self.steer(result.utterance, mode="auto")
+                except Exception:
+                    pass
+            stt_ms = round(float((result.timings or {}).get("stt_ms", 0.0)))
+            if result.error:
+                detail = f"{result.utterance or result.kind}: {result.error}"
+            elif result.utterance:
+                detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
+            else:
+                detail = result.reason or result.kind
             await self.emit(
                 "voice.state",
                 state="idle" if not result.error else "error",

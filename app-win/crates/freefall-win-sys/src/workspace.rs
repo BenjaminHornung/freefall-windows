@@ -107,6 +107,33 @@ fn primary_center_rect(width: i32, height: i32) -> [i32; 4] {
     ]
 }
 
+/// Minimum desktop dimensions for off-screen parked source windows so complex
+/// ribbons (Excel, Word, Paint) never collapse into cramped 9-row layouts.
+pub const MIN_OFFSCREEN_SOURCE_W: i32 = 1440;
+pub const MIN_OFFSCREEN_SOURCE_H: i32 = 900;
+
+/// Computes the off-screen source window dimensions, keeping at least
+/// `MIN_OFFSCREEN_SOURCE_W` x `MIN_OFFSCREEN_SOURCE_H` while preserving any
+/// larger explicit or current window dimensions.
+pub fn resolve_offscreen_source_size(
+    requested_w: Option<i32>,
+    requested_h: Option<i32>,
+    current_w: i32,
+    current_h: i32,
+) -> (i32, i32) {
+    let base_w = requested_w.unwrap_or(current_w).max(current_w);
+    let base_h = requested_h.unwrap_or(current_h).max(current_h);
+    (
+        base_w.max(MIN_OFFSCREEN_SOURCE_W),
+        base_h.max(MIN_OFFSCREEN_SOURCE_H),
+    )
+}
+
+/// Returns true when `hwnd` is currently parked off-screen by Freefall.
+pub fn is_window_parked(hwnd: isize) -> bool {
+    hwnd != 0 && lock_runtime().parked_hwnds.contains(&hwnd)
+}
+
 /// Parks a window far outside the virtual desktop without clamping to display
 /// bounds. The saved pre-park rect is preserved across repeated parks.
 #[cfg(windows)]
@@ -138,8 +165,7 @@ pub fn park_window_offscreen(
         ]
     };
     let (off_x, off_y) = compute_offscreen_origin(displays::virtual_desktop_bounds());
-    let w = width.map(|value| value.max(1)).unwrap_or(current[2]);
-    let h = height.map(|value| value.max(1)).unwrap_or(current[3]);
+    let (w, h) = resolve_offscreen_source_size(width, height, current[2], current[3]);
     unsafe {
         SetWindowPos(
             target,
@@ -1129,20 +1155,15 @@ pub fn handle_workspace_op_ex(
             let (x, y, w, h) = fit_window_rect(&display, width, height);
             let display_rect = [x, y, w, h];
             let should_park = should_park_offscreen(&effective_mode, offscreen);
-            // When launching off-screen without explicit app dimensions (or when callers pass
-            // the 640x400 PiP preview default), preserve a full desktop-usable window size so
-            // responsive ribbons (like Win11 Paint) do not collapse into tiny dropdowns.
-            let park_w = match width {
-                Some(val) if val > 640 => Some(val),
-                _ => None,
-            };
-            let park_h = match height {
-                Some(val) if val > 400 => Some(val),
-                _ => None,
-            };
+            // Off-screen source windows always use a spacious desktop size (>=1440x900)
+            // so responsive ribbons (Excel, Word, Paint) never collapse, even when callers
+            // pass smaller PiP preview dimensions like 640x400 or 960x600.
+            let (src_w, src_h) = resolve_offscreen_source_size(width, height, 0, 0);
+            let park_w = Some(src_w);
+            let park_h = Some(src_h);
             let launch_pos = if should_park {
                 let (off_x, off_y) = compute_offscreen_origin(displays::virtual_desktop_bounds());
-                Some((off_x, off_y, park_w.unwrap_or(1440), park_h.unwrap_or(960)))
+                Some((off_x, off_y, src_w, src_h))
             } else {
                 Some((x, y, w, h))
             };
@@ -1341,8 +1362,8 @@ pub fn handle_workspace_op_ex(
             let (source_hwnd, window) = resolve_pip_source(target, exe, active_target)?;
             let source_title = resolve_window_title(window.as_ref(), source_hwnd);
             let title = format_pip_title(&source_title);
-            let pip_width = width.unwrap_or(480).clamp(160, 3840);
-            let pip_height = height.unwrap_or(270).clamp(90, 2160);
+            let pip_width = width.unwrap_or(720).clamp(240, 3840);
+            let pip_height = height.unwrap_or(450).clamp(160, 2160);
             let should_park = should_park_offscreen(&effective_mode, offscreen);
             let parked = if should_park {
                 park_window_offscreen(source_hwnd, None, None)?;

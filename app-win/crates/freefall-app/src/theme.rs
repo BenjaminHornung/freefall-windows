@@ -139,9 +139,102 @@ impl BuddyVisualState {
     }
 }
 
-/// Base client size of the macOS-popover-inspired Windows panel.
+/// Base client size of the macOS-popover-inspired Windows panel (at 96 DPI).
 pub const POPOVER_WIDTH: i32 = 440;
 pub const POPOVER_HEIGHT: i32 = 752;
+pub const BASE_DPI: u32 = 96;
+
+/// Scales a 96-DPI design pixel (positive length or negative GDI font height)
+/// to a target monitor DPI using symmetric rounding.
+pub fn scale_px(value: i32, dpi: u32) -> i32 {
+    let dpi = dpi.clamp(48, 384) as i64;
+    let v = value as i64;
+    if v >= 0 {
+        ((v * dpi + 48) / 96) as i32
+    } else {
+        -(((-v) * dpi + 48) / 96) as i32
+    }
+}
+
+/// Scales a `[x, y, w, h]` rectangle from 96-DPI design space to `dpi` by
+/// scaling edges monotonically so adjacent controls never develop 1 px gaps.
+pub fn scale_rect(rect: [i32; 4], dpi: u32) -> [i32; 4] {
+    let [x, y, w, h] = rect;
+    let left = scale_px(x, dpi);
+    let top = scale_px(y, dpi);
+    let right = scale_px(x.saturating_add(w), dpi);
+    let bottom = scale_px(y.saturating_add(h), dpi);
+    [left, top, (right - left).max(0), (bottom - top).max(0)]
+}
+
+/// Computes the popover layout scaled cleanly to a monitor's DPI (`96` = 100%,
+/// `120` = 125%, `144` = 150%, `192` = 200%).
+pub fn compute_popover_layout_for_dpi(dpi: u32) -> PopoverLayout {
+    let base = compute_popover_layout(POPOVER_WIDTH, POPOVER_HEIGHT);
+    let s = |rect: [i32; 4]| scale_rect(rect, dpi);
+    PopoverLayout {
+        panel: s(base.panel),
+        header: s(base.header),
+        status_dot: s(base.status_dot),
+        connect_button: s(base.connect_button),
+        creds_button: s(base.creds_button),
+        ask_card: s(base.ask_card),
+        shortcut_hint: s(base.shortcut_hint),
+        ask_input: s(base.ask_input),
+        send_button: s(base.send_button),
+        stop_button: s(base.stop_button),
+        mode_track: s(base.mode_track),
+        mode_pills: [s(base.mode_pills[0]), s(base.mode_pills[1]), s(base.mode_pills[2])],
+        checkboxes_row: s(base.checkboxes_row),
+        drive_consent: s(base.drive_consent),
+        keep_awake: s(base.keep_awake),
+        auto_approve: s(base.auto_approve),
+        voice_card: s(base.voice_card),
+        voice_hint: s(base.voice_hint),
+        voice_toggle: s(base.voice_toggle),
+        voice_profile_combo: s(base.voice_profile_combo),
+        workspace_card: s(base.workspace_card),
+        status_badge: s(base.status_badge),
+        refresh_button: s(base.refresh_button),
+        target_combo: s(base.target_combo),
+        open_pip_button: s(base.open_pip_button),
+        unpark_button: s(base.unpark_button),
+        close_pip_button: s(base.close_pip_button),
+        offscreen_hint: s(base.offscreen_hint),
+        offscreen_toggle: s(base.offscreen_toggle),
+        provider_row: s(base.provider_row),
+        provider_input: s(base.provider_input),
+        activity_log_card: s(base.activity_log_card),
+        activity_log: s(base.activity_log),
+    }
+}
+
+/// Two full-width mode pills (`Background` and `Drive`) inside `mode_track`.
+pub fn two_mode_pills(track: [i32; 4], dpi: u32) -> [[i32; 4]; 2] {
+    let pad = scale_px(3, dpi).max(2);
+    let gap = scale_px(4, dpi).max(2);
+    let inner_x = track[0] + pad;
+    let inner_y = track[1] + pad;
+    let inner_w = (track[2] - pad * 2).max(0);
+    let inner_h = (track[3] - pad * 2).max(0);
+    let left_w = ((inner_w - gap) / 2).max(0);
+    let right_x = inner_x + left_w + gap;
+    let right_w = (inner_x + inner_w - right_x).max(0);
+    [
+        [inner_x, inner_y, left_w, inner_h],
+        [right_x, inner_y, right_w, inner_h],
+    ]
+}
+
+/// Two balanced checkboxes (`Keep Awake`, `Auto-Approve`) inside `checkboxes_row`.
+pub fn two_checkbox_rects(row: [i32; 4], dpi: u32) -> [[i32; 4]; 2] {
+    let pad = scale_px(4, dpi);
+    let half = ((row[2] - pad * 2) / 2).max(0);
+    [
+        [row[0] + pad, row[1], half, row[3]],
+        [row[0] + pad + half, row[1], (row[2] - pad * 2 - half).max(0), row[3]],
+    ]
+}
 
 /// Non-overlapping rectangles for the popover, each stored as `[x, y, w, h]`.
 ///
@@ -1638,5 +1731,23 @@ mod tests {
         assert_eq!(ThemeMode::from_override(Some(" Dark "), true), ThemeMode::Dark);
         assert_eq!(ThemeMode::from_override(Some("system"), true), ThemeMode::Light);
         assert_eq!(ThemeMode::from_override(None, false), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn dpi_scaled_layout_scales_monotonically_without_overlap() {
+        for dpi in [96u32, 120, 144, 192] {
+            let layout = compute_popover_layout_for_dpi(dpi);
+            assert_eq!(layout.panel[2], scale_px(POPOVER_WIDTH, dpi));
+            assert_eq!(layout.panel[3], scale_px(POPOVER_HEIGHT, dpi));
+            assert_all_inside_panel(&layout, layout.panel[2], layout.panel[3]);
+            assert_hierarchy_and_non_overlap(&layout);
+            let pills = two_mode_pills(layout.mode_track, dpi);
+            assert!(!rects_overlap(pills[0], pills[1]));
+            assert!(pills[0][2] > 0 && pills[1][2] > 0);
+            let checks = two_checkbox_rects(layout.checkboxes_row, dpi);
+            assert!(!rects_overlap(checks[0], checks[1]));
+        }
+        assert_eq!(scale_px(-12, 144), -18);
+        assert_eq!(scale_px(440, 144), 660);
     }
 }

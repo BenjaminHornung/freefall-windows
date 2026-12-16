@@ -32,6 +32,110 @@ pub fn pcm16_rms_level(pcm: &[u8]) -> f32 {
     rms.clamp(0.0, 1.0) as f32
 }
 
+/// Output event emitted by [`LiveVadGate`] as 20 ms microphone chunks arrive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VadAction {
+    Idle,
+    /// Speech onset confirmed; contains pre-roll + onset PCM chunks to send after `VoicePttStart`.
+    SpeechStarted(Vec<Vec<u8>>),
+    /// Continuing speech chunk to forward while recording.
+    SpeechChunk(Vec<u8>),
+    /// End-of-speech silence (or max duration) reached; flush and send `VoicePttStop`.
+    SpeechEnded,
+}
+
+/// Pure energy-based Voice Activity Detection gate for `Mic · Live` mode.
+///
+/// Buffers a short pre-roll (300 ms) so the first syllable is never clipped,
+/// triggers on 60 ms of voice energy, and emits [`VadAction::SpeechEnded`]
+/// after 700 ms of trailing silence (or a 20 s safety cap).
+#[derive(Debug, Clone)]
+pub struct LiveVadGate {
+    onset_rms: f32,
+    silence_rms: f32,
+    onset_chunks: usize,
+    silence_chunks: usize,
+    pre_roll_chunks: usize,
+    max_speech_chunks: usize,
+    speaking: bool,
+    onset_run: usize,
+    silence_run: usize,
+    speech_chunks: usize,
+    pre_roll: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl Default for LiveVadGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveVadGate {
+    pub fn new() -> Self {
+        Self {
+            onset_rms: 0.018,
+            silence_rms: 0.011,
+            onset_chunks: 3,       // 60 ms
+            silence_chunks: 35,    // 700 ms
+            pre_roll_chunks: 15,   // 300 ms
+            max_speech_chunks: 1000, // 20 s
+            speaking: false,
+            onset_run: 0,
+            silence_run: 0,
+            speech_chunks: 0,
+            pre_roll: std::collections::VecDeque::with_capacity(16),
+        }
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+
+    pub fn reset(&mut self) {
+        self.speaking = false;
+        self.onset_run = 0;
+        self.silence_run = 0;
+        self.speech_chunks = 0;
+        self.pre_roll.clear();
+    }
+
+    pub fn push_chunk(&mut self, chunk: Vec<u8>) -> VadAction {
+        let rms = pcm16_rms_level(&chunk);
+        if !self.speaking {
+            if self.pre_roll.len() >= self.pre_roll_chunks {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(chunk);
+            if rms >= self.onset_rms {
+                self.onset_run += 1;
+                if self.onset_run >= self.onset_chunks {
+                    self.speaking = true;
+                    self.onset_run = 0;
+                    self.silence_run = 0;
+                    let flushed: Vec<Vec<u8>> = self.pre_roll.drain(..).collect();
+                    self.speech_chunks = flushed.len();
+                    return VadAction::SpeechStarted(flushed);
+                }
+            } else {
+                self.onset_run = 0;
+            }
+            return VadAction::Idle;
+        }
+
+        self.speech_chunks += 1;
+        if rms < self.silence_rms {
+            self.silence_run += 1;
+        } else {
+            self.silence_run = 0;
+        }
+        if self.silence_run >= self.silence_chunks || self.speech_chunks >= self.max_speech_chunks {
+            self.reset();
+            return VadAction::SpeechEnded;
+        }
+        VadAction::SpeechChunk(chunk)
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -496,5 +600,42 @@ mod tests {
 
         let half = 16384_i16.to_le_bytes();
         assert!((pcm16_rms_level(&half) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn live_vad_gate_triggers_speech_with_preroll_and_ends_on_silence() {
+        let mut vad = LiveVadGate::new();
+        let silent = || vec![0u8; MIC_CHUNK_BYTES];
+        let loud = || {
+            let mut buf = Vec::with_capacity(MIC_CHUNK_BYTES);
+            for _ in 0..(MIC_CHUNK_BYTES / 2) {
+                buf.extend_from_slice(&4000_i16.to_le_bytes());
+            }
+            buf
+        };
+
+        for _ in 0..5 {
+            assert_eq!(vad.push_chunk(silent()), VadAction::Idle);
+        }
+        assert_eq!(vad.push_chunk(loud()), VadAction::Idle);
+        assert_eq!(vad.push_chunk(loud()), VadAction::Idle);
+        match vad.push_chunk(loud()) {
+            VadAction::SpeechStarted(chunks) => {
+                assert!(chunks.len() >= 3, "must include pre-roll and onset chunks");
+            }
+            other => panic!("expected SpeechStarted, got {other:?}"),
+        }
+        assert!(vad.is_speaking());
+        assert!(matches!(vad.push_chunk(loud()), VadAction::SpeechChunk(_)));
+
+        let mut ended = false;
+        for _ in 0..40 {
+            if matches!(vad.push_chunk(silent()), VadAction::SpeechEnded) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "trailing silence must emit SpeechEnded");
+        assert!(!vad.is_speaking());
     }
 }
