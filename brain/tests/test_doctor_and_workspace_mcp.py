@@ -84,7 +84,7 @@ def test_freefall_workspace_tool_registers_and_passes_subop():
         op, kwargs = bridge.calls[1]
         assert op == "workspace"
         assert kwargs["subop"] == "status"
-        assert kwargs["mode"] == "auto" and kwargs["width"] == 640 and kwargs["height"] == 400
+        assert kwargs["mode"] == "auto" and kwargs["width"] == 720 and kwargs["height"] == 450
         assert kwargs["offscreen"] is True
 
         await fn(op="unpark", target="notepad.exe", offscreen=False)
