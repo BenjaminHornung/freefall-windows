@@ -207,6 +207,125 @@ pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
     }
 }
 
+#[cfg(windows)]
+pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, VK_MENU,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetForegroundWindow,
+        GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow, SetWindowPos,
+        ShowWindow, ASFW_ANY, GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_RESTORE,
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let is_fg = |target: HWND| -> bool {
+            let fg = GetForegroundWindow();
+            fg == target || (!fg.0.is_null() && GetAncestor(fg, GA_ROOT) == target)
+        };
+
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if is_fg(hwnd) {
+            return true;
+        }
+
+        // Foreground-lock fallback: attach to foreground & target input threads,
+        // briefly raise z-order (TOPMOST -> NOTOPMOST), and activate.
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let tgt_tid = GetWindowThreadProcessId(hwnd, None);
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_tgt = tgt_tid != 0
+            && tgt_tid != cur_tid
+            && tgt_tid != fg_tid
+            && AttachThreadInput(cur_tid, tgt_tid, true).as_bool();
+
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_tgt {
+            let _ = AttachThreadInput(cur_tid, tgt_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        if is_fg(hwnd) {
+            return true;
+        }
+
+        // Last resort when UIPI blocks AttachThreadInput: brief Alt pulse satisfies
+        // Windows' foreground-lock input check, then focus target immediately.
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&inputs, core::mem::size_of::<INPUT>() as i32);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        is_fg(hwnd)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bring_hwnd_to_foreground(_hwnd_raw: usize) -> bool {
+    false
+}
+
 pub fn focus_window(target: &str) -> Result<WindowSummary> {
     let wins = list_visible_windows()?;
     let win = match_target_window(&wins, target)
@@ -214,16 +333,12 @@ pub fn focus_window(target: &str) -> Result<WindowSummary> {
         .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
-        };
-        let hwnd = HWND(win.id as usize as *mut core::ffi::c_void);
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
+        if !bring_hwnd_to_foreground(win.id as usize) {
+            anyhow::bail!(
+                "failed to bring window {:?} (hwnd={}) to foreground; another window holds foreground lock",
+                win.title,
+                win.id
+            );
         }
     }
     Ok(win)

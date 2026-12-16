@@ -1097,10 +1097,9 @@ mod win_impl {
                             update_pip_badge(hwnd, "PiP \u{00b7} Visible");
                             let source = hwnd_from_isize(source_hwnd);
                             if IsWindow(source).as_bool() {
-                                if IsIconic(source).as_bool() {
-                                    let _ = ShowWindow(source, SW_RESTORE);
-                                }
-                                let _ = SetForegroundWindow(source);
+                                let _ = crate::window_find::bring_hwnd_to_foreground(
+                                    source_hwnd as usize,
+                                );
                             }
                         }
                         BTN_CLOSE => {

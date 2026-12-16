@@ -1006,8 +1006,13 @@ class Session:
                 match = next((w for w in wins if needle in w["title"].lower()), None)
                 if not match:
                     raise ValueError(f"window {args.get('target')!r} not found")
-                user32.SetForegroundWindow(match["id"])
-                return {"ok": True, **match}
+                from ..workspace.pip import force_foreground_window
+
+                if not force_foreground_window(match["id"]):
+                    raise RuntimeError(
+                        f"failed to bring window {match['title']!r} (hwnd={match['id']}) to foreground"
+                    )
+                return {"ok": True, "focused": True, **match}
             return {"ok": True, "windows": []}
         raise ValueError(f"unknown window op {op!r}")
 

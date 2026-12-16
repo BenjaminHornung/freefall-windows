@@ -1850,6 +1850,81 @@ def _parse_hwnd_target(target: str) -> int | None:
         return None
 
 
+def force_foreground_window(hwnd: int) -> bool:
+    """Reliably bring a Windows HWND to the foreground and verify activation.
+
+    Handles Windows' foreground-lock restriction (background process calling
+    SetForegroundWindow) using AttachThreadInput + z-order raise + brief Alt
+    pulse fallback, and only returns True when GetForegroundWindow() actually
+    matches the target window (or one of its owned child windows).
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    target = ctypes.c_void_p(int(hwnd))
+    if not user32.IsWindow(target):
+        return False
+
+    GA_ROOT = 2
+    HWND_TOPMOST = ctypes.c_void_p(-1)
+    HWND_NOTOPMOST = ctypes.c_void_p(-2)
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    SWP_SHOWWINDOW = 0x0040
+    ASFW_ANY = 0xFFFFFFFF
+
+    def _is_fg() -> bool:
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return False
+        if int(fg) == int(hwnd):
+            return True
+        root = user32.GetAncestor(ctypes.c_void_p(int(fg)), GA_ROOT)
+        return bool(root) and int(root) == int(hwnd)
+
+    if user32.IsIconic(target):
+        user32.ShowWindow(target, SW_RESTORE)
+    user32.AllowSetForegroundWindow(ASFW_ANY)
+    user32.BringWindowToTop(target)
+    user32.SetForegroundWindow(target)
+    if _is_fg():
+        return True
+
+    fg = user32.GetForegroundWindow()
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(ctypes.c_void_p(int(fg)), None) if fg else 0
+    tgt_tid = user32.GetWindowThreadProcessId(target, None)
+    attached_fg = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+    attached_tgt = bool(
+        tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid and user32.AttachThreadInput(cur_tid, tgt_tid, True)
+    )
+    try:
+        user32.SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.BringWindowToTop(target)
+        user32.SetForegroundWindow(target)
+    finally:
+        if attached_tgt:
+            user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        if attached_fg:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+    if _is_fg():
+        return True
+
+    # Last resort when UIPI blocks AttachThreadInput: brief extended Alt key press/release
+    # satisfies Windows' foreground lock check, then immediately activate target.
+    VK_MENU = 0x12
+    KEYEVENTF_EXTENDEDKEY = 0x0001
+    KEYEVENTF_KEYUP = 0x0002
+    user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0)
+    user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+    user32.BringWindowToTop(target)
+    user32.SetForegroundWindow(target)
+    return _is_fg()
+
+
 class _WindowsWorkspaceBackend:
     """Win32 implementation for window discovery, placement, and launching."""
 
@@ -1997,17 +2072,11 @@ class _WindowsWorkspaceBackend:
         return bool(self._runtime.user32.IsWindow(_hwnd_arg(hwnd)))
 
     def focus_window(self, hwnd: int) -> bool:
-        """Restore and foreground a window without changing its workspace rect."""
+        """Restore and reliably foreground a window without changing its workspace rect."""
         if not hwnd:
             return False
-        runtime = self._runtime
-        handle = _hwnd_arg(int(hwnd))
         try:
-            if not runtime.user32.IsWindow(handle):
-                return False
-            runtime.user32.ShowWindow(handle, SW_RESTORE)
-            runtime.user32.SetForegroundWindow(handle)
-            return True
+            return force_foreground_window(int(hwnd))
         except Exception:
             return False
 
