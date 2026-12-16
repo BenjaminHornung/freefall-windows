@@ -164,6 +164,43 @@ fn current_hwnd_for_cache(_cache: &UiaCacheState, _target_app: &Option<String>) 
     Some(0)
 }
 
+fn is_background_modifier_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "ctrl"
+            | "control"
+            | "rightcontrol"
+            | "shift"
+            | "rightshift"
+            | "alt"
+            | "option"
+            | "rightoption"
+            | "cmd"
+            | "win"
+            | "rightcmd"
+    )
+}
+
+/// Returns a clear error when a multi-key modifier shortcut is sent in Background
+/// mode: Win32 `PostMessageW` does not update the target thread's `GetKeyState`,
+/// so Office/WinUI3 apps silently drop Ctrl/Shift/Alt and type the plain key.
+pub fn background_modifier_combo_error(keys: &[String]) -> Option<String> {
+    if keys.len() > 1 && keys.iter().any(|k| is_background_modifier_key(k)) {
+        Some(format!(
+            "background mode cannot reliably deliver modifier shortcuts ({}) via PostMessageW; switch Freefall to Drive mode or use freefall_ui / freefall_browser instead",
+            keys.join("+")
+        ))
+    } else {
+        None
+    }
+}
+
+/// Builds a proper Win32 `WM_CHAR` lParam with repeat count = 1 (bits 0..15)
+/// and hardware scan code (bits 16..23) instead of `LPARAM(0)`.
+pub fn wm_char_lparam(scan_code: u32) -> isize {
+    (1usize | (((scan_code & 0xFF) as usize) << 16)) as isize
+}
+
 fn map_frame_to_window_px(
     sx: i32,
     sy: i32,
@@ -1484,12 +1521,20 @@ mod win_uia {
                     {
                         let _ = run_uia_query(auto, state, Some(target_app));
                     }
-                    let mut chosen: Option<&CachedEl> = state.elements.values().find(|c| c.has_focus);
+                    let mut chosen: Option<&CachedEl> = state
+                        .element_order
+                        .iter()
+                        .filter_map(|id| state.elements.get(id))
+                        .find(|c| c.has_focus);
                     if chosen.is_none() {
-                        chosen = state.elements.values().find(|c| {
-                            c.control_type == UIA_EditControlTypeId.0
-                                || c.control_type == UIA_DocumentControlTypeId.0
-                        });
+                        chosen = state
+                            .element_order
+                            .iter()
+                            .filter_map(|id| state.elements.get(id))
+                            .find(|c| {
+                                c.control_type == UIA_EditControlTypeId.0
+                                    || c.control_type == UIA_DocumentControlTypeId.0
+                            });
                     }
                     if let Some(c) = chosen {
                         if let Ok(vp) = c.el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
@@ -1500,26 +1545,55 @@ mod win_uia {
                         }
                     }
                 }
-                // 3. Fallback: post WM_CHAR to the deepest child control inside target window center.
+                // 3. Fallback: send ordered WM_CHAR with repeat=1 and scan code to deepest child.
                 let cx = rect[0] + rect[2] / 2;
                 let cy = rect[1] + rect[3] / 2;
                 let (child, _) = resolve_deepest_child(hwnd, POINT { x: cx, y: cy });
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC,
+                };
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+                };
                 for unit in text.encode_utf16() {
-                    let _ = PostMessageW(child, WM_CHAR, WPARAM(unit as usize), LPARAM(0));
+                    let vk_packed = VkKeyScanW(unit);
+                    let scan = if vk_packed != -1 {
+                        MapVirtualKeyW((vk_packed & 0xFF) as u32, MAPVK_VK_TO_VSC)
+                    } else {
+                        0
+                    };
+                    let lparam = LPARAM(super::wm_char_lparam(scan));
+                    let _ = SendMessageTimeoutW(
+                        child,
+                        WM_CHAR,
+                        WPARAM(unit as usize),
+                        lparam,
+                        SMTO_ABORTIFHUNG,
+                        150,
+                        None,
+                    );
                 }
             }
             ParsedCommand::Press { keys } => {
+                if let Some(err_msg) = super::background_modifier_combo_error(keys) {
+                    anyhow::bail!("{err_msg}");
+                }
                 let cx = rect[0] + rect[2] / 2;
                 let cy = rect[1] + rect[3] / 2;
                 let (child, _) = resolve_deepest_child(hwnd, POINT { x: cx, y: cy });
                 for k in keys {
                     if let Some((vk, _)) = win_vk_for_key(k) {
-                        let _ = PostMessageW(child, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
+                        let _ = PostMessageW(child, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1));
                     }
                 }
                 for k in keys.iter().rev() {
                     if let Some((vk, _)) = win_vk_for_key(k) {
-                        let _ = PostMessageW(child, WM_KEYUP, WPARAM(vk as usize), LPARAM(0));
+                        let _ = PostMessageW(
+                            child,
+                            WM_KEYUP,
+                            WPARAM(vk as usize),
+                            LPARAM(0xC000_0001u32 as isize),
+                        );
                     }
                 }
             }
@@ -2222,5 +2296,24 @@ mod tests {
             .query_cached(Some("notepad"), 1_000, false)
             .expect("cache query after unlock");
         assert!(cached.from_cache);
+    }
+
+    #[test]
+    fn background_rejects_modifier_shortcuts_and_sets_wm_char_lparam() {
+        let ctrl_v = vec!["ctrl".to_string(), "v".to_string()];
+        let err = background_modifier_combo_error(&ctrl_v).expect("ctrl+v must error in background");
+        assert!(err.contains("Drive mode"));
+
+        let shift_down = vec!["shift".to_string(), "down".to_string()];
+        assert!(background_modifier_combo_error(&shift_down).is_some());
+
+        // Plain non-modifier keys stay allowed.
+        assert_eq!(background_modifier_combo_error(&vec!["return".to_string()]), None);
+        assert_eq!(background_modifier_combo_error(&vec!["delete".to_string()]), None);
+        assert_eq!(background_modifier_combo_error(&vec!["f5".to_string()]), None);
+
+        // WM_CHAR lParam sets repeat count 1 and scan code in bits 16..23.
+        assert_eq!(wm_char_lparam(0x1E), 0x001E_0001);
+        assert_eq!(wm_char_lparam(0), 1);
     }
 }

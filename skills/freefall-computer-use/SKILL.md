@@ -1,0 +1,57 @@
+---
+name: freefall-computer-use
+description: Operate Windows desktop applications cleanly, fast, and with minimal vision-token quota through Freefall MCP tools (Drive/Background modes, bundled batches, self-healing UIA/OCR/Deixis clicks, diff-crops, and live steering). Use whenever driving Windows GUI apps via Freefall MCP.
+---
+
+# Freefall Computer Use (Windows MCP)
+
+Use this workflow whenever a task controls Windows desktop apps through the `freefall_*` MCP tools. The goal is minimal LLM turns, minimal vision-token usage, and zero blind retry loops.
+
+## 1. Preflight Mode Check (First Call)
+
+Before acting on any app, check the current mode with `freefall_observe(mode="text")` (0 vision tokens) or `freefall_window(op="list")`:
+
+- **`drive` mode**: Full live desktop control via `SendInput`. Required for Microsoft Office (Excel, Word, PowerPoint), modifier shortcuts (`ctrl+v`, `ctrl+t`, `ctrl+shift+l`, `f5`), drag selections, and complex canvas apps. Never open off-screen PiP in Drive mode; launch apps visibly with `freefall_window(op="launch", exe="excel.exe", background=False)`.
+- **`background` mode**: Hands-free mode via UIA (`freefall_ui`) and `PostMessageW`. Great for standard UIA buttons (`invoke`), text fields (`set_value`), and CDP browser automation (`freefall_browser`). **Cannot** deliver modifier shortcuts (`ctrl+...`, `shift+...`, `alt+...`) reliably to Office or WinUI3 apps.
+- **`dry-run` mode**: Simulation only; nothing reaches the desktop.
+
+**Fail-fast rule on wrong mode:** If the task needs `drive` mode (Office shortcuts, canvas, drag) and `mode != "drive"`, **stop immediately** after checking and ask the user in one sentence to click **Drive (Full Control)** in the Freefall app. Never burn multiple turns trying to work around `background` or `dry-run` mode.
+
+## 2. Tool Priority Ladder (Fastest & Cheapest First)
+
+Always pick the highest reliable tier:
+
+1. **Web / Browser pages -> `freefall_browser`** (CDP `snapshot`, `click`, `fill`, `press`, `navigate`). Deterministic, 0 vision tokens.
+2. **Bulk data / tables -> `clipboard` + `press ctrl+v`** inside one `freefall_act` batch (e.g. `clipboard "Col1\tCol2\n1\t2"`, `press ctrl+v`). Never type spreadsheets cell-by-cell.
+3. **Keyboard navigation & shortcuts -> `press`** inside a bundled `freefall_act` (`f5` / `ctrl+g` in Excel to select ranges like `A1:D11`, `ctrl+t` for Excel Tables, `ctrl+shift+l` for Autofilter, `ctrl+b` for bold, `alt+f4` to close). Prefer keyboard over fragile mouse drags.
+4. **Named buttons, tabs, menu items -> `click ui:"Name"` or `click text:"Label"`** inside `freefall_act` (or `freefall_ui(op="act")` for known UIA IDs). Semantic clicks self-heal locally through **UIA -> Windows OCR (~25 ms) -> local Deixis-0.8B (~150 ms, 0 cloud tokens)**.
+5. **Unlabelled icons / ribbon swatches / canvas targets -> `point "Click the ..."`** (local Deixis-0.8B). Use short, visual descriptions. Do not guess raw pixel coordinates when a semantic or `point` target is clearer.
+6. **Raw pixel clicks (`click X Y`) -> last resort.** Note that screenshots, UIA boxes, OCR boxes, Set-of-Mark, and clicks all share the **exact same frame coordinate space** (default `1024x640`). Never apply manual scaling factors to UIA boxes.
+
+## 3. Multi-Step Batching & Vision-Quota Discipline
+
+- **Bundle 4 to 12 confident steps** into a single `freefall_act` call:
+  ```text
+  focus "Excel"
+  expect window:"Excel" 4000
+  press ctrl+home
+  clipboard "Test 1\tTest 2\n10\t20"
+  press ctrl+v
+  wait_settle 120 1500
+  press ctrl+t
+  wait_settle 120 1500
+  press enter
+  ```
+- **Keep `wait_settle` quiet_ms small (`100` to `250` ms)**, e.g. `wait_settle 120 1500`. High `quiet_ms` (like `1500-3000`) adds pure idle waiting after every step.
+- **Skip separate `freefall_observe` turns after `freefall_act`:**
+  - Use `verify_inline=True` on `freefall_act` for cheap UIA/window diff verification (**0 vision tokens**).
+  - Use `return_frame="diff"` on `freefall_act` when you need visual confirmation of a localized change like a dropdown or dialog (**~80% fewer vision tokens**, 0 tokens if unchanged). Remember: when `diff_crop=True`, click coordinates still use `full_width x full_height` (add `crop_rect[0]`, `crop_rect[1]` to crop-local pixels, or use `click ui:"..."` / `point "..."`).
+  - Use `freefall_observe()` (default `mode="auto"`, text-first) for state checks. Request `mode="image"` only when you truly need a full-screen visual overview.
+- **App launching:** Short executable names work directly (`freefall_window(op="launch", exe="excel.exe", background=False)` or `"winword.exe"`). Freefall resolves Windows App Paths and normalizes off-screen or oversized windows automatically in Drive mode.
+
+## 4. Anti-Loop, Steering & Safety Rules
+
+- **2-strike rule:** If the same click, shortcut, or dialog action fails **twice in a row**, stop repeating it. Switch strategy (e.g. semantic UIA -> `point` -> keyboard shortcut), or stop and tell the user clearly what blocked.
+- **Honor live voice steering:** If any tool response includes a non-empty `steering` list, treat those entries as immediate high-priority user instructions spoken live while you worked.
+- **Respect `Paused` / `interrupted`:** If Freefall reports `label: "Paused"` or `ValueError: interrupted`, stop immediately and wait for the user to resume.
+- **No unintended destructive actions:** Confirm with the user before overwriting existing files, sending messages/emails, deleting data, or closing unsaved user documents you did not create.

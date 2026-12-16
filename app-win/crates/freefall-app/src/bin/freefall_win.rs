@@ -2203,11 +2203,61 @@ mod win_gui {
         );
     }
 
+    fn ui_prefs_path() -> Option<std::path::PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))?;
+        Some(std::path::PathBuf::from(base).join("Freefall").join("ui_prefs.txt"))
+    }
+
+    fn parse_mode_index(raw: &str) -> Option<usize> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "drive" | "full" | "full-control" | "1" => Some(1),
+            "background" | "bg" | "hands-free" | "0" => Some(0),
+            _ => None,
+        }
+    }
+
+    fn load_persisted_mode() -> Option<String> {
+        let path = ui_prefs_path()?;
+        let content = std::fs::read_to_string(path).ok()?;
+        for line in content.lines() {
+            if let Some(val) = line.trim().strip_prefix("mode=") {
+                return Some(val.trim().to_string());
+            }
+        }
+        None
+    }
+
+    fn save_persisted_mode(index: usize) {
+        let Some(path) = ui_prefs_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let val = if index == 1 { "drive" } else { "background" };
+        let _ = std::fs::write(path, format!("mode={val}\n"));
+    }
+
+    fn resolve_initial_mode_index(
+        cli_mode: Option<&str>,
+        env_mode: Option<&str>,
+        persisted_mode: Option<&str>,
+    ) -> usize {
+        for candidate in [cli_mode, env_mode, persisted_mode].into_iter().flatten() {
+            if let Some(idx) = parse_mode_index(candidate) {
+                return idx;
+            }
+        }
+        0
+    }
+
     unsafe fn select_mode(state: &mut GuiRuntime, index: usize) {
         let index = index.min(1);
         let changed = state.mode_index != index;
         state.mode_index = index;
         state.drive_consent = index == 1;
+        save_persisted_mode(index);
         for (idx, button) in state.controls.mode_buttons.iter().enumerate() {
             let _ = SetWindowLongPtrW(
                 *button,
@@ -3560,6 +3610,7 @@ mod win_gui {
             || std::env::var("FREEFALL_NO_HUD").as_deref() == Ok("1");
         let demo_overlay = args.iter().any(|arg| arg == "--demo-overlay");
         let mut auto_exit_ms: Option<u64> = None;
+        let mut cli_mode: Option<String> = None;
         let mut index = 0usize;
         while index < args.len() {
             if args[index] == "--auto-exit-ms" {
@@ -3575,9 +3626,22 @@ mod win_gui {
                 if let Ok(parsed) = value.parse::<u64>() {
                     auto_exit_ms = Some(parsed);
                 }
+            } else if args[index] == "--mode" && index + 1 < args.len() {
+                cli_mode = Some(args[index + 1].clone());
+                index += 2;
+                continue;
+            } else if let Some(value) = args[index].strip_prefix("--mode=") {
+                cli_mode = Some(value.to_string());
             }
             index += 1;
         }
+        let env_mode = std::env::var("FREEFALL_DEFAULT_MODE").ok();
+        let persisted_mode = load_persisted_mode();
+        let initial_mode_index = resolve_initial_mode_index(
+            cli_mode.as_deref(),
+            env_mode.as_deref(),
+            persisted_mode.as_deref(),
+        );
         unsafe {
             let hinstance: HINSTANCE = match GetModuleHandleW(None) {
                 Ok(module) => module.into(),
@@ -3718,8 +3782,16 @@ mod win_gui {
 
             let mode_background = button(ID_MODE_BACKGROUND, "Background (Hands-Free)", mode_pills[0])?;
             let mode_drive = button(ID_MODE_DRIVE, "Drive (Full Control)", mode_pills[1])?;
-            let _ = SetWindowLongPtrW(mode_background, GWLP_USERDATA, 1);
-            let _ = SetWindowLongPtrW(mode_drive, GWLP_USERDATA, 0);
+            let _ = SetWindowLongPtrW(
+                mode_background,
+                GWLP_USERDATA,
+                if initial_mode_index == 0 { 1 } else { 0 },
+            );
+            let _ = SetWindowLongPtrW(
+                mode_drive,
+                GWLP_USERDATA,
+                if initial_mode_index == 1 { 1 } else { 0 },
+            );
 
             let keep_awake_btn = button(ID_KEEP_AWAKE, "Keep Awake", check_rects[0])?;
             let _ = SetWindowLongPtrW(keep_awake_btn, GWLP_USERDATA, 1);
@@ -3969,10 +4041,15 @@ mod win_gui {
                     ghost_hide_at: None,
                     drive_border_hold_until: None,
                     pending_confirm: None,
-                    logs: "Freefall ready (Background · Hands-Free). Ctrl+Space toggles the panel.".to_string(),
+                    logs: if initial_mode_index == 1 {
+                        "Freefall ready (Drive · Full Control). Ctrl+Space toggles the panel."
+                    } else {
+                        "Freefall ready (Background · Hands-Free). Ctrl+Space toggles the panel."
+                    }
+                    .to_string(),
                     cred_edits: Vec::new(),
                     cred_present: Vec::new(),
-                    mode_index: 0,
+                    mode_index: initial_mode_index,
                     ptt_hook: None,
                     ptt_rx: None,
                     mic_capture: None,
@@ -3981,7 +4058,7 @@ mod win_gui {
                     ptt_recording: false,
                     voice_mode: VoiceMicMode::Off,
                     voice_profile_index: 0,
-                    drive_consent: false,
+                    drive_consent: initial_mode_index == 1,
                     keep_awake: true,
                     auto_approve: initial_auto_approve,
                     offscreen: true,
@@ -4134,6 +4211,15 @@ mod win_gui {
             assert!(!is_active_drive_label("Paused"));
             assert!(!is_active_drive_label("Offline"));
             assert!(!is_active_drive_label("Error"));
+        }
+
+        #[test]
+        fn resolves_initial_mode_priority_cli_env_persisted_default() {
+            assert_eq!(resolve_initial_mode_index(Some("drive"), Some("background"), Some("background")), 1);
+            assert_eq!(resolve_initial_mode_index(None, Some("drive"), Some("background")), 1);
+            assert_eq!(resolve_initial_mode_index(None, None, Some("drive")), 1);
+            assert_eq!(resolve_initial_mode_index(None, None, Some("background")), 0);
+            assert_eq!(resolve_initial_mode_index(None, None, None), 0);
         }
     }
 }
