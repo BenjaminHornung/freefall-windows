@@ -229,6 +229,22 @@ def test_prefetch_runs_during_settle_and_verify_plus_observe_reuse_it():
 
 
 def test_prefetch_does_not_change_what_the_observe_payload_shows():
+    def content(payload):
+        """Drop timing metadata recursively so only what the model sees remains.
+
+        Nested observe payloads (act's frame) carry their own timings too; those
+        depend on wall-clock scheduling and are not part of the invariant.
+        """
+        if isinstance(payload, dict):
+            return {
+                key: content(value)
+                for key, value in payload.items()
+                if key not in ("timings", "trace_ms")
+            }
+        if isinstance(payload, list):
+            return [content(value) for value in payload]
+        return payload
+
     async def run(prefetch: bool):
         sess, ws = _make_session()
         if not prefetch:
@@ -239,10 +255,12 @@ def test_prefetch_does_not_change_what_the_observe_payload_shows():
             )
             obs_text = await sess.call("observe", mode="text")
             obs_auto = await sess.call("observe", mode="auto")
-            for payload in (acted, obs_text, obs_auto):
-                payload.pop("timings", None)
-                payload.pop("trace_ms", None)
-            return acted, obs_text, obs_auto, dict(ws.counts)
+            return (
+                content(acted),
+                content(obs_text),
+                content(obs_auto),
+                dict(ws.counts),
+            )
         finally:
             await ws.close()
             await sess.close()
