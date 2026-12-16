@@ -1,0 +1,75 @@
+{
+  "image": "paint.png",
+  "width": 1280,
+  "height": 800,
+  "license": "Synthetic screenshot drawn with Pillow (scripts/generate_ground_fixtures.py); no third-party image content.",
+  "point_note": "expected_point is an approximate center in image pixels for the named control; a predicted point inside the matching bbox counts as a hit.",
+  "targets": [
+    {
+      "id": "paint_save",
+      "target_text": "Save",
+      "instruction": "Click the Save button",
+      "expected_point": [
+        260,
+        101
+      ],
+      "bbox": [
+        216,
+        82,
+        304,
+        120
+      ]
+    },
+    {
+      "id": "paint_fill",
+      "target_text": "Fill",
+      "instruction": "Click the Fill tool",
+      "expected_point": [
+        72,
+        252
+      ],
+      "bbox": [
+        24,
+        224,
+        120,
+        280
+      ]
+    },
+    {
+      "id": "paint_text",
+      "target_text": "Text",
+      "instruction": "Click the Text tool",
+      "expected_point": [
+        72,
+        320
+      ],
+      "bbox": [
+        24,
+        292,
+        120,
+        348
+      ]
+    },
+    {
+      "id": "paint_clear",
+      "target_text": "Clear Canvas",
+      "instruction": "Click the Clear Canvas button in the Colors panel",
+      "expected_point": [
+        1120,
+        675
+      ],
+      "bbox": [
+        1000,
+        650,
+        1240,
+        700
+      ]
+    }
+  ],
+  "negative_targets": [
+    {
+      "id": "neg_paint_print",
+      "instruction": "Click the \"Print\" button"
+    }
+  ]
+}

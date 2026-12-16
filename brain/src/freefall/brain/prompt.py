@@ -64,6 +64,14 @@ point "Click the \\"Apply\\" button"   (one short mouse step: click, double clic
 - Prefer point over guessing coordinates for small or hard-to-find targets. One target per point line. Type and press keys yourself.
 """
 
+STARTUP_LANES = ("ground", "dexter", "cdp", "mic", "ocr")
+
+
+def startup_line(lanes: dict[str, str]) -> str:
+    """One compact line naming every optional lane and its health."""
+    parts = " ".join(f"{name}={lanes.get(name) or 'unknown'}" for name in STARTUP_LANES)
+    return "lanes " + parts
+
 
 def system_prompt(space: str = "pixels", *, pointer: bool = False, platform: str | None = None) -> str:
     """The planner prompt in the coordinate space the model writes.

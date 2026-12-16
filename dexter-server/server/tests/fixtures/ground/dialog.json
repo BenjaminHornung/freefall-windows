@@ -1,0 +1,45 @@
+{
+  "image": "dialog.png",
+  "width": 1280,
+  "height": 800,
+  "license": "Synthetic screenshot drawn with Pillow (scripts/generate_ground_fixtures.py); no third-party image content.",
+  "point_note": "expected_point is an approximate center in image pixels for the named control; a predicted point inside the matching bbox counts as a hit.",
+  "targets": [
+    {
+      "id": "dialog_save",
+      "target_text": "Save",
+      "instruction": "Click the \"Save\" button",
+      "expected_point": [
+        755,
+        518
+      ],
+      "bbox": [
+        690,
+        490,
+        820,
+        546
+      ]
+    },
+    {
+      "id": "dialog_cancel",
+      "target_text": "Cancel",
+      "instruction": "Click the \"Cancel\" button",
+      "expected_point": [
+        605,
+        518
+      ],
+      "bbox": [
+        540,
+        490,
+        670,
+        546
+      ]
+    }
+  ],
+  "negative_targets": [
+    {
+      "id": "neg_dialog_delete",
+      "instruction": "Click the \"Delete\" button"
+    }
+  ]
+}

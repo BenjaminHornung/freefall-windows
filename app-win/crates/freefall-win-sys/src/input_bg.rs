@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use freefall_core::activity::ActivityGate;
 #[cfg(windows)]
 use freefall_core::commands::MouseButton;
 use freefall_core::commands::ParsedCommand;
@@ -474,6 +475,7 @@ pub fn find_element_fuzzy(
 
 #[allow(dead_code)]
 enum ComJob {
+    Warm,
     Query {
         target_app: Option<String>,
         reply: SyncSender<Result<FreshQueryReply>>,
@@ -499,6 +501,7 @@ pub struct WinBackgroundActuator {
     tx: Option<SyncSender<ComJob>>,
     worker: Option<std::thread::JoinHandle<()>>,
     cache: Arc<Mutex<UiaCacheState>>,
+    activity: Option<Arc<ActivityGate>>,
 }
 
 impl Drop for WinBackgroundActuator {
@@ -518,17 +521,41 @@ impl Default for WinBackgroundActuator {
 
 impl WinBackgroundActuator {
     pub fn new() -> Self {
+        Self::with_optional_activity(None)
+    }
+
+    pub fn with_activity(activity: Arc<ActivityGate>) -> Self {
+        Self::with_optional_activity(Some(activity))
+    }
+
+    fn with_optional_activity(activity: Option<Arc<ActivityGate>>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<ComJob>(16);
         let cache = Arc::new(Mutex::new(UiaCacheState::default()));
         let worker_cache = Arc::clone(&cache);
+        let worker_activity = activity.clone();
         let worker = std::thread::Builder::new()
             .name("freefall-uia-com".to_string())
-            .spawn(move || com_worker_loop(rx, worker_cache))
+            .spawn(move || com_worker_loop(rx, worker_cache, worker_activity))
             .expect("spawn COM worker");
         Self {
             tx: Some(tx),
             worker: Some(worker),
             cache,
+            activity,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.activity
+            .as_ref()
+            .is_none_or(|gate| gate.is_active())
+    }
+
+    /// Starts COM/UIAutomation initialisation on the worker without walking
+    /// any window; called in parallel with the hub handshake at cold start.
+    pub fn warm_up(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(ComJob::Warm);
         }
     }
 
@@ -544,6 +571,9 @@ impl WinBackgroundActuator {
         max_age_ms: u64,
         fresh: bool,
     ) -> Result<CachedUiaSnapshot> {
+        if !self.active() {
+            return Err(anyhow!("UIA paused while no active unlocked session"));
+        }
         if !fresh {
             if let Some(snapshot) = self.try_warm_cache(target_app, max_age_ms) {
                 return Ok(snapshot);
@@ -566,6 +596,9 @@ impl WinBackgroundActuator {
     }
 
     pub fn trigger_background_refresh(&self, target_app: Option<String>) {
+        if !self.active() {
+            return;
+        }
         let normalized = normalize_target_app(target_app.as_deref());
         let now = Instant::now();
         {
@@ -654,6 +687,9 @@ impl WinBackgroundActuator {
     }
 
     fn query_fresh_snapshot(&self, target_app: Option<&str>) -> Result<(AxSnapshot, u64)> {
+        if !self.active() {
+            return Err(anyhow!("UIA paused while no active unlocked session"));
+        }
         let normalized = normalize_target_app(target_app);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.sender()?
@@ -706,6 +742,9 @@ impl AxProvider for WinBackgroundActuator {
     }
 
     fn act_element(&self, id: &str, action: &str, value: Option<&str>) -> Result<()> {
+        if !self.active() {
+            return Err(anyhow!("UIA paused while no active unlocked session"));
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.sender()?
             .send(ComJob::ActElement {
@@ -734,6 +773,9 @@ impl BackgroundActuator for WinBackgroundActuator {
         target_app: &str,
         mapping: &DisplayMapping,
     ) -> Result<()> {
+        if !self.active() {
+            return Err(anyhow!("UIA paused while no active unlocked session"));
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.sender()?
             .send(ComJob::Act {
@@ -1176,9 +1218,9 @@ mod win_uia {
         let total = array.Length().unwrap_or(0).min(512);
         let mut elements = Vec::with_capacity(total as usize);
 
-        let display_rects: Vec<[i32; 4]> = crate::displays::enumerate_display_details()
-            .unwrap_or_default()
-            .into_iter()
+        let display_details = crate::displays::cached_display_details().unwrap_or_default();
+        let display_rects: Vec<[i32; 4]> = display_details
+            .iter()
             .map(|d| [d.left, d.top, d.width_px, d.height_px])
             .collect();
         let window_is_offscreen = super::is_window_rect_offscreen(rect, &display_rects);
@@ -1492,6 +1534,7 @@ mod win_uia {
     pub unsafe fn worker_loop(
         rx: mpsc::Receiver<ComJob>,
         cache: Arc<Mutex<UiaCacheState>>,
+        activity: Option<Arc<ActivityGate>>,
     ) {
         // Initialize COM and CUIAutomation lazily on the first job so pure in-memory
         // cache tests never touch COM/UIAutomationCore, and release every COM interface
@@ -1511,6 +1554,7 @@ mod win_uia {
             let uia_ref = uia.as_ref().expect("uia initialized");
             let state_mut = state.as_mut().expect("state initialized");
             match job {
+                ComJob::Warm => {}
                 ComJob::Query { target_app, reply } => {
                     let res = match uia_ref {
                         Ok(auto) => run_uia_query(auto, state_mut, target_app.as_deref()).map(
@@ -1532,6 +1576,9 @@ mod win_uia {
                     let _ = reply.send(res);
                 }
                 ComJob::RefreshCache { target_app } => {
+                    if activity.as_ref().is_some_and(|gate| !gate.is_active()) {
+                        continue;
+                    }
                     if let Ok(auto) = uia_ref {
                         if let Ok(result) = run_uia_query(auto, state_mut, target_app.as_deref()) {
                             let _ = store_fresh_snapshot(
@@ -1578,16 +1625,21 @@ mod win_uia {
     }
 }
 
-fn com_worker_loop(rx: mpsc::Receiver<ComJob>, cache: Arc<Mutex<UiaCacheState>>) {
+fn com_worker_loop(
+    rx: mpsc::Receiver<ComJob>,
+    cache: Arc<Mutex<UiaCacheState>>,
+    activity: Option<Arc<ActivityGate>>,
+) {
     #[cfg(windows)]
     unsafe {
-        win_uia::worker_loop(rx, cache);
+        win_uia::worker_loop(rx, cache, activity);
     }
 
     #[cfg(not(windows))]
     {
         while let Ok(job) = rx.recv() {
             match job {
+                ComJob::Warm => {}
                 ComJob::Query { target_app, reply } => {
                     let snapshot = AxSnapshot {
                         windows: Vec::new(),
@@ -1603,6 +1655,9 @@ fn com_worker_loop(rx: mpsc::Receiver<ComJob>, cache: Arc<Mutex<UiaCacheState>>)
                     let _ = reply.send(Ok(FreshQueryReply { snapshot, seq }));
                 }
                 ComJob::RefreshCache { target_app } => {
+                    if activity.as_ref().is_some_and(|gate| !gate.is_active()) {
+                        continue;
+                    }
                     let snapshot = AxSnapshot {
                         windows: Vec::new(),
                         frame: None,
@@ -2141,5 +2196,31 @@ mod tests {
         assert_eq!(found.tier, "fuzzy");
         assert!(found.unique);
         assert!(found.score >= FUZZY_THRESHOLD_DEFAULT);
+    }
+
+    #[test]
+    fn activity_gate_pauses_uia_refresh_and_queries_until_unlocked() {
+        let gate = Arc::new(ActivityGate::new());
+        gate.set_session_connected(true);
+        gate.set_locked(true);
+        let actuator = WinBackgroundActuator::with_activity(Arc::clone(&gate));
+        seed_warm_cache(
+            &actuator,
+            Some("notepad"),
+            vec![sample_element("e1", "Button", "Save")],
+        );
+
+        assert!(actuator.query_cached(Some("notepad"), 1_000, false).is_err());
+        actuator.trigger_background_refresh(Some("notepad".into()));
+        assert!(
+            lock_cache(&actuator.cache).refresh_triggers.is_empty(),
+            "locked session must not queue background UIA refreshes"
+        );
+
+        gate.set_locked(false);
+        let cached = actuator
+            .query_cached(Some("notepad"), 1_000, false)
+            .expect("cache query after unlock");
+        assert!(cached.from_cache);
     }
 }

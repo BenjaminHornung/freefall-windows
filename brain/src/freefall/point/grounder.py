@@ -20,6 +20,8 @@ import math
 import os
 import re
 import time
+import zlib
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
@@ -28,6 +30,7 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 
+from ..act.errors import classify_point_failure
 from ..trace import current_trace
 from .dexter import PointResult, PointerError, is_loopback
 
@@ -50,6 +53,26 @@ class GroundPointResult(PointResult):
 
     x: int | None = None
     y: int | None = None
+
+
+@dataclass
+class _GroundCacheEntry:
+    x: int
+    y: int
+    confidence: float
+    timings: dict
+    inference_ms: float
+    saved_ms: float
+    stored_at: float
+
+
+def _failure_result(status: str, detail: str) -> PointResult:
+    failure = classify_point_failure(status, detail)
+    result = PointResult(status, detail, lane="ground")
+    result.reason_code = failure.reason_code
+    result.hint = failure.hint
+    result.cache_hit = False
+    return result
 
 
 def _decode_rgb(jpeg: bytes) -> tuple[bytes, int, int]:
@@ -270,6 +293,11 @@ class GroundPointer:
         timeout: float | None = None,
         package_version: str = "freefall",
         client: httpx.AsyncClient | None = None,
+        cache_size: int = 16,
+        cache_ttl_s: float = 2.0,
+        cache_enabled: bool = True,
+        now: Callable[[], float] | None = None,
+        window_identity: str | Callable[[], str] | None = None,
     ):
         self.url = check_ground_url(url)
         self.key = _resolved_key(key)
@@ -278,6 +306,105 @@ class GroundPointer:
         self.timeout_s = float(timeout if timeout is not None else timeout_s)
         self.package_version = package_version
         self._client = client
+        self.cache_enabled = bool(cache_enabled)
+        self.cache_size = max(1, int(cache_size))
+        self.cache_ttl_s = max(0.0, float(cache_ttl_s))
+        self._now = now or time.monotonic
+        self.window_identity = window_identity
+        self._cache: OrderedDict[tuple, _GroundCacheEntry] = OrderedDict()
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.cache_saved_ms_total = 0.0
+
+    @property
+    def cache_hit_rate(self) -> float:
+        total = self.cache_hits + self.cache_misses
+        return self.cache_hits / total if total else 0.0
+
+    @property
+    def cache_saved_ms(self) -> float:
+        return self.cache_saved_ms_total
+
+    def set_window_identity(self, identity: str | Callable[[], str] | None) -> None:
+        self.window_identity = identity
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    def cache_stats(self) -> dict[str, float | int]:
+        total = self.cache_hits + self.cache_misses
+        return {
+            "hits": self.cache_hits,
+            "misses": self.cache_misses,
+            "hit_rate": round(self.cache_hits / total, 4) if total else 0.0,
+            "saved_ms": round(self.cache_saved_ms_total, 2),
+            "entries": len(self._cache),
+        }
+
+    def _window_key(self, frame) -> str:
+        parts: list[str] = []
+        identity = self.window_identity
+        if callable(identity):
+            try:
+                identity = identity()
+            except Exception:
+                identity = ""
+        if identity:
+            parts.append(str(identity))
+        meta = getattr(frame, "meta", None) or {}
+        for key in ("window_identity", "window_title", "window_class", "target_app", "window"):
+            value = meta.get(key)
+            if value:
+                parts.append(str(value))
+        return "|".join(parts)
+
+    @staticmethod
+    def _frame_hash(frame) -> tuple[int, int]:
+        cached = getattr(frame, "_ground_frame_hash", None)
+        if cached is not None:
+            return cached
+        jpeg = getattr(frame, "jpeg", b"") or b""
+        digest = (zlib.crc32(jpeg), len(jpeg))
+        try:
+            frame._ground_frame_hash = digest
+        except Exception:
+            pass
+        return digest
+
+    def _cache_key(self, text: str, frame) -> tuple:
+        return (
+            text,
+            self._window_key(frame),
+            self._frame_hash(frame),
+            int(getattr(frame, "width", 0)),
+            int(getattr(frame, "height", 0)),
+            round(self.min_confidence, 4),
+        )
+
+    def _cache_get(self, text: str, frame) -> tuple[tuple, _GroundCacheEntry] | None:
+        if not self.cache_enabled:
+            return None
+        key = self._cache_key(text, frame)
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        now = self._now()
+        if now - entry.stored_at > self.cache_ttl_s:
+            self._cache.pop(key, None)
+            return None
+        self._cache.move_to_end(key)
+        return key, entry
+
+    def _cache_put(self, key: tuple, entry: _GroundCacheEntry) -> None:
+        if not self.cache_enabled:
+            return
+        # A new frame/target identity invalidates older entries for the same request.
+        for old_key in [k for k in self._cache if k[:2] == key[:2]]:
+            self._cache.pop(old_key, None)
+        self._cache[key] = entry
+        self._cache.move_to_end(key)
+        while len(self._cache) > self.cache_size:
+            self._cache.popitem(last=False)
 
     async def close(self) -> None:
         if self._client is not None:
@@ -334,21 +461,66 @@ class GroundPointer:
     ) -> PointResult:
         text = str(instruction).strip()
         if not text:
-            return PointResult("error", "empty instruction", lane="ground")
+            return _failure_result("error", "empty instruction")
         frame = frames.newest()
         if frame is None:
-            return PointResult("error", "no frame", lane="ground")
+            return _failure_result("error", "no frame")
         if self.guard is not None:
             try:
                 self.guard(frame.jpeg)
             except Exception as exc:
-                return PointResult("error", f"frame guard: {exc}", lane="ground")
+                return _failure_result("error", f"frame guard: {exc}")
 
         trace = current_trace()
         prep_mark = trace.mark() if trace is not None else None
         if trace is not None:
             trace.note(lane="ground")
         t0 = time.perf_counter()
+        cache_key = self._cache_key(text, frame) if self.cache_enabled else None
+        cached = self._cache_get(text, frame) if cache_key is not None else None
+        if cached is not None:
+            cache_key, entry = cached
+            self.cache_hits += 1
+            saved_ms = max(0.0, float(entry.saved_ms))
+            self.cache_saved_ms_total += saved_ms
+            if trace is not None:
+                trace.add_since("prep_ms", prep_mark)
+                trace.note(cache_hit=True, cache_saved_latency=round(saved_ms, 2))
+                trace.add_ms("ground_ms", 0.0)
+            line = click_line(text, entry.x, entry.y)
+            try:
+                ok = await dispatch(line)
+            except Exception as exc:
+                return _failure_result("error", f"dispatch: {type(exc).__name__}")
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            if not ok:
+                res = GroundPointResult(
+                    "stopped", "command not run", steps=1, step_ms=[elapsed_ms],
+                    inference_ms=[0.0], lines=[line], lane="ground",
+                    x=entry.x, y=entry.y,
+                )
+                res.cache_hit = True
+                res.cache_saved_ms = round(saved_ms, 2)
+                return res
+            res = GroundPointResult(
+                "done",
+                steps=1,
+                step_ms=[elapsed_ms],
+                inference_ms=[0.0],
+                lines=[line],
+                first_press_ms=elapsed_ms,
+                lane="ground",
+                x=entry.x,
+                y=entry.y,
+            )
+            res.cache_hit = True
+            res.cache_saved_ms = round(saved_ms, 2)
+            return res
+
+        if self.cache_enabled:
+            self.cache_misses += 1
+            if trace is not None:
+                trace.note(cache_hit=False)
         payload = {
             "instruction": text,
             "image_jpeg_b64": base64.b64encode(frame.jpeg).decode("ascii"),
@@ -364,22 +536,22 @@ class GroundPointer:
                 if trace is not None:
                     trace.add_since("ground_ms", http_mark)
         except httpx.TimeoutException:
-            return PointResult("timeout", "timeout", lane="ground")
+            return _failure_result("timeout", "timeout")
         except httpx.HTTPError as exc:
-            return PointResult("error", f"error: {type(exc).__name__}", lane="ground")
+            return _failure_result("error", f"error: {type(exc).__name__}")
         except Exception as exc:
-            return PointResult("error", f"error: {type(exc).__name__}", lane="ground")
+            return _failure_result("error", f"error: {type(exc).__name__}")
 
         if resp.status_code == 503:
-            return PointResult("error", "busy", lane="ground")
+            return _failure_result("error", "busy")
         if resp.status_code != 200:
-            return PointResult("error", f"http_{resp.status_code}", lane="ground")
+            return _failure_result("error", f"http_{resp.status_code}")
         try:
             body = resp.json()
         except ValueError:
-            return PointResult("error", "parse_error", lane="ground")
+            return _failure_result("error", "parse_error")
         if not isinstance(body, dict):
-            return PointResult("error", "parse_error", lane="ground")
+            return _failure_result("error", "parse_error")
         if trace is not None:
             raw_timings = body.get("timings")
             if isinstance(raw_timings, dict):
@@ -396,40 +568,42 @@ class GroundPointer:
                     trace.note(ground_timings=timings)
         found = body.get("found")
         if not isinstance(found, bool):
-            return PointResult("error", "parse_error", lane="ground")
+            return _failure_result("error", "parse_error")
         if not found:
             reason = str(body.get("reason") or "not_found").strip().lower()
             if reason in ("low_confidence", "server_crashed", "unavailable", "timeout", "parse", "busy"):
-                return PointResult("error", reason, lane="ground")
-            return PointResult("error", "not_found", lane="ground")
+                return _failure_result("error", reason)
+            return _failure_result("error", "not_found")
 
         confidence = _confidence(body)
         if confidence is None:
-            return PointResult("error", "parse_error", lane="ground")
+            return _failure_result("error", "parse_error")
         x = _coord(body, "x", frame.width)
         y = _coord(body, "y", frame.height)
         if x is None or y is None:
-            return PointResult("error", "parse_error", lane="ground")
+            return _failure_result("error", "parse_error")
         if confidence < self.min_confidence:
-            return PointResult("error", "low_confidence", lane="ground")
+            return _failure_result("error", "low_confidence")
 
         line = click_line(text, x, y)
         try:
             ok = await dispatch(line)
         except Exception as exc:
-            return PointResult("error", f"dispatch: {type(exc).__name__}", lines=[line], lane="ground")
+            return _failure_result("error", f"dispatch: {type(exc).__name__}")
         elapsed_ms = (time.perf_counter() - t0) * 1000
         timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
         inference_ms = timings.get("total_ms")
         if isinstance(inference_ms, bool) or not isinstance(inference_ms, (int, float)):
             inference_ms = elapsed_ms
         if not ok:
-            return GroundPointResult(
+            res = GroundPointResult(
                 "stopped", "command not run", steps=1, step_ms=[elapsed_ms],
                 inference_ms=[float(inference_ms)], lines=[line], lane="ground",
                 x=x, y=y,
             )
-        return GroundPointResult(
+            res.cache_hit = False
+            return res
+        res = GroundPointResult(
             "done",
             steps=1,
             step_ms=[elapsed_ms],
@@ -440,3 +614,19 @@ class GroundPointer:
             x=x,
             y=y,
         )
+        res.cache_hit = False
+        if cache_key is not None:
+            saved_ms = float(inference_ms) if inference_ms is not None else elapsed_ms
+            self._cache_put(
+                cache_key,
+                _GroundCacheEntry(
+                    x=x,
+                    y=y,
+                    confidence=confidence,
+                    timings=dict(timings),
+                    inference_ms=float(inference_ms),
+                    saved_ms=saved_ms,
+                    stored_at=self._now(),
+                ),
+            )
+        return res
