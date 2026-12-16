@@ -782,9 +782,19 @@ def test_the_runner_reports_the_measured_peak(lanes, farm):
     assert runner.peak_estimate_mb == PEAK_ESTIMATES_MB[("deixis-0.8b", "q4_k_m")]
 
 
-def test_deixis_is_offerable_but_holo_stays_the_default():
-    assert GROUND_MODELS == ("holo-0.8b", "deixis-0.8b")
-    assert DEFAULT_GROUND_MODEL == "holo-0.8b"
+def test_deixis_is_default_via_auto_with_holo_fallback(monkeypatch):
+    assert GROUND_MODELS == ("auto", "deixis-0.8b", "holo-0.8b")
+    assert DEFAULT_GROUND_MODEL == "auto"
+
+    monkeypatch.setattr(deixis_runner, "deixis_assets_available", lambda: (True, ""))
+    assert cli.resolve_ground_model("auto") == "deixis-0.8b"
+
+    monkeypatch.setattr(
+        deixis_runner, "deixis_assets_available", lambda: (False, "missing gguf")
+    )
+    assert cli.resolve_ground_model("auto") == "holo-0.8b"
+    assert cli.resolve_ground_model("deixis-0.8b") == "deixis-0.8b"
+    assert cli.resolve_ground_model("holo-0.8b") == "holo-0.8b"
 
 
 def test_the_serve_command_offers_the_deixis_ground_model():

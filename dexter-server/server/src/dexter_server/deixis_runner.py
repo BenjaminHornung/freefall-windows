@@ -206,6 +206,17 @@ def resolve_gguf(variable: str, default: Path, what: str) -> Path:
     )
 
 
+def deixis_assets_available() -> tuple[bool, str]:
+    """Read-only probe: whether llama-server and both Deixis GGUF files exist."""
+    try:
+        resolve_llama_server()
+        resolve_gguf(MODEL_VARIABLE, WINDOWS_DEIXIS_MODEL, "Deixis GGUF model")
+        resolve_gguf(MMPROJ_VARIABLE, WINDOWS_DEIXIS_MMPROJ, "Deixis mmproj GGUF")
+    except DeixisUnavailableError as error:
+        return False, str(error)
+    return True, ""
+
+
 def default_llama_device(device: str) -> str:
     """llama.cpp wants ``CUDA0``/``none``, not the torch device of the server."""
     named = os.environ.get(DEVICE_VARIABLE)
