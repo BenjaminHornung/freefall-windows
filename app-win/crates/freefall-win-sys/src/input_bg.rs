@@ -318,8 +318,18 @@ enum ComJob {
 }
 
 pub struct WinBackgroundActuator {
-    tx: SyncSender<ComJob>,
+    tx: Option<SyncSender<ComJob>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     cache: Arc<Mutex<UiaCacheState>>,
+}
+
+impl Drop for WinBackgroundActuator {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Default for WinBackgroundActuator {
@@ -333,11 +343,21 @@ impl WinBackgroundActuator {
         let (tx, rx) = mpsc::sync_channel::<ComJob>(16);
         let cache = Arc::new(Mutex::new(UiaCacheState::default()));
         let worker_cache = Arc::clone(&cache);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("freefall-uia-com".to_string())
             .spawn(move || com_worker_loop(rx, worker_cache))
             .expect("spawn COM worker");
-        Self { tx, cache }
+        Self {
+            tx: Some(tx),
+            worker: Some(worker),
+            cache,
+        }
+    }
+
+    fn sender(&self) -> Result<&SyncSender<ComJob>> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("UIA COM worker stopped"))
     }
 
     pub fn query_cached(
@@ -396,9 +416,11 @@ impl WinBackgroundActuator {
                 }
             }
         }
-        let _ = self.tx.try_send(ComJob::RefreshCache {
-            target_app: normalized,
-        });
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(ComJob::RefreshCache {
+                target_app: normalized,
+            });
+        }
     }
 
     pub fn find_cached_element(
@@ -431,7 +453,7 @@ impl WinBackgroundActuator {
     fn query_fresh_snapshot(&self, target_app: Option<&str>) -> Result<(AxSnapshot, u64)> {
         let normalized = normalize_target_app(target_app);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
+        self.sender()?
             .send(ComJob::Query {
                 target_app: normalized,
                 reply: reply_tx,
@@ -482,7 +504,7 @@ impl AxProvider for WinBackgroundActuator {
 
     fn act_element(&self, id: &str, action: &str, value: Option<&str>) -> Result<()> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
+        self.sender()?
             .send(ComJob::ActElement {
                 id: id.to_string(),
                 action: action.to_string(),
@@ -510,7 +532,7 @@ impl BackgroundActuator for WinBackgroundActuator {
         mapping: &DisplayMapping,
     ) -> Result<()> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
+        self.sender()?
             .send(ComJob::Act {
                 cmd: cmd.clone(),
                 target_app: target_app.to_string(),
@@ -1265,15 +1287,27 @@ mod win_uia {
         rx: mpsc::Receiver<ComJob>,
         cache: Arc<Mutex<UiaCacheState>>,
     ) {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let uia: Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL);
-        let mut state = WorkerState::new(uia.as_ref().ok());
+        // Initialize COM and CUIAutomation lazily on the first job so pure in-memory
+        // cache tests never touch COM/UIAutomationCore, and release every COM interface
+        // strictly BEFORE CoUninitialize().
+        let mut com_initialized = false;
+        let mut uia: Option<Result<IUIAutomation, windows::core::Error>> = None;
+        let mut state: Option<WorkerState> = None;
 
         while let Ok(job) = rx.recv() {
+            if uia.is_none() {
+                com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let created: Result<IUIAutomation, windows::core::Error> =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL);
+                state = Some(WorkerState::new(created.as_ref().ok()));
+                uia = Some(created);
+            }
+            let uia_ref = uia.as_ref().expect("uia initialized");
+            let state_mut = state.as_mut().expect("state initialized");
             match job {
                 ComJob::Query { target_app, reply } => {
-                    let res = match uia.as_ref() {
-                        Ok(auto) => run_uia_query(auto, &mut state, target_app.as_deref()).map(
+                    let res = match uia_ref {
+                        Ok(auto) => run_uia_query(auto, state_mut, target_app.as_deref()).map(
                             |result| {
                                 let seq = store_fresh_snapshot(
                                     cache.as_ref(),
@@ -1292,8 +1326,8 @@ mod win_uia {
                     let _ = reply.send(res);
                 }
                 ComJob::RefreshCache { target_app } => {
-                    if let Ok(auto) = uia.as_ref() {
-                        if let Ok(result) = run_uia_query(auto, &mut state, target_app.as_deref()) {
+                    if let Ok(auto) = uia_ref {
+                        if let Ok(result) = run_uia_query(auto, state_mut, target_app.as_deref()) {
                             let _ = store_fresh_snapshot(
                                 cache.as_ref(),
                                 target_app.as_deref(),
@@ -1310,8 +1344,8 @@ mod win_uia {
                     reply,
                 } => {
                     let res = run_background_action(
-                        uia.as_ref().ok(),
-                        &mut state,
+                        uia_ref.as_ref().ok(),
+                        state_mut,
                         &cmd,
                         &target_app,
                         &mapping,
@@ -1324,13 +1358,17 @@ mod win_uia {
                     value,
                     reply,
                 } => {
-                    let res = run_act_element(&mut state, &id, &action, value.as_deref());
+                    let res = run_act_element(state_mut, &id, &action, value.as_deref());
                     let _ = reply.send(res);
                 }
             }
         }
+        // Release all COM interfaces before uninitializing the apartment.
         drop(state);
-        CoUninitialize();
+        drop(uia);
+        if com_initialized {
+            CoUninitialize();
+        }
     }
 }
 

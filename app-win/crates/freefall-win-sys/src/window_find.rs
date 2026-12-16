@@ -6,6 +6,19 @@ pub fn is_freefall_pip_window(w: &WindowSummary) -> bool {
     title_low.starts_with("freefall pip") || title_low.starts_with("freefall rdp")
 }
 
+fn is_substantial_app_window(w: &WindowSummary) -> bool {
+    w.rect[2] >= 160 && w.rect[3] >= 120
+}
+
+fn best_window_match<'a>(candidates: Vec<&'a WindowSummary>) -> Option<&'a WindowSummary> {
+    candidates.into_iter().max_by_key(|w| {
+        let substantial = is_substantial_app_window(w);
+        let has_title = !w.title.trim().is_empty();
+        let area = (w.rect[2].max(0) as i64) * (w.rect[3].max(0) as i64);
+        (substantial, has_title, area)
+    })
+}
+
 pub fn match_target_window<'a>(
     windows: &'a [WindowSummary],
     target_app: &str,
@@ -16,27 +29,32 @@ pub fn match_target_window<'a>(
     }
     let allow_pip = needle.contains("freefall pip") || needle.contains("freefall rdp");
     let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
-    for w in windows {
-        if !allow_pip && is_freefall_pip_window(w) {
-            continue;
-        }
-        let exe_low = w.exe.to_ascii_lowercase();
-        let exe_stem = exe_low.strip_suffix(".exe").unwrap_or(&exe_low);
-        if exe_low == needle || exe_stem == needle_stem {
-            return Some(w);
-        }
+    let exact_matches: Vec<&'a WindowSummary> = windows
+        .iter()
+        .filter(|w| {
+            if !allow_pip && is_freefall_pip_window(w) {
+                return false;
+            }
+            let exe_low = w.exe.to_ascii_lowercase();
+            let exe_stem = exe_low.strip_suffix(".exe").unwrap_or(&exe_low);
+            exe_low == needle || exe_stem == needle_stem
+        })
+        .collect();
+    if let Some(best) = best_window_match(exact_matches) {
+        return Some(best);
     }
-    for w in windows {
-        if !allow_pip && is_freefall_pip_window(w) {
-            continue;
-        }
-        let exe_low = w.exe.to_ascii_lowercase();
-        let title_low = w.title.to_ascii_lowercase();
-        if exe_low.contains(&needle) || title_low.contains(&needle) {
-            return Some(w);
-        }
-    }
-    None
+    let partial_matches: Vec<&'a WindowSummary> = windows
+        .iter()
+        .filter(|w| {
+            if !allow_pip && is_freefall_pip_window(w) {
+                return false;
+            }
+            let exe_low = w.exe.to_ascii_lowercase();
+            let title_low = w.title.to_ascii_lowercase();
+            exe_low.contains(&needle) || title_low.contains(&needle)
+        })
+        .collect();
+    best_window_match(partial_matches)
 }
 
 pub struct WinWindowFinder;
@@ -469,5 +487,27 @@ mod tests {
             Some((12_000, 0, 1280, 900)),
         );
         assert!(paint_args.is_empty());
+    }
+
+    #[test]
+    fn match_target_window_prefers_main_window_over_small_tooltip_popup() {
+        let wins = vec![
+            WindowSummary {
+                id: 1,
+                pid: 200,
+                exe: "mspaint.exe".into(),
+                title: String::new(),
+                rect: [12_900, 110, 110, 32],
+            },
+            WindowSummary {
+                id: 2,
+                pid: 200,
+                exe: "mspaint.exe".into(),
+                title: "Unbenannt - Paint".into(),
+                rect: [12_000, 0, 1440, 960],
+            },
+        ];
+        assert_eq!(match_target_window(&wins, "Paint").unwrap().id, 2);
+        assert_eq!(match_target_window(&wins, "mspaint").unwrap().id, 2);
     }
 }

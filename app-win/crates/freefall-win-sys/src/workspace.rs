@@ -1129,9 +1129,20 @@ pub fn handle_workspace_op_ex(
             let (x, y, w, h) = fit_window_rect(&display, width, height);
             let display_rect = [x, y, w, h];
             let should_park = should_park_offscreen(&effective_mode, offscreen);
+            // When launching off-screen without explicit app dimensions (or when callers pass
+            // the 640x400 PiP preview default), preserve a full desktop-usable window size so
+            // responsive ribbons (like Win11 Paint) do not collapse into tiny dropdowns.
+            let park_w = match width {
+                Some(val) if val > 640 => Some(val),
+                _ => None,
+            };
+            let park_h = match height {
+                Some(val) if val > 400 => Some(val),
+                _ => None,
+            };
             let launch_pos = if should_park {
                 let (off_x, off_y) = compute_offscreen_origin(displays::virtual_desktop_bounds());
-                Some((off_x, off_y, w, h))
+                Some((off_x, off_y, park_w.unwrap_or(1440), park_h.unwrap_or(960)))
             } else {
                 Some((x, y, w, h))
             };
@@ -1149,7 +1160,7 @@ pub fn handle_workspace_op_ex(
                 let target_hwnd = found.id as isize;
                 title = resolve_window_title(Some(found), target_hwnd);
                 if should_park {
-                    rect = park_window_offscreen(target_hwnd, width, height)?;
+                    rect = park_window_offscreen(target_hwnd, park_w, park_h)?;
                     parked = true;
                 } else {
                     let _ = unpark_window(target_hwnd);
