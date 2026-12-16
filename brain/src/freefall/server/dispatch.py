@@ -1,18 +1,25 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import asyncio
+import inspect
 import sys
 import uuid
+from dataclasses import dataclass
 from io import BytesIO
 
 from PIL import Image
+from ..act.errors import ActionFailure, action_failure, classify_point_failure
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
+from ..act.verify import verify_click
 from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import MUTATING, POINTER, Command, Target, parse_line
 from ..safety.gate import SafetyGate
 from ..trace import current_trace
+
+SEMANTIC_VERIFY_TIMEOUT_S = 0.5
+SEMANTIC_MAX_CLICK_ATTEMPTS = 3
 
 
 def target(cmd, frame):
@@ -38,45 +45,107 @@ def _center(el: dict) -> tuple[int, int] | None:
 
 
 def _match_ui(elements: list[dict], needle: str, *, target_id: str | None = None) -> dict | None:
+    return _match_ui_detailed(elements, needle, target_id=target_id)[0]
+
+
+def _match_ui_detailed(
+    elements: list[dict], needle: str, *, target_id: str | None = None
+) -> tuple[dict | None, str | None, str]:
     needle = needle.strip().lower()
     if target_id is not None:
         wanted = target_id.strip().lower().removeprefix("#")
         for el in elements:
             if str(el.get("id", "")).strip().lower().removeprefix("#") == wanted:
-                return el
-        return None
+                return el, None, ""
+        return None, "not_found", f"no UIA element with id {target_id!r}"
     if not needle:
-        return None
-    for field in ("title", "value", "description", "id"):
-        for el in elements:
+        return None, "not_found", "empty UIA needle"
+    exact: list[dict] = []
+    for el in elements:
+        for field in ("title", "value", "description", "id"):
             if str(el.get(field) or "").strip().lower() == needle:
-                return el
+                exact.append(el)
+                break
+    if len(exact) == 1:
+        return exact[0], None, ""
+    if len(exact) > 1:
+        return None, "ambiguous", f"{len(exact)} UIA elements match {needle!r}"
+    partial: list[dict] = []
     for el in elements:
         for field in ("title", "value", "description", "id"):
             if needle in str(el.get(field) or "").lower():
-                return el
+                partial.append(el)
+                break
+    if len(partial) == 1:
+        return partial[0], None, ""
+    if len(partial) > 1:
+        return None, "ambiguous", f"{len(partial)} UIA elements contain {needle!r}"
+    return None, "not_found", f"no UIA element matches {needle!r}"
+
+
+@dataclass
+class SemanticLookup:
+    point: tuple[int, int] | None
+    reason_code: str | None = None
+    detail: str = ""
+    hint: str | None = None
+    ui_snapshot: object | None = None
+
+    def failure(self, strategy: str) -> ActionFailure:
+        detail = self.detail or f"{strategy} could not resolve the target"
+        return action_failure(self.reason_code or "not_found", detail, hint=self.hint)
+
+
+def _ui_snapshot_of(elements: list[dict] | None) -> tuple | None:
+    if not elements:
+        return None
+    return tuple(
+        (
+            str(e.get("id") or ""),
+            str(e.get("role") or ""),
+            str(e.get("title") or ""),
+            str(e.get("value") or ""),
+        )
+        for e in elements
+        if isinstance(e, dict)
+    )
+
+
+def _within_frame(point: tuple[int, int], frame) -> bool:
+    if frame is None:
+        return True
+    try:
+        x, y = point
+        return 0 <= x < int(frame.width) and 0 <= y < int(frame.height)
+    except Exception:
+        return True
+
+
+def _capture_point(parts: list[str]) -> tuple[int, int] | None:
+    if len(parts) >= 3 and parts[0] in ("click", "double"):
+        try:
+            return int(parts[1]), int(parts[2])
+        except ValueError:
+            return None
     return None
 
 
-async def _locate_via_grounder(session, label: str) -> tuple[int, int] | None:
+async def _locate_via_grounder_lookup(session, label: str) -> SemanticLookup:
     """Ask the local 1-shot grounder (Deixis-0.8B / Holo) for (x, y) without dispatching."""
     pointer = session.pointer()
     if pointer is None:
-        return None
+        return SemanticLookup(None, "not_found", "ground lane not configured")
     ground = getattr(pointer, "ground", pointer)
     if not callable(getattr(ground, "point", None)):
-        return None
+        return SemanticLookup(None, "not_found", "ground lane not configured")
     found: list[tuple[int, int]] = []
 
     async def _capture(line: str) -> bool:
-        parts = line.split()
-        if len(parts) >= 3 and parts[0] in ("click", "double"):
-            try:
-                found.append((int(parts[1]), int(parts[2])))
-                return True
-            except ValueError:
-                return False
-        return False
+        point = _capture_point(line.split())
+        if point is None:
+            return False
+        found.append(point)
+        return True
 
     try:
         res = await ground.point(
@@ -84,62 +153,184 @@ async def _locate_via_grounder(session, label: str) -> tuple[int, int] | None:
             frames=session.ring,
             dispatch=_capture,
         )
-    except Exception:
-        return None
+    except Exception as exc:
+        return SemanticLookup(None, "error", f"ground: {type(exc).__name__}")
     if getattr(res, "status", None) == "done" and found:
-        return found[0]
-    return None
+        return SemanticLookup(found[0])
+    failure = classify_point_failure(
+        str(getattr(res, "status", "error")), str(getattr(res, "detail", ""))
+    )
+    return SemanticLookup(None, failure.reason_code, failure.detail, failure.hint)
+
+
+async def _locate_via_grounder(session, label: str) -> tuple[int, int] | None:
+    return (await _locate_via_grounder_lookup(session, label)).point
+
+
+async def _locate_via_dexter_lookup(session, label: str) -> SemanticLookup:
+    """Ask the Dexter servo lane for its click line without dispatching it."""
+    pointer = session.pointer()
+    if pointer is None:
+        return SemanticLookup(None, "not_found", "dexter lane not configured")
+    dexter = getattr(pointer, "dexter", None)
+    if dexter is None and str(getattr(pointer, "name", "")).lower() == "dexter":
+        dexter = pointer
+    if dexter is None or not callable(getattr(dexter, "point", None)):
+        return SemanticLookup(None, "not_found", "dexter lane not configured")
+    found: list[tuple[int, int]] = []
+
+    async def _capture(line: str) -> bool:
+        point = _capture_point(line.split())
+        if point is None:
+            return False
+        found.append(point)
+        return True
+
+    method = dexter.point
+    instruction = f'Click "{label}"'
+    try:
+        try:
+            params = inspect.signature(method).parameters
+            variadic = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if variadic or "stop_after_press" in params:
+                res = await method(
+                    instruction,
+                    frames=session.ring,
+                    dispatch=_capture,
+                    stop_after_press=True,
+                )
+            else:
+                res = await method(instruction, frames=session.ring, dispatch=_capture)
+        except (TypeError, ValueError):
+            res = await method(instruction, frames=session.ring, dispatch=_capture)
+    except Exception as exc:
+        return SemanticLookup(None, "error", f"dexter: {type(exc).__name__}")
+    if getattr(res, "status", None) in ("done", "pressed") and found:
+        return SemanticLookup(found[0])
+    failure = classify_point_failure(
+        str(getattr(res, "status", "error")), str(getattr(res, "detail", ""))
+    )
+    return SemanticLookup(None, failure.reason_code, failure.detail, failure.hint)
+
+
+async def _ocr_center_lookup(session, needle: str) -> SemanticLookup:
+    res = await session.ocr_query(query=needle)
+    low = needle.strip().lower()
+    matches = [
+        line
+        for line in ((res or {}).get("lines") or [])
+        if isinstance(line, dict) and low in str(line.get("text", "")).lower()
+    ]
+    if not matches:
+        return SemanticLookup(None, "not_found", f"no OCR text contains {needle!r}")
+    if len(matches) > 1:
+        return SemanticLookup(None, "ambiguous", f"{len(matches)} OCR lines contain {needle!r}")
+    point = _center(matches[0])
+    if point is None:
+        return SemanticLookup(None, "ambiguous", f"OCR line for {needle!r} has no usable center")
+    return SemanticLookup(point)
 
 
 async def _ocr_center(session, needle: str) -> tuple[int, int] | None:
-    res = await session.ocr_query(query=needle)
-    low = needle.strip().lower()
-    el = next(
-        (
-            line
-            for line in ((res or {}).get("lines") or [])
-            if isinstance(line, dict) and low in str(line.get("text", "")).lower()
-        ),
-        None,
-    )
-    return _center(el) if isinstance(el, dict) else None
+    return (await _ocr_center_lookup(session, needle)).point
+
+
+def _semantic_strategies(target_value: Target) -> list[str]:
+    if target_value.kind in ("ui", "ui_id"):
+        return ["uia", "dexter", "ocr", "ground"]
+    if target_value.kind == "text":
+        return ["ocr", "uia", "dexter", "ground"]
+    return []
+
+
+async def _lookup_strategy(
+    session, target_value: Target, strategy: str, frame
+) -> SemanticLookup:
+    if strategy == "uia":
+        elements = await session.ax_query() or []
+        target_id = target_value.value if target_value.kind == "ui_id" else None
+        el, reason, detail = _match_ui_detailed(
+            elements, "" if target_id else target_value.value, target_id=target_id
+        )
+        if el is None:
+            return SemanticLookup(None, reason or "not_found", detail)
+        point = _center(el)
+        if point is None:
+            return SemanticLookup(None, "ambiguous", "UIA element has no usable center")
+        if not _within_frame(point, frame):
+            return SemanticLookup(
+                None,
+                "offscreen",
+                f"UIA element at {point[0]},{point[1]} is outside the {frame.width}x{frame.height} frame",
+            )
+        return SemanticLookup(point, ui_snapshot=_ui_snapshot_of(elements))
+    if strategy == "ocr":
+        lookup = await _ocr_center_lookup(session, target_value.value)
+        if lookup.point is not None and not _within_frame(lookup.point, frame):
+            return SemanticLookup(
+                None,
+                "offscreen",
+                f"OCR target at {lookup.point[0]},{lookup.point[1]} is outside the {frame.width}x{frame.height} frame",
+            )
+        return lookup
+    if strategy == "dexter":
+        lookup = await _locate_via_dexter_lookup(session, target_value.value)
+        if lookup.point is not None and not _within_frame(lookup.point, frame):
+            return SemanticLookup(
+                None,
+                "offscreen",
+                f"Dexter target at {lookup.point[0]},{lookup.point[1]} is outside the frame",
+            )
+        return lookup
+    if strategy == "ground":
+        lookup = await _locate_via_grounder_lookup(session, target_value.value)
+        if lookup.point is not None and not _within_frame(lookup.point, frame):
+            return SemanticLookup(
+                None,
+                "offscreen",
+                f"grounder target at {lookup.point[0]},{lookup.point[1]} is outside the frame",
+            )
+        return lookup
+    return SemanticLookup(None, "not_found", f"unknown strategy {strategy!r}")
+
+
+async def _resolve_semantic_lookup(session, target_value: Target, frame=None) -> SemanticLookup:
+    if frame is None:
+        try:
+            frame = session.ring.newest()
+        except Exception:
+            frame = None
+    last = SemanticLookup(None, "not_found", f"unsupported semantic target {target_value!r}")
+    for strategy in _semantic_strategies(target_value):
+        lookup = await _lookup_strategy(session, target_value, strategy, frame)
+        if lookup.point is not None:
+            return lookup
+        last = lookup
+    return last
 
 
 async def _resolve_semantic(session, target_value) -> tuple[int, int] | None:
-    """Self-healing semantic resolver: UIA -> OCR -> local Deixis-0.8B grounder."""
+    """Self-healing semantic resolver: UIA -> Dexter -> OCR -> local grounder."""
     if not isinstance(target_value, Target):
         return None
-    if target_value.kind == "ui_id":
-        elements = await session.ax_query() or []
-        el = _match_ui(elements, "", target_id=target_value.value)
-        return _center(el) if isinstance(el, dict) else None
-    if target_value.kind == "ui":
-        elements = await session.ax_query() or []
-        el = _match_ui(elements, target_value.value)
-        if isinstance(el, dict):
-            pt = _center(el)
-            if pt is not None:
-                return pt
-        # Fallback 1: offline Windows OCR (zero GPU, ~25 ms).
-        pt = await _ocr_center(session, target_value.value)
-        if pt is not None:
-            return pt
-        # Fallback 2: local 1-shot grounder (Deixis-0.8B ~150 ms, zero cloud tokens).
-        return await _locate_via_grounder(session, target_value.value)
-    if target_value.kind == "text":
-        pt = await _ocr_center(session, target_value.value)
-        if pt is not None:
-            return pt
-        # Fallback 1: UIA element title/value.
-        elements = await session.ax_query() or []
-        el = _match_ui(elements, target_value.value)
-        if isinstance(el, dict):
-            pt = _center(el)
-            if pt is not None:
-                return pt
-        # Fallback 2: local 1-shot grounder (Deixis-0.8B).
-        return await _locate_via_grounder(session, target_value.value)
-    return None
+    return (await _resolve_semantic_lookup(session, target_value)).point
+
+
+async def _ui_snapshot_reader(session):
+    existing = getattr(session, "_pointer_ui_snapshot", None)
+    if callable(existing):
+        return existing
+
+    async def snap(fresh: bool = False):
+        try:
+            elements = await session.ax_query(fresh=fresh)
+        except Exception:
+            return None
+        return _ui_snapshot_of(elements)
+
+    return snap
 
 
 async def _expect_matches(session, target_value, *, ocr: bool = True) -> bool:
@@ -323,30 +514,261 @@ class WireSink(Executor):
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
+        self.last_result: ExecResult | None = None
 
     async def _semantic_local(self, cmd: Command, frame) -> ExecResult:
+        return await self._execute_semantic(cmd, frame, local=True)
+
+    @staticmethod
+    def _failure_result(
+        cmd: Command,
+        failure: ActionFailure,
+        attempts: list[dict] | None = None,
+    ) -> ExecResult:
+        return ExecResult(
+            cmd,
+            error=failure.message,
+            reason_code=failure.reason_code,
+            hint=failure.hint,
+            attempts=list(attempts or []),
+        )
+
+    @staticmethod
+    def _error_result(cmd: Command, raw_error: str) -> ExecResult:
+        raw = str(raw_error or "error")
+        if raw == "stale_target":
+            failure = action_failure("occluded", "stale_target")
+            return ExecResult(cmd, error="stale_target", reason_code=failure.reason_code, hint=failure.hint)
+        if "no acknowledgement" in raw.lower():
+            failure = action_failure("timeout", raw)
+        else:
+            failure = classify_point_failure("error", raw)
+        return ExecResult(cmd, error=failure.message, reason_code=failure.reason_code, hint=failure.hint)
+
+    async def _execute_semantic(self, cmd: Command, frame, *, local: bool) -> ExecResult:
         s = self.s
         target_value = cmd.args["target"]
-        center = await _resolve_semantic(s, target_value)
-        if center is None:
-            if s.mode == "dry-run":
-                return ExecResult(cmd, posted_t=s.clock.now())
-            return ExecResult(cmd, error=f"semantic target not found: {target_value}")
-        x, y = center
-        sub = Command(
-            "click", {"x": x, "y": y, "button": "left", "count": 1}, cmd.raw, cmd.index
-        )
-        res = await super().execute(sub, frame)
-        if res.error is None and cmd.verb == "type":
-            typing = Command("type", {"text": cmd.args.get("text", "")}, cmd.raw, cmd.index)
-            res = await super().execute(typing, frame)
-        res.command = cmd
-        return res
+        if not isinstance(target_value, Target):
+            failure = action_failure("not_found", f"unsupported semantic target {target_value!r}")
+            return self._failure_result(cmd, failure)
+        strategies = _semantic_strategies(target_value)
+        if not strategies:
+            failure = action_failure("not_found", f"unsupported semantic target {target_value!r}")
+            return self._failure_result(cmd, failure)
+
+        attempts: list[dict] = []
+        failures: list[tuple[str, ActionFailure]] = []
+        resolved_any = False
+        clicks_tried = 0
+        ui_reader = await _ui_snapshot_reader(s)
+
+        for strategy in strategies:
+            if clicks_tried >= SEMANTIC_MAX_CLICK_ATTEMPTS:
+                break
+            if self.killswitch.stopped:
+                break
+            step_frame = s.ring.newest() or frame
+            lookup = await _lookup_strategy(s, target_value, strategy, step_frame)
+            if lookup.point is None:
+                failure = lookup.failure(strategy)
+                failures.append((strategy, failure))
+                attempts.append(
+                    {
+                        "strategy": strategy,
+                        "status": "unresolved",
+                        "reason_code": failure.reason_code,
+                        "detail": failure.detail,
+                    }
+                )
+                continue
+            resolved_any = True
+            x, y = lookup.point
+            click_cmd = Command(
+                "click",
+                {"x": x, "y": y, "button": "left", "count": 1},
+                f"click {x} {y}",
+                cmd.index,
+                source=cmd.raw,
+            )
+            before_ui = lookup.ui_snapshot if strategy == "uia" else None
+            if local:
+                res = await Executor.execute(self, click_cmd, step_frame)
+            else:
+                res = await self._send_remote(click_cmd, step_frame)
+            if res.error:
+                if res.error == "stale_target":
+                    failure = action_failure("occluded", "stale_target")
+                    attempts.append(
+                        {
+                            "strategy": strategy,
+                            "status": "error",
+                            "reason_code": failure.reason_code,
+                            "detail": res.error,
+                        }
+                    )
+                    stale_result = self._failure_result(cmd, failure, attempts)
+                    stale_result.error = "stale_target"
+                    return stale_result
+                if getattr(res, "reason_code", None):
+                    attempts.append(
+                        {
+                            "strategy": strategy,
+                            "status": "error",
+                            "reason_code": res.reason_code,
+                            "detail": res.error,
+                        }
+                    )
+                    return ExecResult(
+                        cmd,
+                        error=res.error,
+                        reason_code=res.reason_code,
+                        hint=res.hint,
+                        attempts=attempts,
+                    )
+                failure = classify_point_failure("error", res.error)
+                attempts.append(
+                    {
+                        "strategy": strategy,
+                        "status": "error",
+                        "reason_code": failure.reason_code,
+                        "detail": res.error,
+                    }
+                )
+                failures.append((strategy, failure))
+                return self._failure_result(cmd, failure, attempts)
+
+            clicks_tried += 1
+            verified = True
+            method: str | None = None
+            detail = ""
+            if s.mode != "dry-run" and not self.scripted:
+                verdict = await verify_click(
+                    s.ring,
+                    step_frame,
+                    x,
+                    y,
+                    before_ui=before_ui,
+                    ui_snapshot_fn=ui_reader if before_ui is not None else None,
+                    timeout_s=SEMANTIC_VERIFY_TIMEOUT_S,
+                )
+                verified = verdict.verified
+                method = verdict.method
+                detail = verdict.detail
+            if not verified:
+                failure = action_failure(
+                    "occluded", f"{strategy} click at {x},{y} did not change the screen"
+                )
+                failures.append((strategy, failure))
+                attempts.append(
+                    {
+                        "strategy": strategy,
+                        "status": "unverified",
+                        "reason_code": failure.reason_code,
+                        "detail": detail or "no frame change",
+                    }
+                )
+                continue
+
+            attempts.append(
+                {
+                    "strategy": strategy,
+                    "status": "verified" if method else "done",
+                    "verify_method": method,
+                    "detail": detail,
+                }
+            )
+            if cmd.verb == "type":
+                text = (
+                    str(cmd.args.get("text", ""))
+                    .replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                )
+                typing = Command(
+                    "type",
+                    {"text": cmd.args.get("text", "")},
+                    f'type "{text}"',
+                    cmd.index,
+                    source=cmd.raw,
+                )
+                latest = s.ring.newest() or step_frame
+                if local:
+                    res = await Executor.execute(self, typing, latest)
+                else:
+                    res = await self._send_remote(typing, latest)
+                if res.error:
+                    if getattr(res, "reason_code", None):
+                        attempts.append(
+                            {
+                                "strategy": "type",
+                                "status": "error",
+                                "reason_code": res.reason_code,
+                                "detail": res.error,
+                            }
+                        )
+                        return ExecResult(
+                            cmd,
+                            error=res.error,
+                            reason_code=res.reason_code,
+                            hint=res.hint,
+                            attempts=attempts,
+                        )
+                    failure = classify_point_failure("error", res.error)
+                    attempts.append(
+                        {
+                            "strategy": "type",
+                            "status": "error",
+                            "reason_code": failure.reason_code,
+                            "detail": res.error,
+                        }
+                    )
+                    return self._failure_result(cmd, failure, attempts)
+            final = ExecResult(
+                cmd,
+                events=list(getattr(res, "events", []) or []),
+                posted_t=res.posted_t if res.posted_t is not None else s.clock.now(),
+                injected=bool(getattr(res, "injected", False)),
+                strategy=strategy,
+                verify_method=method,
+                attempts=attempts,
+            )
+            final.command = cmd
+            return final
+
+        if s.mode == "dry-run" and not resolved_any:
+            return ExecResult(cmd, posted_t=s.clock.now(), attempts=attempts)
+        if failures:
+            priority = {
+                "offscreen": 5,
+                "ambiguous": 4,
+                "occluded": 4,
+                "busy": 3,
+                "timeout": 2,
+                "denied": 1,
+                "error": 1,
+                "not_found": 0,
+            }
+            occluded = [item[1] for item in failures if item[1].reason_code == "occluded"]
+            if clicks_tried and occluded:
+                failure = occluded[-1]
+            else:
+                _, failure = max(
+                    failures,
+                    key=lambda item: priority.get(item[1].reason_code, 0),
+                )
+        else:
+            failure = action_failure("not_found", f"{target_value} was not resolved")
+        return self._failure_result(cmd, failure, attempts)
 
     async def _send_remote(self, cmd: Command, frame) -> ExecResult:
         s = self.s
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            return ExecResult(cmd, error="stale_target")
+            failure = action_failure("occluded", "stale_target")
+            return ExecResult(
+                cmd,
+                error="stale_target",
+                reason_code=failure.reason_code,
+                hint=failure.hint,
+            )
         if cmd.verb == "inspect":
             await s.emit(
                 "ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200
@@ -363,14 +785,19 @@ class WireSink(Executor):
         await s.label("Working")
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
-            return ExecResult(
-                cmd, error=(reply or {}).get("error") or "no acknowledgement"
-            )
+            raw_error = str((reply or {}).get("error") or "no acknowledgement")
+            return self._error_result(cmd, raw_error)
         if cmd.verb in MUTATING:
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
         return ExecResult(cmd, posted_t=s.clock.now())
 
     async def execute(self, cmd, frame):
+        self.last_result = None
+        result = await self._execute(cmd, frame)
+        self.last_result = result
+        return result
+
+    async def _execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
@@ -386,7 +813,7 @@ class WireSink(Executor):
                 return ExecResult(cmd, posted_t=s.clock.now())
             res = await s._call("clipboard", subop="write", text=cmd.args["text"])
             if isinstance(res, dict) and res.get("ok") is False:
-                return ExecResult(cmd, error=str(res.get("error") or "clipboard write failed"))
+                return self._error_result(cmd, str(res.get("error") or "clipboard write failed"))
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
             return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb == "focus":
@@ -394,15 +821,18 @@ class WireSink(Executor):
                 return ExecResult(cmd, posted_t=s.clock.now())
             res = await s._call("window", subop="focus", target=cmd.args["text"])
             if isinstance(res, dict) and res.get("ok") is False:
-                return ExecResult(
-                    cmd, error=str(res.get("error") or f"window not found: {cmd.args['text']}")
+                return self._error_result(
+                    cmd, str(res.get("error") or f"window not found: {cmd.args['text']}")
                 )
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
             return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb == "expect":
             if await _wait_expect(s, cmd):
                 return ExecResult(cmd, posted_t=s.clock.now())
-            return ExecResult(cmd, error=f"expect timed out waiting for {cmd.args.get('target')}")
+            failure = action_failure(
+                "timeout", f"expect timed out waiting for {cmd.args.get('target')}"
+            )
+            return self._failure_result(cmd, failure)
         if s.local:
             if cmd.verb == "wait_change":
                 await s.ring.wait_for(
@@ -429,41 +859,16 @@ class WireSink(Executor):
                     await s.ring.wait_for(
                         lambda f, prior=seen: prior is None or f.seq > prior, 0.08
                     )
-                return ExecResult(cmd, error=f"wait_ui timed out waiting for {cmd.args['text']!r}")
+                failure = action_failure(
+                    "timeout", f"wait_ui timed out waiting for {cmd.args['text']!r}"
+                )
+                return self._failure_result(cmd, failure)
             if cmd.verb in ("click", "type") and "target" in cmd.args:
-                return await self._semantic_local(cmd, frame)
+                return await self._execute_semantic(cmd, frame, local=True)
             return await super().execute(cmd, frame)
         s.validate_mode(s.mode)
         if cmd.verb in ("click", "type") and "target" in cmd.args:
-            target_value = cmd.args["target"]
-            center = await _resolve_semantic(s, target_value)
-            if center is not None:
-                x, y = center
-                if cmd.verb == "click":
-                    cmd = Command(
-                        "click",
-                        {"x": x, "y": y, "button": "left", "count": 1},
-                        f"click {x} {y}",
-                        cmd.index,
-                        source=cmd.raw,
-                    )
-                else:
-                    focus = Command(
-                        "click",
-                        {"x": x, "y": y, "button": "left", "count": 1},
-                        f"click {x} {y}",
-                        cmd.index,
-                        source=cmd.raw,
-                    )
-                    focus_res = await self._send_remote(focus, frame)
-                    if focus_res.error:
-                        return ExecResult(cmd, error=focus_res.error)
-                    text = str(cmd.args.get("text", "")).replace("\\", "\\\\").replace('"', '\\"')
-                    cmd = Command(
-                        "type", {"text": cmd.args.get("text", "")}, f'type "{text}"', cmd.index, source=cmd.raw
-                    )
-            elif s.mode == "dry-run":
-                return ExecResult(cmd, posted_t=s.clock.now())
+            return await self._execute_semantic(cmd, frame, local=False)
         res = await self._send_remote(cmd, frame)
         if res.error and cmd.verb == "wait_settle":
             # Older clients do not know wait_settle yet: settle on the ring instead.
@@ -473,6 +878,20 @@ class WireSink(Executor):
 
 
 class SessionBrain(Brain):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        session = getattr(getattr(self, "executor", None), "s", None)
+        setter = getattr(self.pointer, "set_window_identity", None)
+        if session is not None and callable(setter):
+            def identity() -> str:
+                parts: list[str] = []
+                target = getattr(session, "target_app", None)
+                if target:
+                    parts.append(str(target))
+                return "|".join(parts)
+
+            setter(identity)
+
     async def _dispatch(self, cmd, timing, frame, assessment=None):
         if cmd.verb == "point":
             # Not sent to the client: the pointer lane returns lines, and each
@@ -490,6 +909,22 @@ class SessionBrain(Brain):
         await s.emit("computer.safety.started", cmd_id=s.cmd_id)
         await super()._dispatch(cmd, timing, frame, assessment)
         timing.extra["cmd_id"] = s.cmd_id
+        result = getattr(self.executor, "last_result", None)
+        if result is not None and getattr(result, "command", None) is cmd:
+            for key in ("strategy", "reason_code", "hint", "verify_method"):
+                value = getattr(result, key, None)
+                if value:
+                    timing.extra[key] = value
+            attempts = list(getattr(result, "attempts", None) or [])
+            if attempts:
+                timing.extra["attempts"] = attempts
+                suffix_parts = []
+                if getattr(result, "strategy", None):
+                    suffix_parts.append(f"strategy={result.strategy}")
+                if len(attempts) > 1:
+                    suffix_parts.append(f"attempts={len(attempts)}")
+                if suffix_parts and self.confirmed and self.confirmed[-1].startswith(cmd.as_written):
+                    self.confirmed[-1] = f"{self.confirmed[-1]} [{', '.join(suffix_parts)}]"
         await self.report(timing)
         error = timing.extra.get("error")
         if error or timing.extra.get("verdict") == "deny":

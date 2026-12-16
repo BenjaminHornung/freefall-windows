@@ -91,7 +91,8 @@ def test_ground_pointer_keeps_one_connection_for_repeated_clicks():
     server = _GroundServer().start()
     try:
         async def run():
-            pointer = GroundPointer(server.base_url)
+            # Keep the connection-reuse assertion independent of the ground cache.
+            pointer = GroundPointer(server.base_url, cache_enabled=False)
             lines: list[str] = []
 
             async def dispatch(line: str) -> bool:

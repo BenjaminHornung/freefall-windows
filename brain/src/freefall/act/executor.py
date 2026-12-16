@@ -22,6 +22,11 @@ class ExecResult:
     posted_t: float | None = None  # session time the last OS event was posted
     injected: bool = False
     error: str | None = None
+    reason_code: str | None = None
+    hint: str | None = None
+    strategy: str | None = None
+    verify_method: str | None = None
+    attempts: list[dict] = field(default_factory=list)
 
 
 class Executor:
