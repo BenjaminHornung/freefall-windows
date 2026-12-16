@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use freefall_core::mapping::VirtualDesktopBounds;
 use freefall_core::protocol::DisplayInfo;
@@ -6,7 +8,9 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
 use crate::displays::{enumerate_displays, virtual_desktop_bounds};
 #[cfg(windows)]
-use crate::window_find::{list_visible_windows, match_target_window};
+use crate::window_find::{
+    list_visible_windows_cached, match_target_window, VISIBLE_WINDOWS_TTL_MS,
+};
 
 pub fn encode_jpeg_append(
     pixels: &[u8],
@@ -249,7 +253,11 @@ impl Capturer for WinCapturer {
         #[cfg(windows)]
         {
             if let Some(target) = target_app {
-                let windows = list_visible_windows()?;
+                // Enumeration walks every window and opens each process for the
+                // PID -> exe mapping; share one walk per TTL with the UIA path.
+                let windows = list_visible_windows_cached(Duration::from_millis(
+                    VISIBLE_WINDOWS_TTL_MS,
+                ))?;
                 if let Some(win) = match_target_window(&windows, target) {
                     if let Ok(mut frame) =
                         capture_hwnd_print_window_cached(&mut self.print_cache, win.id, win.rect)

@@ -239,6 +239,29 @@ fn crop_4ch(
     out
 }
 
+/// One `OcrEngine` per thread, created on first use. Building it costs a WinRT
+/// activation plus the user-profile language lookup, and the OCR worker thread
+/// as well as the blocking-pool threads call this repeatedly.
+#[cfg(windows)]
+fn with_ocr_engine<T>(
+    job: impl FnOnce(&windows::Media::Ocr::OcrEngine) -> Result<T>,
+) -> Result<T> {
+    use windows::Media::Ocr::OcrEngine;
+    thread_local! {
+        static ENGINE: std::cell::RefCell<Option<OcrEngine>> = const { std::cell::RefCell::new(None) };
+    }
+    ENGINE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(OcrEngine::TryCreateFromUserProfileLanguages()?);
+        }
+        match slot.as_ref() {
+            Some(engine) => job(engine),
+            None => anyhow::bail!("OCR engine unavailable"),
+        }
+    })
+}
+
 /// Native Windows Offline OCR via `Windows.Media.Ocr.OcrEngine`.
 #[cfg(windows)]
 pub fn recognize_pixels(
@@ -248,7 +271,6 @@ pub fn recognize_pixels(
     is_bgra: bool,
 ) -> Result<Vec<OcrLine>> {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-    use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
@@ -268,8 +290,7 @@ pub fn recognize_pixels(
     let buf = writer.DetachBuffer()?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buf, fmt, width as i32, height as i32)?;
 
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
-    let result = engine.RecognizeAsync(&bitmap)?.get()?;
+    let result = with_ocr_engine(|engine| Ok(engine.RecognizeAsync(&bitmap)?.get()?))?;
     let win_lines = result.Lines()?;
     let count = win_lines.Size()?;
     let mut out = Vec::with_capacity(count as usize);

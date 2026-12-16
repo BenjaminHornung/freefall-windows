@@ -8,8 +8,9 @@ use serde_json::json;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{client_async, connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::media::{write_header_at, MediaFrame, MediaKind, HEADER_LEN};
 use crate::protocol::{
@@ -199,6 +200,23 @@ impl SessionHandle {
 
 pub struct SessionClient;
 
+/// Dial the plaintext session endpoint so `TCP_NODELAY` is already set when the
+/// WebSocket handshake runs. `tokio-tungstenite`'s own connector leaves Nagle at
+/// the OS default, which holds a small envelope back until the previous write is
+/// acknowledged: every media frame is followed by its `media.frame.meta`
+/// envelope, and a busy Brain delays that ACK by a full round trip.
+async fn dial_plaintext(uri: &Uri) -> Result<TcpStream> {
+    let host = uri
+        .host()
+        .ok_or_else(|| anyhow!("websocket url without host: {uri}"))?;
+    let port = uri.port_u16().unwrap_or(80);
+    let tcp = TcpStream::connect((host, port)).await.with_context(|| {
+        format!("failed connecting to Freefall Brain at {host}:{port}")
+    })?;
+    tcp.set_nodelay(true).context("failed enabling TCP_NODELAY")?;
+    Ok(tcp)
+}
+
 impl SessionClient {
     pub async fn connect(
         url: &str,
@@ -208,9 +226,18 @@ impl SessionClient {
         // Freefall Brain serves with origins=[None], so explicitly ensure no Origin header is sent.
         req.headers_mut().remove("Origin");
 
-        let (ws_stream, _) = connect_async(req)
-            .await
-            .with_context(|| format!("failed connecting to Freefall Brain at {url}"))?;
+        let (ws_stream, _) = if req.uri().scheme_str() == Some("ws") {
+            let tcp = dial_plaintext(req.uri()).await?;
+            client_async(req, MaybeTlsStream::Plain(tcp))
+                .await
+                .with_context(|| format!("failed connecting to Freefall Brain at {url}"))?
+        } else {
+            // TLS endpoints keep the library connector: the TLS wrapper owns the
+            // socket, so the option is not reachable before the handshake.
+            connect_async(req)
+                .await
+                .with_context(|| format!("failed connecting to Freefall Brain at {url}"))?
+        };
 
         Self::handshake(ws_stream, create_data).await
     }
@@ -329,5 +356,24 @@ impl SessionClient {
             },
             in_rx,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dialed_session_socket_enables_tcp_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri: Uri = format!("ws://{addr}/v1/session").parse().unwrap();
+
+        let dialed = dial_plaintext(&uri).await.unwrap();
+        assert!(dialed.nodelay().unwrap(), "session socket must have TCP_NODELAY set");
+
+        // A plain connect keeps the OS default, so the assertion above proves a difference.
+        let default_socket = TcpStream::connect(addr).await.unwrap();
+        assert!(!default_socket.nodelay().unwrap());
     }
 }

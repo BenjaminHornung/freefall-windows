@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +33,8 @@ use freefall_win_sys::input_bg::{
 use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, WinDriveActuator};
 use freefall_win_sys::ocr::OcrWorker;
 use freefall_win_sys::window_find::{
-    focus_window, launch_app, list_visible_windows, match_target_window,
+    focus_window, invalidate_visible_windows_cache, launch_app, list_visible_windows,
+    list_visible_windows_cached, match_target_window, VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
@@ -406,6 +407,22 @@ struct CaptureControl {
     working: bool,
     trigger: bool,
     stop: bool,
+    /// A settle wait or click verification is sampling for a short-lived change.
+    urgent: bool,
+}
+
+/// Capture tick period while a settle wait or click verification is running.
+/// 4 FPS misses a change that is only visible for a few dozen milliseconds.
+const URGENT_CAPTURE_PERIOD_MS: u64 = 25;
+
+/// Capture thread tick period: the configured frame period, shortened while a
+/// wait is actively sampling for a change.
+fn capture_tick_period(urgent: bool, period: Duration) -> Duration {
+    if urgent {
+        Duration::from_millis(URGENT_CAPTURE_PERIOD_MS).min(period)
+    } else {
+        period
+    }
 }
 
 struct CapturedWireFrame {
@@ -522,6 +539,7 @@ impl SharedCapture {
     }
 
     fn set_target_app(&self, target: Option<String>) {
+        invalidate_visible_windows_cache();
         let (lock, cv) = &self.ctrl;
         if let Ok(mut guard) = lock.lock() {
             guard.target_app = target;
@@ -531,11 +549,22 @@ impl SharedCapture {
     }
 
     fn set_display_id(&self, display_id: u32) {
+        invalidate_visible_windows_cache();
         let (lock, cv) = &self.ctrl;
         if let Ok(mut guard) = lock.lock() {
             guard.display_id = display_id;
             guard.trigger = true;
             cv.notify_all();
+        }
+    }
+
+    fn set_urgent(&self, urgent: bool) {
+        let (lock, cv) = &self.ctrl;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.urgent != urgent {
+                guard.urgent = urgent;
+                cv.notify_all();
+            }
         }
     }
 
@@ -545,6 +574,25 @@ impl SharedCapture {
             guard.stop = true;
             cv.notify_all();
         }
+    }
+}
+
+/// Samples the screen below the frame period for as long as it lives, so a
+/// change that is only visible for a few dozen milliseconds is still captured.
+struct UrgentCapture<'a> {
+    shared: &'a SharedCapture,
+}
+
+impl<'a> UrgentCapture<'a> {
+    fn new(shared: &'a SharedCapture) -> Self {
+        shared.set_urgent(true);
+        Self { shared }
+    }
+}
+
+impl Drop for UrgentCapture<'_> {
+    fn drop(&mut self) {
+        self.shared.set_urgent(false);
     }
 }
 
@@ -580,6 +628,7 @@ async fn report_click_region_change(
     click: ScreenPoint,
     ui_tx: mpsc::UnboundedSender<UiBridgeEvent>,
 ) {
+    let _urgent = UrgentCapture::new(&shared_cap);
     let deadline = Instant::now() + Duration::from_millis(CLICK_VERIFY_WAIT_MS);
     let last_seq = shared_cap.changed_seq.load(Ordering::Acquire);
     while Instant::now() < deadline && shared_cap.changed_seq.load(Ordering::Acquire) == last_seq {
@@ -631,6 +680,121 @@ where
     .map_err(|err| anyhow!("UIA blocking task failed: {err}"))?
 }
 
+/// Which interrupt cancels running work: Escape always, human input only while
+/// Drive mode is really driving the machine.
+fn interrupt_scope(intr: &InputInterrupt, mode: &str, working: bool) -> Option<&'static str> {
+    match intr {
+        InputInterrupt::Escape => Some(intr.scope()),
+        InputInterrupt::UserInput { .. } if mode == "drive" && working => Some(intr.scope()),
+        InputInterrupt::UserInput { .. } => None,
+    }
+}
+
+/// Reacts to an interrupt that arrived while slow work was in flight: drop held
+/// input and tell the Brain to stop. The envelope sends are spawned because this
+/// runs from the synchronous callback that fires while a blocking job is awaited.
+fn respond_to_interrupt(
+    intr: InputInterrupt,
+    mode: &str,
+    working: bool,
+    held: &mut HeldTracker,
+    drive: &mut WinDriveActuator,
+    ui_tx: &mpsc::UnboundedSender<UiBridgeEvent>,
+    handle: &SessionHandle,
+) {
+    let Some(scope) = interrupt_scope(&intr, mode, working) else {
+        return;
+    };
+    let (keys, btns) = held.drain_all();
+    let _ = drive.release_all(&keys, &btns);
+    let held_now = held.snapshot();
+    let _ = ui_tx.send(UiBridgeEvent::Log(format!("Interrupt: {scope}")));
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        let _ = handle.send_client_state(&held_now, None).await;
+        let _ = handle.send_nack(scope, Vec::new()).await;
+    });
+}
+
+/// The lanes that stay live while slow work runs: voice audio is forwarded
+/// immediately, every other UI command is queued for the main loop.
+struct VoiceLane<'a> {
+    cmd_rx: &'a mut mpsc::UnboundedReceiver<UiCommand>,
+    deferred: &'a mut VecDeque<UiCommand>,
+    handle: &'a SessionHandle,
+}
+
+/// Yields queued UI commands before blocking on the channel, so commands that
+/// arrived while a long job held the loop keep their order.
+async fn next_ui_command(
+    cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    deferred: &mut VecDeque<UiCommand>,
+) -> Option<UiCommand> {
+    match deferred.pop_front() {
+        Some(cmd) => Some(cmd),
+        None => cmd_rx.recv().await,
+    }
+}
+
+/// Awaits `job` while input interrupts keep flowing. Blocking Win32 work runs on
+/// the blocking pool, but the select loop would not look at `interrupt_rx` again
+/// until that work returned: Escape, the release-all path and voice audio would
+/// silently queue behind a slow workspace op, drag or wait.
+async fn keep_responsive<T, F>(
+    job: F,
+    interrupt_rx: &mut mpsc::UnboundedReceiver<InputInterrupt>,
+    mut voice: Option<VoiceLane<'_>>,
+    mut on_interrupt: impl FnMut(InputInterrupt),
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut job = std::pin::pin!(job);
+    loop {
+        tokio::select! {
+            out = &mut job => return out,
+            Some(intr) = interrupt_rx.recv() => on_interrupt(intr),
+            Some(cmd) = async { voice.as_mut()?.cmd_rx.recv().await }, if voice.is_some() => {
+                match cmd {
+                    UiCommand::VoiceAudioPcm(pcm) => {
+                        if let Some(lane) = voice.as_mut() {
+                            if !pcm.is_empty() {
+                                let _ = lane.handle.send_pcm16_audio(Bytes::from(pcm)).await;
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(lane) = voice.as_mut() {
+                            lane.deferred.push_back(other);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Awaits a blocking Win32 job on the blocking pool while interrupts stay live.
+async fn run_blocking_responsive<T, F>(
+    job: F,
+    interrupt_rx: &mut mpsc::UnboundedReceiver<InputInterrupt>,
+    voice: Option<VoiceLane<'_>>,
+    on_interrupt: impl FnMut(InputInterrupt),
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    keep_responsive(
+        tokio::task::spawn_blocking(job),
+        interrupt_rx,
+        voice,
+        on_interrupt,
+    )
+    .await
+    .map_err(|err| anyhow!("blocking task failed: {err}"))
+}
+
 async fn query_ax_cached_async(
     actuator: &SharedBgActuator,
     target_app: String,
@@ -639,8 +803,10 @@ async fn query_ax_cached_async(
 ) -> Result<(AxSnapshot, u64, u64)> {
     run_uia_blocking(actuator, move |bg| {
         let cached = bg.query_cached(Some(target_app.as_str()), max_age_ms, fresh)?;
-        let windows: Vec<[i32; 4]> = list_visible_windows()
-            .unwrap_or_default()
+        let windows: Vec<[i32; 4]> = list_visible_windows_cached(Duration::from_millis(
+            VISIBLE_WINDOWS_TTL_MS,
+        ))
+        .unwrap_or_default()
             .into_iter()
             .filter(|w| !freefall_win_sys::window_find::is_freefall_pip_window(w))
             .filter(|w| {
@@ -708,6 +874,9 @@ async fn wait_for_settle(
     let started = Instant::now();
     let mut tracker = SettleTracker::with_timings(quiet_ms, no_change_early_ms, max_ms);
     let mut last_seq = shared_cap.changed_seq.load(Ordering::Acquire);
+    // A change that is only visible for a few dozen milliseconds is invisible at
+    // 4 FPS, so sample far below the frame period while the wait runs.
+    let _urgent = UrgentCapture::new(shared_cap);
     shared_cap.trigger_now();
     loop {
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -913,11 +1082,12 @@ fn spawn_capture_thread(
             let mut first = true;
 
             loop {
-                let (display_id, target_app, working, triggered) = {
+                let (display_id, target_app, working, triggered, urgent) = {
                     let (lock, cv) = &shared.ctrl;
                     let mut guard = lock.lock().unwrap();
                     if !first && !guard.trigger && !guard.stop {
-                        let (g, _) = cv.wait_timeout(guard, period).unwrap();
+                        let tick = capture_tick_period(guard.urgent, period);
+                        let (g, _) = cv.wait_timeout(guard, tick).unwrap();
                         guard = g;
                     }
                     if guard.stop {
@@ -930,6 +1100,7 @@ fn spawn_capture_thread(
                         guard.target_app.clone(),
                         guard.working,
                         trig,
+                        guard.urgent,
                     )
                 };
                 first = false;
@@ -966,6 +1137,8 @@ fn spawn_capture_thread(
                 let os_rect = raw.os_changed_rect;
                 let changed_rect = if let Some(rect) = os_rect {
                     Some(Some(rect))
+                } else if urgent {
+                    gate.evaluate_unthrottled(&raw.pixels, raw.width, raw.height, ts)
                 } else {
                     gate.evaluate(&raw.pixels, raw.width, raw.height, ts, working || triggered)
                 };
@@ -1168,6 +1341,7 @@ pub async fn run_client_session(
                 working: false,
                 trigger: false,
                 stop: false,
+                urgent: false,
             }),
             Condvar::new(),
         ),
@@ -1193,6 +1367,9 @@ pub async fn run_client_session(
     }
 
     let mut last_cap_ms = 0.0f64;
+    // UI commands seen while long blocking work ran, replayed before the loop
+    // blocks on the channel again.
+    let mut deferred_cmds: VecDeque<UiCommand> = VecDeque::new();
 
     loop {
         tokio::select! {
@@ -1207,17 +1384,20 @@ pub async fn run_client_session(
                 // In background/dry-run mode the agent does not drive the user's
                 // physical mouse or keyboard, so normal human input must NOT cancel
                 // off-screen/PiP work — only Escape still cancels immediately.
-                let should_interrupt = matches!(intr, InputInterrupt::Escape)
-                    || (config.mode == "drive" && working_flag.load(Ordering::Relaxed));
-                if should_interrupt {
+                let scope = interrupt_scope(
+                    &intr,
+                    &config.mode,
+                    working_flag.load(Ordering::Relaxed),
+                );
+                if let Some(scope) = scope {
                     let (keys, btns) = held.drain_all();
                     let _ = drive_act.release_all(&keys, &btns);
                     let _ = handle.send_client_state(&held.snapshot(), None).await;
-                    let _ = handle.send_nack(intr.scope(), Vec::new()).await;
-                    let _ = ui_tx.send(UiBridgeEvent::Log(format!("Interrupt: {}", intr.scope())));
+                    let _ = handle.send_nack(scope, Vec::new()).await;
+                    let _ = ui_tx.send(UiBridgeEvent::Log(format!("Interrupt: {scope}")));
                 }
             }
-            Some(ui_cmd) = cmd_rx.recv() => {
+            Some(ui_cmd) = next_ui_command(&mut cmd_rx, &mut deferred_cmds) => {
                 match ui_cmd {
                     UiCommand::SendPrompt(text) => {
                         handle.send_text_task(&text).await?;
@@ -1238,19 +1418,46 @@ pub async fn run_client_session(
                         width,
                         height,
                     } => {
-                        let res = dispatch_workspace_op(
-                            &op,
-                            mode.as_deref(),
-                            target.as_deref(),
-                            None,
-                            &[],
-                            None,
-                            width,
-                            height,
-                            offscreen,
-                        );
-                        let _ = ui_tx.send(UiBridgeEvent::Log(format_workspace_op_summary(&op, &res)));
-                        if workspace_op_triggers_capture(&op) {
+                        let op_name = op.clone();
+                        let res = run_blocking_responsive(
+                            move || {
+                                dispatch_workspace_op(
+                                    &op,
+                                    mode.as_deref(),
+                                    target.as_deref(),
+                                    None,
+                                    &[],
+                                    None,
+                                    width,
+                                    height,
+                                    offscreen,
+                                )
+                            },
+                            &mut interrupt_rx,
+                            Some(VoiceLane {
+                                cmd_rx: &mut cmd_rx,
+                                deferred: &mut deferred_cmds,
+                                handle: &handle,
+                            }),
+                            |intr| {
+                                respond_to_interrupt(
+                                    intr,
+                                    &config.mode,
+                                    working_flag.load(Ordering::Relaxed),
+                                    &mut held,
+                                    &mut drive_act,
+                                    &ui_tx,
+                                    &handle,
+                                );
+                            },
+                        )
+                        .await
+                        .and_then(|res| res);
+                        let _ = ui_tx.send(UiBridgeEvent::Log(format_workspace_op_summary(
+                            &op_name,
+                            &res,
+                        )));
+                        if workspace_op_triggers_capture(&op_name) {
                             shared_cap.trigger_now();
                         }
                         let _ = ui_tx.send(UiBridgeEvent::WorkspaceStatus(workspace_status_value()));
@@ -1399,6 +1606,35 @@ pub async fn run_client_session(
                                         }
                                         let mut abort_batch = false;
                                         let exec_res = match &parsed {
+                                            ParsedCommand::Wait { ms } => {
+                                                // Sleep asynchronously: the actuators used to
+                                                // block their thread here, which in Drive mode is
+                                                // a runtime worker, so Escape and voice waited.
+                                                keep_responsive(
+                                                    tokio::time::sleep(Duration::from_millis(
+                                                        *ms as u64,
+                                                    )),
+                                                    &mut interrupt_rx,
+                                                    Some(VoiceLane {
+                                                        cmd_rx: &mut cmd_rx,
+                                                        deferred: &mut deferred_cmds,
+                                                        handle: &handle,
+                                                    }),
+                                                    |intr| {
+                                                        respond_to_interrupt(
+                                                            intr,
+                                                            &config.mode,
+                                                            working_flag.load(Ordering::Relaxed),
+                                                            &mut held,
+                                                            &mut drive_act,
+                                                            &ui_tx,
+                                                            &handle,
+                                                        );
+                                                    },
+                                                )
+                                                .await;
+                                                Ok(())
+                                            }
                                             ParsedCommand::WaitChange { ms } => {
                                                 execute_wait_settle(
                                                     &shared_cap,
@@ -1481,8 +1717,12 @@ pub async fn run_client_session(
                                                 loop {
                                                     satisfied = match target {
                                                         ExpectTarget::Window(pat) => {
-                                                            let wins = list_visible_windows()
-                                                                .unwrap_or_default();
+                                                            let wins = list_visible_windows_cached(
+                                                                Duration::from_millis(
+                                                                    VISIBLE_WINDOWS_TTL_MS,
+                                                                ),
+                                                            )
+                                                            .unwrap_or_default();
                                                             check_expect_window(&wins, pat)
                                                         }
                                                         ExpectTarget::Text(pat) => !ocr_index
@@ -1688,20 +1928,45 @@ pub async fn run_client_session(
                                                             }
                                                             "drive" => {
                                                                 if config.drive_consent {
-                                                                    drive_act.execute_drive(
-                                                                        &click_cmd,
-                                                                        &mapping,
-                                                                        desktop,
-                                                                    )?;
-                                                                    if let Some(tc) = type_cmd {
-                                                                        drive_act.execute_drive(
-                                                                            &tc,
-                                                                            &mapping,
-                                                                            desktop,
-                                                                        )
-                                                                    } else {
-                                                                        Ok(())
-                                                                    }
+                                                                    let click = click_cmd.clone();
+                                                                    let typed = type_cmd.clone();
+                                                                    run_blocking_responsive(
+                                                                        move || {
+                                                                            let mut drive = WinDriveActuator;
+                                                                            drive.execute_drive(
+                                                                                &click,
+                                                                                &mapping,
+                                                                                desktop,
+                                                                            )?;
+                                                                            match typed {
+                                                                                Some(tc) => drive.execute_drive(
+                                                                                    &tc,
+                                                                                    &mapping,
+                                                                                    desktop,
+                                                                                ),
+                                                                                None => Ok(()),
+                                                                            }
+                                                                        },
+                                                                        &mut interrupt_rx,
+                                                                        Some(VoiceLane {
+                                                                            cmd_rx: &mut cmd_rx,
+                                                                            deferred: &mut deferred_cmds,
+                                                                            handle: &handle,
+                                                                        }),
+                                                                        |intr| {
+                                                                            respond_to_interrupt(
+                                                                                intr,
+                                                                                &config.mode,
+                                                                                working_flag.load(Ordering::Relaxed),
+                                                                                &mut held,
+                                                                                &mut drive_act,
+                                                                                &ui_tx,
+                                                                                &handle,
+                                                                            );
+                                                                        },
+                                                                    )
+                                                                    .await
+                                                                    .and_then(|res| res)
                                                                 } else {
                                                                     Err(anyhow!(
                                                                         "drive mode without explicit consent"
@@ -1737,7 +2002,32 @@ pub async fn run_client_session(
                                                     }
                                                     "drive" => {
                                                         if config.drive_consent {
-                                                            drive_act.execute_drive(&parsed, &mapping, desktop)
+                                                            let job_cmd = parsed.clone();
+                                                            run_blocking_responsive(
+                                                                move || {
+                                                                    let mut drive = WinDriveActuator;
+                                                                    drive.execute_drive(&job_cmd, &mapping, desktop)
+                                                                },
+                                                                &mut interrupt_rx,
+                                                                Some(VoiceLane {
+                                                                    cmd_rx: &mut cmd_rx,
+                                                                    deferred: &mut deferred_cmds,
+                                                                    handle: &handle,
+                                                                }),
+                                                                |intr| {
+                                                                    respond_to_interrupt(
+                                                                        intr,
+                                                                        &config.mode,
+                                                                        working_flag.load(Ordering::Relaxed),
+                                                                        &mut held,
+                                                                        &mut drive_act,
+                                                                        &ui_tx,
+                                                                        &handle,
+                                                                    );
+                                                                },
+                                                            )
+                                                            .await
+                                                            .and_then(|res| res)
                                                         } else {
                                                             Err(anyhow!(
                                                                 "drive mode without explicit consent"
@@ -1795,6 +2085,7 @@ pub async fn run_client_session(
                             let _ = handle.send_client_state(&held.snapshot(), None).await;
                             handle.send_command_results(results).await?;
                             if any_input {
+                                invalidate_visible_windows_cache();
                                 shared_cap.trigger_now();
                                 if let Ok(bg) = bg_act.lock() {
                                     bg.invalidate_cache();
@@ -1884,15 +2175,25 @@ pub async fn run_client_session(
                                 .await?;
                         }
                         BrainEvent::OcrQuery { query_id, query, rect } => {
-                            let (frame, lines, elapsed_ms) = {
-                                let fallback_guard = shared_cap.latest_raw_for_ocr.lock().unwrap();
-                                let fallback_ref = fallback_guard
-                                    .as_ref()
-                                    .map(|f| (f.pixels.as_slice(), f.width, f.height, f.is_bgra));
-                                ocr_worker
-                                    .query(query.as_deref(), rect, fallback_ref)
-                                    .unwrap_or((None, Vec::new(), 0.0))
-                            };
+                            // Snapshot under the lock, then release it: OCR is a
+                            // blocking WinRT call and used to hold the capture
+                            // frame lock (and the runtime worker) for its duration.
+                            let fallback =
+                                shared_cap.latest_raw_for_ocr.lock().unwrap().clone();
+                            let worker = Arc::clone(&ocr_worker);
+                            let (frame, lines, elapsed_ms) =
+                                match tokio::task::spawn_blocking(move || {
+                                    let fallback_ref = fallback.as_ref().map(|f| {
+                                        (f.pixels.as_slice(), f.width, f.height, f.is_bgra)
+                                    });
+                                    worker.query(query.as_deref(), rect, fallback_ref)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(result)) => result,
+                                    Ok(Err(_)) => (None, Vec::new(), 0.0),
+                                    Err(_) => (None, Vec::new(), 0.0),
+                                };
                             handle
                                 .send_ocr_result(OcrResultData {
                                     query_id,
@@ -2043,18 +2344,42 @@ pub async fn run_client_session(
                             height,
                             offscreen,
                         } => {
-                            let res = dispatch_workspace_op(
-                                &op,
-                                mode.as_deref(),
-                                target.as_deref(),
-                                exe.as_deref(),
-                                &args,
-                                display_id,
-                                width,
-                                height,
-                                offscreen,
-                            );
-                            if workspace_op_triggers_capture(&op) {
+                            let op_name = op.clone();
+                            let res = run_blocking_responsive(
+                                move || {
+                                    dispatch_workspace_op(
+                                        &op,
+                                        mode.as_deref(),
+                                        target.as_deref(),
+                                        exe.as_deref(),
+                                        &args,
+                                        display_id,
+                                        width,
+                                        height,
+                                        offscreen,
+                                    )
+                                },
+                                &mut interrupt_rx,
+                                Some(VoiceLane {
+                                    cmd_rx: &mut cmd_rx,
+                                    deferred: &mut deferred_cmds,
+                                    handle: &handle,
+                                }),
+                                |intr| {
+                                    respond_to_interrupt(
+                                        intr,
+                                        &config.mode,
+                                        working_flag.load(Ordering::Relaxed),
+                                        &mut held,
+                                        &mut drive_act,
+                                        &ui_tx,
+                                        &handle,
+                                    );
+                                },
+                            )
+                            .await
+                            .and_then(|res| res);
+                            if workspace_op_triggers_capture(&op_name) {
                                 shared_cap.trigger_now();
                             }
                             let (ok, error, data) = match res {
@@ -2540,5 +2865,241 @@ mod tests {
             compute_window_diff(&before, &before),
             json!({ "opened": [], "closed": [] })
         );
+    }
+}
+
+/// Responsiveness of the select loop while slow Win32 work is in flight.
+#[cfg(test)]
+mod responsiveness_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn interrupt_scope_cancels_always_on_escape_and_only_driving_user_input() {
+        assert_eq!(
+            interrupt_scope(&InputInterrupt::Escape, "dry-run", false),
+            Some("escape")
+        );
+        assert_eq!(
+            interrupt_scope(&InputInterrupt::Escape, "background", false),
+            Some("escape")
+        );
+        assert_eq!(
+            interrupt_scope(
+                &InputInterrupt::UserInput { kind: "mouse".into() },
+                "background",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            interrupt_scope(&InputInterrupt::UserInput { kind: "mouse".into() }, "drive", false),
+            None
+        );
+        assert_eq!(
+            interrupt_scope(&InputInterrupt::UserInput { kind: "mouse".into() }, "drive", true),
+            Some("user-input")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_blocking_job_still_delivers_interrupts_quickly() {
+        const JOB_MS: u64 = 1500;
+        const INTERRUPT_AFTER_MS: u64 = 50;
+        const MAX_LATENCY_MS: u128 = 300;
+
+        let (tx, mut interrupt_rx) = mpsc::unbounded_channel::<InputInterrupt>();
+        let pushed_at = Arc::new(Mutex::new(Instant::now()));
+        let observed_latency = Arc::new(Mutex::new(None::<Duration>));
+        let seen = Arc::new(AtomicU64::new(0));
+
+        let pusher = {
+            let pushed_at = Arc::clone(&pushed_at);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(INTERRUPT_AFTER_MS)).await;
+                *pushed_at.lock().unwrap() = Instant::now();
+                let _ = tx.send(InputInterrupt::Escape);
+            })
+        };
+
+        let job_started = Instant::now();
+        let result = run_blocking_responsive(
+            || std::thread::sleep(Duration::from_millis(JOB_MS)),
+            &mut interrupt_rx,
+            None,
+            {
+                let pushed_at = Arc::clone(&pushed_at);
+                let observed_latency = Arc::clone(&observed_latency);
+                let seen = Arc::clone(&seen);
+                move |intr| {
+                    assert_eq!(intr, InputInterrupt::Escape);
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    let pushed = *pushed_at.lock().unwrap();
+                    let mut slot = observed_latency.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(pushed.elapsed());
+                    }
+                }
+            },
+        )
+        .await;
+        let job_ms = job_started.elapsed().as_secs_f64() * 1000.0;
+
+        result.expect("blocking job joins");
+        pusher.await.expect("pusher task");
+        let latency = observed_latency
+            .lock()
+            .unwrap()
+            .expect("interrupt observed while the job ran");
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+        assert!(
+            job_ms >= (JOB_MS - 100) as f64,
+            "job must really run for its duration, took {job_ms:.0}ms"
+        );
+        eprintln!(
+            "interrupt latency: {:.1}ms during a {:.0}ms blocking job",
+            latency.as_secs_f64() * 1000.0,
+            job_ms
+        );
+        assert!(
+            latency.as_millis() < MAX_LATENCY_MS,
+            "interrupt observed after {:.1}ms, expected < {MAX_LATENCY_MS}ms while a {JOB_MS}ms job runs",
+            latency.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_commands_survive_a_long_job_in_order() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
+        let mut deferred: VecDeque<UiCommand> = VecDeque::new();
+
+        cmd_tx
+            .send(UiCommand::SendPrompt("first".into()))
+            .expect("queue first");
+        cmd_tx
+            .send(UiCommand::SendPrompt("second".into()))
+            .expect("queue second");
+
+        let mut received: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let cmd = next_ui_command(&mut cmd_rx, &mut deferred)
+                .await
+                .expect("command available");
+            match cmd {
+                UiCommand::SendPrompt(text) => received.push(text),
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        assert_eq!(received, vec!["first".to_string(), "second".to_string()]);
+    }
+}
+
+/// Settle and click verification must see changes shorter than one 4 FPS frame.
+#[cfg(test)]
+mod settle_sampling_tests {
+    use super::*;
+    use freefall_core::frame_gate::FrameGate;
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const CHANGE_FROM_MS: f64 = 300.0;
+    const CHANGE_TO_MS: f64 = 360.0;
+
+    fn pixels_at(t_ms: f64) -> Vec<u8> {
+        let value = if (CHANGE_FROM_MS..CHANGE_TO_MS).contains(&t_ms) {
+            255
+        } else {
+            0
+        };
+        vec![value; (W as usize) * (H as usize) * 4]
+    }
+
+    /// One capture tick the way `spawn_capture_thread` drives it: sample, then
+    /// let the gate decide whether the change goes on the wire.
+    fn tick(gate: &mut FrameGate, urgent: bool, t_ms: f64, pixels: &[u8]) -> bool {
+        let emitted = if urgent {
+            gate.evaluate_unthrottled(pixels, W, H, t_ms / 1000.0)
+        } else {
+            gate.evaluate(pixels, W, H, t_ms / 1000.0, true)
+        };
+        matches!(emitted, Some(Some(_)))
+    }
+
+    fn gate_sent_something(urgent: bool) -> bool {
+        let period_ms = if urgent { 25.0 } else { 250.0 };
+        let mut gate = FrameGate::new(4.0, 1.0);
+        let mut t = 0.0;
+        let mut emitted = false;
+        while t <= 600.0 {
+            if tick(&mut gate, urgent, t, &pixels_at(t)) {
+                emitted = true;
+            }
+            t += period_ms;
+        }
+        emitted
+    }
+
+    fn ticks_inside_change_window(urgent: bool) -> Vec<f64> {
+        let period_ms = if urgent { 25.0 } else { 250.0 };
+        let mut gate = FrameGate::new(4.0, 1.0);
+        let mut inside = Vec::new();
+        let mut t = 0.0;
+        while t <= 600.0 {
+            let in_window = (CHANGE_FROM_MS..CHANGE_TO_MS).contains(&t);
+            if in_window && tick(&mut gate, urgent, t, &pixels_at(t)) {
+                inside.push(t);
+            }
+            t += period_ms;
+        }
+        // The gate must still emit the surrounding frames, otherwise the sampling
+        // loop above proves nothing.
+        assert!(gate_sent_something(urgent), "gate emitted no frame at all");
+        inside
+    }
+
+    #[test]
+    fn capture_tick_period_shortens_only_while_waiting() {
+        assert_eq!(
+            capture_tick_period(false, Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
+        let urgent = capture_tick_period(true, Duration::from_millis(250));
+        assert_eq!(urgent, Duration::from_millis(URGENT_CAPTURE_PERIOD_MS));
+        assert!(urgent >= Duration::from_millis(20) && urgent <= Duration::from_millis(33));
+        // A 30 FPS capture is already faster than the urgent tick.
+        assert_eq!(
+            capture_tick_period(true, Duration::from_millis(33)),
+            Duration::from_millis(URGENT_CAPTURE_PERIOD_MS)
+        );
+    }
+
+    /// A 60 ms change falls between two 250 ms frames and is dropped; the 25 ms
+    /// sampling a settle wait or click verification turns on keeps it.
+    #[test]
+    fn sixty_millisecond_change_is_missed_at_4_fps_and_seen_while_waiting() {
+        let baseline = ticks_inside_change_window(false);
+        assert!(
+            baseline.is_empty(),
+            "4 FPS sampling is expected to miss the 60ms change, saw {baseline:?}"
+        );
+        let waiting = ticks_inside_change_window(true);
+        assert!(
+            !waiting.is_empty(),
+            "urgent sampling must see the 60ms change"
+        );
+    }
+
+    /// A change that just ended must not be reported as settled before the whole
+    /// quiet window elapsed.
+    #[test]
+    fn settled_is_not_reported_before_the_quiet_window_elapsed() {
+        let mut tracker =
+            SettleTracker::with_timings(SETTLE_QUIET_MS, SETTLE_NO_CHANGE_EARLY_MS, SETTLE_MAX_MS);
+        assert_eq!(tracker.update(30, true), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(60, true), SettleOutcome::Waiting);
+        // The last change was at 60 ms, so the quiet window runs until 180 ms.
+        assert_eq!(tracker.update(150, false), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(179, false), SettleOutcome::Waiting);
+        assert_eq!(tracker.update(181, false), SettleOutcome::Settled);
     }
 }
