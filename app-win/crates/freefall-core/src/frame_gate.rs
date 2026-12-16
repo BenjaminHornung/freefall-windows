@@ -4,6 +4,9 @@ const RGB_MASK: u32 = 0x00FF_FFFF;
 const RGB_MASK: u32 = 0xFFFF_FF00;
 
 const GATE_STEP: u32 = 4;
+/// Long edge of the sample grid `local_region_mad_bgra` walks: at most 48x48
+/// probes per call, so local verification stays cheap on any frame size.
+const LOCAL_SAMPLE_LONG_EDGE: u32 = 48;
 
 #[derive(Debug, Clone)]
 pub struct FrameGate {
@@ -268,6 +271,88 @@ pub fn diff_bounding_box(
     }
 }
 
+#[inline]
+fn luminance_bgra(bytes: &[u8], byte_idx: usize) -> f64 {
+    // BGRA byte order: 0 = B, 1 = G, 2 = R. BT.601 weights, alpha ignored.
+    0.114 * bytes[byte_idx] as f64
+        + 0.587 * bytes[byte_idx + 1] as f64
+        + 0.299 * bytes[byte_idx + 2] as f64
+}
+
+/// Mean absolute luminance difference (`0.0..=255.0`) between two BGRA frames
+/// inside the clamped box around `(cx, cy)`.
+///
+/// Only the click target is compared: the box is walked on a strided grid of at
+/// most `LOCAL_SAMPLE_LONG_EDGE` probes per axis, so a blinking clock or a video
+/// playing elsewhere on screen can neither mask nor fake local action
+/// verification. Returns `None` when the frames are empty or shorter than
+/// `width * height * 4` bytes.
+pub fn local_region_mad_bgra(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+    cx: i32,
+    cy: i32,
+    radius_px: u32,
+) -> Option<f64> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if prev.len() < expected || curr.len() < expected {
+        return None;
+    }
+    let max_x = width as i32 - 1;
+    let max_y = height as i32 - 1;
+    let radius = radius_px.min(i32::MAX as u32) as i32;
+    let x0 = cx.saturating_sub(radius).max(0);
+    let y0 = cy.saturating_sub(radius).max(0);
+    let x1 = cx.saturating_add(radius).min(max_x);
+    let y1 = cy.saturating_add(radius).min(max_y);
+    if x1 < x0 || y1 < y0 {
+        return None;
+    }
+    let step_x = ((x1 - x0 + 1) as u32).div_ceil(LOCAL_SAMPLE_LONG_EDGE).max(1) as i32;
+    let step_y = ((y1 - y0 + 1) as u32).div_ceil(LOCAL_SAMPLE_LONG_EDGE).max(1) as i32;
+    let stride = (width as usize) * 4;
+
+    let mut total = 0.0f64;
+    let mut samples = 0u32;
+    let mut y = y0;
+    while y <= y1 {
+        let row = (y as usize) * stride;
+        let mut x = x0;
+        while x <= x1 {
+            let idx = row + (x as usize) * 4;
+            total += (luminance_bgra(prev, idx) - luminance_bgra(curr, idx)).abs();
+            samples += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if samples == 0 {
+        return None;
+    }
+    Some((total / samples as f64).clamp(0.0, 255.0))
+}
+
+/// `true` when the local region around `(cx, cy)` changed by more than
+/// `threshold` mean luminance levels. Unreadable frames never report a change.
+pub fn has_local_region_changed(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+    cx: i32,
+    cy: i32,
+    radius_px: u32,
+    threshold: f64,
+) -> bool {
+    local_region_mad_bgra(prev, curr, width, height, cx, cy, radius_px)
+        .is_some_and(|mad| mad > threshold)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +413,105 @@ mod tests {
         let expected = diff_bounding_box(&frame_a, &frame_b, w, h, 4, 6);
         let actual = gate.evaluate(&frame_b, w, h, 0.2, true).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn local_region_mad_ignores_far_changes_and_flags_the_click_box() {
+        let (w, h) = (200u32, 150u32);
+        let base = vec![40u8; (w * h * 4) as usize];
+        let (cx, cy, radius) = (100i32, 75i32, 24u32);
+        let threshold = 2.0;
+
+        assert_eq!(
+            local_region_mad_bgra(&base, &base, w, h, cx, cy, radius),
+            Some(0.0)
+        );
+
+        // A blinking clock or a playing video far from the click target is not
+        // local action: the click box sees zero difference.
+        let mut far = base.clone();
+        for y in 0..12usize {
+            for x in 0..12usize {
+                let idx = (y * (w as usize) + x) * 4;
+                far[idx] = 250;
+                far[idx + 1] = 250;
+                far[idx + 2] = 250;
+            }
+        }
+        assert_eq!(
+            local_region_mad_bgra(&base, &far, w, h, cx, cy, radius),
+            Some(0.0)
+        );
+        assert!(!has_local_region_changed(
+            &base, &far, w, h, cx, cy, radius, threshold
+        ));
+
+        // A change inside radius_px is the local change worth verifying.
+        let mut near = base.clone();
+        for y in 67usize..83usize {
+            for x in 92usize..108usize {
+                let idx = (y * (w as usize) + x) * 4;
+                near[idx] = 220;
+                near[idx + 1] = 220;
+                near[idx + 2] = 220;
+            }
+        }
+        let mad = local_region_mad_bgra(&base, &near, w, h, cx, cy, radius).unwrap();
+        assert!(mad > threshold, "local click MAD {mad} must exceed {threshold}");
+        assert!(has_local_region_changed(
+            &base, &near, w, h, cx, cy, radius, threshold
+        ));
+
+        // Far activity can neither mask the local change...
+        let mut both = near.clone();
+        for px in both.iter_mut().take(64 * 4) {
+            *px = 7;
+        }
+        let mad_both = local_region_mad_bgra(&base, &both, w, h, cx, cy, radius).unwrap();
+        assert!(mad_both > threshold, "far noise must not mask the local MAD");
+
+        // ...nor fake one when the box sits somewhere else.
+        assert_eq!(
+            local_region_mad_bgra(&base, &near, w, h, cx + 90, cy, radius),
+            Some(0.0)
+        );
+
+        // Boxes on the frame edge clamp instead of dropping the check.
+        let mut corner_block = base.clone();
+        for y in (h as usize - 12)..(h as usize) {
+            for x in (w as usize - 12)..(w as usize) {
+                let idx = (y * (w as usize) + x) * 4;
+                corner_block[idx] = 255;
+                corner_block[idx + 1] = 255;
+                corner_block[idx + 2] = 255;
+            }
+        }
+        assert!(has_local_region_changed(
+            &base,
+            &corner_block,
+            w,
+            h,
+            w as i32 - 1,
+            h as i32 - 1,
+            8,
+            threshold
+        ));
+
+        // Unreadable frames report nothing instead of panicking.
+        assert_eq!(local_region_mad_bgra(&base, &base, 0, 0, cx, cy, radius), None);
+        assert_eq!(
+            local_region_mad_bgra(&base[..16], &base, w, h, cx, cy, radius),
+            None
+        );
+        assert!(!has_local_region_changed(
+            &base[..16],
+            &base,
+            w,
+            h,
+            cx,
+            cy,
+            radius,
+            threshold
+        ));
     }
 }

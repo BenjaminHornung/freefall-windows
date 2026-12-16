@@ -294,6 +294,181 @@ fn find_element_in_elements(elements: &[AxElement], query: &str, by_id: bool) ->
         .cloned()
 }
 
+/// Resolved fuzzy element lookup: enough evidence for a caller to decide
+/// whether an instant 0-LLM reflex click is safe (`unique`) or ambiguous.
+#[derive(Debug, Clone)]
+pub struct ElementMatch {
+    pub element: AxElement,
+    pub score: f64,
+    pub tier: &'static str,
+    pub unique: bool,
+    pub candidate_count: usize,
+}
+
+/// Default edit-distance similarity cutoff for a Tier 2 (`fuzzy`) match.
+pub const FUZZY_THRESHOLD_DEFAULT: f64 = 0.85;
+/// Shortest query (normalized) that may match as a substring.
+const FUZZY_SUBSTRING_MIN_CHARS: usize = 4;
+/// Candidate boxes whose origins sit this close describe the same UI slot.
+const COINCIDENT_BOX_PX: i32 = 4;
+
+/// Lowercase, trim `...` / `…`, drop punctuation and collapse whitespace so
+/// `"Speichern unter..."`, `"speichern  unter"` and `"SPEICHERN UNTER"` all
+/// normalize to the same key.
+fn normalize_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.extend(ch.to_lowercase());
+        } else {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+fn levenshtein(left: &[char], right: &[char]) -> usize {
+    if left.is_empty() {
+        return right.len();
+    }
+    if right.is_empty() {
+        return left.len();
+    }
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (i, lc) in left.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, rc) in right.iter().enumerate() {
+            let above = row[j + 1];
+            let cost = usize::from(lc != rc);
+            row[j + 1] = (above + 1).min(row[j] + 1).min(diagonal + cost);
+            diagonal = above;
+        }
+    }
+    row[right.len()]
+}
+
+/// `0.0..=1.0` edit-distance similarity between two normalized labels.
+fn edit_similarity(left: &str, right: &str) -> f64 {
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
+    let longest = left_chars.len().max(right_chars.len());
+    if longest == 0 {
+        return 1.0;
+    }
+    1.0 - levenshtein(&left_chars, &right_chars) as f64 / longest as f64
+}
+
+/// Tier 2 score for one normalized label: a 4+ character substring counts as a
+/// match at the cutoff, otherwise the edit-distance ratio decides.
+fn fuzzy_score(label: &str, needle: &str, threshold: f64) -> f64 {
+    let needle_len = needle.chars().count();
+    if needle_len >= FUZZY_SUBSTRING_MIN_CHARS && label.contains(needle) {
+        let label_len = label.chars().count().max(1);
+        return (needle_len as f64 / label_len as f64).max(threshold).min(1.0);
+    }
+    edit_similarity(label, needle)
+}
+
+fn box_area(element: &AxElement) -> i64 {
+    i64::from(element.w.max(0)) * i64::from(element.h.max(0))
+}
+
+fn is_coincident_box(left: &AxElement, right: &AxElement) -> bool {
+    (left.x - right.x).abs() <= COINCIDENT_BOX_PX && (left.y - right.y).abs() <= COINCIDENT_BOX_PX
+}
+
+/// Number of distinct UI slots among the candidates: a label and the cell it
+/// sits in are one slot, two separate buttons are two.
+fn distinct_slot_count(candidates: &[&AxElement]) -> usize {
+    let mut slots: Vec<&AxElement> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if !slots.iter().any(|slot| is_coincident_box(slot, candidate)) {
+            slots.push(candidate);
+        }
+    }
+    slots.len()
+}
+
+/// Fuzzy + ambiguity-aware element lookup over one UIA snapshot.
+///
+/// Tier 1 (`"exact"`) is a normalized title equality at score `1.0`. Tier 2
+/// (`"fuzzy"`) is a 4+ character substring or an edit-distance similarity at or
+/// above `threshold` (`FUZZY_THRESHOLD_DEFAULT` when the value is unusable).
+/// Coincident boxes collapse to one candidate so a label plus its cell still
+/// counts as unique; `unique` is only `true` for a single distinct slot.
+pub fn find_element_fuzzy(
+    elements: &[AxElement],
+    query: &str,
+    role_filter: Option<&str>,
+    threshold: f64,
+) -> Option<ElementMatch> {
+    let needle = normalize_label(query);
+    if needle.is_empty() {
+        return None;
+    }
+    let threshold = if threshold.is_finite() && threshold > 0.0 {
+        threshold.min(1.0)
+    } else {
+        FUZZY_THRESHOLD_DEFAULT
+    };
+    let role_needle = role_filter
+        .map(|role| role.trim().to_ascii_lowercase())
+        .filter(|role| !role.is_empty());
+
+    let mut scored: Vec<(&AxElement, f64, &'static str)> = Vec::new();
+    for element in elements {
+        if let Some(role) = role_needle.as_deref() {
+            if !element.role.to_ascii_lowercase().contains(role) {
+                continue;
+            }
+        }
+        let title = normalize_label(&element.title);
+        if title.is_empty() {
+            continue;
+        }
+        if title == needle {
+            scored.push((element, 1.0, "exact"));
+            continue;
+        }
+        let score = fuzzy_score(&title, &needle, threshold);
+        if score >= threshold {
+            scored.push((element, score, "fuzzy"));
+        }
+    }
+
+    let mut best: Option<&(&AxElement, f64, &'static str)> = None;
+    for candidate in &scored {
+        best = Some(match best {
+            None => candidate,
+            Some(current) => {
+                let better = candidate.1 > current.1
+                    || (candidate.1 == current.1 && box_area(candidate.0) < box_area(current.0));
+                if better {
+                    candidate
+                } else {
+                    current
+                }
+            }
+        });
+    }
+    let (element, score, tier) = *best?;
+    let matched: Vec<&AxElement> = scored.iter().map(|(element, _, _)| *element).collect();
+    let candidate_count = distinct_slot_count(&matched);
+    Some(ElementMatch {
+        element: element.clone(),
+        score,
+        tier,
+        unique: candidate_count == 1,
+        candidate_count,
+    })
+}
+
 #[allow(dead_code)]
 enum ComJob {
     Query {
@@ -438,6 +613,31 @@ impl WinBackgroundActuator {
             if let Some(found) = find_element_in_elements(&fresh.elements, query, by_id) {
                 return Ok(Some(found));
             }
+        }
+        Ok(None)
+    }
+
+    /// Fuzzy, ambiguity-aware lookup over the warm UIA cache; only a cache miss
+    /// costs a fresh COM walk. Callers use `unique` to gate 0-LLM reflex clicks.
+    pub fn find_element_fuzzy(
+        &self,
+        target_app: Option<&str>,
+        query: &str,
+        role_filter: Option<&str>,
+        threshold: f64,
+    ) -> Result<Option<ElementMatch>> {
+        let snapshot = self.query_cached(target_app, FIND_CACHE_MAX_AGE_MS, false)?;
+        if let Some(found) = find_element_fuzzy(&snapshot.elements, query, role_filter, threshold) {
+            return Ok(Some(found));
+        }
+        if snapshot.from_cache {
+            let fresh = self.query_cached(target_app, 0, true)?;
+            return Ok(find_element_fuzzy(
+                &fresh.elements,
+                query,
+                role_filter,
+                threshold,
+            ));
         }
         Ok(None)
     }
@@ -1787,5 +1987,153 @@ mod tests {
         );
         // Far away click does not match.
         assert_eq!(find_click_hit_id(swatches_only, 13_300, 115, 8), None);
+    }
+
+    fn boxed_element(
+        id: &str,
+        role: &str,
+        title: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> AxElement {
+        AxElement {
+            id: id.to_string(),
+            role: role.to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            value: String::new(),
+            x,
+            y,
+            w,
+            h,
+            patterns: vec!["invoke".to_string()],
+            enabled: Some(true),
+        }
+    }
+
+    #[test]
+    fn fuzzy_find_prefers_the_exact_title_and_reports_uniqueness() {
+        let elements = vec![
+            boxed_element("e1", "Button", "Speichern", 10, 20, 100, 30),
+            boxed_element("e2", "Button", "Abbrechen", 130, 20, 100, 30),
+        ];
+
+        let exact = find_element_fuzzy(&elements, "Speichern", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("exact title");
+        assert_eq!(exact.tier, "exact");
+        assert_eq!(exact.score, 1.0);
+        assert!(exact.unique);
+        assert_eq!(exact.candidate_count, 1);
+        assert_eq!(exact.element.id, "e1");
+
+        // Case, surrounding whitespace and a trailing ellipsis still hit Tier 1.
+        for query in ["  SPEICHERN ", "Speichern...", "speichern…"] {
+            let found = find_element_fuzzy(&elements, query, None, FUZZY_THRESHOLD_DEFAULT)
+                .unwrap_or_else(|| panic!("normalized exact match for {query:?}"));
+            assert_eq!(found.tier, "exact");
+            assert!(found.unique);
+        }
+
+        assert!(find_element_fuzzy(&elements, "", None, FUZZY_THRESHOLD_DEFAULT).is_none());
+        assert!(find_element_fuzzy(&elements, "   ", None, FUZZY_THRESHOLD_DEFAULT).is_none());
+        assert!(find_element_fuzzy(&elements, "Drucken", None, FUZZY_THRESHOLD_DEFAULT).is_none());
+
+        // Role filter narrows before scoring.
+        assert!(find_element_fuzzy(&elements, "Speichern", Some("Edit"), FUZZY_THRESHOLD_DEFAULT).is_none());
+        let by_role = find_element_fuzzy(&elements, "speichern", Some("button"), FUZZY_THRESHOLD_DEFAULT)
+            .expect("role filtered");
+        assert_eq!(by_role.element.id, "e1");
+    }
+
+    #[test]
+    fn fuzzy_find_accepts_typos_ellipsis_and_short_substrings() {
+        let elements = vec![boxed_element("e1", "Button", "Speichern unter...", 10, 20, 160, 30)];
+
+        let typo = find_element_fuzzy(&elements, "Speichern untr", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("one-character typo");
+        assert_eq!(typo.tier, "fuzzy");
+        assert!(typo.score >= FUZZY_THRESHOLD_DEFAULT, "score {}", typo.score);
+        assert!(typo.unique);
+
+        // The trailing ellipsis on the element title is trimmed, not compared.
+        let ellipsis = find_element_fuzzy(&elements, "speichern unter", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("ellipsis-normalized exact match");
+        assert_eq!(ellipsis.tier, "exact");
+
+        // A 4+ character substring is a Tier 2 match at the cutoff.
+        let substring = find_element_fuzzy(&elements, "spei", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("substring match");
+        assert_eq!(substring.tier, "fuzzy");
+        assert!(substring.score >= FUZZY_THRESHOLD_DEFAULT);
+
+        // Below the cutoff nothing is returned.
+        assert!(find_element_fuzzy(&elements, "speichrunter", None, 0.99).is_none());
+    }
+
+    #[test]
+    fn fuzzy_find_reports_ambiguity_when_two_buttons_look_alike() {
+        let elements = vec![
+            boxed_element("e1", "Button", "Speichern", 10, 20, 100, 30),
+            boxed_element("e2", "Button", "Speichern unter", 10, 60, 100, 30),
+        ];
+
+        let found = find_element_fuzzy(&elements, "Speichern", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("similar buttons");
+        assert_eq!(found.element.id, "e1", "the exact title wins");
+        assert_eq!(found.tier, "exact");
+        assert!(
+            !found.unique,
+            "two distinct buttons must never clear a 0-LLM reflex click"
+        );
+        assert_eq!(found.candidate_count, 2);
+    }
+
+    #[test]
+    fn fuzzy_find_deduplicates_coincident_label_and_cell() {
+        let elements = vec![
+            boxed_element("cell", "ListItem", "Farbe 1: Grün", 100, 50, 220, 32),
+            boxed_element("label", "Text", "Farbe 1: Grün", 102, 52, 180, 24),
+        ];
+
+        let found = find_element_fuzzy(&elements, "Farbe 1: Grün", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("label plus cell");
+        assert!(
+            found.unique,
+            "a label and the cell it sits in are one UI slot"
+        );
+        assert_eq!(found.candidate_count, 1);
+        assert_eq!(found.element.id, "label", "smaller coincident box is more specific");
+
+        // Pulling the label away makes the same snapshot ambiguous again.
+        let mut split = elements.clone();
+        split[1].y = 120;
+        let ambiguous = find_element_fuzzy(&split, "Farbe 1: Grün", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("two slots");
+        assert!(!ambiguous.unique);
+        assert_eq!(ambiguous.candidate_count, 2);
+    }
+
+    #[test]
+    fn fuzzy_find_serves_from_the_warm_cache() {
+        let actuator = WinBackgroundActuator::new();
+        seed_warm_cache(
+            &actuator,
+            Some("notepad"),
+            vec![
+                boxed_element("e1", "Button", "Speichern unter...", 10, 20, 160, 30),
+                boxed_element("e2", "Button", "Farbe 1: Grün", 10, 60, 160, 30),
+            ],
+        );
+
+        let found = actuator
+            .find_element_fuzzy(Some("notepad"), "speichern untr", None, FUZZY_THRESHOLD_DEFAULT)
+            .expect("warm cache lookup")
+            .expect("fuzzy element e1");
+        assert_eq!(found.element.id, "e1");
+        assert_eq!(found.tier, "fuzzy");
+        assert!(found.unique);
+        assert!(found.score >= FUZZY_THRESHOLD_DEFAULT);
     }
 }

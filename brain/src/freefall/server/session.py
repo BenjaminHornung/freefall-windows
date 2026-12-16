@@ -146,6 +146,46 @@ def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
     }
 
 
+def _element_label(element: dict) -> str:
+    """Best human label for a compact UIA element or a window entry."""
+    for key in ("title", "value", "role"):
+        label = str(element.get(key) or "").strip()
+        if label:
+            return label
+    return ""
+
+
+def _collect_inline_verify_delta(
+    before_ui: list[dict] | None, after_ui: list[dict] | None
+) -> dict:
+    """Compact added/changed/removed labels between two UIA snapshots.
+
+    Keyed by element id so a relabelled control reads as
+    ``"Farbe 1: Schwarz -> Farbe 1: Grün"`` instead of an unrelated add plus
+    remove. Cheap enough to run inside ``act``, which saves the follow-up
+    observe round-trip an agent would otherwise need to confirm the action.
+    """
+
+    def key(element: dict) -> str:
+        return str(element.get("id") or _element_label(element))
+
+    before = {key(el): el for el in (before_ui or []) if isinstance(el, dict)}
+    after = {key(el): el for el in (after_ui or []) if isinstance(el, dict)}
+    changed: list[str] = []
+    for name, current in after.items():
+        previous = before.get(name)
+        if previous is None:
+            continue
+        was, now = _element_label(previous), _element_label(current)
+        if was != now:
+            changed.append(f"{was} -> {now}")
+    return {
+        "added": [_element_label(el) for name, el in after.items() if name not in before],
+        "removed": [_element_label(el) for name, el in before.items() if name not in after],
+        "changed": changed,
+    }
+
+
 def _ocr_diff(previous: list[dict] | None, current: list[dict]) -> dict:
     """OCR lines added or removed since the previous observe turn."""
     def key(line: dict) -> tuple:
@@ -217,6 +257,7 @@ class Session:
         self.status = "Listening"
         self.fresh_after = None
         self._voice_fresh_after = None
+        self._pending_steer: list[str] = []
         from ..safety.gate import normalize_approval_mode
 
         self.approval_mode = normalize_approval_mode(
@@ -684,6 +725,11 @@ class Session:
         )
         if self.state:
             b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
+        steering = self.consume_steering()
+        if steering:
+            b.hints.append(
+                "User steering (apply before the next action): " + json.dumps(steering)[:1024]
+            )
         return b
 
     def idle(self):
@@ -906,6 +952,63 @@ class Session:
                         client_task.cancel()
                     await asyncio.gather(client_task, return_exceptions=True)
         return self._elapsed_ms(start)
+
+    async def _inline_verify_state(self, timings: dict[str, float], phase: str) -> dict:
+        """Warm-cache UIA, window and (if attached) CDP evidence for one `act`.
+
+        Deliberately no JPEG and no model round-trip: this is the cheap evidence
+        that replaces a follow-up `observe` turn.
+        """
+        started = self.clock.now()
+        state: dict = {"ui": None, "windows": None, "browser": None}
+        if "ax.query" in self.capabilities:
+            state["ui"] = format_ui_tree_compact(await self.ax_query() or [])
+        try:
+            state["windows"] = await self.window_list()
+        except Exception:
+            state["windows"] = None
+        if self._cdp is not None:
+            try:
+                info = await self._cdp.eval("({url: location.href, title: document.title})")
+            except Exception:
+                info = None
+            if isinstance(info, dict):
+                state["browser"] = {
+                    "url": str(info.get("url") or ""),
+                    "title": str(info.get("title") or ""),
+                }
+        timings[f"{phase}_ms"] = self._elapsed_ms(started)
+        return state
+
+    async def _inline_verify_round(self, before: dict, timings: dict[str, float]) -> dict:
+        """Diff the state around one action into a compact `verify` payload."""
+        after = await self._inline_verify_state(timings, "after")
+        ui_diff = _collect_inline_verify_delta(before["ui"], after["ui"])
+        window_diff = _collect_inline_verify_delta(before["windows"], after["windows"])
+        browser_before = before["browser"]
+        browser_after = after["browser"]
+        browser_changed = (
+            browser_before is not None
+            and browser_after is not None
+            and browser_before != browser_after
+        )
+        verify = {
+            "changed": bool(
+                ui_diff["added"]
+                or ui_diff["removed"]
+                or ui_diff["changed"]
+                or window_diff["added"]
+                or window_diff["removed"]
+                or window_diff["changed"]
+            )
+            or browser_changed,
+            "ui_diff": ui_diff,
+            "window_diff": window_diff,
+            "timings_ms": dict(timings),
+        }
+        if browser_after is not None:
+            verify["browser"] = {**browser_after, "changed": browser_changed}
+        return verify
 
     async def window_list(self) -> list[dict]:
         if not self.local and "window.op" in self.capabilities:
@@ -1190,6 +1293,71 @@ class Session:
         if notify:
             await self.label("Paused")
             await self.publish_tasks()
+
+    async def steer(self, text: str) -> dict:
+        """Queue a mid-flight correction and interrupt the batch in flight.
+
+        The queued text is consumed by the next `brain()` build, so "use the
+        other window" reaches the very next step instead of waiting for the
+        running plan to finish on its own.
+        """
+        instruction = str(text or "").strip()
+        if not instruction:
+            raise ValueError("steer requires text")
+        queued = instruction[:500]
+        self._pending_steer.append(queued)
+        interrupted = await self._cancel_active_job()
+        self._record_steer(queued, interrupted)
+        return {
+            "ok": True,
+            "steered": queued,
+            "interrupted": interrupted,
+            "pending": len(self._pending_steer),
+        }
+
+    def consume_steering(self) -> list[str]:
+        """Take and clear the queued steering instructions."""
+        if not self._pending_steer:
+            return []
+        pending = list(self._pending_steer)
+        self._pending_steer.clear()
+        return pending
+
+    async def _cancel_active_job(self) -> bool:
+        """Cancel the running act/plan job; True when one was live."""
+        self.stopping = True
+        try:
+            jobs = [
+                job
+                for job in (self.transcription, self.job)
+                if job is not None and not job.done() and job is not asyncio.current_task()
+            ]
+            for job in jobs:
+                job.cancel()
+            if jobs:
+                await asyncio.gather(*jobs, return_exceptions=True)
+            if self.current:
+                self.stopped.add(self.current)
+                self.tasks.done(self.current)
+                self.current = None
+            self.job = None
+            return bool(jobs)
+        finally:
+            self.stopping = False
+
+    def _record_steer(self, instruction: str, interrupted: bool) -> None:
+        detail = {"op": "steer", "steer": instruction, "interrupted": interrupted}
+        summary = f"steer: {instruction}"
+        try:
+            self.record_activity("system", "steer", summary, detail=detail)
+            return
+        except ValueError:
+            pass
+        # A ledger that predates the "steer" kind still records the interruption.
+        try:
+            self.record_activity("system", "preempted", summary, detail=detail)
+        except Exception:
+            pass
 
     async def _close_voice_reflex(self):
         brain = self._voice_reflex_brain
@@ -1535,6 +1703,8 @@ class Session:
             case "stop":
                 await self.stop()
                 return dict(stopped=True)
+            case "steer":
+                return await self.steer(str(args.get("text") or ""))
             case "run_task":
                 return await self.start(**args)
             case "act":
@@ -1542,8 +1712,15 @@ class Session:
                 self.idle()
                 self.validate_mode(self.mode)
                 return_frame = bool(args.get("return_frame", False))
+                verify_inline = bool(args.get("verify_inline", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
                 annotate_ui = bool(args.get("annotate_ui", False))
+                verify_timings: dict[str, float] = {}
+                before_state = (
+                    await self._inline_verify_state(verify_timings, "before")
+                    if verify_inline
+                    else None
+                )
                 t_exec = self.clock.now()
 
                 async def act():
@@ -1561,17 +1738,25 @@ class Session:
                     await self.label("Listening")
 
                 timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
-                if not return_frame:
+                if not return_frame and not verify_inline:
                     return results
                 t_wait = self.clock.now()
                 timings["wait_ms"] = (
                     await self._post_action_settle(wait_change_ms) if wait_change_ms > 0 else 0.0
                 )
-                t_obs = self.clock.now()
-                frame = await self.call("observe", annotate_ui=annotate_ui)
-                timings["observe_ms"] = self._elapsed_ms(t_obs)
+                out: dict = dict(results=results)
+                if return_frame:
+                    t_obs = self.clock.now()
+                    out["frame"] = await self.call("observe", annotate_ui=annotate_ui)
+                    timings["observe_ms"] = self._elapsed_ms(t_obs)
+                if verify_inline:
+                    t_verify = self.clock.now()
+                    verify_timings["settle_ms"] = timings["wait_ms"]
+                    out["verify"] = await self._inline_verify_round(before_state, verify_timings)
+                    timings["verify_ms"] = self._elapsed_ms(t_verify)
                 timings["total_ms"] = self._elapsed_ms(t_total)
-                return dict(results=results, frame=frame, timings=timings)
+                out["timings"] = timings
+                return out
             case "ui":
                 t_total = self.clock.now()
                 sub = str(args.get("subop") or "tree")
