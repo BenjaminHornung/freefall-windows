@@ -178,6 +178,20 @@ pub struct WorkspaceResultData {
     pub data: Value,
 }
 
+/// Push-to-talk edge event sent by a client to Brain on `voice.ptt` envelopes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoicePttEventData {
+    pub active: bool,
+    pub mode: String,
+}
+
+/// Voice mode/profile selection sent by a client to Brain on `voice.mode` envelopes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceModeData {
+    pub mode: String,
+    pub profile: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BrainEvent {
     SessionCreated {
@@ -274,6 +288,11 @@ pub enum BrainEvent {
     SafetyFinished {
         cmd_id: String,
         outcome: String,
+    },
+    VoiceState {
+        state: String,
+        mode: String,
+        detail: String,
     },
     Error {
         code: String,
@@ -397,6 +416,11 @@ impl BrainEvent {
             "computer.safety.finished" => Self::SafetyFinished {
                 cmd_id: d.get("cmd_id").and_then(Value::as_str).unwrap_or_default().to_string(),
                 outcome: d.get("outcome").and_then(Value::as_str).unwrap_or_default().to_string(),
+            },
+            "voice.state" => Self::VoiceState {
+                state: d.get("state").and_then(Value::as_str).unwrap_or("idle").to_string(),
+                mode: d.get("mode").and_then(Value::as_str).unwrap_or_default().to_string(),
+                detail: d.get("detail").and_then(Value::as_str).unwrap_or_default().to_string(),
             },
             "error" => Self::Error {
                 code: d.get("code").and_then(Value::as_str).unwrap_or("error").to_string(),
@@ -723,5 +747,65 @@ mod tests {
         assert_eq!(encoded["aborted"], json!(true));
         let decoded: CommandResultItem = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, item);
+    }
+
+    #[test]
+    fn parses_voice_state_and_roundtrips_voice_payloads() {
+        let env = Envelope {
+            kind: "voice.state".to_string(),
+            id: "evt_voice_1".to_string(),
+            session: Some("s_abc".to_string()),
+            ts: 5.5,
+            data: json!({
+                "state": "transcribing",
+                "mode": "ptt",
+                "detail": "3.2s utterance"
+            }),
+        };
+        match BrainEvent::from_envelope(&env).unwrap() {
+            BrainEvent::VoiceState { state, mode, detail } => {
+                assert_eq!(state, "transcribing");
+                assert_eq!(mode, "ptt");
+                assert_eq!(detail, "3.2s utterance");
+            }
+            other => panic!("expected VoiceState variant, got {other:?}"),
+        }
+
+        let legacy = Envelope {
+            kind: "voice.state".to_string(),
+            id: "evt_voice_legacy".to_string(),
+            session: None,
+            ts: 6.0,
+            data: json!({}),
+        };
+        match BrainEvent::from_envelope(&legacy).unwrap() {
+            BrainEvent::VoiceState { state, mode, detail } => {
+                assert_eq!(state, "idle");
+                assert!(mode.is_empty());
+                assert!(detail.is_empty());
+            }
+            other => panic!("expected VoiceState variant, got {other:?}"),
+        }
+
+        let ptt = VoicePttEventData {
+            active: true,
+            mode: "ptt".to_string(),
+        };
+        let encoded = serde_json::to_value(&ptt).unwrap();
+        assert_eq!(encoded, json!({ "active": true, "mode": "ptt" }));
+        let decoded: VoicePttEventData = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, ptt);
+
+        let mode = VoiceModeData {
+            mode: "dictation".to_string(),
+            profile: "nano".to_string(),
+        };
+        let encoded = serde_json::to_value(&mode).unwrap();
+        assert_eq!(
+            encoded,
+            json!({ "mode": "dictation", "profile": "nano" })
+        );
+        let decoded: VoiceModeData = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, mode);
     }
 }
