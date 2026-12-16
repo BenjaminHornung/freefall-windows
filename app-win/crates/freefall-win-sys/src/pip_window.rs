@@ -367,10 +367,10 @@ mod win_impl {
     use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+        GetMessageW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
         SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG,
-        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE,
         WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WNDCLASSEXW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     };
