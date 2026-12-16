@@ -75,6 +75,10 @@ class FakeSTT:
 
 def make_stt(spec: str, config: Config) -> STT:
     vendor, model = split_spec(spec)
+    if vendor == "local":
+        from .stt_local import make_local_stt
+
+        return make_local_stt(spec)
     if vendor == "fake":
         return FakeSTT(model)
     if vendor in {"openai", "groq", "openai-compatible"}:

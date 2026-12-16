@@ -11,6 +11,8 @@ mod win_gui {
     use std::process::Child;
     use std::time::{Duration, Instant};
 
+    use freefall_app::hotkey::{HotkeyConfig, HotkeyEvent, PttHotkeyHook};
+    use freefall_app::mic::PcmMicCapture;
     use freefall_app::overlay::{state_from_label, OverlayBuddyState, OverlayManager};
     use freefall_app::theme::{
         self, colors, colors::*, compute_popover_layout, ButtonStyle, Canvas, Palette,
@@ -148,6 +150,16 @@ mod win_gui {
         "Dictate to Active Chat",
     ];
 
+    fn voice_profile_id(index: usize) -> &'static str {
+        match index {
+            1 => "claude-haiku",
+            2 => "agy-hydrogen",
+            3 => "pi-fast",
+            4 => "dictate-to-chat",
+            _ => "fastlane-only",
+        }
+    }
+
     #[allow(dead_code)]
     #[repr(C)]
     struct DrawItemStruct {
@@ -204,6 +216,14 @@ mod win_gui {
             }
         }
 
+        fn wire_name(self) -> &'static str {
+            match self {
+                Self::Off => "off",
+                Self::Ptt => "ptt",
+                Self::Live => "live",
+            }
+        }
+
         fn from_userdata(value: isize) -> Self {
             match value {
                 1 => Self::Ptt,
@@ -251,7 +271,11 @@ mod win_gui {
         cred_edits: Vec<HWND>,
         cred_present: Vec<bool>,
         mode_index: usize,
-        // MERGE_HOOK_P5A_VOICE: PttHotkeyHook and MicCapture state live here.
+        ptt_hook: Option<PttHotkeyHook>,
+        ptt_rx: Option<std::sync::mpsc::Receiver<HotkeyEvent>>,
+        mic_capture: Option<PcmMicCapture>,
+        mic_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+        ptt_recording: bool,
         voice_mode: VoiceMicMode,
         voice_profile_index: usize,
         drive_consent: bool,
@@ -1746,13 +1770,125 @@ mod win_gui {
         let _ = InvalidateRect(button, None, false);
     }
 
+    unsafe fn send_voice_mode(state: &GuiRuntime) {
+        if let Some(tx) = state.cmd_tx.as_ref() {
+            let _ = tx.send(UiCommand::VoiceSetMode {
+                mode: state.voice_mode.wire_name().to_string(),
+                profile: voice_profile_id(state.voice_profile_index).to_string(),
+            });
+        }
+    }
+
+    unsafe fn start_mic_capture(state: &mut GuiRuntime) -> bool {
+        if state.mic_capture.is_some() {
+            return true;
+        }
+        match PcmMicCapture::start() {
+            Ok((capture, rx)) => {
+                state.mic_capture = Some(capture);
+                state.mic_rx = Some(rx);
+                true
+            }
+            Err(err) => {
+                append_log(state, &format!("Mic capture error: {err:#}"));
+                false
+            }
+        }
+    }
+
+    unsafe fn stop_mic_capture(state: &mut GuiRuntime, flush_to_brain: bool) {
+        if let Some(rx) = state.mic_rx.take() {
+            while let Ok(chunk) = rx.try_recv() {
+                if flush_to_brain {
+                    if let Some(tx) = state.cmd_tx.as_ref() {
+                        let _ = tx.send(UiCommand::VoiceAudioPcm(chunk));
+                    }
+                }
+            }
+        }
+        if let Some(mut capture) = state.mic_capture.take() {
+            capture.stop();
+        }
+        state.ptt_recording = false;
+    }
+
+    unsafe fn handle_hotkey_event(state: &mut GuiRuntime, event: HotkeyEvent) {
+        match event {
+            HotkeyEvent::PttDown => {
+                if state.voice_mode == VoiceMicMode::Off {
+                    state.voice_mode = VoiceMicMode::Ptt;
+                    sync_voice_toggle(state);
+                    send_voice_mode(state);
+                }
+                if !state.ptt_recording {
+                    if start_mic_capture(state) {
+                        state.ptt_recording = true;
+                        if let Some(tx) = state.cmd_tx.as_ref() {
+                            let _ = tx.send(UiCommand::VoicePttStart);
+                        }
+                        if let Some(ov) = state.overlay.as_ref() {
+                            ov.set_status("Recording", OverlayBuddyState::Recording);
+                        }
+                    }
+                }
+            }
+            HotkeyEvent::PttUp => {
+                if state.ptt_recording {
+                    stop_mic_capture(state, true);
+                    if let Some(tx) = state.cmd_tx.as_ref() {
+                        let _ = tx.send(UiCommand::VoicePttStop);
+                    }
+                    if let Some(ov) = state.overlay.as_ref() {
+                        ov.set_status("Transcribing", OverlayBuddyState::Transcribing);
+                    }
+                }
+            }
+            HotkeyEvent::ToggleLiveVoice => {
+                cycle_voice_mode(state);
+            }
+            HotkeyEvent::Cancel => {
+                if state.ptt_recording {
+                    stop_mic_capture(state, false);
+                    if let Some(tx) = state.cmd_tx.as_ref() {
+                        let _ = tx.send(UiCommand::VoicePttStop);
+                    }
+                }
+                if let Some(tx) = state.cmd_tx.as_ref() {
+                    let _ = tx.send(UiCommand::StopTask);
+                }
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.set_status("Listening", OverlayBuddyState::Listening);
+                }
+            }
+        }
+    }
+
     unsafe fn cycle_voice_mode(state: &mut GuiRuntime) {
         state.voice_mode = state.voice_mode.next();
         sync_voice_toggle(state);
         append_log(state, &format!("Voice mode: {}", state.voice_mode.label()));
-        // MERGE_HOOK_P5A_VOICE: send UiCommand::VoicePttStart / VoicePttStop /
-        // UiCommand::VoiceSetMode through state.cmd_tx here once the mic and
-        // hotkey modules are merged.
+        send_voice_mode(state);
+        match state.voice_mode {
+            VoiceMicMode::Off => {
+                let was_recording = state.ptt_recording;
+                stop_mic_capture(state, false);
+                if was_recording {
+                    if let Some(tx) = state.cmd_tx.as_ref() {
+                        let _ = tx.send(UiCommand::VoicePttStop);
+                    }
+                }
+            }
+            VoiceMicMode::Live => {
+                if state.cmd_tx.is_some() {
+                    let _ = start_mic_capture(state);
+                }
+            }
+            VoiceMicMode::Ptt => {
+                if !state.ptt_recording {
+                    stop_mic_capture(state, false);
+                }
+            }
+        }
     }
 
     unsafe fn handle_voice_profile_change(state: &mut GuiRuntime) {
@@ -1770,8 +1906,7 @@ mod win_gui {
             .copied()
             .unwrap_or(VOICE_PROFILES[0]);
         append_log(state, &format!("Voice profile: {label}"));
-        // MERGE_HOOK_P5A_VOICE: send UiCommand::VoiceSetMode with the selected
-        // subscription CLI profile through state.cmd_tx here.
+        send_voice_mode(state);
     }
 
     unsafe fn push_target_choice(
@@ -1925,7 +2060,7 @@ mod win_gui {
                 let _ = ShowWindow(ghost, SW_HIDE);
             }
             set_connect_state(state, false);
-            // MERGE_HOOK_P5A_VOICE: stop/join MicCapture with UiCommand::VoicePttStop here.
+            stop_mic_capture(state, false);
             append_log(state, "Disconnected session and stopped Brain.");
             return;
         }
@@ -2084,8 +2219,6 @@ mod win_gui {
     }
 
     unsafe fn handle_ui_event(state: &mut GuiRuntime, event: UiBridgeEvent) {
-        // MERGE_HOOK_P5A_VOICE: map UiBridgeEvent::VoiceState to the overlay
-        // Recording / Transcribing states and keep the voice bar in sync here.
         match event {
             UiBridgeEvent::Connected {
                 session_id,
@@ -2096,6 +2229,7 @@ mod win_gui {
                     ov.set_status("Listening", OverlayBuddyState::Listening);
                 }
                 set_connect_state(state, true);
+                send_voice_mode(state);
                 append_log(state, &format!("Connected ({session_id}, {provider})"));
             }
             UiBridgeEvent::Label(label) => {
@@ -2166,6 +2300,51 @@ mod win_gui {
             UiBridgeEvent::WorkspaceStatus(_status) => {
                 refresh_workspace_status(state);
                 let _ = InvalidateRect(state.controls.panel, None, false);
+            }
+            UiBridgeEvent::VoiceState {
+                state: voice_state,
+                mode,
+                detail,
+            } => {
+                if !mode.is_empty() {
+                    let parsed = match mode.as_str() {
+                        "ptt" => Some(VoiceMicMode::Ptt),
+                        "live" => Some(VoiceMicMode::Live),
+                        "off" => Some(VoiceMicMode::Off),
+                        _ => None,
+                    };
+                    if let Some(next_mode) = parsed {
+                        if state.voice_mode != next_mode {
+                            state.voice_mode = next_mode;
+                            sync_voice_toggle(state);
+                        }
+                    }
+                }
+                let buddy = match voice_state.as_str() {
+                    "recording" => OverlayBuddyState::Recording,
+                    "transcribing" => OverlayBuddyState::Transcribing,
+                    "acting" => OverlayBuddyState::Acting,
+                    "listening" | "armed" => OverlayBuddyState::Listening,
+                    "error" => OverlayBuddyState::Error,
+                    _ => state_from_label(&voice_state),
+                };
+                let label = match voice_state.as_str() {
+                    "recording" => "Recording".to_string(),
+                    "transcribing" => "Transcribing".to_string(),
+                    "acting" => "Acting".to_string(),
+                    "idle" | "off" => "Listening".to_string(),
+                    other => other.to_string(),
+                };
+                state.hud_label = label.clone();
+                if let Some(ov) = state.overlay.as_ref() {
+                    ov.set_status(&label, buddy);
+                }
+                if let Some(hud) = state.controls.hud {
+                    let _ = InvalidateRect(hud, None, false);
+                }
+                if !detail.is_empty() {
+                    append_log(state, &format!("Voice ({voice_state}): {detail}"));
+                }
             }
             UiBridgeEvent::Confirm(pending) => {
                 if let Some(ov) = state.overlay.as_ref() {
@@ -2359,8 +2538,6 @@ mod win_gui {
                 if wparam.0 as i32 == HOTKEY_TOGGLE_PANEL {
                     toggle_panel(hwnd);
                 }
-                // MERGE_HOOK_P5A_VOICE: route Hold Ctrl+Shift+Space edges
-                // through PttHotkeyHook (UiCommand::VoicePttStart/Stop).
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -2373,21 +2550,41 @@ mod win_gui {
                     return LRESULT(0);
                 }
                 let mut events = Vec::new();
+                let mut hotkey_events = Vec::new();
+                let mut mic_chunks = Vec::new();
                 STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(state) = guard.as_mut() {
                             while let Ok(event) = state.ui_rx.try_recv() {
                                 events.push(event);
                             }
+                            if let Some(rx) = state.ptt_rx.as_ref() {
+                                while let Ok(ev) = rx.try_recv() {
+                                    hotkey_events.push(ev);
+                                }
+                            }
+                            if let Some(rx) = state.mic_rx.as_ref() {
+                                while let Ok(chunk) = rx.try_recv() {
+                                    mic_chunks.push(chunk);
+                                }
+                            }
                         }
                     }
                 });
-                if !events.is_empty() {
+                if !events.is_empty() || !hotkey_events.is_empty() || !mic_chunks.is_empty() {
                     STATE.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
                             if let Some(state) = guard.as_mut() {
                                 for event in events {
                                     handle_ui_event(state, event);
+                                }
+                                for chunk in mic_chunks {
+                                    if let Some(tx) = state.cmd_tx.as_ref() {
+                                        let _ = tx.send(UiCommand::VoiceAudioPcm(chunk));
+                                    }
+                                }
+                                for h_ev in hotkey_events {
+                                    handle_hotkey_event(state, h_ev);
                                 }
                             }
                         }
@@ -2629,8 +2826,6 @@ mod win_gui {
             }
             WM_DESTROY => {
                 let taken = STATE.with(|cell| cell.borrow_mut().take());
-                // MERGE_HOOK_P5A_VOICE: stop, join and drop PttHotkeyHook and
-                // MicCapture before tearing down the panel window.
                 let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_PANEL);
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -2640,6 +2835,11 @@ mod win_gui {
                 };
                 let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
                 if let Some(mut state) = taken {
+                    stop_mic_capture(&mut state, false);
+                    if let Some(mut hook) = state.ptt_hook.take() {
+                        hook.stop();
+                    }
+                    state.ptt_rx = None;
                     if let Some(creds) = state.controls.creds_win.take() {
                         let _ = DestroyWindow(creds);
                     }
@@ -3247,6 +3447,11 @@ mod win_gui {
                     cred_edits: Vec::new(),
                     cred_present: Vec::new(),
                     mode_index: 0,
+                    ptt_hook: None,
+                    ptt_rx: None,
+                    mic_capture: None,
+                    mic_rx: None,
+                    ptt_recording: false,
                     voice_mode: VoiceMicMode::Off,
                     voice_profile_index: 0,
                     drive_consent: false,
@@ -3300,9 +3505,29 @@ mod win_gui {
                 ..Default::default()
             };
             let _ = Shell_NotifyIconW(NIM_ADD, &mut notify_data);
-            // MERGE_HOOK_P5A_VOICE: register PttHotkeyHook (Hold Ctrl+Shift+Space)
-            // and start MicCapture here; wire them to UiCommand::VoicePtt* and
-            // UiBridgeEvent::VoiceState on merge.
+            if auto_exit_ms.is_none() {
+                match PttHotkeyHook::start(HotkeyConfig::default()) {
+                    Ok((hook, rx)) => {
+                        STATE.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                if let Some(state) = guard.as_mut() {
+                                    state.ptt_hook = Some(hook);
+                                    state.ptt_rx = Some(rx);
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        STATE.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                if let Some(state) = guard.as_mut() {
+                                    append_log(state, &format!("PTT hotkey disabled: {err:#}"));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
             let _ = RegisterHotKey(
                 panel,
                 HOTKEY_TOGGLE_PANEL,

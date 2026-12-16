@@ -301,7 +301,8 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 UiBridgeEvent::GhostCursor { .. }
                 | UiBridgeEvent::GhostClick { .. }
                 | UiBridgeEvent::Metrics(_)
-                | UiBridgeEvent::WorkspaceStatus(_) => {}
+                | UiBridgeEvent::WorkspaceStatus(_)
+                | UiBridgeEvent::VoiceState { .. } => {}
                 UiBridgeEvent::Confirm(c) => {
                     println!("confirm.request ({}): {} -> auto-denying in headless mode", c.confirm_id, c.summary);
                     let _ = cmd_tx.send(UiCommand::ConfirmReply {

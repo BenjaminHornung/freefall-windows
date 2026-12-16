@@ -239,6 +239,11 @@ class Session:
         self._pointer = None
         self._cdp = None
         self._workspace_manager = None
+        self._voice_mode = getattr(cfg, "voice_mode", "off") or "off"
+        self._voice_profile = getattr(cfg, "voice_backend", "fastlane-only") or "fastlane-only"
+        self._voice_ptt_active = False
+        self._voice_reflex_brain = None
+        self._voice_router = None
         self.recent_events = deque(maxlen=16)
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
@@ -530,6 +535,38 @@ class Session:
                 self.resolve(d["req_id"], d)
             case "window.event":
                 self.recent_events.append(dict(d))
+            case "voice.mode":
+                mode = str(d.get("mode") or "off").strip().lower()
+                profile = str(d.get("profile") or self._voice_profile or "fastlane-only").strip().lower()
+                if profile != self._voice_profile:
+                    await self._close_voice_reflex()
+                    self._voice_router = None
+                self._voice_mode = mode
+                self._voice_profile = profile
+                await self.emit(
+                    "voice.state",
+                    state="armed" if mode != "off" else "idle",
+                    mode=mode,
+                    detail=profile,
+                )
+            case "voice.ptt":
+                active = bool(d.get("active"))
+                mode = str(d.get("mode") or self._voice_mode or "ptt").strip().lower()
+                if active:
+                    self._voice_ptt_active = True
+                    self.audio.clear()
+                    await self.emit("voice.state", state="recording", mode=mode)
+                else:
+                    self._voice_ptt_active = False
+                    pcm = bytes(self.audio)
+                    self.audio.clear()
+                    if pcm:
+                        await self.emit("voice.state", state="transcribing", mode=mode)
+                        self.transcription = asyncio.create_task(
+                            self._handle_voice_ptt_audio(pcm, mode)
+                        )
+                    else:
+                        await self.emit("voice.state", state="idle", mode=mode)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
@@ -1124,9 +1161,83 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    async def _close_voice_reflex(self):
+        brain = self._voice_reflex_brain
+        self._voice_reflex_brain = None
+        if brain is not None and hasattr(brain, "close"):
+            res = brain.close()
+            if asyncio.iscoroutine(res):
+                await res
+
+    async def _get_voice_router(self):
+        if self._voice_router is not None:
+            return self._voice_router
+        from ..voice.reflex import create_reflex_brain
+        from ..voice.router import VoiceRouter
+
+        stt_spec = getattr(self.cfg, "voice_stt", "") or self.cfg.stt
+        stt = make_stt(stt_spec, self.cfg)
+        profile = (self._voice_profile or "fastlane-only").strip().lower()
+        router_mode = "dictate_to_chat" if profile == "dictate-to-chat" else "fastlane"
+        reflex = None
+        if profile not in {"", "off", "none", "fastlane-only", "dictate-to-chat"}:
+            reflex = create_reflex_brain(
+                profile,
+                cli_command=getattr(self.cfg, "voice_cli_command", ""),
+            )
+            self._voice_reflex_brain = reflex
+
+        session_ref = self
+
+        class _SessionVoiceExecutor:
+            async def act(self, lines: list[str], *, fallback_lines: list[str] | None = None):
+                try:
+                    return await session_ref.voice_act(lines)
+                except Exception:
+                    if fallback_lines:
+                        return await session_ref.voice_act(fallback_lines)
+                    raise
+
+            async def window(self, op: str, *, target: str | None = None):
+                return await session_ref.call("window", op=op, target=target)
+
+            async def workspace(self, op: str, *, target: str | None = None):
+                return await session_ref.call("workspace", subop=op, target=target)
+
+        async def _on_state(state: str):
+            await self.emit("voice.state", state=state, mode=self._voice_mode)
+
+        self._voice_router = VoiceRouter(
+            stt,
+            mode=router_mode,
+            reflex_brain=reflex,
+            executor=_SessionVoiceExecutor(),
+            ledger=self.ledger,
+            on_state=_on_state,
+            on_stop=lambda: self.stop(notify=True),
+        )
+        return self._voice_router
+
+    async def _handle_voice_ptt_audio(self, pcm: bytes, mode: str):
+        try:
+            router = await self._get_voice_router()
+            result = await router.handle_audio(pcm, rate=16000)
+            detail = result.utterance or result.reason or result.kind
+            await self.emit(
+                "voice.state",
+                state="idle" if not result.error else "error",
+                mode=mode,
+                detail=detail[:240] if detail else None,
+            )
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+            await self.emit("voice.state", state="error", mode=mode, detail=self.last_error)
+
     async def close(self):
         await self.stop(False)
         await self.live_stop()
+        await self._close_voice_reflex()
+        self._voice_router = None
         if self._cdp is not None:
             await self._cdp.close()
             self._cdp = None
