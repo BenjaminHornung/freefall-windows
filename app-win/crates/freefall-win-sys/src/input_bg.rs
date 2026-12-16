@@ -14,7 +14,10 @@ use freefall_core::traits::{AxProvider, AxSnapshot, BackgroundActuator};
 #[cfg(windows)]
 use crate::input_drive::win_vk_for_key;
 #[cfg(windows)]
-use crate::window_find::{list_visible_windows, match_target_window};
+use crate::window_find::{
+    list_visible_windows, list_visible_windows_cached, match_target_window,
+    VISIBLE_WINDOWS_TTL_MS,
+};
 
 #[derive(Debug, Clone)]
 pub struct CachedUiaSnapshot {
@@ -764,7 +767,10 @@ impl WindowEventWatcher {
     pub fn poll(&mut self, target_app: Option<&str>) -> Option<(String, String, String)> {
         #[cfg(windows)]
         {
-            let Ok(wins) = list_visible_windows() else {
+            // Runs on every capture tick, so share the walk with the UIA path.
+            let Ok(wins) =
+                list_visible_windows_cached(std::time::Duration::from_millis(VISIBLE_WINDOWS_TTL_MS))
+            else {
                 return None;
             };
             let filtered: Vec<_> = if let Some(target) = target_app {

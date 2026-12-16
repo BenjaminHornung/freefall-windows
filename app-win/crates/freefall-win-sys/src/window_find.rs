@@ -1,5 +1,13 @@
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use freefall_core::traits::{WindowFinder, WindowSummary};
+
+/// How long a window enumeration is reused. Long enough to share one walk
+/// between a capture tick and the UIA query that follows it, short enough that
+/// a moved or closed window is noticed within a couple of frames.
+pub const VISIBLE_WINDOWS_TTL_MS: u64 = 100;
 
 pub fn is_freefall_pip_window(w: &WindowSummary) -> bool {
     let title_low = w.title.trim().to_ascii_lowercase();
@@ -60,6 +68,95 @@ pub fn match_target_window<'a>(
         })
         .collect();
     best_window_match(partial_matches)
+}
+
+
+/// Short-lived cache for `list_visible_windows`. One enumeration walks every
+/// top-level window, asks DWM for its frame bounds and opens its process to
+/// resolve the PID -> exe mapping, so the capture thread and every UIA query
+/// used to pay for it again.
+#[derive(Debug, Default)]
+pub struct VisibleWindowCache {
+    at: Option<Instant>,
+    list: Vec<WindowSummary>,
+    enumerations: u64,
+}
+
+impl VisibleWindowCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reuses the cached list while it is younger than `ttl`, otherwise
+    /// enumerates once. `enumerate` is only called on a miss.
+    pub fn get_or_enumerate<F>(&mut self, ttl: Duration, enumerate: F) -> Result<Vec<WindowSummary>>
+    where
+        F: FnOnce() -> Result<Vec<WindowSummary>>,
+    {
+        self.get_or_enumerate_at(Instant::now(), ttl, enumerate)
+    }
+
+    pub fn get_or_enumerate_at<F>(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+        enumerate: F,
+    ) -> Result<Vec<WindowSummary>>
+    where
+        F: FnOnce() -> Result<Vec<WindowSummary>>,
+    {
+        if let Some(at) = self.at {
+            if now.saturating_duration_since(at) < ttl {
+                return Ok(self.list.clone());
+            }
+        }
+        let list = enumerate()?;
+        self.enumerations += 1;
+        self.at = Some(now);
+        self.list = list.clone();
+        Ok(list)
+    }
+
+    pub fn invalidate(&mut self) {
+        self.at = None;
+        self.list.clear();
+    }
+
+    /// How often the window list was really enumerated, for tests and metrics.
+    pub fn enumerations(&self) -> u64 {
+        self.enumerations
+    }
+}
+
+static VISIBLE_WINDOWS: OnceLock<Mutex<VisibleWindowCache>> = OnceLock::new();
+
+fn visible_window_cache() -> &'static Mutex<VisibleWindowCache> {
+    VISIBLE_WINDOWS.get_or_init(|| Mutex::new(VisibleWindowCache::new()))
+}
+
+/// Cached window list for the hot paths: capture ticks and UIA queries.
+pub fn list_visible_windows_cached(ttl: Duration) -> Result<Vec<WindowSummary>> {
+    let mut cache = visible_window_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get_or_enumerate(ttl, list_visible_windows)
+}
+
+/// Drops the cached list after the capture target, the display or the input
+/// state changed, so the next reader sees the new window geometry.
+pub fn invalidate_visible_windows_cache() {
+    let mut cache = visible_window_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.invalidate();
+}
+
+/// Enumerations that really happened, so a caller can prove the cache works.
+pub fn visible_window_enumerations() -> u64 {
+    let cache = visible_window_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.enumerations()
 }
 
 pub struct WinWindowFinder;
@@ -514,5 +611,92 @@ mod tests {
         ];
         assert_eq!(match_target_window(&wins, "Paint").unwrap().id, 2);
         assert_eq!(match_target_window(&wins, "mspaint").unwrap().id, 2);
+    }
+}
+
+#[cfg(test)]
+mod window_cache_tests {
+    use super::*;
+
+    fn window(id: u64) -> WindowSummary {
+        WindowSummary {
+            id,
+            pid: id as u32,
+            exe: "mspaint.exe".into(),
+            title: "Unbenannt - Paint".into(),
+            rect: [0, 0, 800, 600],
+        }
+    }
+
+    #[test]
+    fn repeated_readers_inside_the_ttl_enumerate_once() {
+        let ttl = Duration::from_millis(VISIBLE_WINDOWS_TTL_MS);
+        let start = Instant::now();
+        let mut cache = VisibleWindowCache::new();
+        let mut calls = 0;
+
+        // Ten UIA queries plus one capture tick inside one frame period: the
+        // capture used to enumerate once and every query again.
+        for step in 0..11 {
+            let now = start + Duration::from_millis(step * 9);
+            let list = cache
+                .get_or_enumerate_at(now, ttl, || {
+                    calls += 1;
+                    Ok(vec![window(1), window(2)])
+                })
+                .expect("enumerate");
+            assert_eq!(list.len(), 2);
+        }
+        assert_eq!(calls, 1, "all readers inside the TTL share one enumeration");
+        assert_eq!(cache.enumerations(), 1);
+
+        // Past the TTL the next reader refreshes.
+        let later = start + Duration::from_millis(VISIBLE_WINDOWS_TTL_MS + 1);
+        cache
+            .get_or_enumerate_at(later, ttl, || {
+                calls += 1;
+                Ok(vec![window(3)])
+            })
+            .expect("enumerate");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn invalidation_forces_the_next_enumeration() {
+        let ttl = Duration::from_millis(VISIBLE_WINDOWS_TTL_MS);
+        let start = Instant::now();
+        let mut cache = VisibleWindowCache::new();
+        let mut calls = 0;
+
+        cache
+            .get_or_enumerate_at(start, ttl, || {
+                calls += 1;
+                Ok(vec![window(1)])
+            })
+            .expect("first");
+        cache.invalidate();
+        let list = cache
+            .get_or_enumerate_at(start, ttl, || {
+                calls += 1;
+                Ok(vec![window(2)])
+            })
+            .expect("after invalidation");
+        assert_eq!(calls, 2);
+        assert_eq!(list[0].id, 2);
+    }
+
+    #[test]
+    fn failed_enumeration_is_not_cached() {
+        let ttl = Duration::from_millis(VISIBLE_WINDOWS_TTL_MS);
+        let start = Instant::now();
+        let mut cache = VisibleWindowCache::new();
+        assert!(cache
+            .get_or_enumerate_at(start, ttl, || Err(anyhow::anyhow!("enum failed")))
+            .is_err());
+        let list = cache
+            .get_or_enumerate_at(start, ttl, || Ok(vec![window(7)]))
+            .expect("retry succeeds");
+        assert_eq!(list.len(), 1);
+        assert_eq!(cache.enumerations(), 1);
     }
 }

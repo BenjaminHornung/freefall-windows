@@ -34,6 +34,24 @@ impl FrameGate {
 
     pub fn evaluate(&mut self, rgba: &[u8], width: u32, height: u32, now_ts: f64, working: bool) -> Option<Option<[i32; 4]>> {
         let min_interval = if working { self.active_interval_s } else { self.idle_interval_s };
+        self.evaluate_with_interval(rgba, width, height, now_ts, min_interval)
+    }
+
+    /// Same decision with the fps throttle lifted. A settle wait or click
+    /// verification samples far below the frame period to catch a change that is
+    /// only visible for a few dozen milliseconds; the fps gate would drop it.
+    pub fn evaluate_unthrottled(&mut self, rgba: &[u8], width: u32, height: u32, now_ts: f64) -> Option<Option<[i32; 4]>> {
+        self.evaluate_with_interval(rgba, width, height, now_ts, 0.0)
+    }
+
+    fn evaluate_with_interval(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        now_ts: f64,
+        min_interval: f64,
+    ) -> Option<Option<[i32; 4]>> {
         if let Some(prev_ts) = self.last_sent_ts {
             if now_ts - prev_ts < min_interval {
                 return None;
