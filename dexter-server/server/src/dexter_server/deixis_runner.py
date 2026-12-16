@@ -399,13 +399,96 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+_WINDOWS_JOB_HANDLE: int | None = None
+
+
+def _attach_win32_kill_on_close_job(proc: subprocess.Popen[Any]) -> None:
+    """Bind the child to a Windows Job Object with KILL_ON_JOB_CLOSE.
+
+    Ensures the Windows kernel terminates llama-server.exe even if the parent
+    dexter-server process is killed hard via TerminateProcess or crashes.
+    """
+    if sys.platform != "win32":
+        return
+    global _WINDOWS_JOB_HANDLE
+    try:
+        import ctypes  # noqa: PLC0415
+
+        kernel32 = ctypes.windll.kernel32
+        if _WINDOWS_JOB_HANDLE is None:
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _BASIC_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _EXTENDED_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BASIC_LIMIT),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            kernel32.SetInformationJobObject.restype = ctypes.c_int
+            kernel32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _EXTENDED_LIMIT()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                ctypes.c_void_p(job), 9, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if not ok:
+                kernel32.CloseHandle(ctypes.c_void_p(job))
+                return
+            _WINDOWS_JOB_HANDLE = int(job)
+
+        handle = getattr(proc, "_handle", None)
+        if handle is not None and _WINDOWS_JOB_HANDLE is not None:
+            kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+            kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(_WINDOWS_JOB_HANDLE), ctypes.c_void_p(int(handle))
+            )
+    except Exception:
+        log.debug("could not attach llama-server child to Windows Job Object", exc_info=True)
+
+
 def spawn(command: list[str]) -> ChildProcess:
     """Starts llama-server with no console window and no inherited stdio."""
     flags = 0
     if sys.platform == "win32":
         flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        return subprocess.Popen(  # noqa: S603 - the command is built here
+        proc = subprocess.Popen(  # noqa: S603 - the command is built here
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -414,6 +497,8 @@ def spawn(command: list[str]) -> ChildProcess:
         )
     except OSError as error:
         raise DeixisUnavailableError(f"could not start {command[0]}: {error}") from error
+    _attach_win32_kill_on_close_job(proc)
+    return proc
 
 
 def http_json(
