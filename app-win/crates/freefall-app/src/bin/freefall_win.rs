@@ -2199,6 +2199,7 @@ mod win_gui {
 
     unsafe fn select_mode(state: &mut GuiRuntime, index: usize) {
         let index = index.min(1);
+        let changed = state.mode_index != index;
         state.mode_index = index;
         state.drive_consent = index == 1;
         for (idx, button) in state.controls.mode_buttons.iter().enumerate() {
@@ -2210,15 +2211,19 @@ mod win_gui {
             let _ = InvalidateRect(*button, None, true);
         }
         let _ = InvalidateRect(state.controls.panel, None, false);
-        if state.session_active {
+        if state.session_active && changed {
             append_log(
                 state,
                 if index == 1 {
-                    "Mode set to Drive (Full Control). Reconnect or start next task to apply."
+                    "Switching live session to Drive (Full Control)..."
                 } else {
-                    "Mode set to Background (Hands-Free). Reconnect or start next task to apply."
+                    "Switching live session to Background (Hands-Free)..."
                 },
             );
+            // Reconnect seamlessly with the new mode & drive_consent so MCP
+            // sees the new mode immediately without a manual Disconnect/Connect.
+            start_or_stop_session(state);
+            start_or_stop_session(state);
         }
     }
 
@@ -3883,6 +3888,17 @@ mod win_gui {
                 };
                 populate_targets(&mut state);
                 refresh_workspace_status(&mut state);
+                // Auto-connect on startup when a Freefall Brain Hub is already
+                // listening on 127.0.0.1:8765 (skip in --auto-exit-ms test runs).
+                if auto_exit_ms.is_none()
+                    && TcpStream::connect_timeout(
+                        &"127.0.0.1:8765".parse().unwrap(),
+                        Duration::from_millis(80),
+                    )
+                    .is_ok()
+                {
+                    start_or_stop_session(&mut state);
+                }
                 if demo_overlay && !no_hud {
                     if let Some(ov) = state.overlay.as_ref() {
                         ov.play_demo();

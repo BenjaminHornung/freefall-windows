@@ -161,7 +161,8 @@ pub fn park_window_offscreen(
 ) -> Result<[i32; 4]> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        GetWindowRect, IsIconic, IsWindow, IsZoomed, SetWindowPos, ShowWindow, SWP_NOACTIVATE,
+        SWP_NOZORDER, SW_SHOWNOACTIVATE,
     };
 
     if hwnd == 0 {
@@ -171,6 +172,12 @@ pub fn park_window_offscreen(
     let current = unsafe {
         if !IsWindow(target).as_bool() {
             bail!("window handle is not valid");
+        }
+        // A maximized or minimized window (for example Excel remembering a
+        // maximized portrait monitor) ignores SetWindowPos dimensions until
+        // restored to normal state. SW_SHOWNOACTIVATE restores without stealing focus.
+        if IsZoomed(target).as_bool() || IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
         }
         let mut rect = RECT::default();
         GetWindowRect(target, &mut rect)?;
