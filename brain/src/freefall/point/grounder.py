@@ -13,6 +13,7 @@ Plaintext http:// is allowed only on loopback; remote grounders must use https.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import math
@@ -105,6 +106,37 @@ def local_click_region_changed(
 ) -> bool:
     """True when the click region changed by more than threshold luma levels."""
     mad = local_click_region_mad(before_jpeg, after_jpeg, x, y, radius_px)
+    return mad is not None and mad > threshold
+
+
+async def local_click_region_mad_async(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    x: int,
+    y: int,
+    radius_px: int = LOCAL_RADIUS_PX,
+) -> float | None:
+    """Await :func:`local_click_region_mad` on a worker thread."""
+    return await asyncio.to_thread(
+        local_click_region_mad, before_jpeg, after_jpeg, x, y, radius_px
+    )
+
+
+async def local_click_region_changed_async(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    x: int,
+    y: int,
+    radius_px: int = LOCAL_RADIUS_PX,
+    threshold: float = LOCAL_MAD_THRESHOLD,
+) -> bool:
+    """Threaded :func:`local_click_region_changed` for use on the event loop.
+
+    Two JPEG decodes plus the per-pixel diff would otherwise stall the loop for
+    the whole verification; the value and the Unreadable (None) case are the
+    same as the synchronous helper.
+    """
+    mad = await local_click_region_mad_async(before_jpeg, after_jpeg, x, y, radius_px)
     return mad is not None and mad > threshold
 
 
@@ -254,26 +286,27 @@ class GroundPointer:
                 pass
             self._client = None
 
-    async def _post_json(self, payload: dict) -> httpx.Response:
-        if self._client is not None:
-            return await self._client.post(
-                f"{self.url}/v1/ground",
-                json=payload,
-                **_request_kwargs(self.key, self.timeout_s),
+    def _connection(self) -> httpx.AsyncClient:
+        """The one client per pointer, so /v1/ground keeps its TCP connection."""
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                **_client_kwargs(self.url, self.key, self.timeout_s)
             )
-        async with httpx.AsyncClient(**_client_kwargs(self.url, self.key, self.timeout_s)) as client:
-            return await client.post(f"{self.url}/v1/ground", json=payload)
+        return self._client
+
+    async def _post_json(self, payload: dict) -> httpx.Response:
+        return await self._connection().post(
+            f"{self.url}/v1/ground",
+            json=payload,
+            **_request_kwargs(self.key, self.timeout_s),
+        )
 
     async def health(self) -> dict:
         """Return the parsed /v1/health JSON (for callers that need the fields)."""
-        if self._client is not None:
-            resp = await self._client.get(
-                f"{self.url}/v1/health",
-                **_request_kwargs(self.key, self.timeout_s),
-            )
-        else:
-            async with httpx.AsyncClient(**_client_kwargs(self.url, self.key, self.timeout_s)) as client:
-                resp = await client.get(f"{self.url}/v1/health")
+        resp = await self._connection().get(
+            f"{self.url}/v1/health",
+            **_request_kwargs(self.key, self.timeout_s),
+        )
         if resp.status_code != 200:
             raise PointerError(f"ground health returned HTTP {resp.status_code}")
         try:

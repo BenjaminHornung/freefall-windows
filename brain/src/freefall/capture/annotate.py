@@ -40,6 +40,11 @@ def crop_zoom_jpeg(
         im.load()
         rgb = im if im.mode == "RGB" else im.convert("RGB")
 
+    # Remember whether any step really touched the pixels: a capped max_edge
+    # resizes rgb, so re-testing rgb.size afterwards would hand back the
+    # original full-resolution bytes next to the downscaled dimensions.
+    scaled = False
+
     if crop is not None:
         if len(crop) != 4:
             raise ValueError("crop must be [x, y, w, h]")
@@ -49,6 +54,7 @@ def crop_zoom_jpeg(
         x1 = max(x0 + 1, min(rgb.width, x + max(1, w)))
         y1 = max(y0 + 1, min(rgb.height, y + max(1, h)))
         rgb = rgb.crop((x0, y0, x1, y1))
+        scaled = True
 
     if zoom and zoom > 1.01:
         scale = min(float(zoom), 4.0)
@@ -56,14 +62,16 @@ def crop_zoom_jpeg(
         nh = min(2048, max(1, round(rgb.height * scale)))
         if (nw, nh) != rgb.size:
             rgb = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
+            scaled = True
 
     if max_edge and max(rgb.size) > max_edge:
         scale = max_edge / max(rgb.size)
         nw = max(1, round(rgb.width * scale))
         nh = max(1, round(rgb.height * scale))
         rgb = rgb.resize((nw, nh), Image.Resampling.BOX)
+        scaled = True
 
-    if crop is None and (not zoom or zoom <= 1.01) and (not max_edge or max(rgb.size) <= max_edge):
+    if not scaled:
         return jpeg, rgb.width, rgb.height
 
     out = _buf()
