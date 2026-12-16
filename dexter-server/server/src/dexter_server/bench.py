@@ -35,7 +35,13 @@ from dexter_model.quantize import (
     normalize_quantize_mode,
     quantize_policy,
 )
-from dexter_server.config import CAPTURE_SIZES
+from dexter_server.config import CAPTURE_SIZES, LANES
+from dexter_server.gpu_slot import (
+    SYSMEM_NOTE,
+    ResidentSlot,
+    VramBudget,
+    lane_peak_estimates_mb,
+)
 from dexter_server.runner import (
     Fire,
     ModelRunner,
@@ -621,6 +627,10 @@ def collect_doctor_report(
     triton_available = _module_available("triton")
     supported_modes = _supported_quantize_modes(capabilities)
 
+    budget = VramBudget.resolve(vram_total_mb)
+    slot = ResidentSlot(cap_mb=budget.cap_mb, lanes=LANES, device=resolved_device)
+    health = slot.health()
+
     report: dict[str, Any] = {
         "device": resolved_device,
         "torch_version": str(torch.__version__),
@@ -631,6 +641,13 @@ def collect_doctor_report(
         "vram_total_mb": vram_total_mb,
         "vram_allocated_mb": vram_allocated_mb,
         "vram_free_mb": vram_free_mb,
+        "vram_cap_mb": health["vram"]["cap_mb"],
+        "resident_lane": health["resident"],
+        "reserved_mb": health["vram"]["reserved_mb"],
+        "free_mb": health["vram"]["free_mb"],
+        "graphs_active": health["graphs_active"],
+        "lane_peak_estimates_mb": lane_peak_estimates_mb(LANES),
+        "vram_note": SYSMEM_NOTE,
         "bf16_supported": bf16_supported,
         "torchao_available": torchao_available,
         "triton_available": triton_available,
@@ -688,18 +705,39 @@ def format_doctor_report(report: dict[str, Any], *, as_json: bool = False) -> st
             f"p50 {report['p50_ms']:.2f} ms, p95 {report['p95_ms']:.2f} ms "
             f"[{status}]"
         )
+    graphs_line = (
+        ", ".join(
+            f"{lane}={'on' if active else 'off'}"
+            for lane, active in report.get("graphs_active", {}).items()
+        )
+        or "n/a"
+    )
+    peaks_line = (
+        ", ".join(
+            f"{lane}={peak if peak is not None else 'n/a'} MB"
+            for lane, peak in report.get("lane_peak_estimates_mb", {}).items()
+        )
+        or "n/a"
+    )
     rows = (
         ("device", report["device"]),
         ("torch", torch_line),
         ("cuda available", shown(report["cuda_available"])),
         ("GPU", gpu),
         ("VRAM", vram_line),
+        ("VRAM cap", shown(report.get("vram_cap_mb"), " MB")),
+        ("resident lane", report.get("resident_lane") or "none"),
+        ("VRAM reserved", shown(report.get("reserved_mb"), " MB")),
+        ("VRAM free in cap", shown(report.get("free_mb"), " MB")),
+        ("cuda graphs", graphs_line),
+        ("lane peaks", peaks_line),
         ("bf16 supported", shown(report["bf16_supported"])),
         ("torchao available", shown(report["torchao_available"])),
         ("triton available", shown(report["triton_available"])),
         ("nvjpeg cuda available", shown(report["nvjpeg_cuda_available"])),
         ("quantize modes", ", ".join(report["supported_quantize_modes"])),
         ("latency probe", probe_line),
+        ("vram advice", report.get("vram_note") or "n/a"),
     )
     width = max(len(label) for label, _ in rows)
     lines = ["dexter-server doctor"]

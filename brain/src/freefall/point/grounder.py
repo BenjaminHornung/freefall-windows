@@ -1,0 +1,378 @@
+"""GroundPointer: one-shot Holo grounding lane over HTTP.
+
+The brain sends the newest target-app frame plus an instruction to
+``POST {ground_url}/v1/ground``. The grounder (in dexter-server) answers with a
+pixel point and confidence; on success this lane dispatches one click,
+double-click or right-click command. Failures return a structured reason
+(``not_found``, ``low_confidence``, ``busy``, ``timeout``) so the dual-lane
+router can fall back to Dexter without inventing a click.
+
+Privacy: frames come only from the session ring (already masked to the target
+app) and pass the same optional guard box as Dexter before leaving the brain.
+Plaintext http:// is allowed only on loopback; remote grounders must use https.
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import math
+import os
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from io import BytesIO
+from urllib.parse import urlsplit
+
+import httpx
+from PIL import Image
+
+from .dexter import PointResult, PointerError, is_loopback
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_GROUND_URL = "http://127.0.0.1:8771"
+HEALTH_TIMEOUT_S = 3.0
+
+_DOUBLE = re.compile(r"\b(?:double[-\s]?click|double|doppelklick(?:en)?)\b", re.IGNORECASE)
+_RIGHT = re.compile(r"\b(?:right[-\s]?click|right[-\s]?klick|rechtsklick(?:en)?)\b", re.IGNORECASE)
+
+LOCAL_RADIUS_PX = 48
+LOCAL_MAD_THRESHOLD = 3.5
+_LOCAL_SAMPLE_LONG_EDGE = 48
+
+
+@dataclass
+class GroundPointResult(PointResult):
+    """PointResult with the clicked frame pixel for local change verification."""
+
+    x: int | None = None
+    y: int | None = None
+
+
+def _decode_rgb(jpeg: bytes) -> tuple[bytes, int, int]:
+    with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
+        im.load()
+        rgb = im if im.mode == "RGB" else im.convert("RGB")
+        return rgb.tobytes(), rgb.width, rgb.height
+
+
+def _luma(rgb: bytes, index: int) -> float:
+    return 0.299 * rgb[index] + 0.587 * rgb[index + 1] + 0.114 * rgb[index + 2]
+
+
+def local_click_region_mad(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    x: int,
+    y: int,
+    radius_px: int = LOCAL_RADIUS_PX,
+) -> float | None:
+    """BT.601 luma MAD in the clamped click box, sampled on a <=48x48 grid."""
+    before, width, height = _decode_rgb(before_jpeg)
+    after, after_width, after_height = _decode_rgb(after_jpeg)
+    if (width, height) != (after_width, after_height) or width <= 0 or height <= 0:
+        return None
+    radius = max(0, int(radius_px))
+    x0 = max(0, int(x) - radius)
+    y0 = max(0, int(y) - radius)
+    x1 = min(width - 1, int(x) + radius)
+    y1 = min(height - 1, int(y) + radius)
+    if x1 < x0 or y1 < y0:
+        return None
+    step_x = max(1, math.ceil((x1 - x0 + 1) / _LOCAL_SAMPLE_LONG_EDGE))
+    step_y = max(1, math.ceil((y1 - y0 + 1) / _LOCAL_SAMPLE_LONG_EDGE))
+    total = 0.0
+    samples = 0
+    for yy in range(y0, y1 + 1, step_y):
+        row = yy * width * 3
+        for xx in range(x0, x1 + 1, step_x):
+            index = row + xx * 3
+            total += abs(_luma(before, index) - _luma(after, index))
+            samples += 1
+    if samples == 0:
+        return None
+    return max(0.0, min(255.0, total / samples))
+
+
+def local_click_region_changed(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    x: int,
+    y: int,
+    radius_px: int = LOCAL_RADIUS_PX,
+    threshold: float = LOCAL_MAD_THRESHOLD,
+) -> bool:
+    """True when the click region changed by more than threshold luma levels."""
+    mad = local_click_region_mad(before_jpeg, after_jpeg, x, y, radius_px)
+    return mad is not None and mad > threshold
+
+
+def check_ground_url(url: str) -> str:
+    """Validate a grounder base URL. Errors never echo the URL (it may hold a secret)."""
+    try:
+        parts = urlsplit(url)
+        has_userinfo = parts.username is not None or parts.password is not None or "@" in parts.netloc
+    except ValueError:
+        raise PointerError("ground url is not a valid URL") from None
+    if has_userinfo or "@" in url.split("/v1/", 1)[0]:
+        raise PointerError("ground url must not carry a user or password; set DEXTER_SERVER_KEY instead")
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise PointerError(f"ground url must be http://127.0.0.1:port or https://host:port (got scheme {parts.scheme or 'none'!r})")
+    if scheme == "http" and not is_loopback(parts.hostname):
+        raise PointerError("ground url must use https:// for remote hosts; http:// is allowed only on loopback")
+    if parts.query or parts.fragment:
+        raise PointerError("ground url must not carry a query or fragment")
+    if parts.path not in ("", "/"):
+        raise PointerError("ground url takes no path; /v1/ground and /v1/health are fixed")
+    return url.rstrip("/")
+
+
+# Alias mirroring dexter.py's check_url name.
+check_url = check_ground_url
+
+
+def _resolved_key(key: str | None) -> str | None:
+    if key:
+        return key
+    value = os.environ.get("DEXTER_SERVER_KEY")
+    return value or None
+
+
+def _auth_headers(key: str | None) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _client_kwargs(url: str, key: str | None, timeout: float) -> dict:
+    parts = urlsplit(url)
+    return {
+        "timeout": timeout,
+        "headers": _auth_headers(key),
+        "trust_env": not is_loopback(parts.hostname),
+    }
+
+
+def _request_kwargs(key: str | None, timeout: float) -> dict:
+    return {"timeout": timeout, "headers": _auth_headers(key)}
+
+
+def infer_click(instruction: str) -> str:
+    """Return the command verb/button inferred from the instruction."""
+    if _DOUBLE.search(instruction):
+        return "double"
+    if _RIGHT.search(instruction):
+        return "right"
+    return "left"
+
+
+def click_line(instruction: str, x: int, y: int) -> str:
+    kind = infer_click(instruction)
+    if kind == "double":
+        return f"double {x} {y}"
+    if kind == "right":
+        return f"click {x} {y} right"
+    return f"click {x} {y}"
+
+
+def _coord(body: dict, name: str, limit: int) -> int | None:
+    value = body.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    coord = int(round(value))
+    if coord < 0 or coord >= limit:
+        return None
+    return coord
+
+
+def _confidence(body: dict) -> float | None:
+    value = body.get("confidence", 0.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+async def probe(url: str, key: str | None = None, timeout: float = HEALTH_TIMEOUT_S) -> str:
+    """GET {url}/v1/health and return a plain status line. Sends no frames."""
+    base = check_ground_url(url)
+    key = _resolved_key(key)
+    try:
+        async with httpx.AsyncClient(**_client_kwargs(base, key, timeout)) as client:
+            resp = await client.get(f"{base}/v1/health")
+    except httpx.TimeoutException as exc:
+        raise PointerError(f"ground health timed out after {timeout:g} s") from exc
+    except httpx.HTTPError as exc:
+        raise PointerError(f"cannot reach ground-server ({type(exc).__name__})") from exc
+    if resp.status_code != 200:
+        raise PointerError(f"ground health returned HTTP {resp.status_code}")
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise PointerError("ground health returned invalid JSON") from exc
+    if not isinstance(body, dict):
+        raise PointerError("ground health returned invalid JSON")
+    resident = body.get("resident") or "none"
+    lanes = body.get("lanes")
+    lanes_text = ",".join(str(lane) for lane in lanes) if isinstance(lanes, list) and lanes else "?"
+    vram = body.get("vram") if isinstance(body.get("vram"), dict) else {}
+    cap = vram.get("cap_mb")
+    reserved = vram.get("reserved_mb")
+    extra = ""
+    if cap is not None or reserved is not None:
+        extra = f", vram {reserved}/{cap} MB"
+    return f"health ok, resident={resident}, lanes={lanes_text}{extra}"
+
+
+class GroundPointer:
+    name = "ground"
+
+    def __init__(
+        self,
+        url: str = DEFAULT_GROUND_URL,
+        *,
+        key: str | None = None,
+        guard: Callable[[bytes], None] | None = None,
+        min_confidence: float = 0.0,
+        timeout_s: float = 3.0,
+        timeout: float | None = None,
+        package_version: str = "freefall",
+        client: httpx.AsyncClient | None = None,
+    ):
+        self.url = check_ground_url(url)
+        self.key = _resolved_key(key)
+        self.guard = guard
+        self.min_confidence = float(min_confidence)
+        self.timeout_s = float(timeout if timeout is not None else timeout_s)
+        self.package_version = package_version
+        self._client = client
+
+    async def close(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+
+    async def _post_json(self, payload: dict) -> httpx.Response:
+        if self._client is not None:
+            return await self._client.post(
+                f"{self.url}/v1/ground",
+                json=payload,
+                **_request_kwargs(self.key, self.timeout_s),
+            )
+        async with httpx.AsyncClient(**_client_kwargs(self.url, self.key, self.timeout_s)) as client:
+            return await client.post(f"{self.url}/v1/ground", json=payload)
+
+    async def health(self) -> dict:
+        """Return the parsed /v1/health JSON (for callers that need the fields)."""
+        if self._client is not None:
+            resp = await self._client.get(
+                f"{self.url}/v1/health",
+                **_request_kwargs(self.key, self.timeout_s),
+            )
+        else:
+            async with httpx.AsyncClient(**_client_kwargs(self.url, self.key, self.timeout_s)) as client:
+                resp = await client.get(f"{self.url}/v1/health")
+        if resp.status_code != 200:
+            raise PointerError(f"ground health returned HTTP {resp.status_code}")
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise PointerError("ground health returned invalid JSON") from exc
+        if not isinstance(body, dict):
+            raise PointerError("ground health returned invalid JSON")
+        return body
+
+    async def point(
+        self,
+        instruction: str,
+        *,
+        frames,
+        dispatch: Callable[[str], Awaitable[bool]],
+        should_stop: Callable[[], bool] = lambda: False,
+        stop_after_press: bool = False,
+    ) -> PointResult:
+        text = str(instruction).strip()
+        if not text:
+            return PointResult("error", "empty instruction", lane="ground")
+        frame = frames.newest()
+        if frame is None:
+            return PointResult("error", "no frame", lane="ground")
+        if self.guard is not None:
+            try:
+                self.guard(frame.jpeg)
+            except Exception as exc:
+                return PointResult("error", f"frame guard: {exc}", lane="ground")
+
+        t0 = time.perf_counter()
+        payload = {
+            "instruction": text,
+            "image_jpeg_b64": base64.b64encode(frame.jpeg).decode("ascii"),
+            "min_confidence": self.min_confidence,
+        }
+        try:
+            resp = await self._post_json(payload)
+        except httpx.TimeoutException:
+            return PointResult("timeout", "timeout", lane="ground")
+        except httpx.HTTPError as exc:
+            return PointResult("error", f"error: {type(exc).__name__}", lane="ground")
+        except Exception as exc:
+            return PointResult("error", f"error: {type(exc).__name__}", lane="ground")
+
+        if resp.status_code == 503:
+            return PointResult("error", "busy", lane="ground")
+        if resp.status_code != 200:
+            return PointResult("error", f"http_{resp.status_code}", lane="ground")
+        try:
+            body = resp.json()
+        except ValueError:
+            return PointResult("error", "parse_error", lane="ground")
+        if not isinstance(body, dict):
+            return PointResult("error", "parse_error", lane="ground")
+        found = body.get("found")
+        if not isinstance(found, bool):
+            return PointResult("error", "parse_error", lane="ground")
+        if not found:
+            reason = str(body.get("reason") or "not_found").lower()
+            if reason == "low_confidence":
+                return PointResult("error", "low_confidence", lane="ground")
+            return PointResult("error", "not_found", lane="ground")
+
+        confidence = _confidence(body)
+        if confidence is None:
+            return PointResult("error", "parse_error", lane="ground")
+        x = _coord(body, "x", frame.width)
+        y = _coord(body, "y", frame.height)
+        if x is None or y is None:
+            return PointResult("error", "parse_error", lane="ground")
+        if confidence < self.min_confidence:
+            return PointResult("error", "low_confidence", lane="ground")
+
+        line = click_line(text, x, y)
+        try:
+            ok = await dispatch(line)
+        except Exception as exc:
+            return PointResult("error", f"dispatch: {type(exc).__name__}", lines=[line], lane="ground")
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+        inference_ms = timings.get("total_ms")
+        if isinstance(inference_ms, bool) or not isinstance(inference_ms, (int, float)):
+            inference_ms = elapsed_ms
+        if not ok:
+            return GroundPointResult(
+                "stopped", "command not run", steps=1, step_ms=[elapsed_ms],
+                inference_ms=[float(inference_ms)], lines=[line], lane="ground",
+                x=x, y=y,
+            )
+        return GroundPointResult(
+            "done",
+            steps=1,
+            step_ms=[elapsed_ms],
+            inference_ms=[float(inference_ms)],
+            lines=[line],
+            first_press_ms=elapsed_ms,
+            lane="ground",
+            x=x,
+            y=y,
+        )

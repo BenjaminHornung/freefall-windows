@@ -136,7 +136,7 @@ def _perm_checks() -> list[tuple[str, str, str]]:
 
 
 def _dexter_pointer_active(cfg: Config) -> bool:
-    return cfg.pointer.strip().lower().partition(":")[0] == "dexter"
+    return cfg.pointer.strip().lower().partition(":")[0] in {"dexter", "ground", "auto"}
 
 
 def _windows_build_number() -> int | None:
@@ -458,30 +458,60 @@ def doctor_notes(cfg: Config) -> list[str]:
 def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for the pointer lane. Sends no frames."""
     if not cfg.pointer or cfg.pointer.strip().lower() in ("off", "none"):
-        return "off (optional: FREEFALL_POINTER=dexter and FREEFALL_DEXTER_URL=ws://host:port/ws)", None
-    from .point import PointerError, pointer_url
+        return (
+            "off (optional: FREEFALL_POINTER=auto|ground|dexter and "
+            "FREEFALL_DEXTER_URL=ws://host:port/ws)",
+            None,
+        )
+    from .point import PointerError, pointer_urls
     from .point.dexter import cleartext_remote
     from .point.dexter import probe as dexter_probe
+    from .point.grounder import probe as ground_probe
 
     try:
-        url = pointer_url(cfg.pointer, cfg)
+        lanes = pointer_urls(cfg.pointer, cfg)
     except PointerError as exc:
         return f"MISCONFIGURED: {exc}", f"The pointer lane is on but {exc}."
-    try:
-        status = asyncio.run((probe or dexter_probe)(url, cfg.api_key("dexter")))
-    except PointerError as exc:
-        hint = (
-            "dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 --dtype bf16"
-            if sys.platform == "win32"
-            else "dexter-server serve --host 127.0.0.1 --port 8770 --device mlx"
-        )
-        return f"NOT REACHABLE: {exc}", (
-            f"The pointer lane is on but no dexter-server answers at {url}. Start one ({hint}), "
-            "fix FREEFALL_DEXTER_URL, or unset FREEFALL_POINTER.")
-    line = f"{url} ok, {status}"
-    if cleartext_remote(url):
-        line += " (WARNING: ws:// to another host sends app frames unencrypted; use wss:// or an SSH tunnel)"
-    return line + ". Frames flow only from a client with a target app.", None
+
+    entries: list[tuple[str, str]] = []
+    fixes: list[str] = []
+    for vendor, url in lanes.items():
+        lane_probe = probe or (ground_probe if vendor == "ground" else dexter_probe)
+        try:
+            status = asyncio.run(lane_probe(url, cfg.api_key("dexter")))
+        except PointerError as exc:
+            if vendor == "ground":
+                hint = "dexter-server serve --host 127.0.0.1 --port 8771 --lanes dexter,ground"
+                entries.append((vendor, f"NOT REACHABLE: {exc}"))
+                fixes.append(
+                    f"The ground pointer lane is on but no grounder answers at {url}. "
+                    f"Start the ground lane ({hint}), fix FREEFALL_GROUND_URL, or unset FREEFALL_POINTER."
+                )
+            else:
+                hint = (
+                    "dexter-server serve --host 127.0.0.1 --port 8770 --device cuda:0 "
+                    "--quantize fp8_w8a8 --cuda-graphs"
+                    if sys.platform == "win32"
+                    else "dexter-server serve --host 127.0.0.1 --port 8770 --device mlx"
+                )
+                entries.append((vendor, f"NOT REACHABLE: {exc}"))
+                fixes.append(
+                    f"The pointer lane is on but no dexter-server answers at {url}. Start one ({hint}), "
+                    "fix FREEFALL_DEXTER_URL, or unset FREEFALL_POINTER."
+                )
+            continue
+        piece = f"{url} ok, {status}"
+        if vendor == "dexter" and cleartext_remote(url):
+            piece += " (WARNING: ws:// to another host sends app frames unencrypted; use wss:// or an SSH tunnel)"
+        entries.append((vendor, piece))
+
+    if len(entries) == 1:
+        vendor, line = entries[0]
+        if vendor == "dexter" and " ok, " in line:
+            line += ". Frames flow only from a client with a target app."
+        return line, (fixes[0] if fixes else None)
+    line = "; ".join(f"{vendor}: {piece}" for vendor, piece in entries)
+    return line, (" ".join(fixes) if fixes else None)
 
 
 def _port_open(host: str, port: int) -> bool:
@@ -901,7 +931,7 @@ def build_parser() -> argparse.ArgumentParser:
     for key in ("provider", "decider", "stt", "config"):
         serve.add_argument("--" + key)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
-    serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
+    serve.add_argument("--pointer", help="pointer lane for `point` lines: auto, ground[:http://...], dexter or dexter:ws://host:port/ws")
     serve.add_argument("--keep-awake", action="store_true", help="keep display/system awake during active tasks (Windows)")
     serve.set_defaults(func=cmd_serve)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
@@ -948,10 +978,11 @@ def cmd_serve(args):
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
     if cfg.pointer:
-        from .point import PointerError, pointer_url
+        from .point import PointerError, pointer_urls
 
         try:
-            print(f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
+            targets = ", ".join(f"{lane} at {url}" for lane, url in pointer_urls(cfg.pointer, cfg).items())
+            print(f"pointer lane: {cfg.pointer} ({targets}) "
                   "(used only by clients with a target app)", flush=True)
         except PointerError as exc:
             print(f"error: {exc}", file=sys.stderr)
