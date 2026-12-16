@@ -44,12 +44,13 @@ Always pick the highest reliable tier:
   press enter
   ```
 - **Keep `wait_settle` quiet_ms small (`100` to `250` ms)**, e.g. `wait_settle 120 1500`. High `quiet_ms` (like `1500-3000`) adds pure idle waiting after every step.
-- **Visual assertions:** `expect visual:"Orange table is visible" 4000` checks a visual claim locally through the optional d1-2B verifier (~350 ms, 0 cloud vision tokens) when `FREEFALL_VERIFIER_URL` is configured; without a verifier it fails fast with a configuration error.
+- **Visual assertions:** `expect visual:"Orange table is visible" 4000` checks a visual claim locally through the optional d1-2B verifier (~350 ms, 0 cloud vision tokens) when `FREEFALL_VERIFIER_URL` is configured; without a verifier it fails fast with a configuration error. Prefer this over extra screenshot turns whenever the verifier is configured; keep image observes for initial layout/planning or when a visual assertion fails.
 - **Skip separate `freefall_observe` turns after `freefall_act`:**
   - Use `verify_inline=True` on `freefall_act` for cheap UIA/window diff verification (**0 vision tokens**).
   - Use `return_frame="diff"` on `freefall_act` when you need visual confirmation of a localized change like a dropdown or dialog (**~80% fewer vision tokens**, 0 tokens if unchanged). Remember: when `diff_crop=True`, click coordinates still use `full_width x full_height` (add `crop_rect[0]`, `crop_rect[1]` to crop-local pixels, or use `click ui:"..."` / `point "..."`).
   - Use `freefall_observe()` (default `mode="auto"`, `detail="brief"`, text-first) for state checks. To inspect one specific dialog or region cheaply, pass `crop=[x, y, w, h]` (works in both `mode="image"` and `mode="diff"`). Request full-screen `mode="image"` only when you truly need a full overview.
 - **App launching:** Short executable names work directly (`freefall_window(op="launch", exe="excel.exe", background=False)` or `"winword.exe"`). Freefall resolves Windows App Paths and normalizes off-screen or oversized windows automatically in Drive mode.
+- **Focus drift / multiple windows:** Before long batches ensure the intended app is foreground (`freefall_window(op="focus", target="...")`) and pin it with `freefall_window(op="set_target", target="excel.exe")`; close recovery panes or extra workbooks first so screenshots and input never land in a twin window.
 
 ## 4. Anti-Loop, Steering & Safety Rules
 

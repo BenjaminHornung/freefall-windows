@@ -427,6 +427,14 @@ def _ui_summary(elements: list[dict], limit: int = 32) -> list[dict]:
     return (actionable + other)[:limit]
 
 
+def _is_noisy_window_event(event: dict) -> bool:
+    """True for Windows OLE helper-window destroy churn unrelated to user UI."""
+    if str(event.get("kind") or "").strip().lower() != "window_destroy":
+        return False
+    title = str(event.get("title") or "").strip().lower()
+    return title in {"olemainthreadwndname", "olechannelwnd"}
+
+
 def _text_summary(ui_summary: list[dict], windows: list[dict], ocr_lines: list[dict]) -> str:
     parts: list[str] = []
     for win in windows[:3]:
@@ -1143,8 +1151,9 @@ class Session:
             case "workspace.result":
                 self.resolve(d["req_id"], d)
             case "window.event" | "ui.changed":
-                self.recent_events.append(dict(d))
-                self._signal_ui_event()
+                if not _is_noisy_window_event(d):
+                    self.recent_events.append(dict(d))
+                    self._signal_ui_event()
             case "voice.mode":
                 mode = str(d.get("mode") or "off").strip().lower()
                 profile = str(d.get("profile") or self._voice_profile or "fastlane-only").strip().lower()

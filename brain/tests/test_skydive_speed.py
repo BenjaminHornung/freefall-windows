@@ -621,3 +621,51 @@ def test_session_window_event_wakes_wait_ui_event_immediately():
         assert await _expect_matches(sess, Target("window", "Zellen formatieren")) is True
 
     asyncio.run(_run())
+
+
+def test_observe_ignores_ole_helper_window_destroy_noise():
+    async def _run():
+        sess = Session(Config(decider="local"))
+        try:
+            await sess.receive(
+                json.dumps(
+                    {
+                        "type": "window.event",
+                        "data": {
+                            "kind": "window_destroy",
+                            "title": "OleMainThreadWndName",
+                            "exe": "pwsh.exe",
+                        },
+                    }
+                )
+            )
+            await sess.receive(
+                json.dumps(
+                    {
+                        "type": "window.event",
+                        "data": {
+                            "kind": "window_destroy",
+                            "title": "OLEChannelWnd",
+                            "exe": "explorer.exe",
+                        },
+                    }
+                )
+            )
+            assert not sess.recent_events
+            await sess.receive(
+                json.dumps(
+                    {
+                        "type": "window.event",
+                        "data": {
+                            "kind": "window_destroy",
+                            "title": "Zellen formatieren",
+                            "exe": "EXCEL.EXE",
+                        },
+                    }
+                )
+            )
+            assert [e["title"] for e in sess.recent_events] == ["Zellen formatieren"]
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())
