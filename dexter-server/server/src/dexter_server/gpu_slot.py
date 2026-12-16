@@ -31,11 +31,11 @@ import torch
 
 from dexter_model.grounder import PEAK_ESTIMATES_MB
 from dexter_server.config import (
-    DEFAULT_GROUND_MODEL,
     DEFAULT_GROUND_QUANTIZE,
     DEXTER_LANE,
     DEXTER_MODEL,
     GROUND_LANE,
+    HOLO_MODEL,
 )
 
 log = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ Held = TypeVar("Held")
 # What each lane loads when nobody says otherwise, used for the estimates.
 LANE_DEFAULTS: dict[str, tuple[str, str]] = {
     DEXTER_LANE: (DEXTER_MODEL, AUTO_QUANTIZE_MODE),
-    GROUND_LANE: (DEFAULT_GROUND_MODEL, DEFAULT_GROUND_QUANTIZE),
+    GROUND_LANE: (HOLO_MODEL, DEFAULT_GROUND_QUANTIZE),
 }
 
 

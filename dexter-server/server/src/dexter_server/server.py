@@ -22,12 +22,15 @@ from websockets.protocol import State
 
 from dexter_model.quantize import QUANTIZE_MODES
 from dexter_server.config import (
+    AUTO_GROUND_MODEL,
     BUSY,
     CAPTURE_SIZES,
     CLOSE_TIMEOUT_S,
     DEFAULT_GROUND_MODEL,
     DEFAULT_GROUND_QUANTIZE,
     DEFAULT_LANES,
+    DEIXIS_ALIASES,
+    DEIXIS_MODEL,
     DEXTER_LANE,
     DEXTER_MODEL,
     GROUND_LANE,
@@ -35,6 +38,7 @@ from dexter_server.config import (
     GROUND_QUANTIZE_MODES,
     GROUND_ROUTE,
     HEALTH_ROUTE,
+    HOLO_MODEL,
     HTTP_HOST,
     HTTP_PORT,
     KEY_VARIABLE,
@@ -68,6 +72,7 @@ from dexter_server.session import Connection, build_thin_config
 log = logging.getLogger(__name__)
 process_log = logging.getLogger("dexter_server")
 GROUND_MODULE = "dexter_server.ground_runner"
+DEIXIS_MODULE = "dexter_server.deixis_runner"
 SLOT = web.AppKey("slot", ResidentSlot)
 GROUND = web.AppKey("ground", object)
 SESSION_KEY = web.AppKey("key", object)
@@ -234,10 +239,76 @@ class GroundUnavailableError(RuntimeError):
     """The ground lane was asked for, but its module is not installed."""
 
 
+def is_deixis_model(model: str) -> bool:
+    """Whether the ground lane runs Deixis in a supervised llama-server child."""
+    return str(model).strip().lower() in DEIXIS_ALIASES
+
+
+def resolve_ground_model(requested: str) -> str:
+    """Resolve ``auto`` to Deixis-0.8B when its binary and GGUFs exist, else Holo."""
+    normalized = str(requested or DEFAULT_GROUND_MODEL).strip().lower()
+    if normalized != AUTO_GROUND_MODEL:
+        return normalized
+    try:
+        from dexter_server.deixis_runner import deixis_assets_available  # noqa: PLC0415
+
+        available, reason = deixis_assets_available()
+    except Exception as error:  # noqa: BLE001
+        available, reason = False, str(error)
+    if available:
+        return DEIXIS_MODEL
+    process_log.info(
+        "ground model auto: %s unavailable (%s); falling back to %s",
+        DEIXIS_MODEL,
+        reason,
+        HOLO_MODEL,
+    )
+    return HOLO_MODEL
+
+
+def load_deixis_runner(
+    model: str, device: str, quantize: str, use_cuda_graphs: bool
+) -> object:
+    """Starts the llama-server child of the Deixis grounder, files and all."""
+    try:
+        from dexter_server.deixis_runner import (  # noqa: PLC0415
+            DeixisRunner,
+            DeixisUnavailableError,
+        )
+    except ImportError as error:
+        raise GroundUnavailableError(
+            f"the {GROUND_LANE} lane needs {DEIXIS_MODULE}, which is not installed; "
+            f"serve with --lanes {DEXTER_LANE} to leave it out"
+        ) from error
+    try:
+        return DeixisRunner.load(model, device, quantize, use_cuda_graphs)
+    except DeixisUnavailableError as error:
+        raise GroundUnavailableError(str(error)) from error
+
+
+def close_ground_runner(ground: object | None) -> None:
+    """Stops what the ground lane holds, so no child outlives the server."""
+    if ground is None:
+        return
+    # close() is the supervised llama-server lane, sleep() the PyTorch grounder:
+    # both free the lane, and the first one the runner answers is enough.
+    for name in ("close", "sleep"):
+        stop = getattr(ground, name, None)
+        if not callable(stop):
+            continue
+        try:
+            stop()
+        except Exception:  # noqa: BLE001 - a stuck lane must not block shutdown
+            log.exception("the %s lane did not stop cleanly", GROUND_LANE)
+        return
+
+
 def load_ground_runner(
     model: str, device: str, quantize: str, use_cuda_graphs: bool
 ) -> object:
     """Loads the grounder lazily, so a dexter-only server needs no grounder."""
+    if is_deixis_model(model):
+        return load_deixis_runner(model, device, quantize, use_cuda_graphs)
     try:
         from dexter_server.ground_runner import GroundRunner  # noqa: PLC0415
     except ImportError as error:
@@ -448,25 +519,31 @@ async def serve_until_stopped(
     slot: ResidentSlot | None = None,
     http_app: web.Application | None = None,
     http_port: int = 0,
+    ground: object | None = None,
 ) -> None:
     server = SessionServer(runner, key, idle_unload_s=idle_unload_s, slot=slot)
     stop_on_signals(asyncio.get_running_loop(), server.stop)
     keyed = "with a key" if key else "without a key"
-    async with http_front(http_app, HTTP_HOST, http_port):
-        await server.run(
-            host,
-            port,
-            lambda: process_log.info(
-                "serving on ws://%s:%d%s, %s%s",
+    try:
+        async with http_front(http_app, HTTP_HOST, http_port):
+            await server.run(
                 host,
                 port,
-                WEBSOCKET_ROUTE,
-                keyed,
-                f", http on http://{HTTP_HOST}:{http_port}"
-                if http_port > 0 and http_app is not None
-                else "",
-            ),
-        )
+                lambda: process_log.info(
+                    "serving on ws://%s:%d%s, %s%s",
+                    host,
+                    port,
+                    WEBSOCKET_ROUTE,
+                    keyed,
+                    f", http on http://{HTTP_HOST}:{http_port}"
+                    if http_port > 0 and http_app is not None
+                    else "",
+                ),
+            )
+    finally:
+        # The Deixis lane owns a llama-server child process: stopping the
+        # server has to stop it too, or the GPU stays busy after the exit.
+        close_ground_runner(ground)
 
 
 def load_runner(
@@ -611,6 +688,10 @@ def serve(
     key = read_key()
     served = parse_lanes(lanes)
     graphs = resolve_cuda_graphs(device, use_cuda_graphs)
+    auto_ground = str(ground_model).strip().lower() == AUTO_GROUND_MODEL
+    resolved_ground = (
+        resolve_ground_model(ground_model) if GROUND_LANE in served else ground_model
+    )
     try:
         budget = resolve_vram_budget(device, vram_cap_mb, i_accept_vram_risk)
         quantize = resolve_quantize(device, quantize, budget.total_mb)
@@ -619,10 +700,11 @@ def serve(
             validate_lane_budget(DEXTER_LANE, DEXTER_MODEL, quantize, budget.cap_mb)
             if GROUND_LANE in served:
                 validate_lane_budget(
-                    GROUND_LANE, ground_model, ground_quantize, budget.cap_mb
+                    GROUND_LANE, resolved_ground, ground_quantize, budget.cap_mb
                 )
     except VramBudgetError as error:
         raise click.ClickException(str(error)) from error
+    ground_model = resolved_ground
     fraction = apply_vram_cap(device, budget.cap_mb, budget.total_mb)
     process_log.info(
         "vram cap: %d MB%s",
@@ -663,7 +745,26 @@ def serve(
         try:
             ground = load_ground_runner(ground_model, device, ground_quantize, graphs)
         except GroundUnavailableError as error:
-            raise click.ClickException(str(error)) from error
+            if auto_ground and is_deixis_model(ground_model):
+                process_log.warning(
+                    "%s failed to start (%s); falling back to %s",
+                    ground_model,
+                    error,
+                    HOLO_MODEL,
+                )
+                try:
+                    if budget.total_mb is not None:
+                        validate_lane_budget(
+                            GROUND_LANE, HOLO_MODEL, ground_quantize, budget.cap_mb
+                        )
+                    ground_model = HOLO_MODEL
+                    ground = load_ground_runner(
+                        ground_model, device, ground_quantize, graphs
+                    )
+                except (GroundUnavailableError, VramBudgetError) as fallback_error:
+                    raise click.ClickException(str(fallback_error)) from fallback_error
+            else:
+                raise click.ClickException(str(error)) from error
         slot.register(GROUND_LANE, ground, resident=True)
         process_log.info(
             "loaded the ground lane %s (quantize=%s, cuda_graphs=%s)",
@@ -695,6 +796,7 @@ def serve(
             slot=slot,
             http_app=http_app,
             http_port=http_port,
+            ground=ground,
         )
     )
 

@@ -334,9 +334,9 @@ class GroundPointer:
         if not isinstance(found, bool):
             return PointResult("error", "parse_error", lane="ground")
         if not found:
-            reason = str(body.get("reason") or "not_found").lower()
-            if reason == "low_confidence":
-                return PointResult("error", "low_confidence", lane="ground")
+            reason = str(body.get("reason") or "not_found").strip().lower()
+            if reason in ("low_confidence", "server_crashed", "unavailable", "timeout", "parse", "busy"):
+                return PointResult("error", reason, lane="ground")
             return PointResult("error", "not_found", lane="ground")
 
         confidence = _confidence(body)
