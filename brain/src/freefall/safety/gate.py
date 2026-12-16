@@ -99,6 +99,9 @@ class Verdict:
     risk: float | None = None  # normalized 0..1
     decision_ms: float | None = None
     backend: str = ""
+    # The risk model was not asked because the approval mode already allows
+    # everything; `finalize` re-checks if that approval is withdrawn first.
+    skipped: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -193,17 +196,44 @@ class SafetyGate:
 
     async def assess(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
-        several streamed commands so risk latency overlaps model writing."""
+        several streamed commands so risk latency overlaps model writing.
+
+        The risk model is skipped when the approval mode already allows
+        everything it could ask for (`approval_skips_risk`); deny rules above
+        still win, and `finalize` re-checks the approval before running.
+        """
         v = self.rule_check(cmd)
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd):
+            if self.approval_skips_risk():
+                reason = "auto-approved" if self.approval_mode == "auto" else "approved for task"
+                return Verdict("allow", reason, skipped=True)
             score, ms, backend = await self.risk(cmd, frame, context)
             if score is not None and score >= self.threshold:
                 v = Verdict("confirm", f"risk {score:.2f} >= {self.threshold}", score, ms, backend)
             else:
                 v = Verdict("allow", "", score, ms, backend)
         return v or Verdict("allow")
+
+    def approval_skips_risk(self) -> bool:
+        """True when a live session would allow this verdict anyway.
+
+        `auto` allows every confirm and `per-task` allows everything once the
+        user approved the task, so a risk score cannot change the outcome.
+        """
+        if not self.live:
+            return False
+        return self.approval_mode == "auto" or (
+            self.approval_mode == "per-task" and self._task_approved
+        )
+
+    async def recheck_skipped(self, cmd: Command, v: Verdict) -> Verdict:
+        """Re-assess a verdict whose risk call was skipped for an approval that
+        has since been withdrawn, so nothing runs unassessed."""
+        if v.skipped and not self.approval_skips_risk():
+            return await self.assess(cmd)
+        return v
 
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
@@ -218,6 +248,7 @@ class SafetyGate:
 
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
+        v = await self.recheck_skipped(cmd, v)
         v = self.ordered_verdict(cmd, v)
         if v.action == "confirm" and self.live:
             if self.approval_mode == "auto":

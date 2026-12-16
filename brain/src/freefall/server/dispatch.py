@@ -82,7 +82,7 @@ async def _resolve_semantic(session, target_value) -> tuple[int, int] | None:
     return _center(el) if isinstance(el, dict) else None
 
 
-async def _expect_matches(session, target_value) -> bool:
+async def _expect_matches(session, target_value, *, ocr: bool = True) -> bool:
     if not isinstance(target_value, Target):
         return False
     needle = target_value.value.strip().lower()
@@ -94,6 +94,8 @@ async def _expect_matches(session, target_value) -> bool:
             return _match_ui(elements, "", target_id=target_value.value) is not None
         return _match_ui(elements, needle) is not None
     if target_value.kind == "text":
+        if not ocr:
+            return False  # an unchanged frame cannot read differently
         res = await session.ocr_query(query=target_value.value)
         return any(
             needle in str(line.get("text", "")).lower()
@@ -113,9 +115,16 @@ async def _wait_expect(session, cmd: Command) -> bool:
     target_value = cmd.args.get("target")
     timeout_ms = int(cmd.args.get("timeout_ms") or 0) or 2000
     deadline = session.clock.now() + timeout_ms / 1000.0
+    seen = None
     while True:
-        if await _expect_matches(session, target_value):
+        frame = session.ring.newest()
+        seq = frame.seq if frame is not None else None
+        # The UIA and window probes always run; the OCR probe only for a
+        # frame this loop has not read, since an unchanged screen reads the
+        # same. The deadline is unchanged, so nothing fails earlier.
+        if await _expect_matches(session, target_value, ocr=seq is None or seq != seen):
             return True
+        seen = seq
         if session.clock.now() >= deadline:
             return False
         await asyncio.sleep(0.06)
@@ -200,6 +209,7 @@ class WireGate(SafetyGate):
         self.approval_mode = getattr(self.s, "approval_mode", self.approval_mode)
         self._task_approved = bool(getattr(self.s, "_task_approved", self._task_approved))
         self._task_label = str(getattr(self.s, "_task_label", self._task_label) or "")
+        v = await self.recheck_skipped(cmd, v)
         v = self.ordered_verdict(cmd, v)
         s = self.s
         await s.emit(
@@ -342,11 +352,23 @@ class WireSink(Executor):
             if cmd.verb == "wait_ui":
                 needle = cmd.args["text"].lower()
                 deadline = s.clock.now() + cmd.args["ms"] / 1000.0
+                seen = None
                 while s.clock.now() < deadline:
-                    hits = await s.ocr_query(query=needle)
-                    if hits and hits.get("lines"):
-                        return ExecResult(cmd, posted_t=s.clock.now())
-                    await asyncio.sleep(0.08)
+                    frame = s.ring.newest()
+                    seq = frame.seq if frame is not None else None
+                    if seq is None or seq != seen:
+                        # OCR is only worth another round trip for a frame this
+                        # loop has not read: an unchanged screen reads the same.
+                        seen = seq
+                        hits = await s.ocr_query(query=needle)
+                        if hits and hits.get("lines"):
+                            return ExecResult(cmd, posted_t=s.clock.now())
+                    # Wake on the next frame instead of polling: the wait is
+                    # bounded by the old 80 ms cadence so a static screen keeps
+                    # the same deadline behaviour.
+                    await s.ring.wait_for(
+                        lambda f, prior=seen: prior is None or f.seq > prior, 0.08
+                    )
                 return ExecResult(cmd, error=f"wait_ui timed out waiting for {cmd.args['text']!r}")
             if cmd.verb in ("click", "type") and "target" in cmd.args:
                 return await self._semantic_local(cmd, frame)
@@ -466,12 +488,36 @@ class SessionBrain(Brain):
         ):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
-        for i, cmd in enumerate(commands, 1):
-            step_frame = frame if i == 1 else (self.ring.newest() or frame)
-            t = self.clock.now()
-            await self._dispatch(
-                cmd, ActionTiming(1, i, cmd.raw, step_frame.t, t, t, t, t), step_frame
-            )
-            if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
-                break
+        # Assess the whole batch at once so the gate's model calls overlap
+        # instead of running one per step; rules still deny per command and
+        # finalize (confirm prompts) still runs in command order below. Lines
+        # after a hard deny never run, so they are not assessed either.
+        context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+        blocked = next(
+            (
+                index
+                for index, cmd in enumerate(commands)
+                if (rule := self.gate.rule_check(cmd)) is not None and rule.action == "deny"
+            ),
+            None,
+        )
+        assessed = commands if blocked is None else commands[: blocked + 1]
+        assessments = [
+            asyncio.ensure_future(self.gate.assess(cmd, frame, context)) for cmd in assessed
+        ]
+        try:
+            for i, cmd in enumerate(commands, 1):
+                step_frame = frame if i == 1 else (self.ring.newest() or frame)
+                t = self.clock.now()
+                await self._dispatch(
+                    cmd,
+                    ActionTiming(1, i, cmd.raw, step_frame.t, t, t, t, t),
+                    step_frame,
+                    assessments[i - 1] if i <= len(assessments) else None,
+                )
+                if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
+                    break
+        finally:
+            for assessment in assessments:
+                assessment.cancel()
         return self.confirmed
