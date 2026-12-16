@@ -43,6 +43,23 @@ STRING_VERBS = {"type", "say", "done", "note", "point"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
+POINT_LANES = {"auto", "ground", "dexter"}
+
+
+class _PointInstruction(str):
+    """Point instruction text that also carries its optional routing lane.
+
+    A plain str subclass keeps existing callers and JSON serialization intact
+    while letting the pointer router read the `via=` override from the command
+    without changing the Brain dispatch signature.
+    """
+
+    lane: str
+
+    def __new__(cls, text: str, lane: str = "auto"):
+        obj = super().__new__(cls, text)
+        obj.lane = lane
+        return obj
 
 
 @dataclass
@@ -251,6 +268,38 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return Command("type", {"target": target, "text": text}, raw, index)
 
     if verb in STRING_VERBS:
+        if verb == "point":
+            body = rest
+            lane = "auto"
+            has_via = False
+            m_via = re.match(r"(?i)^via\s*=\s*([A-Za-z_]+)\s*[,;:]?\s*", body)
+            if m_via:
+                lane = m_via.group(1).lower()
+                if lane not in POINT_LANES:
+                    return bad("point via must be auto, ground, or dexter")
+                body = body[m_via.end():].strip()
+                has_via = True
+            m_tail = re.search(r"(?i)(?:^|[\s,;]+)via\s*=\s*([A-Za-z_]+)\s*$", body)
+            if m_tail:
+                lane = m_tail.group(1).lower()
+                if lane not in POINT_LANES:
+                    return bad("point via must be auto, ground, or dexter")
+                body = body[:m_tail.start()].strip()
+                has_via = True
+            quoted = len(body) >= 2 and body[0] in "\"'" and body[-1] == body[0]
+            if not quoted and not has_via and m.group(1)[0].isupper():
+                return None  # "Point the mouse at..." is prose, not a command
+            if body.startswith(":"):
+                body = body[1:].strip()
+            text = _unquote(body)
+            if not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
+                return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
+            instruction = _PointInstruction(text, lane)
+            args: dict[str, Any] = {"text": instruction}
+            if has_via:
+                args["via"] = lane
+                args["lane"] = lane
+            return Command("point", args, raw, index)
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
         if not quoted and m.group(1)[0].isupper():
             return None  # "Type the query into..." is prose, not a command
@@ -261,8 +310,6 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad("type needs text")
         if verb == "type" and len(text) > MAX_TYPE_CHARS:
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
-        if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
-            return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]

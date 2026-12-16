@@ -81,6 +81,7 @@ class PointResult:
     setup_ms: float = 0.0  # connect + view + warmup + session
     first_press_ms: float | None = None  # instruction -> first click-like line
     capture: Rect | None = None
+    lane: str = "dexter"  # which pointer lane produced this result
 
     def summary(self) -> str:
         s = f"pointer {self.status}"

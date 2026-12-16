@@ -53,6 +53,11 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 FREEFALL_ENVS = {
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
+    "FREEFALL_GROUND_URL": "ground_url",
+    "FREEFALL_GROUND_MIN_CONFIDENCE": "ground_min_confidence",
+    "FREEFALL_GROUND_TIMEOUT_S": "ground_timeout_s",
+    "FREEFALL_GROUND_FALLBACK": "ground_fallback",
+    "FREEFALL_GROUND_VERIFY_CHANGE": "ground_verify_change",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
     "FREEFALL_DEEPSEEK_THINKING": "deepseek_thinking",
@@ -76,6 +81,11 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "dexter_url",
         "dexter_allow_cleartext",
         "dexter_key",
+        "ground_url",
+        "ground_min_confidence",
+        "ground_timeout_s",
+        "ground_fallback",
+        "ground_verify_change",
         "confirmations",
         "approval_mode",
         # Voice can launch subscription CLIs and shell hooks. A cloned repo's
@@ -177,8 +187,14 @@ class Config:
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
     # FREEFALL_DEXTER_URL set these from the environment.
-    pointer: str = ""  # "" | "dexter" | "dexter:ws://host:port/ws"
+    pointer: str = ""  # "" | "auto" | "ground" | "ground:http://..." | "dexter" | "dexter:ws://..."
     dexter_url: str = ""
+    # ground lane: Holo one-shot HTTP grounder (dexter-server /v1/ground).
+    ground_url: str = "http://127.0.0.1:8771"
+    ground_min_confidence: float = 0.0
+    ground_timeout_s: float = 3.0
+    ground_fallback: str = "dexter"  # "dexter" | "off"
+    ground_verify_change: bool = True
     pointer_max_seconds: float = 20.0
     # When the screen does not show the effect, Dexter presses again. Cap it.
     pointer_max_presses: int = 2
