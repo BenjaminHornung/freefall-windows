@@ -2386,7 +2386,13 @@ mod platform {
 
     fn with_thread_ui<R>(f: impl FnOnce(&mut OverlayThreadUi) -> R) -> Option<R> {
         OVERLAY_THREAD_UI.with(|slot| {
-            let mut guard = slot.borrow_mut();
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                // Win32 can synchronously re-enter overlay_wnd_proc (for example
+                // WM_DPICHANGED fired inside UpdateLayeredWindow when a multi-DPI
+                // Drive border strip moves to another monitor). Never panic across
+                // the extern "system" WndProc boundary.
+                return None;
+            };
             guard.as_mut().map(f)
         })
     }
@@ -2428,13 +2434,24 @@ mod platform {
                 let _ = with_thread_ui(|ui| ui.set_paused(paused));
                 LRESULT(0)
             }
-            0x007E | 0x02E0 => {
+            0x007E => {
+                // WM_DISPLAYCHANGE: invalidate display cache and schedule an
+                // asynchronous refresh so we never re-enter RefCell inside a
+                // synchronous Win32 callback.
                 freefall_win_sys::displays::invalidate_display_cache();
-                let _ = with_thread_ui(|ui| {
-                    if let Err(err) = ui.refresh() {
-                        tracing::warn!("freefall overlay display refresh failed: {err:#}");
-                    }
-                });
+                let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
+            0x02E0 => {
+                // WM_DPICHANGED: moving a Drive border strip onto a different-DPI
+                // monitor fires this synchronously inside UpdateLayeredWindow.
+                // Only refresh asynchronously when we are not already inside a
+                // thread-UI borrow.
+                let reentrant = OVERLAY_THREAD_UI.with(|slot| slot.try_borrow_mut().is_err());
+                if !reentrant {
+                    freefall_win_sys::displays::invalidate_display_cache();
+                    let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
+                }
                 LRESULT(0)
             }
             WM_APP_SHUTDOWN => {
@@ -3253,6 +3270,12 @@ mod tests {
         manager.show_ink_rect([0, 0, 10, 10], 100);
         manager.set_speech("hello", 100);
         manager.play_demo();
+        // Exercise the multi-monitor Drive border (triggers WM_DPICHANGED
+        // re-entrancy inside UpdateLayeredWindow on mixed-DPI setups).
+        manager.set_drive_border(true);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        manager.set_drive_border(false);
+        std::thread::sleep(std::time::Duration::from_millis(40));
         manager.shutdown();
         manager.shutdown();
     }
@@ -3284,6 +3307,12 @@ mod tests {
         manager.set_speech("Ready on Windows 11", 400);
         std::thread::sleep(std::time::Duration::from_millis(40));
         manager.play_demo();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Exercise the multi-monitor Drive border (triggers WM_DPICHANGED
+        // re-entrancy inside UpdateLayeredWindow on mixed-DPI setups).
+        manager.set_drive_border(true);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        manager.set_drive_border(false);
         std::thread::sleep(std::time::Duration::from_millis(40));
         manager.shutdown();
         manager.shutdown();
