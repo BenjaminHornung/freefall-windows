@@ -2462,11 +2462,29 @@ class Session:
                 if view_mode == "diff":
                     baseline = diff_baseline if isinstance(diff_baseline, (bytes, bytearray)) else self._last_observed_jpeg
                     t_img = self.clock.now()
-                    diff_rect, unchanged = compute_diff_crop(
-                        bytes(baseline) if baseline is not None else None,
-                        f.jpeg,
-                        changed_rect=f.meta.get("changed_rect") if diff_baseline is None else None,
-                    )
+                    explicit_crop = list(crop) if crop is not None else None
+                    if explicit_crop is not None:
+                        if baseline is not None:
+                            base_crop, _, _ = crop_zoom_jpeg(
+                                bytes(baseline),
+                                crop=explicit_crop,
+                                quality=90,
+                            )
+                            curr_crop, _, _ = crop_zoom_jpeg(
+                                f.jpeg,
+                                crop=explicit_crop,
+                                quality=90,
+                            )
+                            _, unchanged = compute_diff_crop(base_crop, curr_crop)
+                        else:
+                            unchanged = False
+                        diff_rect = explicit_crop if not unchanged else None
+                    else:
+                        diff_rect, unchanged = compute_diff_crop(
+                            bytes(baseline) if baseline is not None else None,
+                            f.jpeg,
+                            changed_rect=f.meta.get("changed_rect") if diff_baseline is None else None,
+                        )
                     out = dict(
                         width=f.width,
                         height=f.height,
@@ -2692,6 +2710,18 @@ class Session:
                     image_included=True,
                     tasks=self._recent_tasks(),
                 )
+                if crop is not None:
+                    out["crop_rect"] = [int(c) for c in crop]
+                    out["coord_note"] = (
+                        "click coordinates use full_width x full_height "
+                        "(add crop_rect[0], crop_rect[1] to crop-local pixels, "
+                        'or use click ui:"..." / point "...")'
+                    )
+                elif (out_w, out_h) != (f.width, f.height):
+                    out["coord_note"] = (
+                        f"image scaled from {f.width}x{f.height} to {out_w}x{out_h}; "
+                        'click coordinates use full_width x full_height (or use click ui:"..." / point "...")'
+                    )
                 compact = [_compact_value(el) for el in format_ui_tree_compact(raw_elements or [])]
                 if raw_elements is not None:
                     self._last_ui_snapshot = compact

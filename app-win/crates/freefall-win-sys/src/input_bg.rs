@@ -910,20 +910,24 @@ mod win_uia {
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-        IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-        IUIAutomationRangeValuePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-        IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
-        ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TreeScope_Descendants, TreeScope_Element,
-        UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-        UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-        UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+        CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+        ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest,
+        IUIAutomationCondition, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+        IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
+        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+        ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+        ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Descendants,
+        TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+        UIA_ControlTypePropertyId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
         UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
         UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
         UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
         UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
-        UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
-        UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId,
+        UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+        UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+        UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_TreeItemControlTypeId,
         UIA_ValuePatternId, UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1033,6 +1037,9 @@ mod win_uia {
             UIA_IsOffscreenPropertyId,
             UIA_AutomationIdPropertyId,
             UIA_HasKeyboardFocusPropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
         ] {
             req.AddProperty(prop)?;
         }
@@ -1112,6 +1119,48 @@ mod win_uia {
         }
     }
 
+    struct SendInvokePattern(IUIAutomationInvokePattern);
+    // SAFETY: `worker_loop` initializes `COINIT_MULTITHREADED` (MTA). Every
+    // `COINIT_MULTITHREADED` helper thread joins the same process-wide MTA, so
+    // an owned (AddRef'd) MTA COM pointer can be invoked on a helper thread
+    // without marshaling and released before `CoUninitialize()`.
+    unsafe impl Send for SendInvokePattern {}
+
+    /// Run `IUIAutomationInvokePattern::Invoke()` on a detached MTA thread with
+    /// a bounded wait so buttons that open a modal dialog (e.g. Excel
+    /// "Weitere Farben..." / "Formatieren...") never wedge the shared UIA
+    /// query worker thread for the lifetime of the modal dialog.
+    unsafe fn invoke_pattern_nonblocking(
+        inv: IUIAutomationInvokePattern,
+        timeout: Duration,
+    ) -> Result<()> {
+        let send_inv = SendInvokePattern(inv);
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        std::thread::Builder::new()
+            .name("freefall-uia-invoke".into())
+            .spawn(move || {
+                let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let res = send_inv.0.Invoke().map_err(|e| e.to_string());
+                drop(send_inv);
+                if com_ok {
+                    CoUninitialize();
+                }
+                let _ = tx.send(res);
+            })
+            .map_err(|e| anyhow!("failed to spawn UIA invoke helper: {e}"))?;
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(anyhow!("UIA Invoke failed: {msg}")),
+            // Modal dialog is holding Invoke() open on the helper thread: the
+            // click/invoke succeeded and the UIA worker stays free to inspect
+            // the newly opened modal dialog immediately.
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow!("UIA invoke helper exited unexpectedly"))
+            }
+        }
+    }
+
     unsafe fn try_invoke_element(
         el: &IUIAutomationElement,
         action: &str,
@@ -1168,7 +1217,7 @@ mod win_uia {
             }
             _ => {
                 if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-                    if inv.Invoke().is_ok() {
+                    if invoke_pattern_nonblocking(inv, Duration::from_millis(650)).is_ok() {
                         return Ok(());
                     }
                 }
@@ -1332,6 +1381,7 @@ mod win_uia {
                 continue;
             }
 
+            let mut value = value;
             let mut patterns = Vec::new();
             if used_cache {
                 if el.GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok() {
@@ -1340,14 +1390,43 @@ mod win_uia {
                 if el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok() {
                     patterns.push("value".into());
                 }
-                if el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok() {
+                if let Ok(tp) = el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
                     patterns.push("toggle".into());
+                    if value.is_empty() {
+                        if let Ok(ts) = tp.CachedToggleState() {
+                            if ts == ToggleState_On {
+                                value = "checked".into();
+                            } else if ts == ToggleState_Off {
+                                value = "unchecked".into();
+                            } else if ts == ToggleState_Indeterminate {
+                                value = "indeterminate".into();
+                            }
+                        }
+                    }
                 }
-                if el.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok() {
+                if let Ok(sp) = el.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
                     patterns.push("select".into());
+                    if value.is_empty() {
+                        if let Ok(sel) = sp.CachedIsSelected() {
+                            if sel.as_bool() {
+                                value = "selected".into();
+                            }
+                        }
+                    }
                 }
-                if el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok() {
+                if let Ok(ep) = el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
                     patterns.push("expand".into());
+                    if value.is_empty() {
+                        if let Ok(es) = ep.CachedExpandCollapseState() {
+                            if es == ExpandCollapseState_Expanded {
+                                value = "expanded".into();
+                            } else if es == ExpandCollapseState_Collapsed {
+                                value = "collapsed".into();
+                            } else if es == ExpandCollapseState_PartiallyExpanded {
+                                value = "partially_expanded".into();
+                            }
+                        }
+                    }
                 }
                 if el.GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).is_ok() {
                     patterns.push("scroll".into());

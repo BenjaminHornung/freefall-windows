@@ -545,3 +545,43 @@ def test_cdp_browser_launch_offscreen_passes_window_position(monkeypatch):
     assert any(arg.startswith("--window-position=") for arg in launched_cmds[0])
     assert any(arg.startswith("--window-size=") for arg in launched_cmds[0])
     assert not any(arg.startswith("--window-position=") for arg in launched_cmds[1])
+
+
+def test_observe_diff_honors_explicit_crop():
+    def _frame_with_box(box: tuple[int, int, int, int] | None = None) -> bytes:
+        img = Image.new("RGB", (400, 300), (240, 240, 240))
+        if box is not None:
+            from PIL import ImageDraw
+            ImageDraw.Draw(img).rectangle(box, fill=(220, 80, 20))
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=92)
+        return buf.getvalue()
+
+    async def _run():
+        sess = Session(Config(decider="local"))
+        bridge = _SessionBridge(sess)
+        base = _frame_with_box(None)
+        sess.ring.push(Frame(base, 400, 300, 1.0), seq=1)
+        first = await bridge.call("observe", mode="diff", crop=[200, 100, 120, 80])
+        assert first["unchanged"] is False
+        assert first["image_included"] is True
+        assert first["crop_rect"] == [200, 100, 120, 80]
+        assert first["width"] == 120 and first["height"] == 80
+
+        # Far change outside [200, 100, 120, 80] must report unchanged=True for that crop.
+        far_changed = _frame_with_box((10, 10, 60, 60))
+        sess.ring.push(Frame(far_changed, 400, 300, 2.0), seq=2)
+        second = await bridge.call("observe", mode="diff", crop=[200, 100, 120, 80])
+        assert second["unchanged"] is True
+        assert second["image_included"] is False
+
+        # Change inside [200, 100, 120, 80] must return that exact requested crop.
+        inside_changed = _frame_with_box((220, 120, 290, 160))
+        sess.ring.push(Frame(inside_changed, 400, 300, 3.0), seq=3)
+        third = await bridge.call("observe", mode="diff", crop=[200, 100, 120, 80])
+        assert third["unchanged"] is False
+        assert third["image_included"] is True
+        assert third["crop_rect"] == [200, 100, 120, 80]
+        assert third["width"] == 120 and third["height"] == 80
+
+    asyncio.run(_run())

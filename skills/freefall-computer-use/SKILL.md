@@ -26,7 +26,8 @@ Always pick the highest reliable tier:
 3. **Keyboard navigation & shortcuts -> `press`** inside a bundled `freefall_act` (`f5` / `ctrl+g` in Excel to select ranges like `A1:D11`, `ctrl+t` for Excel Tables, `ctrl+shift+l` for Autofilter, `ctrl+b` for bold, `alt+f4` to close). Prefer keyboard over fragile mouse drags.
 4. **Named buttons, tabs, menu items -> `click ui:"Name"` or `click text:"Label"`** inside `freefall_act` (or `freefall_ui(op="act")` for known UIA IDs). Semantic clicks self-heal locally through **UIA -> Windows OCR (~25 ms) -> local Deixis-0.8B (~150 ms, 0 cloud tokens)**.
 5. **Unlabelled icons / ribbon swatches / canvas targets -> `point "Click the ..."`** (local Deixis-0.8B). Use short, visual descriptions. Do not guess raw pixel coordinates when a semantic or `point` target is clearer.
-6. **Raw pixel clicks (`click X Y`) -> last resort.** Note that screenshots, UIA boxes, OCR boxes, Set-of-Mark, and clicks all share the **exact same frame coordinate space** (default `1024x640`). Never apply manual scaling factors to UIA boxes.
+6. **Raw pixel clicks (`click X Y`) -> last resort.** Screenshots, UIA boxes, OCR boxes, Set-of-Mark, and clicks share the **exact same `full_width x full_height` coordinate space** (1:1 at `960x600` in default `detail="brief"`). If an image ever reports `crop_rect` or `coord_note`, follow that note or use `click ui:"..."` / `point "..."` instead of manual scaling.
+7. **Checkboxes, tabs & expandable controls -> read UIA `value` first (`0` vision tokens).** `freefall_ui(op="tree")` reports `"checked"`, `"unchecked"`, `"indeterminate"`, `"selected"`, `"expanded"`, and `"collapsed"` directly in each element's `value` field — no screenshot needed just to verify a checkbox. Modal dialog buttons (like `"Weitere Farben..."` or `"Formatieren..."`) invoke safely without blocking follow-up UIA queries.
 
 ## 3. Multi-Step Batching & Vision-Quota Discipline
 
@@ -46,7 +47,7 @@ Always pick the highest reliable tier:
 - **Skip separate `freefall_observe` turns after `freefall_act`:**
   - Use `verify_inline=True` on `freefall_act` for cheap UIA/window diff verification (**0 vision tokens**).
   - Use `return_frame="diff"` on `freefall_act` when you need visual confirmation of a localized change like a dropdown or dialog (**~80% fewer vision tokens**, 0 tokens if unchanged). Remember: when `diff_crop=True`, click coordinates still use `full_width x full_height` (add `crop_rect[0]`, `crop_rect[1]` to crop-local pixels, or use `click ui:"..."` / `point "..."`).
-  - Use `freefall_observe()` (default `mode="auto"`, text-first) for state checks. Request `mode="image"` only when you truly need a full-screen visual overview.
+  - Use `freefall_observe()` (default `mode="auto"`, `detail="brief"`, text-first) for state checks. To inspect one specific dialog or region cheaply, pass `crop=[x, y, w, h]` (works in both `mode="image"` and `mode="diff"`). Request full-screen `mode="image"` only when you truly need a full overview.
 - **App launching:** Short executable names work directly (`freefall_window(op="launch", exe="excel.exe", background=False)` or `"winword.exe"`). Freefall resolves Windows App Paths and normalizes off-screen or oversized windows automatically in Drive mode.
 
 ## 4. Anti-Loop, Steering & Safety Rules
