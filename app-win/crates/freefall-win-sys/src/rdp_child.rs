@@ -412,34 +412,53 @@ mod win_impl {
         None
     }
 
+    struct WtsApi {
+        is_enabled: Option<unsafe extern "system" fn(*mut i32) -> i32>,
+        get_session_id: Option<unsafe extern "system" fn(*mut u32) -> i32>,
+    }
+
+    static WTS_API: OnceLock<WtsApi> = OnceLock::new();
+
+    fn wts_api() -> &'static WtsApi {
+        WTS_API.get_or_init(|| {
+            let dll = wide_null("wtsapi32.dll");
+            let Ok(module) = (unsafe { LoadLibraryW(PCWSTR(dll.as_ptr())) }) else {
+                return WtsApi {
+                    is_enabled: None,
+                    get_session_id: None,
+                };
+            };
+            let is_enabled = unsafe {
+                GetProcAddress(module, PCSTR(b"WTSIsChildSessionsEnabled\0".as_ptr()))
+                    .map(|p| std::mem::transmute(p))
+            };
+            let get_session_id = unsafe {
+                GetProcAddress(module, PCSTR(b"WTSGetChildSessionId\0".as_ptr()))
+                    .map(|p| std::mem::transmute(p))
+            };
+            WtsApi {
+                is_enabled,
+                get_session_id,
+            }
+        })
+    }
+
     fn probe_wts_api() -> (Option<bool>, Option<u32>) {
-        let dll = wide_null("wtsapi32.dll");
-        let Ok(module) = (unsafe { LoadLibraryW(PCWSTR(dll.as_ptr())) }) else {
-            return (None, None);
-        };
+        let api = wts_api();
         let mut enabled = None;
         let mut child_session_id = None;
-        if let Some(proc_addr) =
-            unsafe { GetProcAddress(module, PCSTR(b"WTSIsChildSessionsEnabled\0".as_ptr())) }
-        {
-            let func: unsafe extern "system" fn(*mut i32) -> i32 =
-                unsafe { std::mem::transmute(proc_addr) };
+        if let Some(func) = api.is_enabled {
             let mut value: i32 = 0;
             if unsafe { func(&mut value) } != 0 {
                 enabled = Some(value != 0);
             }
         }
-        if let Some(proc_addr) =
-            unsafe { GetProcAddress(module, PCSTR(b"WTSGetChildSessionId\0".as_ptr())) }
-        {
-            let func: unsafe extern "system" fn(*mut u32) -> i32 =
-                unsafe { std::mem::transmute(proc_addr) };
+        if let Some(func) = api.get_session_id {
             let mut value: u32 = 0;
             if unsafe { func(&mut value) } != 0 && value != 0 {
                 child_session_id = Some(value);
             }
         }
-        let _ = unsafe { FreeLibrary(module) };
         (enabled, child_session_id)
     }
 
@@ -1543,46 +1562,56 @@ mod win_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        struct ComGuard;
-
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                unsafe { CoUninitialize() };
-            }
-        }
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
 
         #[test]
         fn extended_settings_put_connect_to_child_session_accepts_real_control() {
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            if hr.is_err() {
-                return;
-            }
-            let _guard = ComGuard;
-            let _ole_guard = OleGuard::initialize().expect("OleInitialize should succeed on STA");
-            let mut verified = false;
-            for prog_id in MSTSCAX_PROG_IDS {
-                let wide = wide_null(prog_id);
-                let Ok(clsid) = (unsafe { CLSIDFromProgID(PCWSTR(wide.as_ptr())) }) else {
-                    continue;
-                };
-                let control: IUnknown =
-                    match unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) } {
-                        Ok(control) => control,
-                        Err(_) => continue,
+            // Run on a dedicated STA thread so COM/OLE apartment teardown does not
+            // collide with the test harness thread or other parallel tests.
+            let handle = std::thread::Builder::new()
+                .name("rdp-com-test".to_string())
+                .spawn(|| {
+                    let Ok(_ole_guard) = OleGuard::initialize() else {
+                        return;
                     };
-                let Ok(extended) = query_extended_settings(&control) else {
-                    continue;
-                };
-                put_extended_bool(&extended, "ConnectToChildSession", true).unwrap_or_else(|err| {
-                    panic!("put ConnectToChildSession failed for {prog_id}: {err}")
-                });
-                verified = true;
-                break;
-            }
-            if !verified {
-                eprintln!("no MsTscAx control CLSID could be instantiated on this machine");
-            }
+                    let mut verified = false;
+                    for prog_id in MSTSCAX_PROG_IDS {
+                        let wide = wide_null(prog_id);
+                        let Ok(clsid) = (unsafe { CLSIDFromProgID(PCWSTR(wide.as_ptr())) }) else {
+                            continue;
+                        };
+                        let control: IUnknown =
+                            match unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) } {
+                                Ok(control) => control,
+                                Err(_) => continue,
+                            };
+                        let Ok(extended) = query_extended_settings(&control) else {
+                            drop(control);
+                            continue;
+                        };
+                        let res = put_extended_bool(&extended, "ConnectToChildSession", true);
+                        drop(extended);
+                        drop(control);
+                        res.unwrap_or_else(|err| {
+                            panic!("put ConnectToChildSession failed for {prog_id}: {err}")
+                        });
+                        verified = true;
+                        break;
+                    }
+                    // Drain any STA messages posted during ActiveX teardown before OleUninitialize.
+                    unsafe {
+                        let mut msg = MSG::default();
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if !verified {
+                        eprintln!("no MsTscAx control CLSID could be instantiated on this machine");
+                    }
+                })
+                .expect("spawn rdp COM test thread");
+            handle.join().expect("rdp COM test thread panicked");
         }
     }
 }
