@@ -4,6 +4,7 @@ import asyncio
 import base64
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -21,19 +22,34 @@ from .._jpeg import jpeg_size
 from .._win32 import KeepAwake
 from ..audio.stt import make_stt
 from ..brain import BrainConfig
-from ..capture.annotate import crop_zoom_jpeg, draw_set_of_mark, format_ui_tree_compact
+from ..capture.annotate import (
+    compute_diff_crop,
+    crop_zoom_jpeg,
+    draw_set_of_mark,
+    format_ui_tree_compact,
+)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..tasks import TaskStore
+from ..trace import (
+    ActionTrace,
+    current_trace,
+    finish_trace,
+    reset_action_trace,
+    set_action_trace,
+)
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 from .lease import ActionLease, BusyVoiceError, LeaseBusyError
 from .ledger import ActivityLedger
 
+logger = logging.getLogger(__name__)
+
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+POINTER_WARMUP_TIMEOUT_S = 1.5
 _HARD_STOP_STEER = re.compile(
     r"(?:^|\b)(?:stopp?|abort|abbrechen|cancel|halt|sofort\s+stoppen)(?:\b|$)",
     re.I,
@@ -142,6 +158,11 @@ def _action_ok(result) -> bool:
 def _compact_json(value) -> str:
     """Whitespace-free JSON for text the model reads."""
     return json.dumps(value, separators=(",", ":"))
+
+
+def _import_pointer_module() -> None:
+    """Load the pointer/HTTP modules off the event loop during warmup."""
+    from .. import point  # noqa: F401
 
 
 def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
@@ -318,6 +339,11 @@ class Session:
         self._stt_warm_task: asyncio.Task | None = None
         self.stt_warm_ms = 0.0
         self.stt_warm_error = ""
+        self._warmup_task: asyncio.Task | None = None
+        self.warmup_ms = 0.0
+        self.warmup_errors: list[str] = []
+        self._prefetch: dict[str, tuple[int, asyncio.Task]] = {}
+        self._prefetch_tasks: set[asyncio.Task] = set()
         self.display = 0
         self.live = None
         # Set from session.create when the client limits itself to one app
@@ -332,6 +358,7 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self._last_ui_snapshot: list[dict] | None = None
+        self._last_observed_jpeg: bytes | None = None
         self._last_ocr_lines: list[dict] | None = None
         self.guard_refresh = None
         self.guard_stopped = False
@@ -502,6 +529,133 @@ class Session:
         )
         await self.emit("computer.label.updated", label=self.status)
         self._start_stt_warm()
+        self._start_warmup()
+
+    # --------------------------------------------------------------- warmup
+    def _warmup_failed(self, part: str, exc: BaseException) -> None:
+        message = f"{part}: {type(exc).__name__}: {exc}"[:300]
+        self.warmup_errors.append(message)
+        logger.warning("session warmup failed (%s)", message)
+
+    def _start_warmup(self) -> None:
+        """Warm the click path off the session.create request path."""
+        if self._warmup_task is not None and not self._warmup_task.done():
+            return
+        try:
+            self._warmup_task = asyncio.get_running_loop().create_task(
+                self._warm_session()
+            )
+        except RuntimeError:
+            pass  # no event loop (unit tests): lazy creation still works
+
+    async def _warm_session(self) -> None:
+        started = self.clock.now()
+        try:
+            results = await asyncio.gather(
+                self._warm_pointer_lanes(),
+                self._warm_brain_modules(),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, BaseException):
+                    self._warmup_failed("warmup", result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._warmup_failed("warmup", exc)
+        finally:
+            self.warmup_ms = self._elapsed_ms(started)
+
+    async def _warm_pointer_lanes(self) -> None:
+        spec = (getattr(self.cfg, "pointer", "") or "").strip()
+        if not spec or spec.lower() in ("off", "none"):
+            return
+        try:
+            await asyncio.to_thread(_import_pointer_module)
+        except Exception as exc:
+            self._warmup_failed("pointer import", exc)
+            return
+        try:
+            pointer = self.pointer()
+        except Exception as exc:
+            self._warmup_failed("pointer", exc)
+            return
+        if pointer is None:
+            return
+        lanes: list[tuple[str, object]] = []
+        ground = getattr(pointer, "ground", None)
+        dexter = getattr(pointer, "dexter", None)
+        if ground is not None or dexter is not None:
+            if ground is not None:
+                lanes.append(("ground", ground))
+            if dexter is not None:
+                lanes.append(("dexter", dexter))
+        else:
+            lanes.append((str(getattr(pointer, "name", "pointer")), pointer))
+
+        async def warm_lane(name: str, lane: object):
+            warm = getattr(lane, "warm", None)
+            if not callable(warm):
+                return None
+            result = await asyncio.wait_for(warm(), timeout=POINTER_WARMUP_TIMEOUT_S)
+            logger.debug("pointer lane %s warmed: %s", name, result)
+            return result
+
+        results = await asyncio.gather(
+            *(warm_lane(name, lane) for name, lane in lanes),
+            return_exceptions=True,
+        )
+        for (name, _lane), result in zip(lanes, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                self._warmup_failed(f"{name} warmup", result)
+
+    async def _warm_brain_modules(self) -> None:
+        cfg = self.cfg
+        failures: list[tuple[str, Exception]] = []
+
+        def warm() -> None:
+            try:
+                get_decider(cfg.decider, cfg)
+            except Exception as exc:
+                failures.append(("decider warmup", exc))
+            try:
+                get_provider(cfg.provider, cfg)
+            except Exception as exc:
+                failures.append(("provider warmup", exc))
+
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(warm), timeout=POINTER_WARMUP_TIMEOUT_S
+            )
+        except asyncio.TimeoutError:
+            self._warmup_failed(
+                "brain warmup",
+                TimeoutError(f"timed out after {POINTER_WARMUP_TIMEOUT_S:g} s"),
+            )
+        except Exception as exc:
+            self._warmup_failed("brain warmup", exc)
+        for part, exc in failures:
+            self._warmup_failed(part, exc)
+
+    async def _close_warmup(self) -> None:
+        task, self._warmup_task = self._warmup_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _close_prefetch(self) -> None:
+        tasks = list(self._prefetch_tasks)
+        self._prefetch.clear()
+        self._prefetch_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -1000,11 +1154,103 @@ class Session:
             await agent.close()
             await self.emit("live.state", on=False, provider=agent.backend.name)
 
-    async def ax_query(self, fresh: bool = False):
-        """Actionable elements of the session's target app (only that app when
-        one is set; the frontmost app only without a target), in frame px."""
-        if self.local or "ax.query" not in self.capabilities:
-            return []
+    # ------------------------------------------------------- post-click prefetch
+    def _drop_prefetch(self, kind: str, task: asyncio.Task | None = None) -> None:
+        try:
+            entry = self._prefetch.get(kind)
+            if entry is None or (task is not None and entry[1] is not task):
+                return
+            self._prefetch.pop(kind, None)
+            if not entry[1].done():
+                entry[1].cancel()
+        except Exception:
+            pass
+
+    def _prefetch_done(self, task: asyncio.Task) -> None:
+        try:
+            self._prefetch_tasks.discard(task)
+            if not task.cancelled():
+                task.exception()
+        except Exception:
+            pass
+
+    def _spawn_prefetch(self, kind: str, seq: int, coro) -> None:
+        try:
+            old = self._prefetch.get(kind)
+            if old is not None and not old[1].done():
+                old[1].cancel()
+            task = asyncio.get_running_loop().create_task(coro)
+            self._prefetch[kind] = (seq, task)
+            self._prefetch_tasks.add(task)
+            task.add_done_callback(self._prefetch_done)
+        except Exception:
+            try:
+                coro.close()
+            except Exception:
+                pass
+
+    def _start_prefetch(self, seq: int) -> None:
+        if self.local:
+            return
+        if "ax.query" in self.capabilities:
+            self._spawn_prefetch("ax", seq, self._ax_query_live(False))
+        if "ocr.query" in self.capabilities:
+            self._spawn_prefetch("ocr", seq, self._ocr_query_live())
+        if "window.op" in self.capabilities:
+            self._spawn_prefetch("windows", seq, self._window_list_live())
+
+    async def _prefetch_during_settle(self, since: float, timeout_s: float) -> None:
+        """Start UIA/OCR/window reads for each changed frame while settle waits."""
+        if self.local or not ({"ax.query", "ocr.query", "window.op"} & self.capabilities):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + max(0.0, timeout_s)
+            while True:
+                latest = self.ring.newest()
+                if latest is not None and latest.changed and latest.t > since:
+                    self._start_prefetch(latest.seq)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return
+                prev_seq = latest.seq if latest is not None else -1
+                nxt = await self.ring.wait_for(
+                    lambda f, p=prev_seq: f.seq > p, remaining
+                )
+                if nxt is None:
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("settle prefetch failed", exc_info=True)
+
+    async def _prefetch_or(self, kind: str, seq: int, factory):
+        try:
+            entry = self._prefetch.get(kind)
+            if entry is not None:
+                if entry[0] == seq:
+                    task = entry[1]
+                    try:
+                        result = await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if not task.cancelled() or (current is not None and current.cancelling()):
+                            raise
+                    except Exception:
+                        self._drop_prefetch(kind, task)
+                    else:
+                        if self.ring.seq == seq:
+                            return result
+                        self._drop_prefetch(kind, task)
+                else:
+                    self._drop_prefetch(kind, entry[1])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        return await factory()
+
+    async def _ax_query_live(self, fresh: bool = False):
         key = "ax_" + uuid.uuid4().hex
         reply = await self.request(key, "ax.query", 2.0, query_id=key, fresh=bool(fresh))
         if not reply:
@@ -1016,6 +1262,19 @@ class Session:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return [e for e in reply.get("elements", []) if isinstance(e, dict)]
 
+    async def ax_query(self, fresh: bool = False):
+        """Actionable elements of the session's target app (only that app when
+        one is set; the frontmost app only without a target), in frame px."""
+        if self.local or "ax.query" not in self.capabilities:
+            return []
+        if fresh:
+            entry = self._prefetch.get("ax")
+            if entry is not None:
+                self._drop_prefetch("ax", entry[1])
+            return await self._ax_query_live(True)
+        seq = self.ring.seq
+        return await self._prefetch_or("ax", seq, lambda: self._ax_query_live(False))
+
     async def ax_act(self, id: str, action: str = "invoke", value: str | None = None):
         if "ax.act" not in self.capabilities:
             raise ValueError("connected client does not support ax.act")
@@ -1026,9 +1285,7 @@ class Session:
         reply = await self.request(key, "ax.act", 5.0, **payload)
         return reply or {"ok": False, "error": "ax.act timed out"}
 
-    async def ocr_query(self, query: str | None = None, rect=None):
-        if "ocr.query" not in self.capabilities:
-            return {"lines": [], "frame": None, "elapsed_ms": 0.0}
+    async def _ocr_query_live(self, query: str | None = None, rect=None):
         key = "ocr_" + uuid.uuid4().hex
         payload = {"query_id": key}
         if query is not None:
@@ -1037,6 +1294,14 @@ class Session:
             payload["rect"] = list(rect)
         reply = await self.request(key, "ocr.query", 5.0, **payload)
         return reply or {"lines": [], "frame": None, "elapsed_ms": 0.0}
+
+    async def ocr_query(self, query: str | None = None, rect=None):
+        if "ocr.query" not in self.capabilities:
+            return {"lines": [], "frame": None, "elapsed_ms": 0.0}
+        if query is not None or rect is not None:
+            return await self._ocr_query_live(query, rect)
+        seq = self.ring.seq
+        return await self._prefetch_or("ocr", seq, lambda: self._ocr_query_live())
 
     def _elapsed_ms(self, since: float) -> float:
         return round(max(0.0, (self.clock.now() - since) * 1000.0), 1)
@@ -1115,17 +1380,28 @@ class Session:
 
         `since` (the time the action was posted) lets a change that already
         arrived count as the settle, instead of waiting the quiet window again.
+        While the quiet window runs, UIA/OCR/window reads for the changed frame
+        are prefetched so the following verify/observe reuses them.
         """
         if wait_change_ms <= 0:
             return 0.0
         start = self.clock.now()
+        trace = current_trace()
         max_ms = max(0, int(wait_change_ms))
         client_task = None
         if not self.local and self.ring.newest() is not None:
             client_task = asyncio.create_task(self._send_wait_settle(quiet_ms, max_ms))
+        prefetch_task = None
+        if since is not None:
+            prefetch_task = asyncio.create_task(
+                self._prefetch_during_settle(since, max_ms / 1000.0)
+            )
         try:
             await self.wait_settle(quiet_ms, max_ms, require_activity=True, since=since)
         finally:
+            if prefetch_task is not None:
+                prefetch_task.cancel()
+                await asyncio.gather(prefetch_task, return_exceptions=True)
             if client_task is not None:
                 elapsed = self.clock.now() - start
                 left = max(0.05, min(1.0, max_ms / 1000.0 + 0.25 - elapsed))
@@ -1135,7 +1411,10 @@ class Session:
                     if not client_task.done():
                         client_task.cancel()
                     await asyncio.gather(client_task, return_exceptions=True)
-        return self._elapsed_ms(start)
+        elapsed_ms = self._elapsed_ms(start)
+        if trace is not None:
+            trace.add_ms("settle_ms", elapsed_ms)
+        return elapsed_ms
 
     async def _inline_verify_state(self, timings: dict[str, float], phase: str) -> dict:
         """Warm-cache UIA, window and (if attached) CDP evidence for one `act`.
@@ -1194,7 +1473,7 @@ class Session:
             verify["browser"] = {**browser_after, "changed": browser_changed}
         return verify
 
-    async def window_list(self) -> list[dict]:
+    async def _window_list_live(self) -> list[dict]:
         if not self.local and "window.op" in self.capabilities:
             key = "win_" + uuid.uuid4().hex
             reply = await self.request(
@@ -1224,6 +1503,10 @@ class Session:
             if isinstance(res, dict) and isinstance(res.get("windows"), list):
                 return [w for w in res["windows"] if isinstance(w, dict)]
         return [{"rect": r} for r in self.ax_windows if isinstance(r, list)]
+
+    async def window_list(self) -> list[dict]:
+        seq = self.ring.seq
+        return await self._prefetch_or("windows", seq, self._window_list_live)
 
     def _get_cdp(self, cdp_url: str | None = None):
         if self._cdp is None:
@@ -1419,6 +1702,7 @@ class Session:
                     self.fresh_after = None
                     self._voice_fresh_after = None
                 await self.fresh()
+                await self.label("Acting")
                 try:
                     result = await self.brain().raw(lines)
                 except Exception as exc:
@@ -1628,7 +1912,7 @@ class Session:
                     raise
 
             async def window(self, op: str, *, target: str | None = None):
-                return await session_ref.call("window", op=op, target=target)
+                return await session_ref.call("window", subop=op, target=target)
 
             async def workspace(self, op: str, *, target: str | None = None):
                 return await session_ref.call("workspace", subop=op, target=target)
@@ -1675,20 +1959,80 @@ class Session:
         )
         return self._voice_router
 
+    async def _build_voice_context(self, *, include_screen: bool) -> dict:
+        """Build lightweight live context for the warm reflex voice brain."""
+        active_window = str(self.target_app or "")
+        screen_parts: list[str] = []
+        if include_screen:
+            try:
+                wins = await asyncio.wait_for(self.window_list(), timeout=0.6)
+            except Exception:
+                wins = []
+            if wins:
+                if not active_window:
+                    active_window = str(wins[0].get("title") or wins[0].get("exe") or "")
+                win_names = [
+                    str(w.get("title") or w.get("exe") or "")
+                    for w in wins[:8]
+                    if w.get("title") or w.get("exe")
+                ]
+                if win_names:
+                    screen_parts.append("Windows: " + " | ".join(win_names))
+            if "ax.query" in self.capabilities:
+                try:
+                    els = await asyncio.wait_for(self.ax_query(fresh=False), timeout=0.8)
+                except Exception:
+                    els = []
+                if els:
+                    compact = format_ui_tree_compact(els)[:40]
+                    ui_lines = [
+                        f"{e.get('id', '')} {e.get('role', '')} {e.get('name', '')}".strip()
+                        for e in compact
+                        if e.get("name")
+                    ]
+                    if ui_lines:
+                        screen_parts.append("UI: " + "; ".join(ui_lines))
+        ledger_tail = ""
+        try:
+            ledger_tail = self.ledger.format_markdown(since=0, limit=8)
+        except Exception:
+            ledger_tail = ""
+        return {
+            "active_window": active_window,
+            "screen_summary": "\n".join(screen_parts),
+            "ledger_tail": ledger_tail,
+            "mode": self.mode,
+        }
+
     async def _handle_voice_ptt_audio(self, pcm: bytes, mode: str):
         try:
             router = await self._get_voice_router()
-            result = await router.process_audio(pcm, sample_rate=16000)
+            ctx = await self._build_voice_context(
+                include_screen=router.reflex_brain is not None
+            )
+            result = await router.process_audio(pcm, sample_rate=16000, ctx=ctx)
+            steered = False
             if result.kind == "handoff" and result.utterance:
                 try:
                     await self.steer(result.utterance, mode="auto")
+                    steered = True
                 except Exception:
                     pass
             stt_ms = round(float((result.timings or {}).get("stt_ms", 0.0)))
             if result.error:
                 detail = f"{result.utterance or result.kind}: {result.error}"
             elif result.utterance:
-                detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
+                if steered:
+                    active_mcp = bool(self._active_batch or (self.job and not self.job.done()))
+                    if active_mcp:
+                        detail = f'Steer -> Agent ({stt_ms} ms): "{result.utterance}"'
+                    else:
+                        detail = (
+                            f'Gehoert ({stt_ms} ms): "{result.utterance}" '
+                            "(Steer queued · fuer Direkt-Ausfuehrung Claude Haiku / AGY / Pi waehlen)"
+                        )
+                else:
+                    detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
             else:
                 detail = result.reason or result.kind
             await self.emit(
@@ -1702,6 +2046,8 @@ class Session:
             await self.emit("voice.state", state="error", mode=mode, detail=self.last_error)
 
     async def close(self):
+        await self._close_warmup()
+        await self._close_prefetch()
         await self.stop(False)
         await self.live_stop()
         await self._close_voice_reflex()
@@ -1720,13 +2066,46 @@ class Session:
         if self.telemetry:
             self.telemetry.close()
 
+    def _finish_action_trace(self, trace: ActionTrace) -> dict:
+        total_ms = None
+        try:
+            frame_t = trace.note_value("frame_t")
+            if isinstance(frame_t, (int, float)) and not isinstance(frame_t, bool):
+                total_ms = max(0.0, (self.clock.now() - float(frame_t)) * 1000.0)
+        except Exception:
+            total_ms = None
+        return finish_trace(trace, total_ms=total_ms)
+
+    async def _call_traced(self, op, **args):
+        trace = ActionTrace()
+        trace_token = set_action_trace(trace)
+        result = None
+        try:
+            result = await self._call(op, **args)
+        finally:
+            reset_action_trace(trace_token)
+            snapshot = self._finish_action_trace(trace)
+            if isinstance(result, dict):
+                try:
+                    result["trace_ms"] = snapshot
+                except Exception:
+                    pass
+        return result
+
     async def call(self, op, **args):
         owner = _mutating_owner(op, args)
+        traced = op == "act" and not args.get("background")
         if owner is None:
+            if traced:
+                return await self._call_traced(op, **args)
             return await self._call(op, **args)
         async with self.lease.acquire(owner):
             try:
-                result = await self._call(op, **args)
+                result = (
+                    await self._call_traced(op, **args)
+                    if traced
+                    else await self._call(op, **args)
+                )
             except Exception as exc:
                 self._record_action(owner, op, args, error=f"{type(exc).__name__}: {exc}")
                 raise
@@ -1767,19 +2146,78 @@ class Session:
                 crop = args.get("crop")
                 zoom = float(args.get("zoom") or 1.0)
                 max_edge = args.get("max_edge")
-                quality = int(args.get("quality") or 78)
+                quality = int(args.get("quality") or 68)
                 annotate_ui = bool(args.get("annotate_ui"))
                 include_ui_tree = bool(args.get("include_ui_tree"))
                 include_ocr = bool(args.get("include_ocr"))
                 view_mode = str(args.get("mode") or "image").lower()
-                if view_mode not in ("image", "text", "auto"):
+                if view_mode not in ("image", "text", "auto", "diff"):
                     raise ValueError(f"unknown observe mode {view_mode!r}")
+                diff_baseline = args.get("diff_baseline")
                 fresh = bool(args.get("fresh", False))
                 if fresh:
                     self.fresh_after = None
                     self._voice_fresh_after = None
                     self.lease.note_fresh_observe()
                 timings: dict[str, float] = {}
+
+                if view_mode == "diff":
+                    baseline = diff_baseline if isinstance(diff_baseline, (bytes, bytearray)) else self._last_observed_jpeg
+                    t_img = self.clock.now()
+                    diff_rect, unchanged = compute_diff_crop(
+                        bytes(baseline) if baseline is not None else None,
+                        f.jpeg,
+                        changed_rect=f.meta.get("changed_rect") if diff_baseline is None else None,
+                    )
+                    out = dict(
+                        width=f.width,
+                        height=f.height,
+                        full_width=f.width,
+                        full_height=f.height,
+                        seq=f.seq,
+                        label=self.status,
+                        mode=self.mode,
+                        observe_mode="diff",
+                        unchanged=unchanged,
+                        diff_crop=False,
+                        image_included=False,
+                        tasks=self._recent_tasks(),
+                    )
+                    if not unchanged:
+                        edge = int(max_edge) if max_edge is not None else None
+                        encode_crop = diff_rect if diff_rect is not None else [0, 0, f.width, f.height]
+                        jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+                            f.jpeg,
+                            crop=encode_crop,
+                            zoom=zoom,
+                            max_edge=edge,
+                            quality=min(quality, 68),
+                        )
+                        out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
+                        out["width"], out["height"] = out_w, out_h
+                        out["image_included"] = True
+                        if diff_rect is not None:
+                            out["diff_crop"] = True
+                            out["crop_rect"] = diff_rect
+                            out["coord_note"] = (
+                                "click coordinates use full_width x full_height "
+                                "(add crop_rect[0], crop_rect[1] to crop-local pixels, "
+                                'or use click ui:"..." / point "...")'
+                            )
+                    self._last_observed_jpeg = f.jpeg
+                    timings["image_ms"] = self._elapsed_ms(t_img)
+                    if self.recent_events:
+                        out["events"] = list(self.recent_events)
+                        self.recent_events.clear()
+                    if self._pending_steer:
+                        out["steering"] = self.consume_steering()
+                    if self._active_batch is not None:
+                        out["active_batch"] = dict(self._active_batch)
+                    elif self._last_batch is not None:
+                        out["last_batch"] = dict(self._last_batch)
+                    timings["total_ms"] = self._elapsed_ms(t_total)
+                    out["timings"] = timings
+                    return out
 
                 if view_mode in ("text", "auto"):
                     t_uia = self.clock.now()
@@ -1834,7 +2272,7 @@ class Session:
                     sparse = not raw_elements and not ocr_lines
                     if view_mode == "auto" and sparse:
                         t_img = self.clock.now()
-                        edge = 1024 if max_edge is None else min(int(max_edge), 1024)
+                        edge = 960 if max_edge is None else min(int(max_edge), 960)
                         # crop_zoom_jpeg only re-encodes after resizing when crop is
                         # set (its passthrough check runs after the resize), so pass
                         # the full frame explicitly to guarantee the compact JPEG.
@@ -1844,7 +2282,7 @@ class Session:
                             crop=encode_crop,
                             zoom=zoom,
                             max_edge=edge,
-                            quality=70,
+                            quality=66,
                         )
                         if annotate_ui and raw_elements:
                             jpeg_bytes = draw_set_of_mark(
@@ -1852,11 +2290,13 @@ class Session:
                                 raw_elements,
                                 crop=crop,
                                 zoom=zoom,
-                                quality=70,
+                                quality=66,
                             )
                         out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
                         out["width"], out["height"] = out_w, out_h
+                        out["full_width"], out["full_height"] = f.width, f.height
                         out["image_included"] = True
+                        self._last_observed_jpeg = f.jpeg
                         timings["image_ms"] = self._elapsed_ms(t_img)
                     else:
                         out["image_included"] = False
@@ -1895,6 +2335,7 @@ class Session:
                         zoom=zoom,
                         quality=quality,
                     )
+                self._last_observed_jpeg = f.jpeg
                 timings["image_ms"] = self._elapsed_ms(t_img)
 
                 b64 = (
@@ -1906,6 +2347,8 @@ class Session:
                     jpeg=b64,
                     width=out_w,
                     height=out_h,
+                    full_width=f.width,
+                    full_height=f.height,
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
@@ -1980,14 +2423,32 @@ class Session:
                 return await self.start(**args)
             case "act":
                 t_total = self.clock.now()
+                trace = current_trace()
                 self.idle()
                 self.validate_mode(self.mode)
                 lines = list(args["lines"])
                 background = bool(args.get("background", False))
-                return_frame = bool(args.get("return_frame", False))
+                annotate_ui = bool(args.get("annotate_ui", False))
+                raw_return_frame = args.get("return_frame", False)
+                if isinstance(raw_return_frame, str):
+                    rf_mode = raw_return_frame.strip().lower()
+                    if rf_mode in ("", "false", "none", "off"):
+                        return_frame_mode: str | None = None
+                    elif rf_mode == "image":
+                        return_frame_mode = "image"
+                    elif rf_mode in ("true", "diff"):
+                        return_frame_mode = "image" if annotate_ui else "diff"
+                    elif rf_mode in ("text", "auto"):
+                        return_frame_mode = rf_mode
+                    else:
+                        raise ValueError(f"unknown return_frame mode {raw_return_frame!r}")
+                else:
+                    # Boolean return_frame=True automatically uses smart diff-crop (~80% fewer
+                    # vision tokens on localized changes; full 1024px frame on large changes).
+                    return_frame_mode = ("image" if annotate_ui else "diff") if bool(raw_return_frame) else None
+                return_frame = return_frame_mode is not None
                 verify_inline = bool(args.get("verify_inline", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
-                annotate_ui = bool(args.get("annotate_ui", False))
 
                 if background:
                     from ..commands import Command, parse_line
@@ -1996,11 +2457,12 @@ class Session:
                     if not frame or not lines:
                         raise ValueError("need a frame and at least one command")
                     parsed = [parse_line(line, width=frame.width, height=frame.height) for line in lines]
-                    if any(
-                        not isinstance(c, Command) or "\n" in line or "\r" in line
-                        for c, line in zip(parsed, lines)
-                    ):
-                        raise ValueError("invalid command batch")
+                    for idx, (c, line) in enumerate(zip(parsed, lines), 1):
+                        if "\n" in line or "\r" in line:
+                            raise ValueError(f"invalid command batch: line {idx} contains newline ({line!r})")
+                        if not isinstance(c, Command):
+                            reason = getattr(c, "reason", "unrecognized command")
+                            raise ValueError(f"invalid command batch: line {idx} ({line!r}): {reason}")
                     token = self.lease.acquire("mcp")
                     batch_id = "b_" + uuid.uuid4().hex[:10]
                     self._active_batch = {
@@ -2011,8 +2473,12 @@ class Session:
                     self._last_batch = None
 
                     async def _bg_act():
+                        bg_trace = ActionTrace()
+                        bg_trace_token = set_action_trace(bg_trace)
+                        bg_trace_logged = False
                         bg_verify_timings: dict[str, float] = {}
                         try:
+                            await self.label("Acting")
                             bg_before = (
                                 await self._inline_verify_state(bg_verify_timings, "before")
                                 if verify_inline
@@ -2034,13 +2500,18 @@ class Session:
                             }
                             if verify_inline:
                                 bg_verify_timings["settle_ms"] = bg_timings.get("wait_ms", 0.0)
+                                t_verify = self.clock.now()
                                 bg_out["verify"] = await self._inline_verify_round(
                                     bg_before, bg_verify_timings
                                 )
+                                bg_timings["verify_ms"] = self._elapsed_ms(t_verify)
+                                bg_trace.add_ms("inline_verify_ms", bg_timings["verify_ms"])
                             bg_steering = self.consume_steering()
                             if bg_steering:
                                 bg_out["steering"] = bg_steering
                             bg_timings["total_ms"] = self._elapsed_ms(t_total)
+                            bg_out["trace_ms"] = self._finish_action_trace(bg_trace)
+                            bg_trace_logged = True
                             self._last_batch = bg_out
                             self._record_action("mcp", "act", {"lines": lines}, bg_out)
                         except asyncio.CancelledError:
@@ -2048,7 +2519,9 @@ class Session:
                                 "batch_id": batch_id,
                                 "state": "cancelled",
                                 "steering": self.consume_steering(),
+                                "trace_ms": self._finish_action_trace(bg_trace),
                             }
+                            bg_trace_logged = True
                             raise
                         except Exception as exc:
                             self._last_batch = {
@@ -2056,9 +2529,14 @@ class Session:
                                 "state": "error",
                                 "error": f"{type(exc).__name__}: {exc}"[:300],
                                 "steering": self.consume_steering(),
+                                "trace_ms": self._finish_action_trace(bg_trace),
                             }
+                            bg_trace_logged = True
                             self._record_action("mcp", "act", {"lines": lines}, error=str(exc))
                         finally:
+                            if not bg_trace_logged:
+                                self._finish_action_trace(bg_trace)
+                            reset_action_trace(bg_trace_token)
                             self._active_batch = None
                             await self.label("Listening")
                             token.release()
@@ -2073,6 +2551,9 @@ class Session:
                     }
 
                 verify_timings: dict[str, float] = {}
+                before_frame_obj = self.ring.newest() if return_frame else None
+                before_jpeg = before_frame_obj.jpeg if before_frame_obj is not None else None
+                before_seq = before_frame_obj.seq if before_frame_obj is not None else None
                 before_state = (
                     await self._inline_verify_state(verify_timings, "before")
                     if verify_inline
@@ -2084,6 +2565,7 @@ class Session:
                     await self.fresh()
                     return await self.brain(consume_steer=False).raw(lines)
 
+                await self.label("Acting")
                 self.job = asyncio.create_task(act())
                 try:
                     results = await self.job
@@ -2110,13 +2592,34 @@ class Session:
                 out: dict = dict(results=results)
                 if return_frame:
                     t_obs = self.clock.now()
-                    out["frame"] = await self.call("observe", annotate_ui=annotate_ui)
+                    # Ensure we never return a stale pre-act frame when capture lags by a tick.
+                    if (
+                        before_seq is not None
+                        and wait_change_ms > 0
+                        and self.ring.newest() is not None
+                        and self.ring.newest().seq == before_seq
+                    ):
+                        await self.ring.wait_for(
+                            lambda f, prev=before_seq: f.seq > prev,
+                            min(wait_change_ms / 1000.0, 0.35),
+                        )
+                    obs_kwargs: dict = {
+                        "mode": return_frame_mode or "image",
+                        "annotate_ui": annotate_ui,
+                    }
+                    if return_frame_mode == "diff" and before_jpeg is not None:
+                        obs_kwargs["diff_baseline"] = before_jpeg
+                    out["frame"] = await self._call("observe", **obs_kwargs)
                     timings["observe_ms"] = self._elapsed_ms(t_obs)
+                    if trace is not None:
+                        trace.add_ms("observe_ms", timings["observe_ms"])
                 if verify_inline:
                     t_verify = self.clock.now()
                     verify_timings["settle_ms"] = timings["wait_ms"]
                     out["verify"] = await self._inline_verify_round(before_state, verify_timings)
                     timings["verify_ms"] = self._elapsed_ms(t_verify)
+                    if trace is not None:
+                        trace.add_ms("inline_verify_ms", timings["verify_ms"])
                 if steering:
                     out["steering"] = steering
                 timings["total_ms"] = self._elapsed_ms(t_total)

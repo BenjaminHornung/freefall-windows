@@ -298,6 +298,7 @@ mod win_gui {
         hud_metrics: String,
         last_telemetry_at: Option<Instant>,
         ghost_hide_at: Option<Instant>,
+        drive_border_hold_until: Option<Instant>,
         pending_confirm: Option<PendingConfirm>,
         logs: String,
         cred_edits: Vec<HWND>,
@@ -1044,7 +1045,7 @@ mod win_gui {
         match state.hud_label.trim().to_ascii_lowercase().as_str() {
             "recording" | "recording..." => ("Recording...", CUTAWAY, false),
             "transcribing" | "transcribing..." => ("Transcribing...", SKY, false),
-            "working" | "acting" | "executing" | "thinking" => {
+            "working" | "acting" | "executing" | "thinking" | "pointing" | "running" | "driving" => {
                 if drive_mode {
                     ("CONTROL ACTIVE · Esc×2", CUTAWAY, true)
                 } else {
@@ -2253,12 +2254,43 @@ mod win_gui {
         let _ = InvalidateRect(hwnd, None, true);
     }
 
-    unsafe fn sync_drive_border(state: &GuiRuntime) {
-        let paused = matches!(
-            state.hud_label.trim().to_ascii_lowercase().as_str(),
-            "paused" | "offline" | "idle"
-        );
-        let active = state.session_active && state.mode_index == 1 && !paused;
+    const DRIVE_BORDER_HOLD_MS: u64 = 7_000;
+
+    fn is_active_drive_label(label: &str) -> bool {
+        matches!(
+            label.trim().to_ascii_lowercase().as_str(),
+            "working" | "acting" | "executing" | "thinking" | "pointing" | "running" | "driving"
+        )
+    }
+
+    fn is_immediate_border_off_label(label: &str) -> bool {
+        matches!(
+            label.trim().to_ascii_lowercase().as_str(),
+            "paused" | "offline" | "idle" | "error" | "failed" | "stopped" | "done" | "landed"
+        )
+    }
+
+    unsafe fn touch_drive_border_hold(state: &mut GuiRuntime) {
+        if state.session_active && state.mode_index == 1 {
+            state.drive_border_hold_until =
+                Some(Instant::now() + Duration::from_millis(DRIVE_BORDER_HOLD_MS));
+            sync_drive_border(state);
+        }
+    }
+
+    unsafe fn sync_drive_border(state: &mut GuiRuntime) {
+        if !state.session_active || state.mode_index != 1 || is_immediate_border_off_label(&state.hud_label) {
+            state.drive_border_hold_until = None;
+        } else if is_active_drive_label(&state.hud_label) {
+            state.drive_border_hold_until =
+                Some(Instant::now() + Duration::from_millis(DRIVE_BORDER_HOLD_MS));
+        }
+        let held = state
+            .drive_border_hold_until
+            .map_or(false, |until| Instant::now() < until);
+        let active = state.session_active
+            && state.mode_index == 1
+            && (is_active_drive_label(&state.hud_label) || held);
         if let Some(ov) = state.overlay.as_ref() {
             ov.set_drive_border(active);
         }
@@ -2354,7 +2386,7 @@ mod win_gui {
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .map(|value| (value > 0).then_some(value))
-            .unwrap_or(Some(1366));
+            .unwrap_or(Some(1024));
         let config = SessionRunConfig {
             url: "ws://127.0.0.1:8765/v1/session".into(),
             mode,
@@ -2531,11 +2563,7 @@ mod win_gui {
                 }
             }
             UiBridgeEvent::GhostCursor { x, y, ttl_ms } => {
-                // In Drive mode the real Windows mouse cursor already moves; skip
-                // the second Freefall Drop cursor so the user never sees double pointers.
-                if state.mode_index == 1 {
-                    return;
-                }
+                touch_drive_border_hold(state);
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.move_cursor(x, y, ttl_ms);
                 } else if let Some(ghost) = state.controls.ghost {
@@ -2553,6 +2581,7 @@ mod win_gui {
                 }
             }
             UiBridgeEvent::GhostClick { x, y } => {
+                touch_drive_border_hold(state);
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.trigger_click(x, y);
                 }
@@ -2610,7 +2639,13 @@ mod win_gui {
                 state.hud_label = label.clone();
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.set_status(&label, buddy);
+                    if !detail.is_empty()
+                        && !matches!(voice_state.as_str(), "armed" | "recording" | "transcribing")
+                    {
+                        ov.set_speech(&detail, 3800);
+                    }
                 }
+                sync_drive_border(state);
                 if let Some(hud) = state.controls.hud {
                     let _ = InvalidateRect(hud, None, false);
                 }
@@ -2632,9 +2667,11 @@ mod win_gui {
             }
             UiBridgeEvent::Log(line) => append_log(state, &line),
             UiBridgeEvent::Error(err) => {
+                state.hud_label = "Error".to_string();
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.set_status("Error", OverlayBuddyState::Error);
                 }
+                sync_drive_border(state);
                 append_log(state, &format!("ERROR: {err}"));
             }
             UiBridgeEvent::Disconnected => {
@@ -2989,6 +3026,12 @@ mod win_gui {
                                     if let Some(ghost) = state.controls.ghost {
                                         let _ = ShowWindow(ghost, SW_HIDE);
                                     }
+                                }
+                            }
+                            if let Some(hold_until) = state.drive_border_hold_until {
+                                if Instant::now() >= hold_until {
+                                    state.drive_border_hold_until = None;
+                                    sync_drive_border(state);
                                 }
                             }
                             if state.last_workspace_refresh.elapsed()
@@ -3880,6 +3923,7 @@ mod win_gui {
                     hud_metrics: String::new(),
                     last_telemetry_at: None,
                     ghost_hide_at: None,
+                    drive_border_hold_until: None,
                     pending_confirm: None,
                     logs: "Freefall ready (Background · Hands-Free). Ctrl+Space toggles the panel.".to_string(),
                     cred_edits: Vec::new(),
@@ -4028,6 +4072,19 @@ mod win_gui {
                     "Dictate to Active Chat",
                 ]
             );
+        }
+
+        #[test]
+        fn drive_border_active_only_during_control_labels() {
+            assert!(is_active_drive_label("Acting"));
+            assert!(is_active_drive_label("Working"));
+            assert!(is_active_drive_label("Thinking"));
+            assert!(is_active_drive_label("Pointing"));
+            assert!(!is_active_drive_label("Listening"));
+            assert!(!is_active_drive_label("Idle"));
+            assert!(!is_active_drive_label("Paused"));
+            assert!(!is_active_drive_label("Offline"));
+            assert!(!is_active_drive_label("Error"));
         }
     }
 }

@@ -300,6 +300,73 @@ fn augment_launch_args_for_position(
     out
 }
 
+#[cfg(windows)]
+fn lookup_app_path_in_registry(exe_name: &str) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+
+    let subkey = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}");
+    let subkey_w: Vec<u16> = std::ffi::OsStr::new(&subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = [0u16; 1024];
+        let mut bytes = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR::null(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if status == ERROR_SUCCESS && bytes >= 2 {
+            let units = (bytes as usize / 2).saturating_sub(1);
+            let raw = OsString::from_wide(&buf[..units]).to_string_lossy().into_owned();
+            let cleaned = raw.trim().trim_matches('"').to_string();
+            if !cleaned.is_empty() && std::path::Path::new(&cleaned).exists() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves short app names like `"excel"` or `"excel.exe"` via Windows App Paths
+/// so `CreateProcessW` finds Office/browser binaries even when they are not on `PATH`.
+pub fn resolve_launch_exe(exe: &str) -> String {
+    let trimmed = exe.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || std::path::Path::new(trimmed).exists()
+    {
+        return trimmed.to_string();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(found) = lookup_app_path_in_registry(trimmed) {
+            return found;
+        }
+        if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+            let with_exe = format!("{trimmed}.exe");
+            if let Some(found) = lookup_app_path_in_registry(&with_exe) {
+                return found;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
     launch_app_at(exe, args, background, None)
 }
@@ -310,7 +377,8 @@ pub fn launch_app_at(
     background: bool,
     position: Option<(i32, i32, i32, i32)>,
 ) -> Result<u32> {
-    let trimmed = exe.trim();
+    let resolved = resolve_launch_exe(exe);
+    let trimmed = resolved.trim();
     anyhow::ensure!(!trimmed.is_empty(), "exe must not be empty");
     let effective_args = augment_launch_args_for_position(trimmed, args, position);
     #[cfg(windows)]
@@ -473,6 +541,8 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
 
         // Last resort when UIPI blocks AttachThreadInput: brief Alt pulse satisfies
         // Windows' foreground-lock input check, then focus target immediately.
+        // Tag with OUR_TAG so Freefall's own WH_KEYBOARD_LL hook never mistakes
+        // this synthetic pulse for user input and self-pauses Drive mode.
         let inputs = [
             INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -480,6 +550,7 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
                     ki: KEYBDINPUT {
                         wVk: VK_MENU,
                         dwFlags: KEYEVENTF_EXTENDEDKEY,
+                        dwExtraInfo: freefall_core::safety::OUR_TAG,
                         ..Default::default()
                     },
                 },
@@ -490,6 +561,7 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
                     ki: KEYBDINPUT {
                         wVk: VK_MENU,
                         dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        dwExtraInfo: freefall_core::safety::OUR_TAG,
                         ..Default::default()
                     },
                 },
@@ -523,6 +595,146 @@ pub fn focus_window(target: &str) -> Result<WindowSummary> {
         }
     }
     Ok(win)
+}
+
+/// Computes a clean visible landscape rect inside `work = (left, top, right, bottom)`
+/// when a window opened off-screen or oversized (for example Excel inheriting an old
+/// off-screen or portrait monitor rect from Windows registry). Returns `None` when
+/// the window already sits reasonably inside `work`.
+pub fn compute_visible_drive_rect(
+    rect: [i32; 4],
+    work: (i32, i32, i32, i32),
+) -> Option<[i32; 4]> {
+    let (wl, wt, wr, wb) = work;
+    let work_w = (wr - wl).max(320);
+    let work_h = (wb - wt).max(240);
+    let [x, y, w, h] = rect;
+    let cx = x.saturating_add(w / 2);
+    let cy = y.saturating_add(h / 2);
+    let center_inside = cx >= wl && cx < wr && cy >= wt && cy < wb;
+    let mostly_offscreen = !center_inside
+        || x.saturating_add(w) <= wl.saturating_add(64)
+        || y.saturating_add(h) <= wt.saturating_add(64)
+        || x >= wr.saturating_sub(64)
+        || y >= wb.saturating_sub(64);
+    let oversized = w > work_w.saturating_add(24) || h > work_h.saturating_add(24);
+    if !mostly_offscreen && !oversized {
+        return None;
+    }
+    let max_w = 1440.min(work_w.saturating_sub(40).max(320));
+    let max_h = 900.min(work_h.saturating_sub(40).max(240));
+    let min_w = 640.min(max_w);
+    let min_h = 480.min(max_h);
+    let target_w = if w <= 0 || w > max_w {
+        max_w
+    } else {
+        w.clamp(min_w, max_w)
+    };
+    let target_h = if h <= 0 || h > max_h {
+        max_h
+    } else {
+        h.clamp(min_h, max_h)
+    };
+    let target_x = wl + ((work_w - target_w) / 2).max(0);
+    let target_y = wt + ((work_h - target_h) / 2).max(0);
+    Some([target_x, target_y, target_w, target_h])
+}
+
+/// Moves and clamps an off-screen or oversized window cleanly onto `work`.
+pub fn normalize_window_onto_work_area(
+    hwnd_raw: usize,
+    work: (i32, i32, i32, i32),
+) -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, IsIconic, IsWindow, IsZoomed, SetWindowPos, ShowWindow, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SW_RESTORE,
+        };
+
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return None;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_err() {
+                return None;
+            }
+            let current = [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top];
+            let next = compute_visible_drive_rect(current, work)?;
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                next[0],
+                next[1],
+                next[2],
+                next[3],
+                SWP_NOZORDER | SWP_SHOWWINDOW,
+            );
+            invalidate_visible_windows_cache();
+            Some(next)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, work);
+        None
+    }
+}
+
+fn exe_stem_lower(path_or_name: &str) -> String {
+    let trimmed = path_or_name.trim().trim_matches('"');
+    let file = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    file.strip_suffix(".exe").unwrap_or(&file).to_string()
+}
+
+/// After a visible `launch_app`, waits briefly for the new top-level window to appear,
+/// normalizes it onto `work` if it opened off-screen or oversized, and focuses it.
+pub fn wait_and_normalize_launched_window(
+    pid: u32,
+    exe: &str,
+    before_ids: &[u64],
+    work: (i32, i32, i32, i32),
+    max_wait: Duration,
+) -> Option<WindowSummary> {
+    let wanted_stem = exe_stem_lower(exe);
+    let deadline = Instant::now() + max_wait;
+    loop {
+        invalidate_visible_windows_cache();
+        if let Ok(wins) = list_visible_windows() {
+            let found = wins
+                .iter()
+                .find(|w| {
+                    !is_freefall_pip_window(w)
+                        && is_substantial_app_window(w)
+                        && (w.pid == pid
+                            || (!before_ids.contains(&w.id)
+                                && !wanted_stem.is_empty()
+                                && exe_stem_lower(&w.exe) == wanted_stem))
+                })
+                .cloned();
+            if let Some(mut win) = found {
+                if let Some(next_rect) = normalize_window_onto_work_area(win.id as usize, work) {
+                    win.rect = next_rect;
+                }
+                let _ = bring_hwnd_to_foreground(win.id as usize);
+                return Some(win);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 #[cfg(test)]
@@ -698,5 +910,26 @@ mod window_cache_tests {
             .expect("retry succeeds");
         assert_eq!(list.len(), 1);
         assert_eq!(cache.enumerations(), 1);
+    }
+
+    #[test]
+    fn visible_drive_rect_leaves_normal_windows_alone_and_clamps_offscreen_or_oversized() {
+        let work = (0, 0, 1920, 1152);
+        // Normal visible window stays untouched.
+        assert_eq!(compute_visible_drive_rect([120, 80, 1280, 800], work), None);
+
+        // Off-screen parked / registry-remembered Excel gets centered cleanly inside work area.
+        let fixed_offscreen =
+            compute_visible_drive_rect([-232, -2264, 1440, 2100], work).expect("normalize offscreen");
+        assert!(fixed_offscreen[0] >= work.0 && fixed_offscreen[1] >= work.1);
+        assert!(fixed_offscreen[2] <= 1440 && fixed_offscreen[3] <= 900);
+        assert!(fixed_offscreen[0] + fixed_offscreen[2] <= work.2);
+        assert!(fixed_offscreen[1] + fixed_offscreen[3] <= work.3);
+
+        // Oversized portrait-height window on landscape primary gets clamped to <= 1440x900.
+        let fixed_tall =
+            compute_visible_drive_rect([100, 20, 1200, 3200], work).expect("normalize oversized");
+        assert_eq!(fixed_tall[2], 1200);
+        assert_eq!(fixed_tall[3], 900);
     }
 }

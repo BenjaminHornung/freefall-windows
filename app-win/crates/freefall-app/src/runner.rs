@@ -34,7 +34,8 @@ use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, W
 use freefall_win_sys::ocr::OcrWorker;
 use freefall_win_sys::window_find::{
     focus_window, invalidate_visible_windows_cache, launch_app, list_visible_windows,
-    list_visible_windows_cached, match_target_window, VISIBLE_WINDOWS_TTL_MS,
+    list_visible_windows_cached, match_target_window, normalize_window_onto_work_area,
+    wait_and_normalize_launched_window, VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
@@ -276,6 +277,21 @@ pub fn read_all_credential_statuses() -> Vec<(&'static str, bool)> {
             (k, present)
         })
         .collect()
+}
+
+fn display_work_area(display_id: Option<u32>, active_display_id: u32) -> (i32, i32, i32, i32) {
+    let target_id = display_id.unwrap_or(active_display_id);
+    if let Some(d) = freefall_win_sys::displays::enumerate_display_details()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|d| d.id == target_id)
+    {
+        if d.primary {
+            return freefall_win_sys::displays::primary_work_area();
+        }
+        return (d.left, d.top, d.left + d.width_px, d.top + d.height_px);
+    }
+    freefall_win_sys::displays::primary_work_area()
 }
 
 fn dispatch_workspace_op(
@@ -2225,8 +2241,49 @@ pub async fn run_client_session(
                                     })
                                 }),
                                 "launch" => {
-                                    let exe_str = exe.as_deref().unwrap_or_default();
-                                    launch_app(exe_str, &args, background).map(|pid| json!({ "pid": pid }))
+                                    let exe_str = exe.as_deref().unwrap_or_default().to_string();
+                                    let launch_args = args.clone();
+                                    let is_visible_launch = !background || config.mode == "drive";
+                                    let work = display_work_area(display_id, active_display.id);
+                                    if is_visible_launch {
+                                        let before_ids: Vec<u64> = list_visible_windows()
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|w| w.id)
+                                            .collect();
+                                        match launch_app(&exe_str, &launch_args, false) {
+                                            Ok(pid) => {
+                                                let settled = tokio::task::spawn_blocking(move || {
+                                                    wait_and_normalize_launched_window(
+                                                        pid,
+                                                        &exe_str,
+                                                        &before_ids,
+                                                        work,
+                                                        Duration::from_millis(1800),
+                                                    )
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                                if let Some(w) = settled {
+                                                    Ok(json!({
+                                                        "pid": pid,
+                                                        "id": w.id,
+                                                        "exe": w.exe,
+                                                        "title": w.title,
+                                                        "rect": w.rect,
+                                                        "focused": true,
+                                                    }))
+                                                } else {
+                                                    Ok(json!({ "pid": pid }))
+                                                }
+                                            }
+                                            Err(err) => Err(err),
+                                        }
+                                    } else {
+                                        launch_app(&exe_str, &launch_args, true)
+                                            .map(|pid| json!({ "pid": pid }))
+                                    }
                                 }
                                 "focus" => {
                                     let t = target.as_deref().unwrap_or_default();
@@ -2270,8 +2327,10 @@ pub async fn run_client_session(
                                             }))
                                         }
                                     } else {
-                                        // In Drive mode, auto-unpark any off-screen target window first so
-                                        // real Drive mouse clicks land on-screen instead of off-screen.
+                                        // In Drive mode, auto-unpark any off-screen target window first and
+                                        // clamp oversized/off-screen rects onto the visible monitor so real
+                                        // Drive mouse clicks land cleanly on-screen.
+                                        let work = display_work_area(None, active_display.id);
                                         if let Ok(windows) = list_visible_windows() {
                                             if let Some(matched) = match_target_window(&windows, t) {
                                                 if freefall_win_sys::workspace::is_window_parked(
@@ -2281,6 +2340,10 @@ pub async fn run_client_session(
                                                         matched.id as isize,
                                                     );
                                                 }
+                                                let _ = normalize_window_onto_work_area(
+                                                    matched.id as usize,
+                                                    work,
+                                                );
                                             }
                                         }
                                         focus_window(t).map(|w| json!({
@@ -3116,3 +3179,7 @@ mod settle_sampling_tests {
         assert_eq!(tracker.update(181, false), SettleOutcome::Settled);
     }
 }
+
+#[cfg(test)]
+#[path = "settle_race_tests.rs"]
+mod settle_race_tests;

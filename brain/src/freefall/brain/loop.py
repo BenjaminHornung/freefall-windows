@@ -27,6 +27,7 @@ from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
+from ..trace import current_trace
 from ..types import Frame
 from .prompt import build_context, system_prompt
 
@@ -269,7 +270,11 @@ class Brain:
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             return
+        trace = current_trace()
+        dispatch_mark = trace.mark() if trace is not None else None
         res = await self.executor.execute(cmd, frame)
+        if trace is not None:
+            trace.add_since("dispatch_ms", dispatch_mark)
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t

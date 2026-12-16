@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 from io import BytesIO
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 _TLS = threading.local()
 _PALETTE = [
@@ -149,3 +149,108 @@ def format_ui_tree_compact(elements: list[dict], max_items: int = 120) -> list[d
             item["enabled"] = False
         out.append(item)
     return out
+
+
+def _expand_and_clamp_box(
+    box: tuple[int, int, int, int],
+    full_w: int,
+    full_h: int,
+    *,
+    pad: int,
+    min_size: int,
+) -> list[int]:
+    x0, y0, x1, y1 = box
+    x0 = max(0, x0 - pad)
+    y0 = max(0, y0 - pad)
+    x1 = min(full_w, x1 + pad)
+    y1 = min(full_h, y1 + pad)
+    w = x1 - x0
+    h = y1 - y0
+    if w < min_size and full_w > w:
+        grow = min(min_size, full_w) - w
+        x0 = max(0, x0 - grow // 2)
+        x1 = min(full_w, x0 + min(min_size, full_w))
+        x0 = max(0, x1 - min(min_size, full_w))
+    if h < min_size and full_h > h:
+        grow = min(min_size, full_h) - h
+        y0 = max(0, y0 - grow // 2)
+        y1 = min(full_h, y0 + min(min_size, full_h))
+        y0 = max(0, y1 - min(min_size, full_h))
+    return [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]
+
+
+def compute_diff_crop(
+    prev_jpeg: bytes | None,
+    curr_jpeg: bytes,
+    *,
+    changed_rect: list[int] | tuple[int, int, int, int] | None = None,
+    pad: int = 48,
+    min_size: int = 240,
+    max_area_ratio: float = 0.65,
+    threshold: int = 12,
+) -> tuple[list[int] | None, bool]:
+    """Locate the changed screen region between two JPEGs.
+
+    Returns ``(crop_rect, unchanged)``:
+    - ``(None, True)`` when the frame did not change (caller can skip sending any image);
+    - ``([x, y, w, h], False)`` when a localized region changed (<= ``max_area_ratio``);
+    - ``(None, False)`` when most of the screen changed or no previous frame exists.
+    """
+    if prev_jpeg is not None and prev_jpeg == curr_jpeg:
+        return None, True
+
+    with Image.open(BytesIO(curr_jpeg), formats=["JPEG"]) as curr_im:
+        full_w, full_h = curr_im.size
+        if full_w <= 0 or full_h <= 0:
+            return None, False
+
+        if (
+            isinstance(changed_rect, (list, tuple))
+            and len(changed_rect) == 4
+            and int(changed_rect[2]) > 0
+            and int(changed_rect[3]) > 0
+        ):
+            cx, cy, cw, ch = (
+                int(changed_rect[0]),
+                int(changed_rect[1]),
+                int(changed_rect[2]),
+                int(changed_rect[3]),
+            )
+            rect = _expand_and_clamp_box(
+                (cx, cy, cx + cw, cy + ch), full_w, full_h, pad=pad, min_size=min_size
+            )
+            if (rect[2] * rect[3]) <= full_w * full_h * max_area_ratio:
+                return rect, False
+            return None, False
+
+        if prev_jpeg is None:
+            return None, False
+
+        curr_im.load()
+        with Image.open(BytesIO(prev_jpeg), formats=["JPEG"]) as prev_im:
+            if prev_im.size != (full_w, full_h):
+                return None, False
+            prev_im.load()
+            step = 4 if max(full_w, full_h) >= 400 else 1
+            sw = max(1, full_w // step)
+            sh = max(1, full_h // step)
+            p_gray = prev_im.convert("L").resize((sw, sh), Image.Resampling.BOX)
+            c_gray = curr_im.convert("L").resize((sw, sh), Image.Resampling.BOX)
+
+    diff = ImageChops.difference(p_gray, c_gray)
+    mask = diff.point(lambda px: 255 if px >= threshold else 0)
+    bbox = mask.getbbox()
+    if bbox is None:
+        return None, True
+
+    sx0, sy0, sx1, sy1 = bbox
+    raw_box = (
+        int(sx0 * full_w / sw),
+        int(sy0 * full_h / sh),
+        int((sx1 * full_w + sw - 1) / sw),
+        int((sy1 * full_h + sh - 1) / sh),
+    )
+    rect = _expand_and_clamp_box(raw_box, full_w, full_h, pad=pad, min_size=min_size)
+    if (rect[2] * rect[3]) > full_w * full_h * max_area_ratio:
+        return None, False
+    return rect, False

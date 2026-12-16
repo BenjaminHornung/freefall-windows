@@ -1226,7 +1226,7 @@ mod platform {
     const WM_APP_DEMO: u32 = WM_APP + 52;
     const WM_APP_SHUTDOWN: u32 = WM_APP + 53;
     const WM_APP_DRIVE_BORDER: u32 = WM_APP + 54;
-    const DRIVE_BORDER_THICKNESS: i32 = 5;
+    const DRIVE_BORDER_THICKNESS: i32 = 7;
     const TIMER_ANIM_ID: usize = 1;
     const TIMER_INTERVAL_MS: u32 = 16;
     const CURSOR_SPRITE_SIZE: u32 = 56;
@@ -2284,7 +2284,7 @@ mod platform {
                     _ => w - 1 - x,
                 };
                 let t = 1.0 - (dist as f32 / span as f32);
-                let alpha = (0.78 * t * t * 255.0).round().clamp(16.0, 210.0) as u32;
+                let alpha = (0.88 * t * t * 255.0).round().clamp(24.0, 225.0) as u32;
                 let r = ((cr as u32 * alpha + 127) / 255).min(alpha) as u8;
                 let g = ((cg as u32 * alpha + 127) / 255).min(alpha) as u8;
                 let b = ((cb as u32 * alpha + 127) / 255).min(alpha) as u8;

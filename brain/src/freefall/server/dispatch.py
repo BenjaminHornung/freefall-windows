@@ -12,6 +12,7 @@ from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import MUTATING, POINTER, Command, Target, parse_line
 from ..safety.gate import SafetyGate
+from ..trace import current_trace
 
 
 def target(cmd, frame):
@@ -57,29 +58,88 @@ def _match_ui(elements: list[dict], needle: str, *, target_id: str | None = None
     return None
 
 
+async def _locate_via_grounder(session, label: str) -> tuple[int, int] | None:
+    """Ask the local 1-shot grounder (Deixis-0.8B / Holo) for (x, y) without dispatching."""
+    pointer = session.pointer()
+    if pointer is None:
+        return None
+    ground = getattr(pointer, "ground", pointer)
+    if not callable(getattr(ground, "point", None)):
+        return None
+    found: list[tuple[int, int]] = []
+
+    async def _capture(line: str) -> bool:
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] in ("click", "double"):
+            try:
+                found.append((int(parts[1]), int(parts[2])))
+                return True
+            except ValueError:
+                return False
+        return False
+
+    try:
+        res = await ground.point(
+            f'Click "{label}"',
+            frames=session.ring,
+            dispatch=_capture,
+        )
+    except Exception:
+        return None
+    if getattr(res, "status", None) == "done" and found:
+        return found[0]
+    return None
+
+
+async def _ocr_center(session, needle: str) -> tuple[int, int] | None:
+    res = await session.ocr_query(query=needle)
+    low = needle.strip().lower()
+    el = next(
+        (
+            line
+            for line in ((res or {}).get("lines") or [])
+            if isinstance(line, dict) and low in str(line.get("text", "")).lower()
+        ),
+        None,
+    )
+    return _center(el) if isinstance(el, dict) else None
+
+
 async def _resolve_semantic(session, target_value) -> tuple[int, int] | None:
+    """Self-healing semantic resolver: UIA -> OCR -> local Deixis-0.8B grounder."""
     if not isinstance(target_value, Target):
         return None
     if target_value.kind == "ui_id":
         elements = await session.ax_query() or []
         el = _match_ui(elements, "", target_id=target_value.value)
-    elif target_value.kind == "ui":
+        return _center(el) if isinstance(el, dict) else None
+    if target_value.kind == "ui":
         elements = await session.ax_query() or []
         el = _match_ui(elements, target_value.value)
-    elif target_value.kind == "text":
-        res = await session.ocr_query(query=target_value.value)
-        needle = target_value.value.strip().lower()
-        el = next(
-            (
-                line
-                for line in ((res or {}).get("lines") or [])
-                if isinstance(line, dict) and needle in str(line.get("text", "")).lower()
-            ),
-            None,
-        )
-    else:
-        return None
-    return _center(el) if isinstance(el, dict) else None
+        if isinstance(el, dict):
+            pt = _center(el)
+            if pt is not None:
+                return pt
+        # Fallback 1: offline Windows OCR (zero GPU, ~25 ms).
+        pt = await _ocr_center(session, target_value.value)
+        if pt is not None:
+            return pt
+        # Fallback 2: local 1-shot grounder (Deixis-0.8B ~150 ms, zero cloud tokens).
+        return await _locate_via_grounder(session, target_value.value)
+    if target_value.kind == "text":
+        pt = await _ocr_center(session, target_value.value)
+        if pt is not None:
+            return pt
+        # Fallback 1: UIA element title/value.
+        elements = await session.ax_query() or []
+        el = _match_ui(elements, target_value.value)
+        if isinstance(el, dict):
+            pt = _center(el)
+            if pt is not None:
+                return pt
+        # Fallback 2: local 1-shot grounder (Deixis-0.8B).
+        return await _locate_via_grounder(session, target_value.value)
+    return None
 
 
 async def _expect_matches(session, target_value, *, ocr: bool = True) -> bool:
@@ -479,14 +539,20 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
+        trace = current_trace()
+        if trace is not None:
+            now = self.clock.now()
+            trace.note(frame_seq=frame.seq, frame_t=round(frame.t, 3))
+            trace.add_ms("frame_age_ms", max(0.0, (now - frame.t) * 1000.0))
         commands = [
             parse_line(line, width=frame.width, height=frame.height) for line in lines
         ]
-        if any(
-            not isinstance(c, Command) or "\n" in line or "\r" in line
-            for c, line in zip(commands, lines)
-        ):
-            raise ValueError("invalid command batch")
+        for idx, (c, line) in enumerate(zip(commands, lines), 1):
+            if "\n" in line or "\r" in line:
+                raise ValueError(f"invalid command batch: line {idx} contains newline ({line!r})")
+            if not isinstance(c, Command):
+                reason = getattr(c, "reason", "unrecognized command")
+                raise ValueError(f"invalid command batch: line {idx} ({line!r}): {reason}")
         self.task = "Direct commands"
         # Assess the whole batch at once so the gate's model calls overlap
         # instead of running one per step; rules still deny per command and
@@ -507,6 +573,8 @@ class SessionBrain(Brain):
         ]
         try:
             for i, cmd in enumerate(commands, 1):
+                if self.interrupted.is_set():
+                    break
                 step_frame = frame if i == 1 else (self.ring.newest() or frame)
                 t = self.clock.now()
                 await self._dispatch(
