@@ -773,7 +773,10 @@ def bench(
     click.echo(format_bench_report(report, as_json=as_json))
 
 
-@main.command(name="ground-bench")
+@main.command(
+    name="ground-bench",
+    context_settings={"ignore_unknown_options": True},
+)
 @click.argument("arguments", nargs=-1, type=click.UNPROCESSED)
 def ground_bench(arguments: tuple[str, ...]) -> None:
     """Runs the ground-lane benchmark that ships with the grounder module."""

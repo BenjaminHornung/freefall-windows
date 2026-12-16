@@ -649,10 +649,10 @@ class StaticHybridCache:
                     f"{tuple(buf.shape)}/{buf.dtype} vs {expected_shape}/{key_states.dtype}"
                 )
             return
-        self.key_cache[layer_idx] = torch.empty(
+        self.key_cache[layer_idx] = torch.zeros(
             expected_shape, dtype=key_states.dtype, device=key_states.device
         )
-        self.value_cache[layer_idx] = torch.empty(
+        self.value_cache[layer_idx] = torch.zeros(
             expected_shape, dtype=value_states.dtype, device=value_states.device
         )
 
@@ -1038,9 +1038,122 @@ def _quantize_hf_model_cpu_int8(model: nn.Module) -> int:
     return len(targets)
 
 
+def fast_recurrent_gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Pure-device, CUDA-graph-safe replacement for ``torch_recurrent_gated_delta_rule``.
+
+    Upstream allocates ``torch.zeros(...)`` on CPU and calls ``.to(value)``, which
+    triggers a host-to-device copy forbidden during CUDA graph capture. This version
+    allocates directly on ``value.device`` and updates ``initial_state`` in place so
+    captured single-token decode graphs retain updated recurrent state across replays.
+    """
+    initial_dtype = query.dtype
+    if use_qk_l2norm_in_kernel:
+        query = query * torch.rsqrt((query * query).sum(dim=-1, keepdim=True) + 1e-6)
+        key = key * torch.rsqrt((key * key).sum(dim=-1, keepdim=True) + 1e-6)
+    query, key, value, beta, g = [
+        x.transpose(1, 2).contiguous().to(torch.float32)
+        for x in (query, key, value, beta, g)
+    ]
+
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    query = query * (1.0 / (k_head_dim**0.5))
+
+    if initial_state is None:
+        state = torch.zeros(
+            (batch_size, num_heads, k_head_dim, v_head_dim),
+            dtype=value.dtype,
+            device=value.device,
+        )
+    elif initial_state.dtype == value.dtype and initial_state.device == value.device:
+        state = initial_state
+    else:
+        state = initial_state.to(dtype=value.dtype, device=value.device)
+
+    if sequence_length == 1:
+        q_t = query[:, :, 0]
+        k_t = key[:, :, 0]
+        v_t = value[:, :, 0]
+        g_t = g[:, :, 0].exp().unsqueeze(-1).unsqueeze(-1)
+        beta_t = beta[:, :, 0].unsqueeze(-1)
+
+        next_state = state * g_t
+        kv_mem = (next_state * k_t.unsqueeze(-1)).sum(dim=-2)
+        delta = (v_t - kv_mem) * beta_t
+        next_state = next_state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+        out_t = (next_state * q_t.unsqueeze(-1)).sum(dim=-2)
+        core_attn_out = out_t.unsqueeze(2)
+        if output_final_state:
+            if (
+                initial_state is not None
+                and initial_state.shape == next_state.shape
+                and initial_state.device == next_state.device
+            ):
+                initial_state.copy_(next_state)
+                last_recurrent_state: torch.Tensor | None = initial_state
+            else:
+                last_recurrent_state = next_state
+        else:
+            last_recurrent_state = None
+        return core_attn_out.transpose(1, 2).contiguous().to(initial_dtype), last_recurrent_state
+
+    core_attn_out = torch.zeros(
+        (batch_size, num_heads, sequence_length, v_head_dim),
+        dtype=value.dtype,
+        device=value.device,
+    )
+    curr_state = state
+    for i in range(sequence_length):
+        q_t = query[:, :, i]
+        k_t = key[:, :, i]
+        v_t = value[:, :, i]
+        g_t = g[:, :, i].exp().unsqueeze(-1).unsqueeze(-1)
+        beta_t = beta[:, :, i].unsqueeze(-1)
+
+        curr_state = curr_state * g_t
+        kv_mem = (curr_state * k_t.unsqueeze(-1)).sum(dim=-2)
+        delta = (v_t - kv_mem) * beta_t
+        curr_state = curr_state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+        core_attn_out[:, :, i] = (curr_state * q_t.unsqueeze(-1)).sum(dim=-2)
+
+    if output_final_state:
+        if (
+            initial_state is not None
+            and initial_state.shape == curr_state.shape
+            and initial_state.device == curr_state.device
+        ):
+            initial_state.copy_(curr_state)
+            last_recurrent_state = initial_state
+        else:
+            last_recurrent_state = curr_state
+    else:
+        last_recurrent_state = None
+    return core_attn_out.transpose(1, 2).contiguous().to(initial_dtype), last_recurrent_state
+
+
 def _patch_recurrent_inplace(linear_attn: nn.Module) -> None:
     orig = getattr(linear_attn, "recurrent_gated_delta_rule", None)
     if orig is None or getattr(orig, "_grounder_inplace", False):
+        return
+    try:
+        from transformers.models.qwen3_5.modeling_qwen3_5 import (  # noqa: PLC0415
+            torch_recurrent_gated_delta_rule,
+        )
+    except Exception:
+        torch_recurrent_gated_delta_rule = None
+
+    if torch_recurrent_gated_delta_rule is not None and orig is torch_recurrent_gated_delta_rule:
+        fast_recurrent_gated_delta_rule._grounder_inplace = True  # type: ignore[attr-defined]
+        linear_attn.recurrent_gated_delta_rule = fast_recurrent_gated_delta_rule
         return
 
     def wrapped(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor | None]:

@@ -13,6 +13,7 @@ from dexter_model.grounder import (
     StaticDecodeSession,
     StaticHybridCache,
     decode_greedy_static,
+    fast_recurrent_gated_delta_rule,
 )
 
 
@@ -397,6 +398,46 @@ def test_grounder_pipeline_with_fake_model_parses_and_handles_threshold():
     awake = grounder.ground("Click the Connect button", jpeg)
     assert awake.found is True
     assert grounder.is_asleep is False
+
+
+def test_static_cache_zero_initializes_unused_kv_slots():
+    config = SimpleNamespace(text_config=MockConfig())
+    cache = StaticHybridCache(config, max_len=8)
+    keys = torch.ones(1, 1, 2, 4)
+    values = torch.ones(1, 1, 2, 4)
+    cache.update(keys, values, 1, {"cache_position": torch.arange(2)})
+    unused_k = cache.key_cache[1][:, :, 2:, :]
+    unused_v = cache.value_cache[1][:, :, 2:, :]
+    assert torch.isfinite(unused_k).all()
+    assert torch.isfinite(unused_v).all()
+    assert torch.count_nonzero(unused_k) == 0
+    assert torch.count_nonzero(unused_v) == 0
+
+
+def test_fast_recurrent_gated_delta_rule_matches_upstream_and_updates_inplace():
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        torch_recurrent_gated_delta_rule,
+    )
+
+    torch.manual_seed(42)
+    q = torch.randn(1, 1, 4, 8, dtype=torch.bfloat16)
+    k = torch.randn(1, 1, 4, 8, dtype=torch.bfloat16)
+    v = torch.randn(1, 1, 4, 8, dtype=torch.bfloat16)
+    g = -torch.rand(1, 1, 4, dtype=torch.float32) * 0.5
+    beta = torch.sigmoid(torch.randn(1, 1, 4, dtype=torch.bfloat16))
+    init = torch.randn(1, 4, 8, 8, dtype=torch.float32)
+
+    ref_out, ref_state = torch_recurrent_gated_delta_rule(
+        q, k, v, g, beta, init.clone(), True, use_qk_l2norm_in_kernel=True
+    )
+    buf = init.clone()
+    fast_out, fast_state = fast_recurrent_gated_delta_rule(
+        q, k, v, g, beta, buf, True, use_qk_l2norm_in_kernel=True
+    )
+    assert fast_state is buf
+    assert fast_out.dtype == q.dtype
+    assert torch.allclose(fast_out.float(), ref_out.float(), atol=1e-4, rtol=1e-4)
+    assert torch.allclose(fast_state, ref_state, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.slow
