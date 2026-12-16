@@ -139,19 +139,50 @@ def _action_ok(result) -> bool:
     return True
 
 
+def _compact_json(value) -> str:
+    """Whitespace-free JSON for text the model reads."""
+    return json.dumps(value, separators=(",", ":"))
+
+
 def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
-    """Compact UIA diff between two observe turns, keyed by element id."""
+    """Compact UIA diff between two observe turns, keyed by element id.
+
+    `changed` lists only the fields that differ instead of a full copy of the
+    element before and after; `removed` keeps identity, because the box of a
+    gone element can no longer be clicked.
+    """
     prev_map = {str(el.get("id", "")): el for el in (previous or [])}
     curr_map = {str(el.get("id", "")): el for el in current}
+    changed = []
+    for key, after in curr_map.items():
+        before = prev_map.get(key)
+        if before is None or before == after:
+            continue
+        fields = {
+            name: [before.get(name), after.get(name)]
+            for name in {**before, **after}
+            if before.get(name) != after.get(name)
+        }
+        changed.append({"id": key, "title": after.get("title") or "", "fields": fields})
     return {
         "added": [el for el in current if str(el.get("id", "")) not in prev_map],
-        "removed": [el for el in (previous or []) if str(el.get("id", "")) not in curr_map],
-        "changed": [
-            {"id": key, "before": prev_map[key], "after": curr_map[key]}
-            for key in curr_map
-            if key in prev_map and curr_map[key] != prev_map[key]
+        "removed": [
+            {"id": str(el.get("id", "")), "title": el.get("title") or ""}
+            for el in (previous or [])
+            if str(el.get("id", "")) not in curr_map
         ],
+        "changed": changed,
     }
+
+
+def _element_refs(elements: list[dict]) -> list[dict]:
+    """Elements whose body already ships elsewhere in this payload, by id."""
+    return [{"id": str(el.get("id", ""))} for el in elements]
+
+
+def _text_refs(lines: list[dict]) -> list[dict]:
+    """OCR lines whose body already ships elsewhere in this payload, by text."""
+    return [{"text": str(line.get("text") or "")} for line in lines]
 
 
 def _element_label(element: dict) -> str:
@@ -238,7 +269,7 @@ def _text_summary(ui_summary: list[dict], windows: list[dict], ocr_lines: list[d
 
 
 class Session:
-    def __init__(self, cfg, ws=None, *, ledger=None, lease=None):
+    def __init__(self, cfg, ws=None, *, ledger=None, lease=None, stt_factory=None):
         self.ws = ws
         self.local = ws is None
         self.cfg = cfg
@@ -277,6 +308,16 @@ class Session:
         self._task_label = ""
         self.capture = None
         self.transcription = None
+        # One STT adapter per session: building one per utterance re-loaded the
+        # local model weights for every phrase. `stt_factory` is the injection
+        # point tests use; production goes through `make_stt`.
+        self.stt_factory = stt_factory
+        self._stt = None
+        self._stt_guard: asyncio.Lock | None = None
+        self._stt_warmed = False
+        self._stt_warm_task: asyncio.Task | None = None
+        self.stt_warm_ms = 0.0
+        self.stt_warm_error = ""
         self.display = 0
         self.live = None
         # Set from session.create when the client limits itself to one app
@@ -460,6 +501,7 @@ class Session:
             decider=self.cfg.decider,
         )
         await self.emit("computer.label.updated", label=self.status)
+        self._start_stt_warm()
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -515,9 +557,78 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
+    async def stt(self):
+        """This session's STT adapter, built and warmed once, then reused.
+
+        Local adapters load their weights per instance, so the old one-per-
+        utterance construction paid the model load again for every phrase.
+        Concurrent callers share one build; a warm-up failure is remembered and
+        left to `transcribe` to report, exactly as before.
+        """
+        if self._stt is not None and self._stt_warmed:
+            return self._stt
+        if self._stt_guard is None:
+            self._stt_guard = asyncio.Lock()
+        async with self._stt_guard:
+            if self._stt is None:
+                factory = self.stt_factory or make_stt
+                self._stt = factory(self.cfg.stt, self.cfg)
+            if not self._stt_warmed:
+                started = self.clock.now()
+                try:
+                    warm = getattr(self._stt, "warm", None)
+                    if warm is not None:
+                        await warm()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # Warm-up is best effort: local weights can be missing, and
+                    # transcribe() still reports that per utterance, as before.
+                    self.stt_warm_error = f"{type(exc).__name__}: {exc}"[:300]
+                finally:
+                    self.stt_warm_ms = self._elapsed_ms(started)
+                self._stt_warmed = True
+            return self._stt
+
+    async def _warm_stt_in_background(self):
+        try:
+            await self.stt()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.stt_warm_error = f"{type(exc).__name__}: {exc}"[:300]
+
+    def _start_stt_warm(self):
+        """Warm the adapter during session setup, off the request path."""
+        if self._stt_warm_task is not None and not self._stt_warm_task.done():
+            return
+        try:
+            self._stt_warm_task = asyncio.get_running_loop().create_task(
+                self._warm_stt_in_background()
+            )
+        except RuntimeError:
+            pass  # no event loop (unit tests): the first utterance warms it
+
+    async def _close_stt(self):
+        task, self._stt_warm_task = self._stt_warm_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        instance, self._stt = self._stt, None
+        self._stt_warmed = False
+        closer = getattr(instance, "close", None)
+        if callable(closer):
+            try:
+                result = closer()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:
+                self.last_error = f"stt close: {type(exc).__name__}: {exc}"[:300]
+
     async def listen(self, pcm):
         try:
-            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            stt = await self.stt()
+            text = await stt.transcribe(pcm, 24000)
             if text.strip() and not self.guard_tripped():
                 self.record_voice_utterance(text.strip())
                 await self.start(text)
@@ -677,6 +788,16 @@ class Session:
         for t in self.tasks.list():
             await self.emit("task.updated", **self.describe(t))
 
+    def _recent_tasks(self, done_limit: int = 6) -> list[dict]:
+        """Tasks as the observe payload shows them: every open task plus a short
+        window of the finished history, so a long session stops resending every
+        task it ever ran on each turn. `freefall_tasks` still returns all."""
+        tasks = self.tasks.list()
+        done = [t.id for t in tasks if t.status == "done"]
+        keep = {t.id for t in tasks if t.status != "done"}
+        keep.update(done[-done_limit:] if done_limit > 0 else [])
+        return [self.describe(t) for t in tasks if t.id in keep]
+
     async def _pointer_ui_snapshot(self, fresh: bool = False) -> tuple[tuple[str, str, str, str], ...] | None:
         """Compact UIA fingerprint for verifying clicks that update a remote control (e.g. Paint Color 1)."""
         try:
@@ -759,12 +880,15 @@ class Session:
             ),
         )
         if self.state:
-            b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
+            b.hints.append(
+                "Client state (untrusted): " + _compact_json(self.state)[:1024]
+            )
         if consume_steer:
             steering = self.consume_steering()
             if steering:
                 b.hints.append(
-                    "User steering (apply before the next action): " + json.dumps(steering)[:1024]
+                    "User steering (apply before the next action): "
+                    + _compact_json(steering)[:1024]
                 )
         return b
 
@@ -918,16 +1042,31 @@ class Session:
         return round(max(0.0, (self.clock.now() - since) * 1000.0), 1)
 
     async def wait_settle(
-        self, quiet_ms: int = 120, max_ms: int = 1200, *, require_activity: bool = False
+        self,
+        quiet_ms: int = 120,
+        max_ms: int = 1200,
+        *,
+        require_activity: bool = False,
+        since: float | None = None,
     ) -> bool:
-        """Wait until no new frame arrived for quiet_ms, bounded by max_ms."""
+        """Wait until no new frame arrived for quiet_ms, bounded by max_ms.
+
+        `since` is the time the action this settle follows was posted. A frame
+        newer than that proves the app already responded, so a UI that has been
+        quiet for quiet_ms since then is settled and returns at once instead of
+        waiting the whole quiet window again.
+        """
         quiet_s = max(0, int(quiet_ms)) / 1000.0
         max_s = max(0, int(max_ms)) / 1000.0
         now = self.clock.now()
         deadline = now + max_s
         latest = self.ring.newest()
         seen = self.ring.seq
-        if not require_activity and latest is not None:
+        if since is not None and latest is not None and latest.t > since:
+            last_activity = min(now, latest.t)  # a skewed future stamp counts as now
+            if now - last_activity >= quiet_s:
+                return True
+        elif not require_activity and latest is not None:
             last_activity = min(now, latest.t)
             if now - last_activity >= quiet_s:
                 return True
@@ -943,7 +1082,10 @@ class Session:
             wait_s = min(quiet_s - (now - last_activity), remaining)
             if wait_s <= 0:
                 return False
-            frame = await self.ring.wait_for(lambda f, seq=seen: f.seq != seq, wait_s)
+            # Only a frame newer than the last one seen counts as activity:
+            # `!=` also matches the older frames still in the ring, which made
+            # this loop spin until max_ms and report "not settled" every time.
+            frame = await self.ring.wait_for(lambda f, seq=seen: f.seq > seq, wait_s)
             if frame is None:
                 return self.clock.now() - last_activity >= quiet_s - 0.002
             seen = frame.seq
@@ -965,9 +1107,15 @@ class Session:
         reply = await self.request(key, "computer.commands", timeout, cmds=[item])
         return bool(reply and reply.get("ok") is True)
 
-    async def _post_action_settle(self, wait_change_ms: int, quiet_ms: int = 120) -> float:
+    async def _post_action_settle(
+        self, wait_change_ms: int, quiet_ms: int = 120, *, since: float | None = None
+    ) -> float:
         """Let the UI settle after an action; falls back to ring detection when
-        an older client does not recognize wait_settle."""
+        an older client does not recognize wait_settle.
+
+        `since` (the time the action was posted) lets a change that already
+        arrived count as the settle, instead of waiting the quiet window again.
+        """
         if wait_change_ms <= 0:
             return 0.0
         start = self.clock.now()
@@ -976,7 +1124,7 @@ class Session:
         if not self.local and self.ring.newest() is not None:
             client_task = asyncio.create_task(self._send_wait_settle(quiet_ms, max_ms))
         try:
-            await self.wait_settle(quiet_ms, max_ms, require_activity=True)
+            await self.wait_settle(quiet_ms, max_ms, require_activity=True, since=since)
         finally:
             if client_task is not None:
                 elapsed = self.clock.now() - start
@@ -1567,6 +1715,7 @@ class Session:
         await self._close_workspace()
         if self.capture:
             self.capture.stop()
+        await self._close_stt()
         self.tasks.close()
         if self.telemetry:
             self.telemetry.close()
@@ -1652,6 +1801,10 @@ class Session:
                     ocr_diff = _ocr_diff(self._last_ocr_lines, ocr_lines)
                     self._last_ui_snapshot = compact
                     self._last_ocr_lines = list(ocr_lines)
+                    text_summary = _text_summary(summary, windows, ocr_lines)
+                    # The full lists below repeat what ui_tree and ocr already
+                    # carry: reference those bodies by id / text instead of
+                    # shipping the same element or line a second time.
                     out = dict(
                         width=f.width,
                         height=f.height,
@@ -1659,13 +1812,21 @@ class Session:
                         label=self.status,
                         mode=self.mode,
                         observe_mode=view_mode,
-                        tasks=await self.call("tasks"),
-                        ui_summary=summary,
+                        tasks=self._recent_tasks(),
+                        ui_summary=_element_refs(summary) if include_ui_tree else summary,
                         ui_count=len(compact),
-                        text_summary=_text_summary(summary, windows, ocr_lines),
-                        ui_diff=ui_diff,
+                        text_summary=text_summary,
+                        ui_diff=(
+                            {**ui_diff, "added": _element_refs(ui_diff["added"])}
+                            if include_ui_tree
+                            else ui_diff
+                        ),
                         ocr=ocr_lines,
-                        ocr_diff=ocr_diff,
+                        ocr_diff=(
+                            {**ocr_diff, "added": _text_refs(ocr_diff["added"])}
+                            if include_ocr
+                            else ocr_diff
+                        ),
                         windows=windows,
                     )
                     if include_ui_tree:
@@ -1862,7 +2023,9 @@ class Session:
                             bg_results = await self.brain(consume_steer=False).raw(lines)
                             bg_timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
                             if verify_inline and wait_change_ms > 0:
-                                bg_timings["wait_ms"] = await self._post_action_settle(wait_change_ms)
+                                bg_timings["wait_ms"] = await self._post_action_settle(
+                                    wait_change_ms, since=t_exec
+                                )
                             bg_out: dict = {
                                 "batch_id": batch_id,
                                 "state": "done",
@@ -1940,7 +2103,9 @@ class Session:
                     return results
                 t_wait = self.clock.now()
                 timings["wait_ms"] = (
-                    await self._post_action_settle(wait_change_ms) if wait_change_ms > 0 else 0.0
+                    await self._post_action_settle(wait_change_ms, since=t_exec)
+                    if wait_change_ms > 0
+                    else 0.0
                 )
                 out: dict = dict(results=results)
                 if return_frame:
@@ -1995,7 +2160,7 @@ class Session:
                         wait_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 600)
                         t_wait = self.clock.now()
                         if wait_ms > 0:
-                            await self._post_action_settle(wait_ms)
+                            await self._post_action_settle(wait_ms, since=t_act)
                         timings["wait_ms"] = self._elapsed_ms(t_wait)
                         t_obs = self.clock.now()
                         res = dict(res)
