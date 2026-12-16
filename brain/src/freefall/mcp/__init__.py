@@ -269,14 +269,19 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         instruction: str,
         return_frame: bool = False,
         wait_change_ms: int = 800,
+        lane: Literal["auto", "ground", "dexter"] = "auto",
     ):
-        """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
+        """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane.
+        lane=auto routes clicks to Ground (Holo) and drags/servo to Dexter; lane=ground|dexter overrides.
         Its clicks, moves and scrolls run through safety in the current mode. Set return_frame=True to auto-observe."""
         t0 = time.perf_counter()
+        if lane not in ("auto", "ground", "dexter"):
+            raise ValueError("lane must be auto, ground, or dexter")
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
+        line = f'point "{quoted}"' if lane == "auto" else f'point via={lane} "{quoted}"'
         res = await bridge.call(
             "act",
-            lines=[f'point "{quoted}"'],
+            lines=[line],
             return_frame=return_frame,
             wait_change_ms=wait_change_ms,
         )

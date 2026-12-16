@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import httpx
 import msgpack
 import pytest
 from PIL import Image
@@ -26,6 +27,8 @@ from freefall.decide.fake import FakeDecider
 from freefall.point import PointerError, get_pointer, guard_for, pointer_url
 from freefall.point.dexter import DexterPointer, PointResult, cleartext_remote, normalize_instruction, probe
 from freefall.point.gestures import Gesture, Lane, classify
+from freefall.point.grounder import GroundPointer, check_ground_url, click_line
+from freefall.point.router import DualLanePointer, wants_dexter
 from freefall.point.wire import Rect, WireError, decode
 from freefall.privacy import box_around
 from freefall.providers.fake import FakeProvider
@@ -578,4 +581,382 @@ def test_persistent_pointer_reuses_warmed_websocket():
     assert kinds.count("session_begin") == 2 and kinds.count("session_end") == 2
     texts = [d["text"] for k, d in fake.seen if k == "instruction"]
     assert texts == ["Click A", "Click B"]
+
+
+# ------------------------------------------------------- dual-lane router
+class FakeLane:
+    def __init__(self, lines=(), *, status="done", detail="", lane="dexter"):
+        self.lines = list(lines)
+        self.status = status
+        self.detail = detail
+        self.lane = lane
+        self.calls = []
+
+    async def point(self, instruction, *, frames, dispatch, should_stop=lambda: False,
+                    stop_after_press=False):
+        self.calls.append(str(instruction))
+        sent = []
+        for line in self.lines:
+            ok = await dispatch(line)
+            sent.append(line)
+            if not ok:
+                return PointResult("stopped", "denied", lines=sent, lane=self.lane)
+        return PointResult(self.status, self.detail, lines=sent, lane=self.lane)
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "drag the slider to 80",
+        "slider handle left",
+        "resize the window",
+        "scroll until Save",
+        "scroll bis Ende",
+        "draw a box around the icon",
+        "zeichne einen Kreis",
+        "hold the mouse button",
+        "hover then click Save",
+    ],
+)
+def test_auto_routes_servo_instructions_to_dexter_without_touching_ground(instruction):
+    ground = FakeLane(["click 10 10"], lane="ground")
+    dexter = FakeLane(["drag 10 10 50 50"], lane="dexter")
+    router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    result = asyncio.run(
+        router.point(instruction, frames=ring_with(masked_jpeg()), dispatch=dispatch)
+    )
+    assert wants_dexter(instruction)
+    assert ground.calls == [] and dexter.calls == [instruction]
+    assert result.status == "done" and lines == ["drag 10 10 50 50"]
+
+
+def test_auto_click_routes_to_ground_and_skips_dexter_when_frame_changes():
+    ground = FakeLane(["click 20 30"], lane="ground")
+    dexter = FakeLane(["click 40 50"], lane="dexter")
+    router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+    ring = ring_with(masked_jpeg())
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        if len(lines) == 1:
+            ring.push(Frame(masked_jpeg(), W, H, 1.0), seq=2)
+        return True
+
+    result = asyncio.run(
+        router.point('Click the "Save" button', frames=ring, dispatch=dispatch)
+    )
+    assert ground.calls == ['Click the "Save" button'] and dexter.calls == []
+    assert lines == ["click 20 30"] and result.lines == ["click 20 30"]
+    assert result.status == "done" and result.lane == "ground"
+
+
+@pytest.mark.parametrize(
+    "status, detail",
+    [("error", "not_found"), ("error", "low_confidence"), ("error", "busy"), ("timeout", "timeout")],
+)
+def test_ground_failure_falls_back_cleanly_to_dexter(status, detail):
+    ground = FakeLane([], status=status, detail=detail, lane="ground")
+    dexter = FakeLane(["click 40 50"], lane="dexter")
+    router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    result = asyncio.run(router.point("Click Save", frames=ring_with(masked_jpeg()), dispatch=dispatch))
+    assert ground.calls == ["Click Save"] and dexter.calls == ["Click Save"]
+    assert lines == ["click 40 50"] and result.lane == "dexter"
+    assert result.lines == ["click 40 50"]
+
+
+def test_ground_click_without_frame_change_falls_back_once_and_shares_press_budget():
+    ground = FakeLane(["click 20 30"], lane="ground")
+    dexter = FakeLane(["click 1 1", "click 2 2", "click 3 3"], lane="dexter")
+    router = DualLanePointer(ground, dexter, max_presses=2, verify_timeout_s=0.01)
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    result = asyncio.run(
+        router.point("Click Save", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+    )
+    assert ground.calls == ["Click Save"] and dexter.calls == ["Click Save"]  # at most one fallback
+    assert lines == ["click 20 30", "click 1 1"]  # combined budget of 2 presses
+    assert len(lines) == 2 <= router.max_presses
+    assert result.lines == ["click 20 30", "click 1 1", "click 2 2"]
+
+
+def test_ground_click_without_frame_change_skips_fallback_when_press_budget_is_spent():
+    ground = FakeLane(["click 20 30"], lane="ground")
+    dexter = FakeLane(["click 9 9"], lane="dexter")
+    router = DualLanePointer(ground, dexter, max_presses=1, verify_timeout_s=0.01)
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    result = asyncio.run(
+        router.point("Click Save", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+    )
+    assert ground.calls == ["Click Save"] and dexter.calls == []
+    assert lines == ["click 20 30"] and result.status == "done"
+
+
+def test_explicit_lane_override_takes_precedence_over_routing_and_fallback():
+    ground = FakeLane([], status="error", detail="not_found", lane="ground")
+    dexter = FakeLane(["click 40 50"], lane="dexter")
+    router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+
+    async def dispatch(line):
+        return True
+
+    only_ground = asyncio.run(
+        router.point("Click Save", frames=ring_with(masked_jpeg()), dispatch=dispatch, lane="ground")
+    )
+    assert ground.calls == ["Click Save"] and dexter.calls == []
+    assert only_ground.detail == "not_found" and only_ground.lane == "ground"
+
+    ground2 = FakeLane(["click 10 10"], lane="ground")
+    dexter2 = FakeLane(["drag 1 2 3 4"], lane="dexter")
+    router2 = DualLanePointer(ground2, dexter2, verify_timeout_s=0.01)
+    only_dexter = asyncio.run(
+        router2.point("Click Save", frames=ring_with(masked_jpeg()), dispatch=dispatch, lane="dexter")
+    )
+    assert ground2.calls == [] and dexter2.calls == ["Click Save"]
+    assert only_dexter.lane == "dexter"
+
+
+def test_point_via_grammar_and_instruction_lane_survive_brain_dispatch():
+    prefixed = parse_line('point via=ground "Click OK"')
+    assert isinstance(prefixed, Command)
+    assert prefixed.args["text"] == "Click OK"
+    assert prefixed.args["via"] == "ground" and prefixed.args["lane"] == "ground"
+    assert getattr(prefixed.args["text"], "lane") == "ground"
+    trailing = parse_line('point "Click OK" via=dexter')
+    assert isinstance(trailing, Command) and trailing.args["via"] == "dexter"
+    assert isinstance(parse_line('point via=elsewhere "Click OK"'), Rejected)
+    assert isinstance(parse_line('point via=ground ""'), Rejected)
+
+    ground = FakeLane(["click 1 1"], lane="ground")
+    dexter = FakeLane(["click 2 2"], lane="dexter")
+    router = DualLanePointer(ground, dexter, verify_timeout_s=0.01)
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    result = asyncio.run(
+        router.point(trailing.args["text"], frames=ring_with(masked_jpeg()), dispatch=dispatch)
+    )
+    assert ground.calls == [] and dexter.calls == ["Click OK"]
+    assert lines == ["click 2 2"] and result.lane == "dexter"
+
+
+# ------------------------------------------------------------ grounder lane
+def test_ground_url_validation_rejects_remote_http_and_never_echoes_secrets():
+    for url in ("http://127.0.0.1:8771", "http://localhost:8771", "http://[::1]:8771",
+                "https://gpu.example:8771/"):
+        assert check_ground_url(url)
+    for bad in ("http://10.0.0.5:8771", "ftp://127.0.0.1:8771", "http://127.0.0.1:8771/v1",
+                "http://127.0.0.1:8771/?x=1"):
+        with pytest.raises(PointerError):
+            check_ground_url(bad)
+    with pytest.raises(PointerError) as caught:
+        check_ground_url("http://user:hunter2@127.0.0.1:8771")
+    assert "hunter2" not in str(caught.value)
+
+
+def test_ground_pointer_posts_authenticated_frame_and_infers_click(monkeypatch):
+    monkeypatch.setenv("DEXTER_SERVER_KEY", "test-server-key")
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        assert str(request.url) == "http://127.0.0.1:8771/v1/ground"
+        assert request.headers["authorization"] == "Bearer test-server-key"
+        body = json.loads(request.content)
+        assert body["instruction"] == "Double-click the file"
+        assert body["min_confidence"] == 0.4
+        assert body["image_jpeg_b64"]
+        return httpx.Response(200, json={
+            "found": True, "x": 25, "y": 35, "confidence": 0.9,
+            "model": "holo-0.8b", "timings": {"total_ms": 12.5}, "tokens": 8,
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pointer = GroundPointer("http://127.0.0.1:8771", min_confidence=0.4, client=client)
+    lines = []
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    async def go():
+        try:
+            return await pointer.point(
+                "Double-click the file", frames=ring_with(masked_jpeg()), dispatch=dispatch
+            )
+        finally:
+            await client.aclose()
+
+    result = asyncio.run(go())
+    assert len(seen) == 1
+    assert result.status == "done" and result.lane == "ground"
+    assert lines == ["double 25 35"] and result.lines == ["double 25 35"]
+    assert result.steps == 1 and result.inference_ms == [12.5]
+    assert click_line("Right-click the row", 4, 5) == "click 4 5 right"
+
+
+def test_ground_pointer_maps_failure_responses_and_guard_refusal():
+    responses = [
+        httpx.Response(503, json={"reason": "busy: dexter session"}),
+        httpx.Response(200, json={"found": False, "reason": "not_found"}),
+        httpx.Response(200, json={"found": False, "reason": "low_confidence"}),
+        httpx.Response(200, json={"found": True, "x": 25, "y": 35, "confidence": 0.2}),
+    ]
+
+    def handler(request):
+        return responses.pop(0)
+
+    async def dispatch(line):
+        return True
+
+    async def go():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        pointer = GroundPointer("http://127.0.0.1:8771", min_confidence=0.5, client=client)
+        try:
+            return [
+                await pointer.point("Click Save", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+                for _ in range(4)
+            ]
+        finally:
+            await client.aclose()
+
+    results = asyncio.run(go())
+    assert [(r.status, r.detail) for r in results] == [
+        ("error", "busy"),
+        ("error", "not_found"),
+        ("error", "low_confidence"),
+        ("error", "low_confidence"),
+    ]
+
+    calls = []
+
+    def guard(_jpeg):
+        raise ValueError("outside guard box")
+
+    def handler_should_not_run(request):
+        calls.append(request)
+        return httpx.Response(200, json={"found": True, "x": 1, "y": 1, "confidence": 1.0})
+
+    async def go_guard():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler_should_not_run))
+        pointer = GroundPointer("http://127.0.0.1:8771", guard=guard, client=client)
+        try:
+            return await pointer.point("Click Save", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+        finally:
+            await client.aclose()
+
+    blocked = asyncio.run(go_guard())
+    assert blocked.status == "error" and "frame guard" in blocked.detail
+    assert calls == []
+
+
+def test_ground_probe_reads_health_endpoint(monkeypatch):
+    from freefall.point import grounder
+
+    real_client = grounder.httpx.AsyncClient
+
+    def handler(request):
+        assert str(request.url) == "http://127.0.0.1:8771/v1/health"
+        return httpx.Response(200, json={
+            "ok": True, "lanes": ["dexter", "ground"], "resident": "ground",
+            "graphs_active": {"dexter": True, "ground": False},
+            "vram": {"cap_mb": 4096, "reserved_mb": 1200, "free_mb": 2000},
+        })
+
+    monkeypatch.setattr(
+        grounder.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    status = asyncio.run(grounder.probe("http://127.0.0.1:8771"))
+    assert "resident=ground" in status and "ground" in status and "4096" in status
+
+
+def test_ground_config_get_pointer_and_doctor_probe_health(monkeypatch):
+    monkeypatch.setenv("FREEFALL_POINTER", "auto")
+    monkeypatch.setenv("FREEFALL_GROUND_URL", "http://127.0.0.1:8771")
+    monkeypatch.setenv("FREEFALL_GROUND_MIN_CONFIDENCE", "0.35")
+    monkeypatch.setenv("FREEFALL_GROUND_TIMEOUT_S", "1.5")
+    monkeypatch.setenv("FREEFALL_GROUND_FALLBACK", "dexter")
+    monkeypatch.setenv("FREEFALL_GROUND_VERIFY_CHANGE", "0")
+    monkeypatch.setenv("FREEFALL_DEXTER_URL", "ws://127.0.0.1:8770/ws")
+    cfg = load_config("/nonexistent.toml")
+    assert cfg.pointer == "auto" and cfg.ground_url == "http://127.0.0.1:8771"
+    assert cfg.ground_min_confidence == 0.35 and cfg.ground_timeout_s == 1.5
+    assert cfg.ground_fallback == "dexter" and cfg.ground_verify_change is False
+
+    pointer = get_pointer(cfg.pointer, cfg)
+    assert isinstance(pointer, DualLanePointer)
+    assert isinstance(pointer.ground, GroundPointer) and isinstance(pointer.dexter, DexterPointer)
+    assert isinstance(get_pointer("ground:http://127.0.0.1:8771", cfg), GroundPointer)
+    assert isinstance(get_pointer("ground", Config()), GroundPointer)
+    with pytest.raises(PointerError):
+        pointer_url("ground:http://10.0.0.5:8771", cfg)
+
+    async def up(url, key):
+        return "health ok, resident=none, lanes=ground,dexter"
+
+    async def down(url, key):
+        raise PointerError("cannot reach it")
+
+    line, fix = pointer_check(Config(pointer="ground"), probe=up)
+    assert "http://127.0.0.1:8771 ok, health ok" in line and fix is None
+    line, fix = pointer_check(
+        Config(pointer="auto", dexter_url="ws://127.0.0.1:8770/ws"), probe=up
+    )
+    assert "ground:" in line and "dexter:" in line and fix is None
+    line, fix = pointer_check(Config(pointer="ground"), probe=down)
+    assert "NOT REACHABLE" in line and "ground" in fix.lower()
+
+
+def test_mcp_point_lane_parameter_emits_via_prefix_and_keeps_default_line():
+    from freefall.mcp import build
+
+    class Bridge:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, op, **args):
+            self.calls.append((op, args))
+            return ["ok"]
+
+        async def close(self):
+            pass
+
+    bridge = Bridge()
+    server = build(bridge)
+    fn = server._tool_manager._tools["freefall_point"].fn
+
+    async def go():
+        await fn(instruction='Click "Save"', lane="ground")
+        await fn(instruction='Click "Save"')
+
+    asyncio.run(go())
+    assert bridge.calls[0][0] == "act"
+    assert bridge.calls[0][1]["lines"] == ['point via=ground "Click \\"Save\\""']
+    assert bridge.calls[1][1]["lines"] == ['point "Click \\"Save\\""']
 
