@@ -9,6 +9,7 @@ mod win_gui {
     use std::net::TcpStream;
     use std::os::windows::ffi::OsStringExt;
     use std::process::Child;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use freefall_app::hotkey::{HotkeyConfig, HotkeyEvent, PttHotkeyHook};
@@ -21,6 +22,7 @@ mod win_gui {
         read_all_credential_statuses, run_client_session, spawn_brain_process, SessionRunConfig,
         UiBridgeEvent, UiCommand, KNOWN_CREDENTIAL_KEYS,
     };
+    use freefall_core::activity::ActivityGate;
     use freefall_core::safety::PendingConfirm;
     use freefall_core::traits::CredentialStore;
     use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
@@ -103,6 +105,7 @@ mod win_gui {
     const WM_DPICHANGED_MSG: u32 = 0x02E0;
     const WM_GETMINMAXINFO_MSG: u32 = 0x0024;
     const WM_SETFOCUS_MSG: u32 = 0x0007;
+    const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 
     #[repr(C)]
     struct MinMaxInfo {
@@ -321,6 +324,8 @@ mod win_gui {
         last_workspace_refresh: Instant,
         demo_overlay: bool,
         overlay: Option<OverlayManager>,
+        activity: Arc<ActivityGate>,
+        activity_active: bool,
     }
 
     thread_local! {
@@ -2261,12 +2266,25 @@ mod win_gui {
     }
 
     unsafe fn sync_drive_border(state: &GuiRuntime) {
-        let active = state.session_active
+        let active = state.activity.is_active()
+            && state.session_active
             && state.mode_index == 1
             && is_active_drive_label(&state.hud_label);
         if let Some(ov) = state.overlay.as_ref() {
             ov.set_drive_border(active);
         }
+    }
+
+    unsafe fn sync_activity_state(state: &mut GuiRuntime) {
+        let active = state.activity.is_active();
+        if state.activity_active == active {
+            return;
+        }
+        state.activity_active = active;
+        if let Some(ov) = state.overlay.as_ref() {
+            ov.set_paused(!active);
+        }
+        sync_drive_border(state);
     }
 
     unsafe fn set_connect_state(state: &mut GuiRuntime, connected: bool) {
@@ -2374,6 +2392,7 @@ mod win_gui {
             fps: 4.0,
             max_edge,
             initial_text: None,
+            activity: Arc::clone(&state.activity),
         };
         state.rt.spawn(async move {
             if let Err(err) = run_client_session(config, ui_tx.clone(), cmd_rx).await {
@@ -2485,6 +2504,7 @@ mod win_gui {
                     ov.set_status(label, OverlayBuddyState::Listening);
                 }
                 set_connect_state(state, true);
+                sync_activity_state(state);
                 send_voice_mode(state);
                 if state.voice_mode == VoiceMicMode::Live {
                     state.vad.reset();
@@ -2663,6 +2683,7 @@ mod win_gui {
                     let _ = ShowWindow(ghost, SW_HIDE);
                 }
                 set_connect_state(state, false);
+                sync_activity_state(state);
                 append_log(state, "Session disconnected.");
             }
         }
@@ -2851,6 +2872,7 @@ mod win_gui {
                 LRESULT(0)
             }
             WM_DPICHANGED_MSG => {
+                freefall_win_sys::displays::invalidate_display_cache();
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 72 {
                     PANEL_DPI.with(|d| d.set(new_dpi));
@@ -2889,6 +2911,18 @@ mod win_gui {
                         }
                     });
                 }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE_MSG => {
+                freefall_win_sys::displays::invalidate_display_cache();
+                STATE.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(state) = guard.as_mut() {
+                            refresh_workspace_status(state);
+                            let _ = InvalidateRect(state.controls.panel, None, false);
+                        }
+                    }
+                });
                 LRESULT(0)
             }
             WM_SETTINGCHANGE_MSG => {
@@ -2985,8 +3019,10 @@ mod win_gui {
                                         }
                                     }
                                 }
-                                for h_ev in hotkey_events {
-                                    handle_hotkey_event(state, h_ev);
+                                if state.activity.is_active() {
+                                    for h_ev in hotkey_events {
+                                        handle_hotkey_event(state, h_ev);
+                                    }
                                 }
                             }
                         }
@@ -3004,7 +3040,9 @@ mod win_gui {
                                     }
                                 }
                             }
-                            if state.last_workspace_refresh.elapsed()
+                            sync_activity_state(state);
+                            if state.activity.is_active()
+                                && state.last_workspace_refresh.elapsed()
                                 >= Duration::from_millis(1500)
                             {
                                 let previous_text = state.workspace_text.clone();
@@ -3481,6 +3519,7 @@ mod win_gui {
 
     pub fn run() -> anyhow::Result<()> {
         let _ = ensure_per_monitor_dpi_aware();
+        PcmMicCapture::prewarm();
         THEME_MODE.with(|mode| mode.set(resolve_theme_mode()));
         let args: Vec<String> = std::env::args().collect();
         let no_hud = args.iter().any(|arg| arg == "--no-hud")
@@ -3730,10 +3769,11 @@ mod win_gui {
             set_control_font(log_edit, -12, FW_NORMAL.0 as i32);
             set_edit_margins(log_edit, 0, 0);
 
+            let activity = Arc::new(ActivityGate::new());
             let overlay = if no_hud {
                 None
             } else {
-                OverlayManager::new(true).ok()
+                OverlayManager::with_paused(true, !demo_overlay).ok()
             };
             let hud = if no_hud || overlay.is_some() {
                 None
@@ -3916,6 +3956,8 @@ mod win_gui {
                     last_workspace_refresh: Instant::now(),
                     demo_overlay,
                     overlay,
+                    activity: Arc::clone(&activity),
+                    activity_active: false,
                 };
                 populate_targets(&mut state);
                 refresh_workspace_status(&mut state);
@@ -3970,7 +4012,10 @@ mod win_gui {
             };
             let _ = Shell_NotifyIconW(NIM_ADD, &mut notify_data);
             if auto_exit_ms.is_none() {
-                match PttHotkeyHook::start(HotkeyConfig::default()) {
+                match PttHotkeyHook::start_with_activity(
+                    HotkeyConfig::default(),
+                    Some(Arc::clone(&activity)),
+                ) {
                     Ok((hook, rx)) => {
                         STATE.with(|cell| {
                             if let Ok(mut guard) = cell.try_borrow_mut() {

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
+use freefall_core::activity::ActivityGate;
 use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient, SessionHandle};
 use freefall_core::commands::{
     parse_command_line, ExpectTarget, MouseButton, ParsedCommand, SemanticTarget,
@@ -22,16 +23,20 @@ use freefall_core::protocol::{
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
     AxProvider, AxSnapshot, BackgroundActuator, CaptureTick, Capturer, CredentialStore,
-    InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, WindowSummary,
+    InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, RawFrame, WindowSummary,
 };
 use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_append, WinCapturer};
+#[cfg(windows)]
+use freefall_win_sys::capture::capture_gdi_region_raw;
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
-use freefall_win_sys::hooks::start_interrupt_hooks;
+use freefall_win_sys::hooks::start_interrupt_hooks_with_activity;
 use freefall_win_sys::input_bg::{
     find_element_fuzzy, WinBackgroundActuator, WindowEventWatcher, FUZZY_THRESHOLD_DEFAULT,
 };
 use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, WinDriveActuator};
 use freefall_win_sys::ocr::OcrWorker;
+use freefall_win_sys::session::is_session_locked;
+use freefall_win_sys::thread_priority::boost_capture_thread;
 use freefall_win_sys::window_find::{
     focus_window, invalidate_visible_windows_cache, launch_app, list_visible_windows,
     list_visible_windows_cached, match_target_window, normalize_window_onto_work_area,
@@ -144,6 +149,7 @@ pub struct SessionRunConfig {
     pub fps: f64,
     pub max_edge: Option<u32>,
     pub initial_text: Option<String>,
+    pub activity: Arc<ActivityGate>,
 }
 
 #[derive(Debug, Clone)]
@@ -281,9 +287,9 @@ pub fn read_all_credential_statuses() -> Vec<(&'static str, bool)> {
 
 fn display_work_area(display_id: Option<u32>, active_display_id: u32) -> (i32, i32, i32, i32) {
     let target_id = display_id.unwrap_or(active_display_id);
-    if let Some(d) = freefall_win_sys::displays::enumerate_display_details()
+    if let Some(d) = freefall_win_sys::displays::cached_display_details()
         .unwrap_or_default()
-        .into_iter()
+        .iter()
         .find(|d| d.id == target_id)
     {
         if d.primary {
@@ -533,6 +539,7 @@ struct SharedCapture {
     wire_notify: Notify,
     changed_seq: std::sync::atomic::AtomicU64,
     start_instant: Instant,
+    activity: Arc<ActivityGate>,
 }
 
 impl SharedCapture {
@@ -590,6 +597,15 @@ impl SharedCapture {
             guard.stop = true;
             cv.notify_all();
         }
+        self.activity.pulse();
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.ctrl
+            .0
+            .lock()
+            .map(|guard| guard.stop)
+            .unwrap_or(true)
     }
 }
 
@@ -609,6 +625,33 @@ impl<'a> UrgentCapture<'a> {
 impl Drop for UrgentCapture<'_> {
     fn drop(&mut self) {
         self.shared.set_urgent(false);
+    }
+}
+
+struct SessionActivityGuard {
+    activity: Arc<ActivityGate>,
+    lock_monitor: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SessionActivityGuard {
+    fn drop(&mut self) {
+        self.lock_monitor.abort();
+        self.activity.end_session();
+        self.activity.pulse();
+    }
+}
+
+struct CaptureThreadManager {
+    shared: Arc<SharedCapture>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CaptureThreadManager {
+    fn drop(&mut self) {
+        self.shared.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -921,12 +964,86 @@ async fn flush_latest_wire(
     last_shot: &mut (u32, u32),
     last_cap_ms: &mut f64,
 ) {
+    if !shared_cap.activity.is_active() {
+        *shared_cap.latest_wire.lock().unwrap() = None;
+        return;
+    }
     let wire_ev = shared_cap.latest_wire.lock().unwrap().take();
     if let Some(wire) = wire_ev {
         *last_shot = wire.shot_dims;
         *last_cap_ms = wire.capture_ms;
         let _ = ui_tx.send(UiBridgeEvent::Metrics(format!("cap {:.1}ms", *last_cap_ms)));
         let _ = handle.send_jpeg_framed(wire.framed, Some(wire.meta)).await;
+    }
+}
+
+#[cfg(windows)]
+fn fast_initial_capture(display: &DisplayInfo) -> Option<RawFrame> {
+    let left = (display.origin[0] * display.scale).round() as i32;
+    let top = (display.origin[1] * display.scale).round() as i32;
+    let width = (display.width_pt * display.scale).round().max(1.0) as u32;
+    let height = (display.height_pt * display.scale).round().max(1.0) as u32;
+    capture_gdi_region_raw(display.id, display.scale, left, top, width, height).ok()
+}
+
+#[cfg(not(windows))]
+fn fast_initial_capture(_display: &DisplayInfo) -> Option<RawFrame> {
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_initial_frame(
+    handle: &SessionHandle,
+    ocr_worker: &OcrWorker,
+    ocr_bg_enabled: bool,
+    max_edge: Option<u32>,
+    quality: u8,
+    scale_buf: &mut Vec<u8>,
+    last_shot: &mut (u32, u32),
+    raw: RawFrame,
+) {
+    let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = max_edge.and_then(|m|
+        downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, scale_buf)
+    ) {
+        (scale_buf.as_slice(), nw, nh)
+    } else {
+        (raw.pixels.as_slice(), raw.width, raw.height)
+    };
+    *last_shot = (send_w, send_h);
+    if ocr_bg_enabled {
+        ocr_worker.submit_frame(
+            send_pixels,
+            send_w,
+            send_h,
+            raw.format == PixelFormat::Bgra,
+            None,
+        );
+    }
+    let mut framed = Vec::with_capacity(HEADER_LEN + (send_w as usize * send_h as usize) / 4);
+    framed.resize(HEADER_LEN, 0);
+    if encode_jpeg_append(
+        send_pixels,
+        send_w,
+        send_h,
+        raw.format,
+        quality,
+        &mut framed,
+    )
+    .is_ok()
+    {
+        let _ = handle
+            .send_jpeg_framed(
+                framed,
+                Some(MediaFrameMetaData {
+                    seq: 0,
+                    display: Some(raw.display_id),
+                    scale: Some(raw.scale),
+                    changed_rect: Some([0, 0, send_w as i32, send_h as i32]),
+                    region: raw.region,
+                    windows: raw.windows,
+                }),
+            )
+            .await;
     }
 }
 
@@ -1080,8 +1197,38 @@ pub fn compute_window_diff(before: &[WindowSummary], after: &[WindowSummary]) ->
     json!({ "opened": opened, "closed": closed })
 }
 
-fn spawn_capture_thread(
-    mut capturer: WinCapturer,
+trait CaptureSource: Send {
+    fn capture_raw_tick(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CaptureTick>;
+    fn capture_hwnd_raw(&mut self, hwnd: isize) -> Result<RawFrame>;
+    fn max_edge(&self) -> Option<u32>;
+    fn quality(&self) -> u8;
+    fn prepare_for_fresh_capture(&mut self) {}
+}
+
+impl CaptureSource for WinCapturer {
+    fn capture_raw_tick(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CaptureTick> {
+        Capturer::capture_raw_tick(self, display_id, target_app)
+    }
+
+    fn capture_hwnd_raw(&mut self, hwnd: isize) -> Result<RawFrame> {
+        WinCapturer::capture_hwnd_raw(self, hwnd)
+    }
+
+    fn max_edge(&self) -> Option<u32> {
+        WinCapturer::max_edge(self)
+    }
+
+    fn quality(&self) -> u8 {
+        WinCapturer::quality(self)
+    }
+
+    fn prepare_for_fresh_capture(&mut self) {
+        WinCapturer::prepare_for_fresh_capture(self);
+    }
+}
+
+fn spawn_capture_thread<C: CaptureSource + 'static>(
+    mut capturer: C,
     shared: Arc<SharedCapture>,
     ocr: Arc<OcrWorker>,
     fps: f64,
@@ -1090,14 +1237,41 @@ fn spawn_capture_thread(
     std::thread::Builder::new()
         .name("freefall-capture".into())
         .spawn(move || {
+            let _boost = boost_capture_thread();
             let fps = fps.clamp(1.0, 30.0);
             let mut gate = FrameGate::new(fps, 1.0);
             let mut watcher = WindowEventWatcher::default();
             let mut scale_buf: Vec<u8> = Vec::new();
             let period = Duration::from_millis((1000.0 / fps).round() as u64);
             let mut first = true;
+            let mut fresh_after_resume = false;
 
             loop {
+                if !shared.activity.is_active() {
+                    *shared.latest_wire.lock().unwrap() = None;
+                    *shared.latest_raw_for_ocr.lock().unwrap() = None;
+                    *shared.latest_event.lock().unwrap() = None;
+                    while !shared.activity.is_active() {
+                        if shared.stop_requested() {
+                            return;
+                        }
+                        let observed = shared.activity.generation();
+                        if !shared.activity.is_active() {
+                            let _ = shared.activity.wait_for_change_timeout(
+                                observed,
+                                Duration::from_millis(200),
+                            );
+                        }
+                    }
+                    fresh_after_resume = true;
+                    first = true;
+                }
+                if fresh_after_resume {
+                    fresh_after_resume = false;
+                    capturer.prepare_for_fresh_capture();
+                    gate = FrameGate::new(fps, 1.0);
+                    first = true;
+                }
                 let (display_id, target_app, working, triggered, urgent) = {
                     let (lock, cv) = &shared.ctrl;
                     let mut guard = lock.lock().unwrap();
@@ -1120,6 +1294,9 @@ fn spawn_capture_thread(
                     )
                 };
                 first = false;
+                if !shared.activity.is_active() {
+                    continue;
+                }
 
                 if let Some(ev) = watcher.poll(target_app.as_deref()) {
                     *shared.latest_event.lock().unwrap() = Some(ev);
@@ -1148,6 +1325,9 @@ fn spawn_capture_thread(
                     Ok(CaptureTick::Frame(raw)) => raw,
                     Err(_) => continue,
                 };
+                if !shared.activity.is_active() {
+                    continue;
+                }
 
                 let ts = shared.start_instant.elapsed().as_secs_f64();
                 let os_rect = raw.os_changed_rect;
@@ -1186,18 +1366,23 @@ fn spawn_capture_thread(
                     });
 
                     let is_bgra = raw.format == PixelFormat::Bgra;
-                    if ocr_bg_enabled {
-                        ocr.submit_frame(send_pixels, send_w, send_h, is_bgra, scaled_changed);
+                    if gate_rect.is_some() {
+                        if ocr_bg_enabled {
+                            ocr.submit_frame(send_pixels, send_w, send_h, is_bgra, scaled_changed);
+                        }
+                        {
+                            let mut slot = shared.latest_raw_for_ocr.lock().unwrap();
+                            *slot = Some(LastFrameForOcr {
+                                pixels: send_pixels.to_vec(),
+                                width: send_w,
+                                height: send_h,
+                                is_bgra,
+                                screen_rect: raw.region,
+                            });
+                        }
                     }
-                    {
-                        let mut slot = shared.latest_raw_for_ocr.lock().unwrap();
-                        *slot = Some(LastFrameForOcr {
-                            pixels: send_pixels.to_vec(),
-                            width: send_w,
-                            height: send_h,
-                            is_bgra,
-                            screen_rect: raw.region,
-                        });
+                    if !shared.activity.is_active() {
+                        continue;
                     }
 
                     let mut framed = Vec::with_capacity(
@@ -1244,13 +1429,58 @@ pub async fn run_client_session(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) -> Result<()> {
     let _ = ensure_per_monitor_dpi_aware();
-    let mut capturer = WinCapturer::with_max_edge(72, config.max_edge);
+    let activity = Arc::clone(&config.activity);
+    let capturer = WinCapturer::with_max_edge(72, config.max_edge);
     let displays = capturer.displays()?;
     let desktop = capturer.virtual_desktop()?;
     let mut active_display: DisplayInfo = displays
         .first()
         .cloned()
         .ok_or_else(|| anyhow!("no display"))?;
+
+    let ocr_worker = Arc::new(OcrWorker::new());
+    let ocr_bg_enabled = std::env::var("FREEFALL_OCR_BG").as_deref() != Ok("0");
+    // COM UIA calls run on spawn_blocking workers and never block the Tokio select loop.
+    let bg_act: SharedBgActuator = Arc::new(Mutex::new(WinBackgroundActuator::with_activity(
+        Arc::clone(&activity),
+    )));
+    if let Ok(bg) = bg_act.lock() {
+        bg.warm_up();
+    }
+    let (_hook_handle, mut interrupt_rx) =
+        start_interrupt_hooks_with_activity(Some(Arc::clone(&activity)))?;
+    let mut voice_mode = String::from("ptt");
+    let shared_cap = Arc::new(SharedCapture {
+        ctrl: (
+            Mutex::new(CaptureControl {
+                display_id: active_display.id,
+                target_app: config.target_app.clone(),
+                working: false,
+                trigger: false,
+                stop: false,
+                urgent: false,
+            }),
+            Condvar::new(),
+        ),
+        latest_wire: Mutex::new(None),
+        latest_event: Mutex::new(None),
+        latest_raw_for_ocr: Mutex::new(None),
+        wire_notify: Notify::new(),
+        changed_seq: std::sync::atomic::AtomicU64::new(0),
+        start_instant: Instant::now(),
+        activity: Arc::clone(&activity),
+    });
+    let cap_thread = spawn_capture_thread(
+        capturer,
+        Arc::clone(&shared_cap),
+        Arc::clone(&ocr_worker),
+        config.fps,
+        ocr_bg_enabled,
+    );
+    let _capture_manager = CaptureThreadManager {
+        shared: Arc::clone(&shared_cap),
+        handle: Some(cap_thread),
+    };
 
     let create = SessionCreateData {
         client: "freefall-win/0.2".into(),
@@ -1272,19 +1502,31 @@ pub async fn run_client_session(
     };
 
     let (handle, mut rx) = SessionClient::connect(&config.url, create).await?;
+    activity.set_locked(is_session_locked());
+    activity.begin_session();
+    let lock_activity = Arc::clone(&activity);
+    let lock_monitor = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(150));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            lock_activity.set_locked(is_session_locked());
+        }
+    });
+    let _activity_guard = SessionActivityGuard {
+        activity: Arc::clone(&activity),
+        lock_monitor,
+    };
     let _ = ui_tx.send(UiBridgeEvent::Connected {
         session_id: handle.session_id.clone(),
         provider: handle.provider.clone(),
     });
-    let _ = ui_tx.send(UiBridgeEvent::WorkspaceStatus(workspace_status_value()));
     let _ = ui_tx.send(UiBridgeEvent::Log(format!(
         "Connected session {} (provider={}, decider={}, mode={})",
         handle.session_id, handle.provider, handle.decider, config.mode
     )));
 
     let mut drive_act = WinDriveActuator;
-    // COM UIA calls run on spawn_blocking workers and never block the Tokio select loop.
-    let bg_act: SharedBgActuator = Arc::new(Mutex::new(WinBackgroundActuator::new()));
     let keep_awake_provider = WinKeepAwake;
     let mut awake_guard: Option<Box<dyn KeepAwakeGuard>> = None;
     let mut held = HeldTracker::default();
@@ -1295,86 +1537,22 @@ pub async fn run_client_session(
     );
     let mut last_ax_targets: HashMap<String, AxTargetBox> = HashMap::new();
     let mut scale_buf: Vec<u8> = Vec::new();
-    let (_hook_handle, mut interrupt_rx) = start_interrupt_hooks()?;
-    let mut voice_mode = String::from("ptt");
-
-    let ocr_worker = Arc::new(OcrWorker::new());
-    let ocr_bg_enabled = std::env::var("FREEFALL_OCR_BG").as_deref() != Ok("0");
-
-    // Send initial frame immediately before handing WinCapturer to the dedicated capture thread.
-    if let Ok(raw) = capturer.capture_raw(active_display.id, config.target_app.as_deref()) {
-        let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
-            .max_edge()
-            .and_then(|m| downscale_4ch_max_edge(&raw.pixels, raw.width, raw.height, m, &mut scale_buf))
-        {
-            (scale_buf.as_slice(), nw, nh)
-        } else {
-            (raw.pixels.as_slice(), raw.width, raw.height)
-        };
-        last_shot = (send_w, send_h);
-        if ocr_bg_enabled {
-            ocr_worker.submit_frame(
-                send_pixels,
-                send_w,
-                send_h,
-                raw.format == PixelFormat::Bgra,
-                None,
-            );
-        }
-        let mut framed = Vec::with_capacity(HEADER_LEN + (send_w as usize * send_h as usize) / 4);
-        framed.resize(HEADER_LEN, 0);
-        if encode_jpeg_append(
-            send_pixels,
-            send_w,
-            send_h,
-            raw.format,
-            capturer.quality(),
-            &mut framed,
-        )
-        .is_ok()
-        {
-            let _ = handle
-                .send_jpeg_framed(
-                    framed,
-                    Some(MediaFrameMetaData {
-                        seq: 0,
-                        display: Some(raw.display_id),
-                        scale: Some(raw.scale),
-                        changed_rect: Some([0, 0, send_w as i32, send_h as i32]),
-                        region: raw.region,
-                        windows: raw.windows,
-                    }),
-                )
-                .await;
+    if activity.is_active() && config.target_app.is_none() {
+        if let Some(raw) = fast_initial_capture(&active_display) {
+            send_initial_frame(
+                &handle,
+                &ocr_worker,
+                ocr_bg_enabled,
+                config.max_edge,
+                72,
+                &mut scale_buf,
+                &mut last_shot,
+                raw,
+            )
+            .await;
         }
     }
-
-    let shared_cap = Arc::new(SharedCapture {
-        ctrl: (
-            Mutex::new(CaptureControl {
-                display_id: active_display.id,
-                target_app: config.target_app.clone(),
-                working: false,
-                trigger: false,
-                stop: false,
-                urgent: false,
-            }),
-            Condvar::new(),
-        ),
-        latest_wire: Mutex::new(None),
-        latest_event: Mutex::new(None),
-        latest_raw_for_ocr: Mutex::new(None),
-        wire_notify: Notify::new(),
-        changed_seq: std::sync::atomic::AtomicU64::new(0),
-        start_instant: Instant::now(),
-    });
-    let _cap_thread = spawn_capture_thread(
-        capturer,
-        Arc::clone(&shared_cap),
-        Arc::clone(&ocr_worker),
-        config.fps,
-        ocr_bg_enabled,
-    );
+    let _ = ui_tx.send(UiBridgeEvent::WorkspaceStatus(workspace_status_value()));
 
     if let Some(prompt) = config.initial_text.as_deref() {
         if !prompt.trim().is_empty() {
@@ -1390,11 +1568,13 @@ pub async fn run_client_session(
     loop {
         tokio::select! {
             _ = shared_cap.wire_notify.notified() => {
-                let win_ev = shared_cap.latest_event.lock().unwrap().take();
-                if let Some((kind, title, exe)) = win_ev {
-                    let _ = handle.send_window_event(&kind, &title, &exe).await;
+                if shared_cap.activity.is_active() {
+                    let win_ev = shared_cap.latest_event.lock().unwrap().take();
+                    if let Some((kind, title, exe)) = win_ev {
+                        let _ = handle.send_window_event(&kind, &title, &exe).await;
+                    }
+                    flush_latest_wire(&shared_cap, &handle, &ui_tx, &mut last_shot, &mut last_cap_ms).await;
                 }
-                flush_latest_wire(&shared_cap, &handle, &ui_tx, &mut last_shot, &mut last_cap_ms).await;
             }
             Some(intr) = interrupt_rx.recv() => {
                 // In background/dry-run mode the agent does not drive the user's
@@ -1574,7 +1754,12 @@ pub async fn run_client_session(
                             let _ = ui_tx.send(UiBridgeEvent::Label(label));
                         }
                         BrainEvent::Commands { cmds, .. } => {
-                            let mapping = DisplayMapping {
+                            let mapping = freefall_win_sys::displays::cached_display_mapping(
+                                active_display.id,
+                                last_shot.0,
+                                last_shot.1,
+                            )
+                            .unwrap_or_else(|| DisplayMapping {
                                 display_id: active_display.id,
                                 origin_x: active_display.origin[0],
                                 origin_y: active_display.origin[1],
@@ -1583,10 +1768,25 @@ pub async fn run_client_session(
                                 scale: active_display.scale,
                                 shot_w: last_shot.0.max(1),
                                 shot_h: last_shot.1.max(1),
-                            };
+                            });
                             let mut results = Vec::with_capacity(cmds.len());
                             let mut any_input = false;
                             for cmd in cmds {
+                                if !activity.is_active() {
+                                    let _ = ui_tx.send(UiBridgeEvent::Log(format!(
+                                        "{} skipped: session locked or paused",
+                                        cmd.cmd_id
+                                    )));
+                                    results.push(CommandResultItem {
+                                        cmd_id: cmd.cmd_id,
+                                        at: unix_ts_now(),
+                                        ok: false,
+                                        error: "session locked or paused".into(),
+                                        elapsed_ms: Some(0.0),
+                                        aborted: Some(true),
+                                    });
+                                    continue;
+                                }
                                 let mode = cmd.mode.as_deref().unwrap_or(&config.mode);
                                 let _ = ui_tx.send(UiBridgeEvent::Log(format!("[{mode}] {}", cmd.line)));
                                 let step_started = Instant::now();
@@ -2359,7 +2559,9 @@ pub async fn run_client_session(
                                 }
                                 "set_display" => {
                                     let did = display_id.unwrap_or(1);
-                                    if let Some(found) = displays.iter().find(|d| d.id == did).cloned() {
+                                    let current = freefall_win_sys::displays::cached_displays()
+                                        .unwrap_or_else(|_| displays.clone());
+                                    if let Some(found) = current.iter().find(|d| d.id == did).cloned() {
                                         active_display = found;
                                         shared_cap.set_display_id(did);
                                         Ok(json!({ "display_id": did }))
@@ -2937,6 +3139,180 @@ mod tests {
             compute_window_diff(&before, &before),
             json!({ "opened": [], "closed": [] })
         );
+    }
+
+    struct MockCaptureSource {
+        frames: Arc<std::sync::atomic::AtomicU64>,
+        fresh_calls: Arc<std::sync::atomic::AtomicU64>,
+        marker: Arc<Mutex<u8>>,
+    }
+
+    impl CaptureSource for MockCaptureSource {
+        fn capture_raw_tick(&mut self, display_id: u32, _target_app: Option<&str>) -> Result<CaptureTick> {
+            self.frames.fetch_add(1, Ordering::Relaxed);
+            let marker = *self.marker.lock().unwrap();
+            Ok(CaptureTick::Frame(RawFrame {
+                width: 16,
+                height: 16,
+                format: PixelFormat::Bgra,
+                pixels: vec![marker; 16 * 16 * 4],
+                display_id,
+                scale: 1.0,
+                region: Some([0, 0, 16, 16]),
+                windows: Some(Vec::new()),
+                os_changed_rect: None,
+            }))
+        }
+
+        fn capture_hwnd_raw(&mut self, _hwnd: isize) -> Result<RawFrame> {
+            Err(anyhow!("not used"))
+        }
+
+        fn max_edge(&self) -> Option<u32> {
+            None
+        }
+
+        fn quality(&self) -> u8 {
+            72
+        }
+
+        fn prepare_for_fresh_capture(&mut self) {
+            self.fresh_calls.fetch_add(1, Ordering::Relaxed);
+            *self.marker.lock().unwrap() = 77;
+        }
+    }
+
+    fn mock_shared_capture(activity: Arc<ActivityGate>) -> Arc<SharedCapture> {
+        Arc::new(SharedCapture {
+            ctrl: (
+                Mutex::new(CaptureControl {
+                    display_id: 1,
+                    target_app: None,
+                    working: false,
+                    trigger: false,
+                    stop: false,
+                    urgent: false,
+                }),
+                Condvar::new(),
+            ),
+            latest_wire: Mutex::new(None),
+            latest_event: Mutex::new(None),
+            latest_raw_for_ocr: Mutex::new(None),
+            wire_notify: Notify::new(),
+            changed_seq: std::sync::atomic::AtomicU64::new(0),
+            start_instant: Instant::now(),
+            activity,
+        })
+    }
+
+    fn wait_for(predicate: impl Fn() -> bool, timeout: Duration) -> Option<Duration> {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if predicate() {
+                return Some(started.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        predicate().then(|| started.elapsed())
+    }
+
+    #[test]
+    fn no_session_pauses_capture_until_connected_then_resumes_within_bound() {
+        let activity = Arc::new(ActivityGate::new());
+        let shared = mock_shared_capture(Arc::clone(&activity));
+        let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let fresh_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let handle = spawn_capture_thread(
+            MockCaptureSource {
+                frames: Arc::clone(&frames),
+                fresh_calls,
+                marker: Arc::new(Mutex::new(11)),
+            },
+            Arc::clone(&shared),
+            Arc::new(OcrWorker::new()),
+            30.0,
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(frames.load(Ordering::Relaxed), 0, "capture must pause without a hub session");
+        assert_eq!(shared.changed_seq.load(Ordering::Acquire), 0);
+
+        activity.set_session_connected(true);
+        let elapsed = wait_for(
+            || shared.changed_seq.load(Ordering::Acquire) > 0,
+            Duration::from_millis(1000),
+        )
+        .expect("connect must deliver a captured frame within 1s");
+        assert!(elapsed < Duration::from_millis(1000));
+        shared.stop();
+        handle.join().expect("capture thread exits");
+    }
+
+    #[test]
+    fn unlock_resumes_capture_with_a_fresh_frame_within_bound() {
+        let activity = Arc::new(ActivityGate::new());
+        activity.set_session_connected(true);
+        let shared = mock_shared_capture(Arc::clone(&activity));
+        let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let fresh_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let handle = spawn_capture_thread(
+            MockCaptureSource {
+                frames: Arc::clone(&frames),
+                fresh_calls: Arc::clone(&fresh_calls),
+                marker: Arc::new(Mutex::new(11)),
+            },
+            Arc::clone(&shared),
+            Arc::new(OcrWorker::new()),
+            30.0,
+            false,
+        );
+        assert!(
+            wait_for(
+                || shared.changed_seq.load(Ordering::Acquire) > 0,
+                Duration::from_millis(1000)
+            )
+            .is_some(),
+            "initial active session captures a frame"
+        );
+
+        activity.set_locked(true);
+        assert!(
+            wait_for(
+                || shared.latest_wire.lock().unwrap().is_none(),
+                Duration::from_millis(1000)
+            )
+            .is_some(),
+            "lock must pause capture and clear queued stale frames"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let frames_while_locked = frames.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            frames.load(Ordering::Relaxed),
+            frames_while_locked,
+            "no capture ticks may run while locked"
+        );
+
+        let before_resume = shared.changed_seq.load(Ordering::Acquire);
+        activity.set_locked(false);
+        let resumed_at = Instant::now();
+        let elapsed = wait_for(
+            || shared.changed_seq.load(Ordering::Acquire) > before_resume,
+            Duration::from_millis(1000),
+        )
+        .expect("unlock must deliver a frame within 1s");
+        assert!(resumed_at.elapsed() < Duration::from_millis(1000));
+        assert_eq!(fresh_calls.load(Ordering::Relaxed), 1, "resume must reset capture caches");
+        let raw = shared
+            .latest_raw_for_ocr
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("fresh frame retained for OCR/click checks");
+        assert_eq!(raw.pixels[0], 77, "first frame after unlock must be freshly captured");
+        assert!(elapsed < Duration::from_millis(1000));
+        shared.stop();
+        handle.join().expect("capture thread exits");
     }
 }
 

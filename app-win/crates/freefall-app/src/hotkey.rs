@@ -240,12 +240,14 @@ fn key_satisfies(required: PttKey, held: PttKey) -> bool {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
     use std::sync::{Mutex, OnceLock};
     use std::thread::JoinHandle;
     use std::time::Instant;
 
     use freefall_core::safety::is_our_injected_event;
+    use freefall_core::activity::ActivityGate;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_CONTROL, VK_ESCAPE, VK_F9, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
@@ -265,6 +267,7 @@ mod platform {
         state: PttHotkeyState,
         tx: Sender<HotkeyEvent>,
         started: Instant,
+        activity: Option<Arc<ActivityGate>>,
     }
 
     static HOTKEY_RUNTIME: OnceLock<Mutex<Option<HookRuntime>>> = OnceLock::new();
@@ -326,6 +329,9 @@ mod platform {
         let suppress = match runtime_slot().lock() {
             Ok(mut guard) => match guard.as_mut() {
                 Some(runtime) => {
+                    if runtime.activity.as_ref().is_some_and(|gate| !gate.is_active()) {
+                        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+                    }
                     let now_ms = runtime.started.elapsed().as_millis() as u64;
                     let outcome = runtime.state.on_key_event(key, down, now_ms);
                     for event in outcome.events {
@@ -345,6 +351,7 @@ mod platform {
     }
 
     fn hook_thread_main(init_tx: SyncSender<Result<u32, String>>) {
+        let _boost = freefall_win_sys::thread_priority::boost_input_thread();
         unsafe {
             let thread_id = GetCurrentThreadId();
             let mut msg = MSG::default();
@@ -381,6 +388,13 @@ mod platform {
     impl PttHotkeyHook {
         /// Start the low-level hook and return the handle plus the event channel.
         pub fn start(config: HotkeyConfig) -> Result<(Self, Receiver<HotkeyEvent>)> {
+            Self::start_with_activity(config, None)
+        }
+
+        pub fn start_with_activity(
+            config: HotkeyConfig,
+            activity: Option<Arc<ActivityGate>>,
+        ) -> Result<(Self, Receiver<HotkeyEvent>)> {
             let (tx, rx) = mpsc::channel::<HotkeyEvent>();
             {
                 let mut slot = runtime_slot()
@@ -393,6 +407,7 @@ mod platform {
                     state: PttHotkeyState::new(config),
                     tx,
                     started: Instant::now(),
+                    activity,
                 });
             }
 
@@ -465,6 +480,15 @@ mod platform {
 
     impl PttHotkeyHook {
         pub fn start(_config: HotkeyConfig) -> Result<(Self, Receiver<HotkeyEvent>)> {
+            Err(anyhow::anyhow!(
+                "PTT hotkey hook is only supported on Windows"
+            ))
+        }
+
+        pub fn start_with_activity(
+            _config: HotkeyConfig,
+            _activity: Option<std::sync::Arc<freefall_core::activity::ActivityGate>>,
+        ) -> Result<(Self, Receiver<HotkeyEvent>)> {
             Err(anyhow::anyhow!(
                 "PTT hotkey hook is only supported on Windows"
             ))

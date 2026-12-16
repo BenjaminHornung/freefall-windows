@@ -494,6 +494,16 @@ mod platform {
     }
 
     impl PcmMicCapture {
+        /// Loads winmm.dll in the background so the first real device open is
+        /// not serialized behind driver resolution during cold start.
+        pub fn prewarm() {
+            let _ = std::thread::Builder::new()
+                .name("freefall-mic-prewarm".to_string())
+                .spawn(|| {
+                    let _ = WinmmApi::load();
+                });
+        }
+
         /// Open the default capture device and start emitting 20 ms PCM chunks.
         pub fn start() -> Result<(Self, Receiver<Vec<u8>>)> {
             let api = WinmmApi::load()?;
@@ -545,6 +555,8 @@ mod platform {
     pub struct PcmMicCapture;
 
     impl PcmMicCapture {
+        pub fn prewarm() {}
+
         pub fn start() -> Result<(Self, Receiver<Vec<u8>>)> {
             Err(anyhow::anyhow!(
                 "microphone capture is only supported on Windows"

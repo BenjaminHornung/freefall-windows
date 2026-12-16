@@ -1226,6 +1226,7 @@ mod platform {
     const WM_APP_DEMO: u32 = WM_APP + 52;
     const WM_APP_SHUTDOWN: u32 = WM_APP + 53;
     const WM_APP_DRIVE_BORDER: u32 = WM_APP + 54;
+    const WM_APP_PAUSED: u32 = WM_APP + 55;
     const DRIVE_BORDER_THICKNESS: i32 = 5;
     const TIMER_ANIM_ID: usize = 1;
     const TIMER_INTERVAL_MS: u32 = 16;
@@ -1248,15 +1249,19 @@ mod platform {
         animator: Mutex<OverlayAnimator>,
         shutdown: AtomicBool,
         hud_hwnd: AtomicIsize,
+        paused: AtomicBool,
+        refresh_count: std::sync::atomic::AtomicU64,
     }
 
     impl OverlayShared {
-        fn new() -> Self {
+        fn new(paused: bool) -> Self {
             Self {
                 origin: Instant::now(),
                 animator: Mutex::new(OverlayAnimator::new()),
                 shutdown: AtomicBool::new(false),
                 hud_hwnd: AtomicIsize::new(0),
+                paused: AtomicBool::new(paused),
+                refresh_count: std::sync::atomic::AtomicU64::new(0),
             }
         }
 
@@ -1322,6 +1327,16 @@ mod platform {
 
     impl OverlayThreadUi {
         fn refresh(&mut self) -> Result<()> {
+            if self.shared.paused.load(Ordering::Acquire) {
+                if self.timer_active {
+                    unsafe {
+                        let _ = KillTimer(self.hud_hwnd, TIMER_ANIM_ID);
+                    }
+                    self.timer_active = false;
+                }
+                return Ok(());
+            }
+            self.shared.refresh_count.fetch_add(1, Ordering::Relaxed);
             let now = self.shared.now_ms();
             if self.demo.is_some() {
                 self.advance_demo(now);
@@ -1359,6 +1374,34 @@ mod platform {
                 self.timer_active = false;
             }
             Ok(())
+        }
+
+        fn set_paused(&mut self, paused: bool) {
+            if self.shared.paused.load(Ordering::Acquire) == paused {
+                return;
+            }
+            self.shared.paused.store(paused, Ordering::Release);
+            if paused {
+                if self.timer_active {
+                    unsafe {
+                        let _ = KillTimer(self.hud_hwnd, TIMER_ANIM_ID);
+                    }
+                    self.timer_active = false;
+                }
+                self.hide_effect_window();
+                self.hide_ink_window();
+                if self.hud_visible {
+                    unsafe {
+                        let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
+                    }
+                    self.hud_visible = false;
+                }
+            } else {
+                self.last_hud_key = None;
+                if let Err(err) = self.refresh() {
+                    tracing::warn!("freefall overlay resume refresh failed: {err:#}");
+                }
+            }
         }
 
         fn render_effects(&mut self, snapshot: &OverlayAnimator, now_ms: u64) -> Result<()> {
@@ -1600,14 +1643,14 @@ mod platform {
             if !active {
                 return;
             }
-            let displays = freefall_win_sys::displays::enumerate_display_details()
+            let displays = freefall_win_sys::displays::cached_display_details()
                 .unwrap_or_default();
             let monitors: Vec<[i32; 4]> = if displays.is_empty() {
                 let wa = primary_work_area();
                 vec![[wa[0], wa[1], (wa[2] - wa[0]).max(1), (wa[3] - wa[1]).max(1)]]
             } else {
                 displays
-                    .into_iter()
+                    .iter()
                     .map(|d| [d.left, d.top, d.width_px.max(1), d.height_px.max(1)])
                     .collect()
             };
@@ -2380,6 +2423,20 @@ mod platform {
                 let _ = with_thread_ui(|ui| ui.set_drive_border(active));
                 LRESULT(0)
             }
+            WM_APP_PAUSED => {
+                let paused = wparam.0 != 0;
+                let _ = with_thread_ui(|ui| ui.set_paused(paused));
+                LRESULT(0)
+            }
+            0x007E | 0x02E0 => {
+                freefall_win_sys::displays::invalidate_display_cache();
+                let _ = with_thread_ui(|ui| {
+                    if let Err(err) = ui.refresh() {
+                        tracing::warn!("freefall overlay display refresh failed: {err:#}");
+                    }
+                });
+                LRESULT(0)
+            }
             WM_APP_SHUTDOWN => {
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -2435,15 +2492,19 @@ mod platform {
 
     impl OverlayManager {
         pub fn new(enabled: bool) -> Result<Self> {
+            Self::with_paused(enabled, false)
+        }
+
+        pub fn with_paused(enabled: bool, paused: bool) -> Result<Self> {
             if !enabled {
                 return Ok(Self {
-                    shared: Arc::new(OverlayShared::new()),
+                    shared: Arc::new(OverlayShared::new(paused)),
                     thread: Mutex::new(None),
                     enabled: false,
                 });
             }
 
-            let shared = Arc::new(OverlayShared::new());
+            let shared = Arc::new(OverlayShared::new(paused));
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let thread_shared = Arc::clone(&shared);
             let handle = thread::Builder::new()
@@ -2549,6 +2610,35 @@ mod platform {
             }
         }
 
+        /// Pauses every overlay render/timer while no hub session is connected
+        /// or the interactive session is locked; resume repaints immediately.
+        pub fn set_paused(&self, paused: bool) {
+            if !self.enabled || self.shared.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let raw = self.shared.hud_hwnd.load(Ordering::SeqCst);
+            if raw == 0 {
+                return;
+            }
+            let hwnd = HWND(raw as usize as *mut c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_APP_PAUSED,
+                    WPARAM(if paused { 1 } else { 0 }),
+                    LPARAM(0),
+                );
+            }
+        }
+
+        pub fn is_paused(&self) -> bool {
+            self.shared.paused.load(Ordering::Acquire)
+        }
+
+        pub fn render_count(&self) -> u64 {
+            self.shared.refresh_count.load(Ordering::Relaxed)
+        }
+
         pub fn shutdown(&self) {
             if !self.enabled {
                 return;
@@ -2600,6 +2690,36 @@ mod platform {
                     .expect("GetWindowDisplayAffinity query");
             }
             assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
+            manager.shutdown();
+        }
+
+        #[test]
+        fn paused_overlay_does_not_render_or_tick_until_resumed() {
+            let manager =
+                OverlayManager::with_paused(true, true).expect("create paused overlay manager");
+            manager.set_status("Thinking", OverlayBuddyState::Thinking);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(manager.is_paused());
+            assert_eq!(manager.render_count(), 0, "paused overlay must not render");
+
+            manager.set_paused(false);
+            let started = std::time::Instant::now();
+            while manager.render_count() == 0
+                && started.elapsed() < std::time::Duration::from_millis(1000)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(manager.render_count() > 0, "resume must repaint immediately");
+
+            manager.set_paused(true);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let paused_count = manager.render_count();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(
+                manager.render_count(),
+                paused_count,
+                "paused overlay must stop its animation timer"
+            );
             manager.shutdown();
         }
 
@@ -2689,6 +2809,10 @@ mod platform {
 
     impl OverlayManager {
         pub fn new(enabled: bool) -> Result<Self> {
+            Self::with_paused(enabled, false)
+        }
+
+        pub fn with_paused(enabled: bool, _paused: bool) -> Result<Self> {
             Ok(Self {
                 enabled,
                 clock: Instant::now(),
@@ -2766,6 +2890,16 @@ mod platform {
         }
 
         pub fn set_drive_border(&self, _active: bool) {}
+
+        pub fn set_paused(&self, _paused: bool) {}
+
+        pub fn is_paused(&self) -> bool {
+            false
+        }
+
+        pub fn render_count(&self) -> u64 {
+            0
+        }
 
         pub fn shutdown(&self) {
             let mut state = self
