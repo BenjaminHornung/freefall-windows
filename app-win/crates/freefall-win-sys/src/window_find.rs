@@ -300,6 +300,73 @@ fn augment_launch_args_for_position(
     out
 }
 
+#[cfg(windows)]
+fn lookup_app_path_in_registry(exe_name: &str) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+
+    let subkey = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}");
+    let subkey_w: Vec<u16> = std::ffi::OsStr::new(&subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = [0u16; 1024];
+        let mut bytes = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR::null(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if status == ERROR_SUCCESS && bytes >= 2 {
+            let units = (bytes as usize / 2).saturating_sub(1);
+            let raw = OsString::from_wide(&buf[..units]).to_string_lossy().into_owned();
+            let cleaned = raw.trim().trim_matches('"').to_string();
+            if !cleaned.is_empty() && std::path::Path::new(&cleaned).exists() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves short app names like `"excel"` or `"excel.exe"` via Windows App Paths
+/// so `CreateProcessW` finds Office/browser binaries even when they are not on `PATH`.
+pub fn resolve_launch_exe(exe: &str) -> String {
+    let trimmed = exe.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || std::path::Path::new(trimmed).exists()
+    {
+        return trimmed.to_string();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(found) = lookup_app_path_in_registry(trimmed) {
+            return found;
+        }
+        if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+            let with_exe = format!("{trimmed}.exe");
+            if let Some(found) = lookup_app_path_in_registry(&with_exe) {
+                return found;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
     launch_app_at(exe, args, background, None)
 }
@@ -310,7 +377,8 @@ pub fn launch_app_at(
     background: bool,
     position: Option<(i32, i32, i32, i32)>,
 ) -> Result<u32> {
-    let trimmed = exe.trim();
+    let resolved = resolve_launch_exe(exe);
+    let trimmed = resolved.trim();
     anyhow::ensure!(!trimmed.is_empty(), "exe must not be empty");
     let effective_args = augment_launch_args_for_position(trimmed, args, position);
     #[cfg(windows)]
