@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from ..config import load_config
 from ..server import Session, socket_path
 from ..server.ipc import open_control_connection
+from ..server.lease import BusyVoiceError
 
 Mode = Literal["dry-run", "background", "drive"]
 
@@ -53,6 +54,8 @@ class Decision(BaseModel):
 class Bridge:
     def __init__(self):
         self.local = None
+        self._voice_ledger_seq = 0
+        self.is_shared_hub = False
 
     async def close(self):
         if self.local:
@@ -75,11 +78,18 @@ class Bridge:
                 response = json.loads(await reader.readline())
             finally:
                 writer.close()
+            if isinstance(response, dict) and not response.get("offline"):
+                self.is_shared_hub = True
             if "error" in response:
-                raise ValueError(response["error"])
+                message = response["error"]
+                if isinstance(message, str) and message.startswith("busy_voice"):
+                    reason = message.partition(":")[2].strip() or message
+                    raise BusyVoiceError(reason)
+                raise ValueError(message)
             if "value" in response:
                 await self.close()
                 return response["value"]
+        self.is_shared_hub = False
         if not self.local:
             cfg = load_config()
             self.local = Session(cfg)
@@ -91,8 +101,14 @@ class Bridge:
         return await self.local.call(op, **args)
 
 
+def is_shared_hub(bridge=None) -> bool:
+    """True when this bridge or session talks to a running shared hub session."""
+    return bool(getattr(bridge, "is_shared_hub", False))
+
+
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     bridge = bridge or Bridge()
+    observe_cursor = 0
 
     @asynccontextmanager
     async def lifespan(server):
@@ -122,8 +138,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         max_edge: int | None = None,
         mode: Literal["image", "text", "auto"] = "image",
         fresh: bool = False,
+        since: int | None = None,
     ):
-        """Return the latest frame in image, text, or auto mode (text omits the JPEG and returns UIA/OCR diffs and window list; auto adds a compact JPEG only when UIA+OCR are empty)."""
+        """Return the latest frame in image, text, or auto mode plus unread voice_events/ledger_seq (text omits the JPEG and returns UIA/OCR diffs and window list; auto adds a compact JPEG only when UIA+OCR are empty)."""
+        nonlocal observe_cursor
         t0 = time.perf_counter()
         data = await bridge.call(
             "observe",
@@ -138,6 +156,35 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         )
         if not isinstance(data, dict):
             data = {"value": data}
+        has_bridge_cursor = hasattr(bridge, "_voice_ledger_seq")
+        current_cursor = int(getattr(bridge, "_voice_ledger_seq", 0) or 0) if has_bridge_cursor else observe_cursor
+        cursor = max(0, int(since)) if since is not None else current_cursor
+        try:
+            page = await bridge.call("ledger", since=cursor, limit=200)
+        except Exception:
+            page = {"entries": [], "seq": cursor}
+        if not isinstance(page, dict):
+            page = {"entries": [], "seq": cursor}
+        raw_entries = page.get("entries")
+        if not isinstance(raw_entries, list):
+            raw_entries = []
+        data["voice_events"] = [
+            entry
+            for entry in raw_entries
+            if isinstance(entry, dict)
+            and (entry.get("source") == "voice" or entry.get("kind") == "handoff")
+        ]
+        ledger_seq = page.get("seq", page.get("latest_seq", cursor))
+        try:
+            ledger_seq = max(0, int(ledger_seq))
+        except (TypeError, ValueError):
+            ledger_seq = cursor
+        data["ledger_seq"] = ledger_seq
+        next_cursor = max(current_cursor, ledger_seq)
+        if has_bridge_cursor:
+            bridge._voice_ledger_seq = next_cursor
+        else:
+            observe_cursor = next_cursor
         timings = data.get("timings")
         if not isinstance(timings, dict):
             timings = {}
@@ -148,6 +195,21 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         if jpeg:
             content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return content
+
+    @m.resource(
+        "freefall://activity",
+        name="activity",
+        description="Recent shared activity ledger entries (voice, MCP, tasks).",
+        mime_type="application/json",
+    )
+    async def freefall_activity() -> str:
+        try:
+            page = await bridge.call("ledger", since=0, limit=200)
+        except Exception as exc:
+            page = {"entries": [], "seq": 0, "offline": True, "error": str(exc)[:200]}
+        if not isinstance(page, dict):
+            page = {"entries": [], "seq": 0}
+        return json.dumps(page)
 
     @m.tool()
     async def freefall_run_task(

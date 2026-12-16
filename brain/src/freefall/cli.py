@@ -907,6 +907,11 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
+    ledger = sub.add_parser("ledger", help="read recent voice/activity ledger entries")
+    ledger.add_argument("--since", type=int, default=0)
+    ledger.add_argument("--format", choices=["json", "md"], default="json")
+    ledger.add_argument("--limit", type=int, default=50)
+    ledger.set_defaults(func=cmd_ledger)
     w = sub.add_parser("workspace", help="manage parallel Windows VDD and PiP workspaces")
     w.add_argument("op", nargs="?", default="status", choices=["status", "pip-open", "pip-close", "unpark", "vdd"],
                    help="workspace operation (default: status)")
@@ -968,6 +973,62 @@ def cmd_serve(args):
 def cmd_mcp(args):
     from .mcp import run
     run(args.http)
+
+
+async def _query_ledger(since: int = 0, limit: int = 50) -> dict:
+    from .server import socket_path
+    from .server.ipc import open_control_connection
+
+    offline = {"entries": [], "seq": 0, "offline": True}
+    path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
+    try:
+        reader, writer, token = await open_control_connection(path)
+    except Exception:
+        return offline
+    try:
+        payload = {"op": "ledger", "since": int(since), "limit": int(limit)}
+        if token is not None:
+            payload["token"] = token
+        writer.write(json.dumps(payload).encode() + b"\n")
+        await writer.drain()
+        raw = await reader.readline()
+        response = json.loads(raw) if raw else {}
+    except Exception:
+        return offline
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+    if not isinstance(response, dict) or response.get("offline"):
+        return offline
+    if "error" in response:
+        return {"entries": [], "seq": 0, "offline": False, "error": response["error"]}
+    value = response.get("value")
+    if isinstance(value, dict):
+        value.setdefault("entries", [])
+        value.setdefault("seq", 0)
+        return value
+    return {"entries": [], "seq": 0}
+
+
+def cmd_ledger(args) -> int:
+    from .server.ledger import format_markdown
+
+    try:
+        data = asyncio.run(_query_ledger(args.since, args.limit))
+    except Exception:
+        data = {"entries": [], "seq": 0, "offline": True}
+    entries = data.get("entries") if isinstance(data, dict) else []
+    if not isinstance(entries, list):
+        entries = []
+    if getattr(args, "format", "json") == "md":
+        text = format_markdown(entries)
+        if text:
+            print(text)
+    else:
+        print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+    return 0
 
 
 def _format_workspace_status(status) -> str:
