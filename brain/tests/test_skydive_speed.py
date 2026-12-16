@@ -264,14 +264,21 @@ def test_observe_text_and_auto_modes_with_diffs_and_timings():
         assert max(img.size) <= 1024
         assert meta_empty["width"] == img.width and meta_empty["height"] == img.height
 
-        # default mode remains image + metadata (backward compatible)
+        # default mode is now text-first ("auto") when UIA+OCR are present,
+        # while explicit mode="image" continues to return JPEG + metadata.
         ws.elements = [element]
         ws.ocr_lines = [{"text": "Apply", "x": 12, "y": 22, "w": 45, "h": 18}]
         res_default = await obs_fn()
-        assert len(res_default) == 2 and res_default[1].mimeType == "image/jpeg"
+        assert len(res_default) == 1
         meta_default = json.loads(res_default[0].text)
-        assert (meta_default["width"], meta_default["height"]) == (1600, 1200)
+        assert meta_default["observe_mode"] == "auto" and meta_default["image_included"] is False
         assert meta_default["timings"]["total_ms"] >= 0
+
+        res_image = await obs_fn(mode="image")
+        assert len(res_image) == 2 and res_image[1].mimeType == "image/jpeg"
+        meta_image = json.loads(res_image[0].text)
+        assert (meta_image["width"], meta_image["height"]) == (1600, 1200)
+        assert meta_image["timings"]["total_ms"] >= 0
 
         # freefall_ui tree forwards fresh and returns timings
         ui_fn = mcp._tool_manager._tools["freefall_ui"].fn

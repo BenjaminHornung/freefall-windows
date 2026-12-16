@@ -57,29 +57,88 @@ def _match_ui(elements: list[dict], needle: str, *, target_id: str | None = None
     return None
 
 
+async def _locate_via_grounder(session, label: str) -> tuple[int, int] | None:
+    """Ask the local 1-shot grounder (Deixis-0.8B / Holo) for (x, y) without dispatching."""
+    pointer = session.pointer()
+    if pointer is None:
+        return None
+    ground = getattr(pointer, "ground", pointer)
+    if not callable(getattr(ground, "point", None)):
+        return None
+    found: list[tuple[int, int]] = []
+
+    async def _capture(line: str) -> bool:
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] in ("click", "double"):
+            try:
+                found.append((int(parts[1]), int(parts[2])))
+                return True
+            except ValueError:
+                return False
+        return False
+
+    try:
+        res = await ground.point(
+            f'Click "{label}"',
+            frames=session.ring,
+            dispatch=_capture,
+        )
+    except Exception:
+        return None
+    if getattr(res, "status", None) == "done" and found:
+        return found[0]
+    return None
+
+
+async def _ocr_center(session, needle: str) -> tuple[int, int] | None:
+    res = await session.ocr_query(query=needle)
+    low = needle.strip().lower()
+    el = next(
+        (
+            line
+            for line in ((res or {}).get("lines") or [])
+            if isinstance(line, dict) and low in str(line.get("text", "")).lower()
+        ),
+        None,
+    )
+    return _center(el) if isinstance(el, dict) else None
+
+
 async def _resolve_semantic(session, target_value) -> tuple[int, int] | None:
+    """Self-healing semantic resolver: UIA -> OCR -> local Deixis-0.8B grounder."""
     if not isinstance(target_value, Target):
         return None
     if target_value.kind == "ui_id":
         elements = await session.ax_query() or []
         el = _match_ui(elements, "", target_id=target_value.value)
-    elif target_value.kind == "ui":
+        return _center(el) if isinstance(el, dict) else None
+    if target_value.kind == "ui":
         elements = await session.ax_query() or []
         el = _match_ui(elements, target_value.value)
-    elif target_value.kind == "text":
-        res = await session.ocr_query(query=target_value.value)
-        needle = target_value.value.strip().lower()
-        el = next(
-            (
-                line
-                for line in ((res or {}).get("lines") or [])
-                if isinstance(line, dict) and needle in str(line.get("text", "")).lower()
-            ),
-            None,
-        )
-    else:
-        return None
-    return _center(el) if isinstance(el, dict) else None
+        if isinstance(el, dict):
+            pt = _center(el)
+            if pt is not None:
+                return pt
+        # Fallback 1: offline Windows OCR (zero GPU, ~25 ms).
+        pt = await _ocr_center(session, target_value.value)
+        if pt is not None:
+            return pt
+        # Fallback 2: local 1-shot grounder (Deixis-0.8B ~150 ms, zero cloud tokens).
+        return await _locate_via_grounder(session, target_value.value)
+    if target_value.kind == "text":
+        pt = await _ocr_center(session, target_value.value)
+        if pt is not None:
+            return pt
+        # Fallback 1: UIA element title/value.
+        elements = await session.ax_query() or []
+        el = _match_ui(elements, target_value.value)
+        if isinstance(el, dict):
+            pt = _center(el)
+            if pt is not None:
+                return pt
+        # Fallback 2: local 1-shot grounder (Deixis-0.8B).
+        return await _locate_via_grounder(session, target_value.value)
+    return None
 
 
 async def _expect_matches(session, target_value, *, ocr: bool = True) -> bool:

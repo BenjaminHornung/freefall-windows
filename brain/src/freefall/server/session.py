@@ -21,7 +21,12 @@ from .._jpeg import jpeg_size
 from .._win32 import KeepAwake
 from ..audio.stt import make_stt
 from ..brain import BrainConfig
-from ..capture.annotate import crop_zoom_jpeg, draw_set_of_mark, format_ui_tree_compact
+from ..capture.annotate import (
+    compute_diff_crop,
+    crop_zoom_jpeg,
+    draw_set_of_mark,
+    format_ui_tree_compact,
+)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..decide import Question, get_decider
@@ -332,6 +337,7 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self._last_ui_snapshot: list[dict] | None = None
+        self._last_observed_jpeg: bytes | None = None
         self._last_ocr_lines: list[dict] | None = None
         self.guard_refresh = None
         self.guard_stopped = False
@@ -1828,19 +1834,78 @@ class Session:
                 crop = args.get("crop")
                 zoom = float(args.get("zoom") or 1.0)
                 max_edge = args.get("max_edge")
-                quality = int(args.get("quality") or 78)
+                quality = int(args.get("quality") or 68)
                 annotate_ui = bool(args.get("annotate_ui"))
                 include_ui_tree = bool(args.get("include_ui_tree"))
                 include_ocr = bool(args.get("include_ocr"))
                 view_mode = str(args.get("mode") or "image").lower()
-                if view_mode not in ("image", "text", "auto"):
+                if view_mode not in ("image", "text", "auto", "diff"):
                     raise ValueError(f"unknown observe mode {view_mode!r}")
+                diff_baseline = args.get("diff_baseline")
                 fresh = bool(args.get("fresh", False))
                 if fresh:
                     self.fresh_after = None
                     self._voice_fresh_after = None
                     self.lease.note_fresh_observe()
                 timings: dict[str, float] = {}
+
+                if view_mode == "diff":
+                    baseline = diff_baseline if isinstance(diff_baseline, (bytes, bytearray)) else self._last_observed_jpeg
+                    t_img = self.clock.now()
+                    diff_rect, unchanged = compute_diff_crop(
+                        bytes(baseline) if baseline is not None else None,
+                        f.jpeg,
+                        changed_rect=f.meta.get("changed_rect") if diff_baseline is None else None,
+                    )
+                    out = dict(
+                        width=f.width,
+                        height=f.height,
+                        full_width=f.width,
+                        full_height=f.height,
+                        seq=f.seq,
+                        label=self.status,
+                        mode=self.mode,
+                        observe_mode="diff",
+                        unchanged=unchanged,
+                        diff_crop=False,
+                        image_included=False,
+                        tasks=self._recent_tasks(),
+                    )
+                    if not unchanged:
+                        edge = int(max_edge) if max_edge is not None else None
+                        encode_crop = diff_rect if diff_rect is not None else [0, 0, f.width, f.height]
+                        jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+                            f.jpeg,
+                            crop=encode_crop,
+                            zoom=zoom,
+                            max_edge=edge,
+                            quality=min(quality, 68),
+                        )
+                        out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
+                        out["width"], out["height"] = out_w, out_h
+                        out["image_included"] = True
+                        if diff_rect is not None:
+                            out["diff_crop"] = True
+                            out["crop_rect"] = diff_rect
+                            out["coord_note"] = (
+                                "click coordinates use full_width x full_height "
+                                "(add crop_rect[0], crop_rect[1] to crop-local pixels, "
+                                'or use click ui:"..." / point "...")'
+                            )
+                    self._last_observed_jpeg = f.jpeg
+                    timings["image_ms"] = self._elapsed_ms(t_img)
+                    if self.recent_events:
+                        out["events"] = list(self.recent_events)
+                        self.recent_events.clear()
+                    if self._pending_steer:
+                        out["steering"] = self.consume_steering()
+                    if self._active_batch is not None:
+                        out["active_batch"] = dict(self._active_batch)
+                    elif self._last_batch is not None:
+                        out["last_batch"] = dict(self._last_batch)
+                    timings["total_ms"] = self._elapsed_ms(t_total)
+                    out["timings"] = timings
+                    return out
 
                 if view_mode in ("text", "auto"):
                     t_uia = self.clock.now()
@@ -1895,7 +1960,7 @@ class Session:
                     sparse = not raw_elements and not ocr_lines
                     if view_mode == "auto" and sparse:
                         t_img = self.clock.now()
-                        edge = 1024 if max_edge is None else min(int(max_edge), 1024)
+                        edge = 960 if max_edge is None else min(int(max_edge), 960)
                         # crop_zoom_jpeg only re-encodes after resizing when crop is
                         # set (its passthrough check runs after the resize), so pass
                         # the full frame explicitly to guarantee the compact JPEG.
@@ -1905,7 +1970,7 @@ class Session:
                             crop=encode_crop,
                             zoom=zoom,
                             max_edge=edge,
-                            quality=70,
+                            quality=66,
                         )
                         if annotate_ui and raw_elements:
                             jpeg_bytes = draw_set_of_mark(
@@ -1913,11 +1978,13 @@ class Session:
                                 raw_elements,
                                 crop=crop,
                                 zoom=zoom,
-                                quality=70,
+                                quality=66,
                             )
                         out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
                         out["width"], out["height"] = out_w, out_h
+                        out["full_width"], out["full_height"] = f.width, f.height
                         out["image_included"] = True
+                        self._last_observed_jpeg = f.jpeg
                         timings["image_ms"] = self._elapsed_ms(t_img)
                     else:
                         out["image_included"] = False
@@ -1956,6 +2023,7 @@ class Session:
                         zoom=zoom,
                         quality=quality,
                     )
+                self._last_observed_jpeg = f.jpeg
                 timings["image_ms"] = self._elapsed_ms(t_img)
 
                 b64 = (
@@ -1967,6 +2035,8 @@ class Session:
                     jpeg=b64,
                     width=out_w,
                     height=out_h,
+                    full_width=f.width,
+                    full_height=f.height,
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
@@ -2045,7 +2115,20 @@ class Session:
                 self.validate_mode(self.mode)
                 lines = list(args["lines"])
                 background = bool(args.get("background", False))
-                return_frame = bool(args.get("return_frame", False))
+                raw_return_frame = args.get("return_frame", False)
+                if isinstance(raw_return_frame, str):
+                    rf_mode = raw_return_frame.strip().lower()
+                    if rf_mode in ("", "false", "none", "off"):
+                        return_frame_mode: str | None = None
+                    elif rf_mode in ("true", "image"):
+                        return_frame_mode = "image"
+                    elif rf_mode in ("diff", "text", "auto"):
+                        return_frame_mode = rf_mode
+                    else:
+                        raise ValueError(f"unknown return_frame mode {raw_return_frame!r}")
+                else:
+                    return_frame_mode = "image" if bool(raw_return_frame) else None
+                return_frame = return_frame_mode is not None
                 verify_inline = bool(args.get("verify_inline", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
                 annotate_ui = bool(args.get("annotate_ui", False))
@@ -2136,6 +2219,8 @@ class Session:
                     }
 
                 verify_timings: dict[str, float] = {}
+                before_frame_obj = self.ring.newest() if return_frame_mode == "diff" else None
+                before_jpeg = before_frame_obj.jpeg if before_frame_obj is not None else None
                 before_state = (
                     await self._inline_verify_state(verify_timings, "before")
                     if verify_inline
@@ -2174,7 +2259,13 @@ class Session:
                 out: dict = dict(results=results)
                 if return_frame:
                     t_obs = self.clock.now()
-                    out["frame"] = await self.call("observe", annotate_ui=annotate_ui)
+                    obs_kwargs: dict = {
+                        "mode": return_frame_mode or "image",
+                        "annotate_ui": annotate_ui,
+                    }
+                    if return_frame_mode == "diff" and before_jpeg is not None:
+                        obs_kwargs["diff_baseline"] = before_jpeg
+                    out["frame"] = await self._call("observe", **obs_kwargs)
                     timings["observe_ms"] = self._elapsed_ms(t_obs)
                 if verify_inline:
                     t_verify = self.clock.now()

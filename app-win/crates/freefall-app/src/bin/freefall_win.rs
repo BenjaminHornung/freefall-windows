@@ -2359,7 +2359,7 @@ mod win_gui {
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .map(|value| (value > 0).then_some(value))
-            .unwrap_or(Some(1366));
+            .unwrap_or(Some(1024));
         let config = SessionRunConfig {
             url: "ws://127.0.0.1:8765/v1/session".into(),
             mode,
