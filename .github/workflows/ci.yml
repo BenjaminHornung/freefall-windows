@@ -74,6 +74,29 @@ jobs:
           "$DS" doctor --device cpu --no-probe --json
           "$DS" bench --synthetic --device cpu --runs 3 --warmup 1 --json
 
+  perf-smoke:
+    name: Performance Smoke Gate (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Setup Python 3.12 & install CPU dexter-server
+        working-directory: dexter-server/server
+        shell: bash
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12
+          uv pip install --index-strategy unsafe-best-match \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            torch torchvision -e .
+      - name: Run CPU perf smoke gate
+        env:
+          CUDA_VISIBLE_DEVICES: "-1"
+        shell: bash
+        run: |
+          dexter-server/server/.venv/bin/python scripts/perf_smoke.py --json --check-baseline
+
   interop-and-cross:
     name: Rust-Python Live Interop & Mingw Cross-Compile
     runs-on: ubuntu-latest
