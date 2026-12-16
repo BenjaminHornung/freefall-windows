@@ -25,6 +25,13 @@ DOCTOR_KEYS = {
     "vram_total_mb",
     "vram_allocated_mb",
     "vram_free_mb",
+    "vram_cap_mb",
+    "resident_lane",
+    "reserved_mb",
+    "free_mb",
+    "graphs_active",
+    "lane_peak_estimates_mb",
+    "vram_note",
     "bf16_supported",
     "torchao_available",
     "triton_available",
@@ -171,6 +178,45 @@ def test_doctor_cpu_json_reports_expected_capabilities():
     assert isinstance(payload["within_budget"], bool)
 
 
+def test_doctor_reports_the_vram_cap_and_the_lane_view():
+    result = CliRunner().invoke(
+        cli.main, ["doctor", "--device", "cpu", "--json", "--no-probe"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["vram_cap_mb"] == 4096
+    assert payload["resident_lane"] is None
+    assert payload["reserved_mb"] == 0.0
+    assert payload["free_mb"] == 4096.0
+    assert payload["graphs_active"] == {"dexter": False, "ground": False}
+    assert payload["lane_peak_estimates_mb"] == {"dexter": 3400, "ground": 2740}
+    assert "CUDA Sysmem Fallback Policy" in payload["vram_note"]
+    assert "Prefer No Sysmem Fallback" in payload["vram_note"]
+
+
+def test_the_doctor_hands_the_slot_view_through(monkeypatch):
+    from dexter_server import bench
+
+    monkeypatch.setattr(
+        bench.ResidentSlot,
+        "health",
+        lambda self: {
+            "ok": True,
+            "lanes": ["dexter", "ground"],
+            "resident": "dexter",
+            "graphs_active": {"dexter": True, "ground": False},
+            "vram": {"cap_mb": 4096, "reserved_mb": 3400.0, "free_mb": 696.0},
+        },
+    )
+    report = bench.collect_doctor_report(device="cpu", run_probe=False)
+    assert report["vram_cap_mb"] == 4096
+    assert report["resident_lane"] == "dexter"
+    assert report["reserved_mb"] == 3400.0
+    assert report["free_mb"] == 696.0
+    assert report["graphs_active"] == {"dexter": True, "ground": False}
+    assert "CUDA Sysmem Fallback Policy" in report["vram_note"]
+
+
 def test_serve_help_lists_idle_unload_and_nvfp4():
     result = CliRunner().invoke(cli.main, ["serve", "--help"])
     assert result.exit_code == 0, result.output
@@ -187,6 +233,13 @@ def test_doctor_human_output_reports_capabilities_without_probe():
     assert "quantize modes" in result.output
     assert "latency probe" in result.output
     assert "skipped" in result.output
+    assert "VRAM cap" in result.output
+    assert "resident lane" in result.output
+    assert "cuda graphs" in result.output
+    assert "lane peaks" in result.output
+    assert "dexter=3400 MB" in result.output
+    assert "vram advice" in result.output
+    assert "Prefer No Sysmem Fallback" in result.output
 
 
 def test_bench_synthetic_cpu_reports_extended_fields():

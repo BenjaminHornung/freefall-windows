@@ -36,12 +36,14 @@ from dexter_model.inference import (
 from dexter_model.policy import GuiVLAConfig
 from dexter_server.config import (
     CONFIG_FILE,
+    DEXTER_LANE,
     MODEL_REPO,
     PRETRAINED_DIR,
     PRETRAINED_FILES,
     PROCESSOR_DIR,
     PROCESSOR_FILES,
 )
+from dexter_server.gpu_slot import ResidentSlot
 from vla_protocol.messages import ROW_WIDTH
 
 log = logging.getLogger(__name__)
@@ -217,6 +219,9 @@ def accepts_keyword_argument(function: object, name: str) -> bool:
 
 
 class Runner:
+    slot: ResidentSlot | None = None
+    lane: str = DEXTER_LANE
+
     def __init__(
         self,
         config: GuiVLAConfig,
@@ -236,8 +241,17 @@ class Runner:
         self._decode_jpeg_frame = decode_jpeg_chw
         self.last_activity_monotonic = time.monotonic()
 
+    def bind_slot(self, slot: ResidentSlot, lane: str = DEXTER_LANE) -> None:
+        """Makes every fire take the GPU slot before it touches the model."""
+        self.slot = slot
+        self.lane = lane
+
     @property
     def is_asleep(self) -> bool:
+        return False
+
+    @property
+    def graphs_active(self) -> bool:
         return False
 
     def sleep(self) -> bool:
@@ -249,11 +263,17 @@ class Runner:
     async def fire(self, fire: Fire) -> FireResult:
         self.last_activity_monotonic = time.monotonic()
         try:
-            return await asyncio.get_running_loop().run_in_executor(
-                self.executor, self.run, fire
-            )
+            if self.slot is None:
+                return await self._run_in_executor(fire)
+            async with self.slot.acquire_async(self.lane):
+                return await self._run_in_executor(fire)
         finally:
             self.last_activity_monotonic = time.monotonic()
+
+    async def _run_in_executor(self, fire: Fire) -> FireResult:
+        return await asyncio.get_running_loop().run_in_executor(
+            self.executor, self.run, fire
+        )
 
     async def sleep_if_idle(self, idle_unload_s: float) -> bool:
         if idle_unload_s <= 0.0:
@@ -329,6 +349,7 @@ class ModelRunner(Runner):
         dtype: str | torch.dtype | None = "auto",
         compile_model: bool = False,
         quantize: str | None = None,
+        use_cuda_graphs: bool = False,
     ) -> "ModelRunner":
         bind_thread(torch.device(device))
         with loadable_checkpoint(model_dir) as checkpoint_dir:
@@ -344,12 +365,17 @@ class ModelRunner(Runner):
             pointer_fp32=True,
             compile_model=compile_model,
             quantize=quantize,
+            use_cuda_graphs=use_cuda_graphs,
         )
         return cls(backend, policy.config, capture_sizes, device)
 
     @property
     def is_asleep(self) -> bool:
         return self._asleep
+
+    @property
+    def graphs_active(self) -> bool:
+        return bool(getattr(self.backend, "cuda_graphs_active", False))
 
     def _vram_allocated_mb(self) -> float | None:
         try:

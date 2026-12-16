@@ -1,15 +1,19 @@
 import asyncio
+import base64
+import binascii
 import hmac
 import logging
 import os
 import signal
 import sys
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import click
+from aiohttp import web
 from websockets.asyncio.server import ServerConnection
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed
@@ -21,21 +25,51 @@ from dexter_server.config import (
     BUSY,
     CAPTURE_SIZES,
     CLOSE_TIMEOUT_S,
+    DEFAULT_GROUND_MODEL,
+    DEFAULT_GROUND_QUANTIZE,
+    DEFAULT_LANES,
+    DEXTER_LANE,
+    GROUND_LANE,
+    GROUND_MODELS,
+    GROUND_QUANTIZE_MODES,
+    GROUND_ROUTE,
+    HEALTH_ROUTE,
+    HTTP_HOST,
+    HTTP_PORT,
     KEY_VARIABLE,
+    LANES,
     LOG_FORMAT,
     MAX_MESSAGE_BYTES,
     MLX_DEVICE,
     NOT_FOUND,
     PING_S,
+    RETRY_AFTER_S,
     SESSION_OVER,
+    VRAM_CAP_VARIABLE,
     WEBSOCKET_ROUTE,
     WRONG_KEY,
+)
+from dexter_server.gpu_slot import (
+    ResidentSlot,
+    SlotBusyError,
+    VramBudget,
+    VramBudgetError,
+    apply_vram_cap,
+    device_total_mb,
+    validate_lane_budget,
 )
 from dexter_server.runner import ModelDirError, ModelRunner, Runner, download_model_dir
 from dexter_server.session import Connection, build_thin_config
 
 log = logging.getLogger(__name__)
 process_log = logging.getLogger("dexter_server")
+GROUND_MODULE = "dexter_server.ground_runner"
+SLOT = web.AppKey("slot", ResidentSlot)
+GROUND = web.AppKey("ground", object)
+SESSION_KEY = web.AppKey("key", object)
+EXECUTOR = web.AppKey("executor", object)
+GROUND_MODEL = web.AppKey("ground_model", str)
+GROUND_REQUEST = web.AppKey("ground_request", object)
 
 
 def quantize_choices() -> list[str]:
@@ -61,7 +95,11 @@ def key_matches(offered: str | None, key: str) -> bool:
 
 class SessionServer:
     def __init__(
-        self, runner: Runner, key: str | None, idle_unload_s: float = 0.0
+        self,
+        runner: Runner,
+        key: str | None,
+        idle_unload_s: float = 0.0,
+        slot: ResidentSlot | None = None,
     ):
         if key == "":
             raise ValueError("the key must be None or a non-empty string")
@@ -70,6 +108,7 @@ class SessionServer:
         self.runner = runner
         self.key = key
         self.idle_unload_s = idle_unload_s
+        self.slot = slot
         self.thin_config = build_thin_config(runner.checkpoint)
         self.checked_sizes: set[tuple[int, int]] = set()
         self.occupant: ServerConnection | None = None
@@ -116,11 +155,19 @@ class SessionServer:
         while True:
             await asyncio.sleep(interval_s)
             try:
-                await self.runner.sleep_if_idle(self.idle_unload_s)
+                await self.sleep_when_idle_once(self.idle_unload_s)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("the idle auto-sleep check failed")
+
+    async def sleep_when_idle_once(self, idle_unload_s: float) -> list[str]:
+        """Unloads the idle model, through the slot when there is one."""
+        if self.slot is None:
+            slept = await self.runner.sleep_if_idle(idle_unload_s)
+            return [self.runner.lane] if slept else []
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self.slot.sleep_idle, idle_unload_s)
 
     async def take_client(self, ws: ServerConnection) -> None:
         refusal = self.refusal_for(ws)
@@ -179,23 +226,244 @@ def stop_on_signals(loop: asyncio.AbstractEventLoop, stop: Callable[[], None]) -
             signal.signal(stop_signal, lambda *_: loop.call_soon_threadsafe(stop))
 
 
+class GroundUnavailableError(RuntimeError):
+    """The ground lane was asked for, but its module is not installed."""
+
+
+def load_ground_runner(
+    model: str, device: str, quantize: str, use_cuda_graphs: bool
+) -> object:
+    """Loads the grounder lazily, so a dexter-only server needs no grounder."""
+    try:
+        from dexter_server.ground_runner import GroundRunner  # noqa: PLC0415
+    except ImportError as error:
+        raise GroundUnavailableError(
+            f"the {GROUND_LANE} lane needs {GROUND_MODULE}, which is not installed; "
+            f"serve with --lanes {DEXTER_LANE} to leave it out"
+        ) from error
+    loader = getattr(GroundRunner, "load", None)
+    if not callable(loader):
+        raise GroundUnavailableError(f"{GROUND_MODULE} has no GroundRunner.load")
+    return loader(model, device, quantize, use_cuda_graphs)
+
+
+def parse_lanes(text: str) -> tuple[str, ...]:
+    lanes = tuple(
+        dict.fromkeys(part.strip() for part in text.split(",") if part.strip())
+    )
+    if not lanes:
+        raise click.BadParameter(f"say which lanes to serve, one of {', '.join(LANES)}")
+    unknown = [lane for lane in lanes if lane not in LANES]
+    if unknown:
+        raise click.BadParameter(
+            f"unknown lane {', '.join(unknown)}; choose from {', '.join(LANES)}"
+        )
+    return lanes
+
+
+def resolve_cuda_graphs(device: str, requested: bool | None) -> bool:
+    """Graphs default to on for CUDA, because eager serving costs 860 ms a step."""
+    if requested is not None:
+        return requested
+    if device.strip().lower() == "auto":
+        import torch  # noqa: PLC0415
+
+        return bool(torch.cuda.is_available())
+    return device.strip().lower().startswith("cuda")
+
+
+def resolve_vram_budget(
+    device: str, requested_cap_mb: int | None, accept_vram_risk: bool
+) -> VramBudget:
+    return VramBudget.resolve(
+        device_total_mb(device),
+        requested_cap_mb,
+        accept_vram_risk=accept_vram_risk,
+    )
+
+
+def ground_payload(result: Any) -> dict[str, Any]:
+    norm = getattr(result, "norm", None)
+    return {
+        "found": bool(result.found),
+        "x": result.x,
+        "y": result.y,
+        "norm": None if norm is None else list(norm),
+        "confidence": float(result.confidence),
+        "model": str(result.model),
+        "timings": {name: float(value) for name, value in result.timings.items()},
+        "tokens": int(getattr(result, "tokens", 0)),
+        "reason": getattr(result, "reason", None),
+    }
+
+
+def read_http_bearer(request: web.Request) -> str | None:
+    headers = request.headers.getall("Authorization", [])
+    if len(headers) != 1:
+        return None
+    scheme, _, token = headers[0].partition(" ")
+    return token if scheme == "Bearer" and token else None
+
+
+def http_authorized(request: web.Request, key: str | None) -> bool:
+    return key is None or key_matches(read_http_bearer(request), key)
+
+
+def busy_response(reason: str) -> web.Response:
+    return web.json_response(
+        {"reason": reason}, status=503, headers={"Retry-After": str(RETRY_AFTER_S)}
+    )
+
+
+def bad_request(reason: str) -> web.Response:
+    return web.json_response({"reason": reason}, status=400)
+
+
+async def serve_health(request: web.Request) -> web.Response:
+    if not http_authorized(request, request.app[SESSION_KEY]):
+        return web.json_response({"reason": "wrong or missing key"}, status=401)
+    return web.json_response(request.app[SLOT].health())
+
+
+async def serve_ground(request: web.Request) -> web.Response:
+    app = request.app
+    if not http_authorized(request, app[SESSION_KEY]):
+        return web.json_response({"reason": "wrong or missing key"}, status=401)
+    ground = app[GROUND]
+    if ground is None:
+        return web.json_response(
+            {"reason": f"the {GROUND_LANE} lane is not served here"}, status=501
+        )
+    try:
+        body = await request.json()
+    except ValueError:
+        return bad_request("the body is not JSON")
+    if not isinstance(body, dict):
+        return bad_request("the body is not a JSON object")
+    instruction = body.get("instruction")
+    if not isinstance(instruction, str) or not instruction.strip():
+        return bad_request("instruction must be a non-empty string")
+    image = body.get("image_jpeg_b64")
+    if not isinstance(image, str) or not image:
+        return bad_request("image_jpeg_b64 must be a non-empty base64 string")
+    try:
+        jpeg = base64.b64decode(image, validate=True)
+    except (binascii.Error, ValueError):
+        return bad_request("image_jpeg_b64 is not base64")
+    model = body.get("model") or app[GROUND_MODEL]
+    if not isinstance(model, str):
+        return bad_request("model must be a string")
+    try:
+        min_confidence = float(body.get("min_confidence", 0.0))
+    except (TypeError, ValueError):
+        return bad_request("min_confidence must be a number")
+    request_cls = app[GROUND_REQUEST]
+    try:
+        async with app[SLOT].acquire_async(GROUND_LANE) as lease:
+            prepared = request_cls(
+                instruction=instruction,
+                image_jpeg=jpeg,
+                model=model,
+                min_confidence=min_confidence,
+            )
+            result = await asyncio.get_running_loop().run_in_executor(
+                app[EXECUTOR], ground.run, prepared
+            )
+    except SlotBusyError as error:
+        log.info("ground request refused: %s", error)
+        return busy_response(str(error))
+    except VramBudgetError as error:
+        log.warning("ground request refused: %s", error)
+        return busy_response(error.reason)
+    log.info(
+        "ground: found=%s tokens=%s after %s",
+        bool(result.found),
+        getattr(result, "tokens", 0),
+        "sleep " + ", ".join(lease.slept) if lease.slept else "no swap",
+    )
+    return web.json_response(ground_payload(result))
+
+
+def load_ground_request() -> Callable[..., object]:
+    try:
+        from dexter_server.ground_runner import GroundRequest  # noqa: PLC0415
+    except ImportError as error:
+        raise GroundUnavailableError(
+            f"the {GROUND_LANE} lane needs {GROUND_MODULE}, which is not installed"
+        ) from error
+    return GroundRequest
+
+
+def build_http_app(
+    *,
+    slot: ResidentSlot,
+    ground: object | None,
+    key: str | None,
+    executor: object,
+    ground_model: str,
+    ground_request: Callable[..., object] | None = None,
+) -> web.Application:
+    """The loopback HTTP front of the server: /v1/ground and /v1/health."""
+    app = web.Application()
+    app[SLOT] = slot
+    app[GROUND] = ground
+    app[SESSION_KEY] = key
+    app[EXECUTOR] = executor
+    app[GROUND_MODEL] = ground_model
+    app[GROUND_REQUEST] = (
+        None
+        if ground is None
+        else (ground_request if ground_request is not None else load_ground_request())
+    )
+    app.router.add_get(HEALTH_ROUTE, serve_health)
+    app.router.add_post(GROUND_ROUTE, serve_ground)
+    return app
+
+
+@asynccontextmanager
+async def http_front(app: web.Application | None, host: str, port: int):
+    """Runs the aiohttp site inside the loop that already serves /ws."""
+    if app is None or port <= 0:
+        yield None
+        return
+    front = web.AppRunner(app)
+    await front.setup()
+    try:
+        site = web.TCPSite(front, host, port)
+        await site.start()
+        yield site
+    finally:
+        await front.cleanup()
+
+
 async def serve_until_stopped(
     runner: Runner,
     key: str | None,
     host: str,
     port: int,
     idle_unload_s: float = 0.0,
+    slot: ResidentSlot | None = None,
+    http_app: web.Application | None = None,
+    http_port: int = 0,
 ) -> None:
-    server = SessionServer(runner, key, idle_unload_s=idle_unload_s)
+    server = SessionServer(runner, key, idle_unload_s=idle_unload_s, slot=slot)
     stop_on_signals(asyncio.get_running_loop(), server.stop)
     keyed = "with a key" if key else "without a key"
-    await server.run(
-        host,
-        port,
-        lambda: process_log.info(
-            "serving on ws://%s:%d%s, %s", host, port, WEBSOCKET_ROUTE, keyed
-        ),
-    )
+    async with http_front(http_app, HTTP_HOST, http_port):
+        await server.run(
+            host,
+            port,
+            lambda: process_log.info(
+                "serving on ws://%s:%d%s, %s%s",
+                host,
+                port,
+                WEBSOCKET_ROUTE,
+                keyed,
+                f", http on http://{HTTP_HOST}:{http_port}"
+                if http_port > 0 and http_app is not None
+                else "",
+            ),
+        )
 
 
 def load_runner(
@@ -205,6 +473,7 @@ def load_runner(
     dtype: str = "auto",
     compile_model: bool = False,
     quantize: str | None = None,
+    use_cuda_graphs: bool = False,
 ) -> Runner:
     if device != MLX_DEVICE:
         return ModelRunner.load(
@@ -214,6 +483,7 @@ def load_runner(
             dtype=dtype,
             compile_model=compile_model,
             quantize=None if quantize in (None, "none") else quantize,
+            use_cuda_graphs=use_cuda_graphs,
         )
     import mlx.core as mx  # noqa: PLC0415
 
@@ -269,6 +539,52 @@ def main() -> None:
     show_default=True,
     help="Unload CUDA model weights from VRAM after this many idle seconds (0 disables).",
 )
+@click.option(
+    "--lanes",
+    default=DEFAULT_LANES,
+    show_default=True,
+    help=f"The lanes to serve, comma separated, from {', '.join(LANES)}.",
+)
+@click.option(
+    "--ground-model",
+    type=click.Choice(GROUND_MODELS, case_sensitive=False),
+    default=DEFAULT_GROUND_MODEL,
+    show_default=True,
+    help="The grounder checkpoint of the ground lane.",
+)
+@click.option(
+    "--ground-quantize",
+    type=click.Choice(GROUND_QUANTIZE_MODES, case_sensitive=False),
+    default=DEFAULT_GROUND_QUANTIZE,
+    show_default=True,
+    help="Weight quantization of the ground lane.",
+)
+@click.option(
+    "--http-port",
+    type=click.IntRange(0, 65535),
+    default=HTTP_PORT,
+    show_default=True,
+    help="Loopback HTTP port for /v1/ground and /v1/health (0 disables HTTP).",
+)
+@click.option(
+    "--vram-cap-mb",
+    envvar=VRAM_CAP_VARIABLE,
+    type=click.IntRange(1, 1000000),
+    default=None,
+    help="VRAM cap in MB (default: 4096 on a 6 GB card, else 85% of the card).",
+)
+@click.option(
+    "--i-accept-vram-risk",
+    is_flag=True,
+    default=False,
+    help="Allow a --vram-cap-mb above the default on a small GPU.",
+)
+@click.option(
+    "--cuda-graphs/--no-cuda-graphs",
+    "use_cuda_graphs",
+    default=None,
+    help="Capture static-shape CUDA graphs (default: on for CUDA, off on CPU).",
+)
 def serve(
     host: str,
     port: int,
@@ -277,8 +593,31 @@ def serve(
     compile_model: bool,
     quantize: str,
     idle_unload_s: float,
+    lanes: str,
+    ground_model: str,
+    ground_quantize: str,
+    http_port: int,
+    vram_cap_mb: int | None,
+    i_accept_vram_risk: bool,
+    use_cuda_graphs: bool | None,
 ) -> None:
     key = read_key()
+    served = parse_lanes(lanes)
+    graphs = resolve_cuda_graphs(device, use_cuda_graphs)
+    try:
+        budget = resolve_vram_budget(device, vram_cap_mb, i_accept_vram_risk)
+        if GROUND_LANE in served:
+            validate_lane_budget(
+                GROUND_LANE, ground_model, ground_quantize, budget.cap_mb
+            )
+    except VramBudgetError as error:
+        raise click.ClickException(str(error)) from error
+    fraction = apply_vram_cap(device, budget.cap_mb, budget.total_mb)
+    process_log.info(
+        "vram cap: %d MB%s",
+        budget.cap_mb,
+        "" if fraction is None else f" (memory fraction {fraction:.3f})",
+    )
     try:
         runner = load_runner(
             download_model_dir(),
@@ -286,15 +625,64 @@ def serve(
             dtype=dtype,
             compile_model=compile_model,
             quantize=quantize,
+            use_cuda_graphs=graphs,
         )
     except ModelDirError as error:
         raise click.ClickException(str(error)) from error
     process_log.info(
-        "loaded the model on %s (dtype=%s, quantize=%s)", device, dtype, quantize
+        "loaded the model on %s (dtype=%s, quantize=%s, cuda_graphs=%s)",
+        device,
+        dtype,
+        quantize,
+        graphs,
     )
+    slot = ResidentSlot(
+        cap_mb=budget.cap_mb,
+        # /ws always serves dexter, so dexter always takes the slot as well.
+        lanes=(DEXTER_LANE, *served),
+        device=device,
+    )
+    slot.register(DEXTER_LANE, runner)
+    runner.bind_slot(slot, DEXTER_LANE)
+    ground = None
+    if GROUND_LANE in served:
+        try:
+            ground = load_ground_runner(ground_model, device, ground_quantize, graphs)
+        except GroundUnavailableError as error:
+            raise click.ClickException(str(error)) from error
+        slot.register(GROUND_LANE, ground)
+        process_log.info(
+            "loaded the ground lane %s (quantize=%s, cuda_graphs=%s)",
+            ground_model,
+            ground_quantize,
+            graphs,
+        )
     if idle_unload_s > 0.0:
         process_log.info("idle auto-sleep enabled after %.1fs", idle_unload_s)
-    asyncio.run(serve_until_stopped(runner, key, host, port, idle_unload_s))
+    http_app = None
+    if http_port > 0:
+        try:
+            http_app = build_http_app(
+                slot=slot,
+                ground=ground,
+                key=key,
+                executor=runner.executor,
+                ground_model=ground_model,
+            )
+        except GroundUnavailableError as error:
+            raise click.ClickException(str(error)) from error
+    asyncio.run(
+        serve_until_stopped(
+            runner,
+            key,
+            host,
+            port,
+            idle_unload_s,
+            slot=slot,
+            http_app=http_app,
+            http_port=http_port,
+        )
+    )
 
 
 @main.command()
@@ -383,6 +771,25 @@ def bench(
         except ModelDirError as error:
             raise click.ClickException(str(error)) from error
     click.echo(format_bench_report(report, as_json=as_json))
+
+
+@main.command(name="ground-bench")
+@click.argument("arguments", nargs=-1, type=click.UNPROCESSED)
+def ground_bench(arguments: tuple[str, ...]) -> None:
+    """Runs the ground-lane benchmark that ships with the grounder module."""
+    try:
+        from dexter_server import ground_bench as module  # noqa: PLC0415
+    except ImportError as error:
+        raise click.ClickException(
+            f"ground-bench needs {GROUND_MODULE}, which is not installed"
+        ) from error
+    entry = getattr(module, "main", None)
+    if not callable(entry):
+        raise click.ClickException(f"{GROUND_MODULE} has no main() to delegate to")
+    if isinstance(entry, click.Command):
+        entry.main(args=list(arguments), standalone_mode=False)
+    else:
+        entry()
 
 
 @main.command()
