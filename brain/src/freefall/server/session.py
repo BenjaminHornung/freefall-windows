@@ -4,6 +4,7 @@ import asyncio
 import base64
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -32,13 +33,23 @@ from ..clock import SessionClock
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..tasks import TaskStore
+from ..trace import (
+    ActionTrace,
+    current_trace,
+    finish_trace,
+    reset_action_trace,
+    set_action_trace,
+)
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 from .lease import ActionLease, BusyVoiceError, LeaseBusyError
 from .ledger import ActivityLedger
 
+logger = logging.getLogger(__name__)
+
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+POINTER_WARMUP_TIMEOUT_S = 1.5
 _HARD_STOP_STEER = re.compile(
     r"(?:^|\b)(?:stopp?|abort|abbrechen|cancel|halt|sofort\s+stoppen)(?:\b|$)",
     re.I,
@@ -147,6 +158,11 @@ def _action_ok(result) -> bool:
 def _compact_json(value) -> str:
     """Whitespace-free JSON for text the model reads."""
     return json.dumps(value, separators=(",", ":"))
+
+
+def _import_pointer_module() -> None:
+    """Load the pointer/HTTP modules off the event loop during warmup."""
+    from .. import point  # noqa: F401
 
 
 def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
@@ -323,6 +339,11 @@ class Session:
         self._stt_warm_task: asyncio.Task | None = None
         self.stt_warm_ms = 0.0
         self.stt_warm_error = ""
+        self._warmup_task: asyncio.Task | None = None
+        self.warmup_ms = 0.0
+        self.warmup_errors: list[str] = []
+        self._prefetch: dict[str, tuple[int, asyncio.Task]] = {}
+        self._prefetch_tasks: set[asyncio.Task] = set()
         self.display = 0
         self.live = None
         # Set from session.create when the client limits itself to one app
@@ -508,6 +529,133 @@ class Session:
         )
         await self.emit("computer.label.updated", label=self.status)
         self._start_stt_warm()
+        self._start_warmup()
+
+    # --------------------------------------------------------------- warmup
+    def _warmup_failed(self, part: str, exc: BaseException) -> None:
+        message = f"{part}: {type(exc).__name__}: {exc}"[:300]
+        self.warmup_errors.append(message)
+        logger.warning("session warmup failed (%s)", message)
+
+    def _start_warmup(self) -> None:
+        """Warm the click path off the session.create request path."""
+        if self._warmup_task is not None and not self._warmup_task.done():
+            return
+        try:
+            self._warmup_task = asyncio.get_running_loop().create_task(
+                self._warm_session()
+            )
+        except RuntimeError:
+            pass  # no event loop (unit tests): lazy creation still works
+
+    async def _warm_session(self) -> None:
+        started = self.clock.now()
+        try:
+            results = await asyncio.gather(
+                self._warm_pointer_lanes(),
+                self._warm_brain_modules(),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, BaseException):
+                    self._warmup_failed("warmup", result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._warmup_failed("warmup", exc)
+        finally:
+            self.warmup_ms = self._elapsed_ms(started)
+
+    async def _warm_pointer_lanes(self) -> None:
+        spec = (getattr(self.cfg, "pointer", "") or "").strip()
+        if not spec or spec.lower() in ("off", "none"):
+            return
+        try:
+            await asyncio.to_thread(_import_pointer_module)
+        except Exception as exc:
+            self._warmup_failed("pointer import", exc)
+            return
+        try:
+            pointer = self.pointer()
+        except Exception as exc:
+            self._warmup_failed("pointer", exc)
+            return
+        if pointer is None:
+            return
+        lanes: list[tuple[str, object]] = []
+        ground = getattr(pointer, "ground", None)
+        dexter = getattr(pointer, "dexter", None)
+        if ground is not None or dexter is not None:
+            if ground is not None:
+                lanes.append(("ground", ground))
+            if dexter is not None:
+                lanes.append(("dexter", dexter))
+        else:
+            lanes.append((str(getattr(pointer, "name", "pointer")), pointer))
+
+        async def warm_lane(name: str, lane: object):
+            warm = getattr(lane, "warm", None)
+            if not callable(warm):
+                return None
+            result = await asyncio.wait_for(warm(), timeout=POINTER_WARMUP_TIMEOUT_S)
+            logger.debug("pointer lane %s warmed: %s", name, result)
+            return result
+
+        results = await asyncio.gather(
+            *(warm_lane(name, lane) for name, lane in lanes),
+            return_exceptions=True,
+        )
+        for (name, _lane), result in zip(lanes, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                self._warmup_failed(f"{name} warmup", result)
+
+    async def _warm_brain_modules(self) -> None:
+        cfg = self.cfg
+        failures: list[tuple[str, Exception]] = []
+
+        def warm() -> None:
+            try:
+                get_decider(cfg.decider, cfg)
+            except Exception as exc:
+                failures.append(("decider warmup", exc))
+            try:
+                get_provider(cfg.provider, cfg)
+            except Exception as exc:
+                failures.append(("provider warmup", exc))
+
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(warm), timeout=POINTER_WARMUP_TIMEOUT_S
+            )
+        except asyncio.TimeoutError:
+            self._warmup_failed(
+                "brain warmup",
+                TimeoutError(f"timed out after {POINTER_WARMUP_TIMEOUT_S:g} s"),
+            )
+        except Exception as exc:
+            self._warmup_failed("brain warmup", exc)
+        for part, exc in failures:
+            self._warmup_failed(part, exc)
+
+    async def _close_warmup(self) -> None:
+        task, self._warmup_task = self._warmup_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _close_prefetch(self) -> None:
+        tasks = list(self._prefetch_tasks)
+        self._prefetch.clear()
+        self._prefetch_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -1006,11 +1154,103 @@ class Session:
             await agent.close()
             await self.emit("live.state", on=False, provider=agent.backend.name)
 
-    async def ax_query(self, fresh: bool = False):
-        """Actionable elements of the session's target app (only that app when
-        one is set; the frontmost app only without a target), in frame px."""
-        if self.local or "ax.query" not in self.capabilities:
-            return []
+    # ------------------------------------------------------- post-click prefetch
+    def _drop_prefetch(self, kind: str, task: asyncio.Task | None = None) -> None:
+        try:
+            entry = self._prefetch.get(kind)
+            if entry is None or (task is not None and entry[1] is not task):
+                return
+            self._prefetch.pop(kind, None)
+            if not entry[1].done():
+                entry[1].cancel()
+        except Exception:
+            pass
+
+    def _prefetch_done(self, task: asyncio.Task) -> None:
+        try:
+            self._prefetch_tasks.discard(task)
+            if not task.cancelled():
+                task.exception()
+        except Exception:
+            pass
+
+    def _spawn_prefetch(self, kind: str, seq: int, coro) -> None:
+        try:
+            old = self._prefetch.get(kind)
+            if old is not None and not old[1].done():
+                old[1].cancel()
+            task = asyncio.get_running_loop().create_task(coro)
+            self._prefetch[kind] = (seq, task)
+            self._prefetch_tasks.add(task)
+            task.add_done_callback(self._prefetch_done)
+        except Exception:
+            try:
+                coro.close()
+            except Exception:
+                pass
+
+    def _start_prefetch(self, seq: int) -> None:
+        if self.local:
+            return
+        if "ax.query" in self.capabilities:
+            self._spawn_prefetch("ax", seq, self._ax_query_live(False))
+        if "ocr.query" in self.capabilities:
+            self._spawn_prefetch("ocr", seq, self._ocr_query_live())
+        if "window.op" in self.capabilities:
+            self._spawn_prefetch("windows", seq, self._window_list_live())
+
+    async def _prefetch_during_settle(self, since: float, timeout_s: float) -> None:
+        """Start UIA/OCR/window reads for each changed frame while settle waits."""
+        if self.local or not ({"ax.query", "ocr.query", "window.op"} & self.capabilities):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + max(0.0, timeout_s)
+            while True:
+                latest = self.ring.newest()
+                if latest is not None and latest.changed and latest.t > since:
+                    self._start_prefetch(latest.seq)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return
+                prev_seq = latest.seq if latest is not None else -1
+                nxt = await self.ring.wait_for(
+                    lambda f, p=prev_seq: f.seq > p, remaining
+                )
+                if nxt is None:
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("settle prefetch failed", exc_info=True)
+
+    async def _prefetch_or(self, kind: str, seq: int, factory):
+        try:
+            entry = self._prefetch.get(kind)
+            if entry is not None:
+                if entry[0] == seq:
+                    task = entry[1]
+                    try:
+                        result = await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if not task.cancelled() or (current is not None and current.cancelling()):
+                            raise
+                    except Exception:
+                        self._drop_prefetch(kind, task)
+                    else:
+                        if self.ring.seq == seq:
+                            return result
+                        self._drop_prefetch(kind, task)
+                else:
+                    self._drop_prefetch(kind, entry[1])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        return await factory()
+
+    async def _ax_query_live(self, fresh: bool = False):
         key = "ax_" + uuid.uuid4().hex
         reply = await self.request(key, "ax.query", 2.0, query_id=key, fresh=bool(fresh))
         if not reply:
@@ -1022,6 +1262,19 @@ class Session:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return [e for e in reply.get("elements", []) if isinstance(e, dict)]
 
+    async def ax_query(self, fresh: bool = False):
+        """Actionable elements of the session's target app (only that app when
+        one is set; the frontmost app only without a target), in frame px."""
+        if self.local or "ax.query" not in self.capabilities:
+            return []
+        if fresh:
+            entry = self._prefetch.get("ax")
+            if entry is not None:
+                self._drop_prefetch("ax", entry[1])
+            return await self._ax_query_live(True)
+        seq = self.ring.seq
+        return await self._prefetch_or("ax", seq, lambda: self._ax_query_live(False))
+
     async def ax_act(self, id: str, action: str = "invoke", value: str | None = None):
         if "ax.act" not in self.capabilities:
             raise ValueError("connected client does not support ax.act")
@@ -1032,9 +1285,7 @@ class Session:
         reply = await self.request(key, "ax.act", 5.0, **payload)
         return reply or {"ok": False, "error": "ax.act timed out"}
 
-    async def ocr_query(self, query: str | None = None, rect=None):
-        if "ocr.query" not in self.capabilities:
-            return {"lines": [], "frame": None, "elapsed_ms": 0.0}
+    async def _ocr_query_live(self, query: str | None = None, rect=None):
         key = "ocr_" + uuid.uuid4().hex
         payload = {"query_id": key}
         if query is not None:
@@ -1043,6 +1294,14 @@ class Session:
             payload["rect"] = list(rect)
         reply = await self.request(key, "ocr.query", 5.0, **payload)
         return reply or {"lines": [], "frame": None, "elapsed_ms": 0.0}
+
+    async def ocr_query(self, query: str | None = None, rect=None):
+        if "ocr.query" not in self.capabilities:
+            return {"lines": [], "frame": None, "elapsed_ms": 0.0}
+        if query is not None or rect is not None:
+            return await self._ocr_query_live(query, rect)
+        seq = self.ring.seq
+        return await self._prefetch_or("ocr", seq, lambda: self._ocr_query_live())
 
     def _elapsed_ms(self, since: float) -> float:
         return round(max(0.0, (self.clock.now() - since) * 1000.0), 1)
@@ -1121,17 +1380,28 @@ class Session:
 
         `since` (the time the action was posted) lets a change that already
         arrived count as the settle, instead of waiting the quiet window again.
+        While the quiet window runs, UIA/OCR/window reads for the changed frame
+        are prefetched so the following verify/observe reuses them.
         """
         if wait_change_ms <= 0:
             return 0.0
         start = self.clock.now()
+        trace = current_trace()
         max_ms = max(0, int(wait_change_ms))
         client_task = None
         if not self.local and self.ring.newest() is not None:
             client_task = asyncio.create_task(self._send_wait_settle(quiet_ms, max_ms))
+        prefetch_task = None
+        if since is not None:
+            prefetch_task = asyncio.create_task(
+                self._prefetch_during_settle(since, max_ms / 1000.0)
+            )
         try:
             await self.wait_settle(quiet_ms, max_ms, require_activity=True, since=since)
         finally:
+            if prefetch_task is not None:
+                prefetch_task.cancel()
+                await asyncio.gather(prefetch_task, return_exceptions=True)
             if client_task is not None:
                 elapsed = self.clock.now() - start
                 left = max(0.05, min(1.0, max_ms / 1000.0 + 0.25 - elapsed))
@@ -1141,7 +1411,10 @@ class Session:
                     if not client_task.done():
                         client_task.cancel()
                     await asyncio.gather(client_task, return_exceptions=True)
-        return self._elapsed_ms(start)
+        elapsed_ms = self._elapsed_ms(start)
+        if trace is not None:
+            trace.add_ms("settle_ms", elapsed_ms)
+        return elapsed_ms
 
     async def _inline_verify_state(self, timings: dict[str, float], phase: str) -> dict:
         """Warm-cache UIA, window and (if attached) CDP evidence for one `act`.
@@ -1200,7 +1473,7 @@ class Session:
             verify["browser"] = {**browser_after, "changed": browser_changed}
         return verify
 
-    async def window_list(self) -> list[dict]:
+    async def _window_list_live(self) -> list[dict]:
         if not self.local and "window.op" in self.capabilities:
             key = "win_" + uuid.uuid4().hex
             reply = await self.request(
@@ -1230,6 +1503,10 @@ class Session:
             if isinstance(res, dict) and isinstance(res.get("windows"), list):
                 return [w for w in res["windows"] if isinstance(w, dict)]
         return [{"rect": r} for r in self.ax_windows if isinstance(r, list)]
+
+    async def window_list(self) -> list[dict]:
+        seq = self.ring.seq
+        return await self._prefetch_or("windows", seq, self._window_list_live)
 
     def _get_cdp(self, cdp_url: str | None = None):
         if self._cdp is None:
@@ -1769,6 +2046,8 @@ class Session:
             await self.emit("voice.state", state="error", mode=mode, detail=self.last_error)
 
     async def close(self):
+        await self._close_warmup()
+        await self._close_prefetch()
         await self.stop(False)
         await self.live_stop()
         await self._close_voice_reflex()
@@ -1787,13 +2066,46 @@ class Session:
         if self.telemetry:
             self.telemetry.close()
 
+    def _finish_action_trace(self, trace: ActionTrace) -> dict:
+        total_ms = None
+        try:
+            frame_t = trace.note_value("frame_t")
+            if isinstance(frame_t, (int, float)) and not isinstance(frame_t, bool):
+                total_ms = max(0.0, (self.clock.now() - float(frame_t)) * 1000.0)
+        except Exception:
+            total_ms = None
+        return finish_trace(trace, total_ms=total_ms)
+
+    async def _call_traced(self, op, **args):
+        trace = ActionTrace()
+        trace_token = set_action_trace(trace)
+        result = None
+        try:
+            result = await self._call(op, **args)
+        finally:
+            reset_action_trace(trace_token)
+            snapshot = self._finish_action_trace(trace)
+            if isinstance(result, dict):
+                try:
+                    result["trace_ms"] = snapshot
+                except Exception:
+                    pass
+        return result
+
     async def call(self, op, **args):
         owner = _mutating_owner(op, args)
+        traced = op == "act" and not args.get("background")
         if owner is None:
+            if traced:
+                return await self._call_traced(op, **args)
             return await self._call(op, **args)
         async with self.lease.acquire(owner):
             try:
-                result = await self._call(op, **args)
+                result = (
+                    await self._call_traced(op, **args)
+                    if traced
+                    else await self._call(op, **args)
+                )
             except Exception as exc:
                 self._record_action(owner, op, args, error=f"{type(exc).__name__}: {exc}")
                 raise
@@ -2111,6 +2423,7 @@ class Session:
                 return await self.start(**args)
             case "act":
                 t_total = self.clock.now()
+                trace = current_trace()
                 self.idle()
                 self.validate_mode(self.mode)
                 lines = list(args["lines"])
@@ -2156,6 +2469,9 @@ class Session:
                     self._last_batch = None
 
                     async def _bg_act():
+                        bg_trace = ActionTrace()
+                        bg_trace_token = set_action_trace(bg_trace)
+                        bg_trace_logged = False
                         bg_verify_timings: dict[str, float] = {}
                         try:
                             await self.label("Acting")
@@ -2180,13 +2496,18 @@ class Session:
                             }
                             if verify_inline:
                                 bg_verify_timings["settle_ms"] = bg_timings.get("wait_ms", 0.0)
+                                t_verify = self.clock.now()
                                 bg_out["verify"] = await self._inline_verify_round(
                                     bg_before, bg_verify_timings
                                 )
+                                bg_timings["verify_ms"] = self._elapsed_ms(t_verify)
+                                bg_trace.add_ms("inline_verify_ms", bg_timings["verify_ms"])
                             bg_steering = self.consume_steering()
                             if bg_steering:
                                 bg_out["steering"] = bg_steering
                             bg_timings["total_ms"] = self._elapsed_ms(t_total)
+                            bg_out["trace_ms"] = self._finish_action_trace(bg_trace)
+                            bg_trace_logged = True
                             self._last_batch = bg_out
                             self._record_action("mcp", "act", {"lines": lines}, bg_out)
                         except asyncio.CancelledError:
@@ -2194,7 +2515,9 @@ class Session:
                                 "batch_id": batch_id,
                                 "state": "cancelled",
                                 "steering": self.consume_steering(),
+                                "trace_ms": self._finish_action_trace(bg_trace),
                             }
+                            bg_trace_logged = True
                             raise
                         except Exception as exc:
                             self._last_batch = {
@@ -2202,9 +2525,14 @@ class Session:
                                 "state": "error",
                                 "error": f"{type(exc).__name__}: {exc}"[:300],
                                 "steering": self.consume_steering(),
+                                "trace_ms": self._finish_action_trace(bg_trace),
                             }
+                            bg_trace_logged = True
                             self._record_action("mcp", "act", {"lines": lines}, error=str(exc))
                         finally:
+                            if not bg_trace_logged:
+                                self._finish_action_trace(bg_trace)
+                            reset_action_trace(bg_trace_token)
                             self._active_batch = None
                             await self.label("Listening")
                             token.release()
@@ -2267,11 +2595,15 @@ class Session:
                         obs_kwargs["diff_baseline"] = before_jpeg
                     out["frame"] = await self._call("observe", **obs_kwargs)
                     timings["observe_ms"] = self._elapsed_ms(t_obs)
+                    if trace is not None:
+                        trace.add_ms("observe_ms", timings["observe_ms"])
                 if verify_inline:
                     t_verify = self.clock.now()
                     verify_timings["settle_ms"] = timings["wait_ms"]
                     out["verify"] = await self._inline_verify_round(before_state, verify_timings)
                     timings["verify_ms"] = self._elapsed_ms(t_verify)
+                    if trace is not None:
+                        trace.add_ms("inline_verify_ms", timings["verify_ms"])
                 if steering:
                     out["steering"] = steering
                 timings["total_ms"] = self._elapsed_ms(t_total)
