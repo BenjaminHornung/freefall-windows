@@ -160,6 +160,64 @@ fn current_hwnd_for_cache(_cache: &UiaCacheState, _target_app: &Option<String>) 
     Some(0)
 }
 
+fn map_frame_to_window_px(
+    sx: i32,
+    sy: i32,
+    win_rect: [i32; 4],
+    shot_w: u32,
+    shot_h: u32,
+) -> (i32, i32) {
+    let sw = shot_w.max(1) as f64;
+    let sh = shot_h.max(1) as f64;
+    let px = win_rect[0] + ((sx as f64) * (win_rect[2].max(1) as f64) / sw).round() as i32;
+    let py = win_rect[1] + ((sy as f64) * (win_rect[3].max(1) as f64) / sh).round() as i32;
+    (px, py)
+}
+
+fn is_window_rect_offscreen(win_rect: [i32; 4], display_rects: &[[i32; 4]]) -> bool {
+    if display_rects.is_empty() {
+        return win_rect[0] >= 8_000
+            || win_rect[0] + win_rect[2] <= -8_000
+            || win_rect[1] >= 8_000
+            || win_rect[1] + win_rect[3] <= -8_000;
+    }
+    let w_left = win_rect[0];
+    let w_top = win_rect[1];
+    let w_right = win_rect[0].saturating_add(win_rect[2].max(1));
+    let w_bottom = win_rect[1].saturating_add(win_rect[3].max(1));
+    !display_rects.iter().any(|d| {
+        let d_left = d[0];
+        let d_top = d[1];
+        let d_right = d[0].saturating_add(d[2].max(1));
+        let d_bottom = d[1].saturating_add(d[3].max(1));
+        w_left < d_right && w_right > d_left && w_top < d_bottom && w_bottom > d_top
+    })
+}
+
+fn is_rect_inside_window(
+    win_rect: [i32; 4],
+    el_left: i32,
+    el_top: i32,
+    el_w: i32,
+    el_h: i32,
+) -> bool {
+    if el_w <= 0 || el_h <= 0 {
+        return false;
+    }
+    const MARGIN: i32 = 12;
+    let w_left = win_rect[0].saturating_sub(MARGIN);
+    let w_top = win_rect[1].saturating_sub(MARGIN);
+    let w_right = win_rect[0]
+        .saturating_add(win_rect[2].max(1))
+        .saturating_add(MARGIN);
+    let w_bottom = win_rect[1]
+        .saturating_add(win_rect[3].max(1))
+        .saturating_add(MARGIN);
+    let el_right = el_left.saturating_add(el_w);
+    let el_bottom = el_top.saturating_add(el_h);
+    el_left < w_right && el_right > w_left && el_top < w_bottom && el_bottom > w_top
+}
+
 fn find_element_in_elements(elements: &[AxElement], query: &str, by_id: bool) -> Option<AxElement> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -524,6 +582,7 @@ mod win_uia {
         last_hwnd: Option<(String, HWND)>,
         last_target_element: Option<IUIAutomationElement>,
         cached_target_hwnd: isize,
+        cached_target_rect: [i32; 4],
         elements: HashMap<String, CachedEl>,
         element_order: Vec<String>,
         cache_req: Option<IUIAutomationCacheRequest>,
@@ -544,6 +603,7 @@ mod win_uia {
                 last_hwnd: None,
                 last_target_element: None,
                 cached_target_hwnd: 0,
+                cached_target_rect: [0; 4],
                 elements: HashMap::new(),
                 element_order: Vec::new(),
                 cache_req,
@@ -828,10 +888,18 @@ mod win_uia {
         } else {
             (root.FindAll(TreeScope_Descendants, &cond)?, false)
         };
-        let total = array.Length().unwrap_or(0).min(256);
+        let total = array.Length().unwrap_or(0).min(512);
         let mut elements = Vec::with_capacity(total as usize);
 
+        let display_rects: Vec<[i32; 4]> = crate::displays::enumerate_display_details()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| [d.left, d.top, d.width_px, d.height_px])
+            .collect();
+        let window_is_offscreen = super::is_window_rect_offscreen(rect, &display_rects);
+
         state.cached_target_hwnd = hwnd.0 as isize;
+        state.cached_target_rect = rect;
         state.elements.clear();
         state.element_order.clear();
         let mut next_id = 1usize;
@@ -845,7 +913,7 @@ mod win_uia {
             } else {
                 el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false)
             };
-            if is_offscreen {
+            if is_offscreen && !window_is_offscreen {
                 continue;
             }
             let rect_r = if used_cache {
@@ -856,6 +924,9 @@ mod win_uia {
             let w = (rect_r.right - rect_r.left).max(0);
             let h = (rect_r.bottom - rect_r.top).max(0);
             if w == 0 || h == 0 {
+                continue;
+            }
+            if window_is_offscreen && !super::is_rect_inside_window(rect, rect_r.left, rect_r.top, w, h) {
                 continue;
             }
             let name = if used_cache {
@@ -1005,15 +1076,30 @@ mod win_uia {
             .resolve_hwnd(Some(target_app))
             .ok_or_else(|| anyhow!("target window {target_app:?} not found"))?;
 
-        let map_screen_px = |sx: i32, sy: i32| -> (i32, i32) { mapping.to_physical_px(sx as f64, sy as f64) };
+        // PrintWindow captures the full GetWindowRect frame (including DWM shadow border),
+        // so map frame pixels against GetWindowRect (falling back to extended bounds `rect`).
+        let capture_rect = {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok() && wr.right > wr.left && wr.bottom > wr.top {
+                [wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top]
+            } else {
+                rect
+            }
+        };
+        let map_screen_px = |sx: i32, sy: i32| -> (i32, i32) {
+            super::map_frame_to_window_px(sx, sy, capture_rect, mapping.shot_w, mapping.shot_h)
+        };
 
         match cmd {
             ParsedCommand::Click { x, y, button, count } => {
                 let (px, py) = map_screen_px(*x, *y);
                 if *button == MouseButton::Left && *count == 1 {
                     if let Some(auto) = uia {
-                        // Refresh cached tree of target_hwnd instead of global ElementFromPoint (safe when occluded!)
-                        if state.cached_target_hwnd != hwnd.0 as isize || state.elements.is_empty() {
+                        // Refresh cached tree of target_hwnd instead of global ElementFromPoint (safe when occluded or parked off-screen!)
+                        if state.cached_target_hwnd != hwnd.0 as isize
+                            || state.cached_target_rect != rect
+                            || state.elements.is_empty()
+                        {
                             let _ = run_uia_query(auto, state, Some(target_app));
                         }
                         let mut best_id: Option<String> = None;
@@ -1071,7 +1157,10 @@ mod win_uia {
                 }
                 // 2. Otherwise search target window's cached tree for focused or Edit/Document control.
                 if let Some(auto) = uia {
-                    if state.cached_target_hwnd != hwnd.0 as isize || state.elements.is_empty() {
+                    if state.cached_target_hwnd != hwnd.0 as isize
+                        || state.cached_target_rect != rect
+                        || state.elements.is_empty()
+                    {
                         let _ = run_uia_query(auto, state, Some(target_app));
                     }
                     let mut chosen: Option<&CachedEl> = state.elements.values().find(|c| c.has_focus);
@@ -1560,5 +1649,29 @@ mod tests {
             avg_us < 1_000.0,
             "cached query average {avg_us:.1}us exceeded 1ms"
         );
+    }
+
+    #[test]
+    fn map_frame_to_window_px_maps_offscreen_parked_window_coordinates() {
+        let win_rect = [12_000, 0, 1938, 1158];
+        let (px, py) = map_frame_to_window_px(749, 81, win_rect, 1366, 811);
+        assert_eq!(px, 13_063);
+        assert_eq!(py, 116);
+
+        let (origin_x, origin_y) = map_frame_to_window_px(0, 0, win_rect, 1366, 811);
+        assert_eq!((origin_x, origin_y), (12_000, 0));
+    }
+
+    #[test]
+    fn offscreen_window_detection_and_bounds_check() {
+        let displays = [[0, 0, 1920, 1200], [-2560, -949, 2560, 1440]];
+        assert!(!is_window_rect_offscreen([100, 100, 800, 600], &displays));
+        assert!(!is_window_rect_offscreen([-2000, -500, 800, 600], &displays));
+        assert!(is_window_rect_offscreen([12_000, 0, 1938, 1158], &displays));
+
+        let parked = [12_000, 0, 1938, 1158];
+        assert!(is_rect_inside_window(parked, 13_050, 100, 24, 24));
+        assert!(!is_rect_inside_window(parked, 100, 100, 24, 24));
+        assert!(!is_rect_inside_window(parked, 13_050, 100, 0, 24));
     }
 }
