@@ -11,7 +11,7 @@ use freefall_core::client::{unix_ts_now, InboundEvent, SessionClient, SessionHan
 use freefall_core::commands::{
     parse_command_line, ExpectTarget, MouseButton, ParsedCommand, SemanticTarget,
 };
-use freefall_core::frame_gate::FrameGate;
+use freefall_core::frame_gate::{local_region_mad_bgra, FrameGate};
 use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
 use freefall_core::protocol::{
@@ -27,7 +27,9 @@ use freefall_core::traits::{
 use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_append, WinCapturer};
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
 use freefall_win_sys::hooks::start_interrupt_hooks;
-use freefall_win_sys::input_bg::{WinBackgroundActuator, WindowEventWatcher};
+use freefall_win_sys::input_bg::{
+    find_element_fuzzy, WinBackgroundActuator, WindowEventWatcher, FUZZY_THRESHOLD_DEFAULT,
+};
 use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, WinDriveActuator};
 use freefall_win_sys::ocr::OcrWorker;
 use freefall_win_sys::window_find::{focus_window, launch_app, list_visible_windows};
@@ -411,11 +413,81 @@ struct CapturedWireFrame {
     capture_ms: f64,
 }
 
+#[derive(Debug, Clone)]
 struct LastFrameForOcr {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
     is_bgra: bool,
+    /// Screen-space rect the pixels cover. `None` when the capture does not
+    /// report one, which makes click-box verification impossible.
+    screen_rect: Option<[i32; 4]>,
+}
+
+/// Screen-space half-size of the box verified around a click target.
+const CLICK_VERIFY_RADIUS_PX: u32 = 40;
+/// Mean luminance delta inside the click box that counts as visible action.
+const CLICK_VERIFY_MAD_THRESHOLD: f64 = 2.0;
+/// Upper bound for waiting on a capture that reflects a click.
+const CLICK_VERIFY_WAIT_MS: u64 = 240;
+
+/// Whether the click box itself changed between two captures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClickRegionVerdict {
+    Changed { mad: f64 },
+    Unchanged { mad: f64 },
+    Unreadable,
+}
+
+/// Frame-local center and radius of the click box, or `None` when the click
+/// lands outside the captured pixels or the geometry is unusable.
+fn frame_click_box(
+    frame: &LastFrameForOcr,
+    screen_rect: [i32; 4],
+    click: ScreenPoint,
+) -> Option<(i32, i32, u32)> {
+    if screen_rect[2] <= 0 || screen_rect[3] <= 0 || frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let scale_x = f64::from(frame.width) / f64::from(screen_rect[2]);
+    let scale_y = f64::from(frame.height) / f64::from(screen_rect[3]);
+    let x = (f64::from(click.x - screen_rect[0]) * scale_x).round() as i32;
+    let y = (f64::from(click.y - screen_rect[1]) * scale_y).round() as i32;
+    if x < 0 || y < 0 || x >= frame.width as i32 || y >= frame.height as i32 {
+        return None;
+    }
+    let radius = (f64::from(CLICK_VERIFY_RADIUS_PX) * scale_x.max(scale_y))
+        .round()
+        .max(4.0) as u32;
+    Some((x, y, radius))
+}
+
+/// Compare the click box around `click` (absolute screen px) between two
+/// captures. Only pixels near the click are compared, so a blinking clock or a
+/// video playing elsewhere on screen can neither fake nor mask the local action
+/// a click should produce.
+fn verify_click_region_changed(
+    prev: &LastFrameForOcr,
+    curr: &LastFrameForOcr,
+    click: ScreenPoint,
+) -> ClickRegionVerdict {
+    if !prev.is_bgra || !curr.is_bgra || (prev.width, prev.height) != (curr.width, curr.height) {
+        return ClickRegionVerdict::Unreadable;
+    }
+    let (Some(prev_rect), Some(curr_rect)) = (prev.screen_rect, curr.screen_rect) else {
+        return ClickRegionVerdict::Unreadable;
+    };
+    if prev_rect != curr_rect {
+        return ClickRegionVerdict::Unreadable;
+    }
+    let Some((x, y, radius)) = frame_click_box(prev, prev_rect, click) else {
+        return ClickRegionVerdict::Unreadable;
+    };
+    match local_region_mad_bgra(&prev.pixels, &curr.pixels, prev.width, prev.height, x, y, radius) {
+        Some(mad) if mad > CLICK_VERIFY_MAD_THRESHOLD => ClickRegionVerdict::Changed { mad },
+        Some(mad) => ClickRegionVerdict::Unchanged { mad },
+        None => ClickRegionVerdict::Unreadable,
+    }
 }
 
 struct SharedCapture {
@@ -475,6 +547,55 @@ impl SharedCapture {
 }
 
 type SharedBgActuator = Arc<Mutex<WinBackgroundActuator>>;
+
+/// Clone of the newest capture, ready for click-box verification. Frames
+/// without BGRA pixels or a known screen rect cannot be verified.
+fn snapshot_click_frame(shared_cap: &SharedCapture) -> Option<LastFrameForOcr> {
+    let slot = shared_cap.latest_raw_for_ocr.lock().ok()?;
+    let frame = slot.as_ref()?;
+    (frame.is_bgra && frame.screen_rect.is_some()).then(|| frame.clone())
+}
+
+/// Pre-click probe for local verification. Dry runs never touch the screen, so
+/// they skip the frame clone entirely.
+fn snapshot_click_probe(
+    shared_cap: &SharedCapture,
+    point: ScreenPoint,
+    mode: &str,
+) -> Option<(ScreenPoint, LastFrameForOcr)> {
+    if mode == "dry-run" {
+        return None;
+    }
+    snapshot_click_frame(shared_cap).map(|frame| (point, frame))
+}
+
+/// Post-click observability: wait for a capture newer than the click, then log
+/// whether the click box itself changed. Runs detached so clicks stay on the
+/// fast path, and never gates command results or the wire protocol.
+async fn report_click_region_change(
+    shared_cap: Arc<SharedCapture>,
+    before: LastFrameForOcr,
+    click: ScreenPoint,
+    ui_tx: mpsc::UnboundedSender<UiBridgeEvent>,
+) {
+    let deadline = Instant::now() + Duration::from_millis(CLICK_VERIFY_WAIT_MS);
+    let last_seq = shared_cap.changed_seq.load(Ordering::Acquire);
+    while Instant::now() < deadline && shared_cap.changed_seq.load(Ordering::Acquire) == last_seq {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Some(after) = snapshot_click_frame(&shared_cap) else {
+        return;
+    };
+    let verdict = match verify_click_region_changed(&before, &after, click) {
+        ClickRegionVerdict::Changed { mad } => format!("changed mad={mad:.2}"),
+        ClickRegionVerdict::Unchanged { mad } => format!("unchanged mad={mad:.2}"),
+        ClickRegionVerdict::Unreadable => return,
+    };
+    let _ = ui_tx.send(UiBridgeEvent::Log(format!(
+        "click_region at ({}, {}) {verdict}",
+        click.x, click.y
+    )));
+}
 
 /// Resolves an optional configured target into the string passed to the UIA
 /// actuator. `""` means "use the active foreground window".
@@ -655,14 +776,20 @@ fn semantic_ax_label(element: &AxElement) -> String {
 
 /// Resolve a semantic AX target relative to the AX snapshot's window-local coordinate space.
 /// Returns (center_x, center_y, [x, y, w, h], matched_label). Caller adds window origin for screen px.
+///
+/// `by_id` keeps the byte-exact `ui#e12` lookup unchanged. Name lookups go
+/// through `find_element_fuzzy` first, so a unique Tier 1 exact or Tier 2 fuzzy
+/// match resolves with no LLM and no GPU work. An ambiguous label (several
+/// distinct slots) is an error instead of a blind click on the first duplicate,
+/// which lets the caller fall back to visual grounding.
 pub fn resolve_semantic_point_from_ax(
     elements: &[AxElement],
     query: &str,
     by_id: bool,
-) -> Option<(i32, i32, [i32; 4], String)> {
+) -> Result<(i32, i32, [i32; 4], String)> {
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
-        return None;
+        return Err(anyhow!("ui target not found: {query:?}"));
     }
     let needle = needle.as_str();
     let hit = |element: &AxElement| -> (i32, i32, [i32; 4], String) {
@@ -674,22 +801,40 @@ pub fn resolve_semantic_point_from_ax(
             semantic_ax_label(element),
         )
     };
+    if by_id {
+        return elements
+            .iter()
+            .filter(|element| element.w > 0 && element.h > 0)
+            .find(|element| element.id.trim().eq_ignore_ascii_case(needle))
+            .map(hit)
+            .ok_or_else(|| anyhow!("ui target not found: {query:?}"));
+    }
+    if let Some(found) = find_element_fuzzy(elements, needle, None, FUZZY_THRESHOLD_DEFAULT)
+        .filter(|found| found.element.w > 0 && found.element.h > 0)
+    {
+        if !found.unique {
+            return Err(anyhow!(
+                "ui target ambiguous: {query:?} matches {} distinct slots ({} at {:.2}); \
+                 ground visually or disambiguate instead",
+                found.candidate_count,
+                found.tier,
+                found.score
+            ));
+        }
+        return Ok(hit(&found.element));
+    }
+    let mut exact_hit: Option<&AxElement> = None;
     let mut substring_hit: Option<&AxElement> = None;
     for element in elements {
         if element.w <= 0 || element.h <= 0 {
-            continue;
-        }
-        if by_id {
-            if element.id.trim().eq_ignore_ascii_case(needle) {
-                return Some(hit(element));
-            }
             continue;
         }
         let title = element.title.trim().to_ascii_lowercase();
         let value = element.value.trim().to_ascii_lowercase();
         let description = element.description.trim().to_ascii_lowercase();
         if title == needle || value == needle || description == needle {
-            return Some(hit(element));
+            exact_hit = Some(element);
+            break;
         }
         if substring_hit.is_none()
             && (title.contains(needle) || value.contains(needle) || description.contains(needle))
@@ -697,7 +842,10 @@ pub fn resolve_semantic_point_from_ax(
             substring_hit = Some(element);
         }
     }
-    substring_hit.map(hit)
+    exact_hit
+        .or(substring_hit)
+        .map(hit)
+        .ok_or_else(|| anyhow!("ui target not found: {query:?}"))
 }
 
 pub fn check_expect_window(windows: &[WindowSummary], pattern: &str) -> bool {
@@ -857,6 +1005,7 @@ fn spawn_capture_thread(
                             width: send_w,
                             height: send_h,
                             is_bgra,
+                            screen_rect: raw.region,
                         });
                     }
 
@@ -1217,6 +1366,7 @@ pub async fn run_client_session(
                                 let _ = ui_tx.send(UiBridgeEvent::Log(format!("[{mode}] {}", cmd.line)));
                                 let step_started = Instant::now();
                                 let mut explicit_wait = false;
+                                let mut click_probe: Option<(ScreenPoint, LastFrameForOcr)> = None;
                                 let exec_res_and_abort = match parse_command_line(&cmd.line) {
                                     Ok(parsed) => {
                                         explicit_wait = matches!(
@@ -1228,6 +1378,10 @@ pub async fn run_client_session(
                                         );
                                         held.observe(&parsed);
                                         let feedback = pointer_feedback_for_command(&parsed, &mapping);
+                                        if let Some(point) = feedback.click {
+                                            click_probe =
+                                                snapshot_click_probe(&shared_cap, point, mode);
+                                        }
                                         if let Some(point) = feedback.cursor {
                                             let _ = ui_tx.send(UiBridgeEvent::GhostCursor {
                                                 x: point.x,
@@ -1410,42 +1564,44 @@ pub async fn run_client_session(
                                                                 ),
                                                             )
                                                             .await?;
-                                                            if let Some((cx, cy, bbox, matched_id)) =
-                                                                resolve_semantic_point_from_ax(
-                                                                    &snap.elements,
-                                                                    id,
-                                                                    by_id,
-                                                                )
-                                                            {
-                                                                let origin = snap
-                                                                    .windows
-                                                                    .first()
-                                                                    .copied()
-                                                                    .unwrap_or([0, 0, 0, 0]);
-                                                                let abs_x = origin[0] + cx;
-                                                                let abs_y = origin[1] + cy;
-                                                                let abs_box = [
-                                                                    origin[0] + bbox[0],
-                                                                    origin[1] + bbox[1],
-                                                                    bbox[2],
-                                                                    bbox[3],
-                                                                ];
-                                                                Ok((
-                                                                    abs_x,
-                                                                    abs_y,
-                                                                    Some(abs_box),
-                                                                    Some(matched_id),
-                                                                ))
-                                                            } else {
-                                                                Err(anyhow!(
-                                                                    "ui target not found: {id:?}"
-                                                                ))
+                                                            match resolve_semantic_point_from_ax(
+                                                                &snap.elements,
+                                                                id,
+                                                                by_id,
+                                                            ) {
+                                                                Ok((cx, cy, bbox, matched_id)) => {
+                                                                    let origin = snap
+                                                                        .windows
+                                                                        .first()
+                                                                        .copied()
+                                                                        .unwrap_or([0, 0, 0, 0]);
+                                                                    let abs_x = origin[0] + cx;
+                                                                    let abs_y = origin[1] + cy;
+                                                                    let abs_box = [
+                                                                        origin[0] + bbox[0],
+                                                                        origin[1] + bbox[1],
+                                                                        bbox[2],
+                                                                        bbox[3],
+                                                                    ];
+                                                                    Ok((
+                                                                        abs_x,
+                                                                        abs_y,
+                                                                        Some(abs_box),
+                                                                        Some(matched_id),
+                                                                    ))
+                                                                }
+                                                                Err(err) => Err(err),
                                                             }
                                                         }
                                                     };
                                                 match resolved {
                                                     Ok((px, py, bbox, matched_id)) => {
                                                         any_input = true;
+                                                        click_probe = snapshot_click_probe(
+                                                            &shared_cap,
+                                                            ScreenPoint { x: px, y: py },
+                                                            mode,
+                                                        );
                                                         let _ = ui_tx.send(
                                                             UiBridgeEvent::GhostCursor {
                                                                 x: px,
@@ -1595,6 +1751,15 @@ pub async fn run_client_session(
                                     Err(e) => (Err(anyhow!("{e}")), false),
                                 };
                                 let (exec_res, abort_batch) = exec_res_and_abort;
+                                let probe = click_probe.filter(|_| exec_res.is_ok());
+                                if let Some((click, before)) = probe {
+                                    tokio::spawn(report_click_region_change(
+                                        Arc::clone(&shared_cap),
+                                        before,
+                                        click,
+                                        ui_tx.clone(),
+                                    ));
+                                }
                                 let total_ms = step_started.elapsed().as_secs_f64() * 1000.0;
                                 let (exec_ms, wait_ms) = if explicit_wait {
                                     (0.0, total_ms)
@@ -2150,29 +2315,142 @@ mod tests {
         ];
 
         assert_eq!(
-            resolve_semantic_point_from_ax(&elements, "e2", true),
-            Some((240, 25, [200, 10, 80, 30], "Cancel".into()))
+            resolve_semantic_point_from_ax(&elements, "e2", true).unwrap(),
+            (240, 25, [200, 10, 80, 30], "Cancel".into())
         );
         assert_eq!(
-            resolve_semantic_point_from_ax(&elements, "SAVE AS", false),
-            Some((60, 40, [10, 20, 100, 40], "Save As".into()))
+            resolve_semantic_point_from_ax(&elements, "SAVE AS", false).unwrap(),
+            (60, 40, [10, 20, 100, 40], "Save As".into())
         );
         assert_eq!(
-            resolve_semantic_point_from_ax(&elements, "cancelbutton", false),
-            Some((240, 25, [200, 10, 80, 30], "Cancel".into()))
+            resolve_semantic_point_from_ax(&elements, "cancelbutton", false).unwrap(),
+            (240, 25, [200, 10, 80, 30], "Cancel".into())
         );
         assert_eq!(
-            resolve_semantic_point_from_ax(&elements, "open", false),
-            Some((60, 90, [30, 80, 60, 20], "Open".into()))
+            resolve_semantic_point_from_ax(&elements, "open", false).unwrap(),
+            (60, 90, [30, 80, 60, 20], "Open".into())
         );
-        assert_eq!(resolve_semantic_point_from_ax(&elements, "e9", true), None);
+        assert!(resolve_semantic_point_from_ax(&elements, "e9", true).is_err());
+        assert!(resolve_semantic_point_from_ax(&elements, "Print", false).is_err());
+        assert!(resolve_semantic_point_from_ax(&elements, "   ", false).is_err());
+    }
+
+    #[test]
+    fn semantic_resolution_takes_a_unique_fuzzy_label_without_grounding() {
+        let elements = vec![
+            ax_element("e1", "Speichern unter...", "", "FileSaveAs", 10, 20, 100, 40),
+            ax_element("e2", "Abbrechen", "", "CancelButton", 200, 10, 80, 30),
+        ];
+        // Ellipsis and case variants normalize to the same label (exact tier).
         assert_eq!(
-            resolve_semantic_point_from_ax(&elements, "Print", false),
-            None
+            resolve_semantic_point_from_ax(&elements, "speichern unter", false).unwrap(),
+            (60, 40, [10, 20, 100, 40], "Speichern unter...".into())
+        );
+        // A typo still resolves through the fuzzy tier without any grounding.
+        assert_eq!(
+            resolve_semantic_point_from_ax(&elements, "Speichern untr", false).unwrap(),
+            (60, 40, [10, 20, 100, 40], "Speichern unter...".into())
+        );
+    }
+
+    #[test]
+    fn semantic_resolution_refuses_an_ambiguous_label_instead_of_clicking_the_first() {
+        // Two separate "Speichern" buttons are two slots: never click the first.
+        let duplicates = vec![
+            ax_element("e1", "Speichern", "", "", 10, 20, 100, 40),
+            ax_element("e2", "Speichern", "", "", 300, 200, 100, 40),
+        ];
+        let err = resolve_semantic_point_from_ax(&duplicates, "Speichern", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+        assert!(err.contains('2'), "candidate count missing: {err}");
+
+        // A label and its coincident cell are one slot, so they still resolve.
+        let coincident = vec![
+            ax_element("e1", "Speichern", "", "", 10, 20, 100, 40),
+            ax_element("e2", "Speichern", "", "", 12, 22, 100, 40),
+        ];
+        assert_eq!(
+            resolve_semantic_point_from_ax(&coincident, "Speichern", false).unwrap(),
+            (60, 40, [10, 20, 100, 40], "Speichern".into())
+        );
+    }
+
+    #[test]
+    fn click_region_verification_ignores_far_changes_and_flags_the_click_box() {
+        let (w, h) = (160u32, 120u32);
+        let frame = |pixels: Vec<u8>| LastFrameForOcr {
+            pixels,
+            width: w,
+            height: h,
+            is_bgra: true,
+            screen_rect: Some([0, 0, w as i32, h as i32]),
+        };
+        let click = ScreenPoint { x: 80, y: 60 };
+        let base = frame(vec![40u8; (w * h * 4) as usize]);
+
+        assert_eq!(
+            verify_click_region_changed(&base, &base, click),
+            ClickRegionVerdict::Unchanged { mad: 0.0 }
+        );
+
+        // A distant repaint (blinking clock, playing video) is not local action.
+        let mut far = base.clone();
+        for y in 0..10usize {
+            for x in 0..10usize {
+                let idx = (y * w as usize + x) * 4;
+                far.pixels[idx] = 255;
+                far.pixels[idx + 1] = 255;
+                far.pixels[idx + 2] = 255;
+            }
+        }
+        assert!(matches!(
+            verify_click_region_changed(&base, &far, click),
+            ClickRegionVerdict::Unchanged { .. }
+        ));
+
+        // A change inside the click box is exactly what a click should produce.
+        let mut near = base.clone();
+        for y in 52usize..68 {
+            for x in 72usize..88 {
+                let idx = (y * w as usize + x) * 4;
+                near.pixels[idx] = 220;
+                near.pixels[idx + 1] = 220;
+                near.pixels[idx + 2] = 220;
+            }
+        }
+        match verify_click_region_changed(&base, &near, click) {
+            ClickRegionVerdict::Changed { mad } => assert!(mad > CLICK_VERIFY_MAD_THRESHOLD),
+            other => panic!("expected a local change, got {other:?}"),
+        }
+
+        // Screen px map onto frames that were scaled down for the wire.
+        let mut half = base.clone();
+        half.screen_rect = Some([0, 0, (w * 2) as i32, (h * 2) as i32]);
+        let mut half_near = near.clone();
+        half_near.screen_rect = half.screen_rect;
+        assert!(matches!(
+            verify_click_region_changed(&half, &half_near, ScreenPoint { x: 160, y: 120 }),
+            ClickRegionVerdict::Changed { .. }
+        ));
+
+        // Unusable frames report nothing instead of guessing.
+        let mut no_rect = base.clone();
+        no_rect.screen_rect = None;
+        assert_eq!(
+            verify_click_region_changed(&base, &no_rect, click),
+            ClickRegionVerdict::Unreadable
+        );
+        let mut rgba = base.clone();
+        rgba.is_bgra = false;
+        assert_eq!(
+            verify_click_region_changed(&base, &rgba, click),
+            ClickRegionVerdict::Unreadable
         );
         assert_eq!(
-            resolve_semantic_point_from_ax(&elements, "   ", false),
-            None
+            verify_click_region_changed(&base, &near, ScreenPoint { x: 900, y: 900 }),
+            ClickRegionVerdict::Unreadable
         );
     }
 
