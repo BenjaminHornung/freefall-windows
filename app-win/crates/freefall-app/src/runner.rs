@@ -1036,7 +1036,12 @@ pub async fn run_client_session(
                 flush_latest_wire(&shared_cap, &handle, &ui_tx, &mut last_shot, &mut last_cap_ms).await;
             }
             Some(intr) = interrupt_rx.recv() => {
-                if working_flag.load(Ordering::Relaxed) || matches!(intr, InputInterrupt::Escape) {
+                // In background/dry-run mode the agent does not drive the user's
+                // physical mouse or keyboard, so normal human input must NOT cancel
+                // off-screen/PiP work — only Escape still cancels immediately.
+                let should_interrupt = matches!(intr, InputInterrupt::Escape)
+                    || (config.mode == "drive" && working_flag.load(Ordering::Relaxed));
+                if should_interrupt {
                     let (keys, btns) = held.drain_all();
                     let _ = drive_act.release_all(&keys, &btns);
                     let _ = handle.send_client_state(&held.snapshot(), None).await;
