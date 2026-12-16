@@ -55,3 +55,53 @@ def test_the_checked_in_baseline_covers_every_harness_metric():
     assert EXPECTED_METRICS <= set(baseline)
     for name in EXPECTED_METRICS:
         assert isinstance(baseline[name], (int, float))
+
+
+def test_baseline_check_flags_timing_and_count_regressions():
+    metrics = [
+        perf_smoke.Metric("ground_http_roundtrip_ms", 2.01, "ms"),
+        perf_smoke.Metric("prepare_image_passthrough_ms", 1.9, "ms"),
+        perf_smoke.Metric("cdp_json_list_requests", 2, "requests"),
+        perf_smoke.Metric("safety_gate_decider_calls", 1, "calls"),
+        perf_smoke.Metric("observe_payload_bytes", 25001, "bytes"),
+    ]
+    baseline = {
+        "ground_http_roundtrip_ms": 1.0,
+        "prepare_image_passthrough_ms": 1.0,
+        "cdp_json_list_requests": 1,
+        "safety_gate_decider_calls": 0,
+        "observe_payload_bytes": 20000,
+    }
+    messages = [
+        regression.message()
+        for regression in perf_smoke.check_baseline(metrics, baseline)
+    ]
+    assert len(messages) == 4
+    assert any(
+        "ground_http_roundtrip_ms" in message
+        and "value 2.010 ms" in message
+        and "baseline 1.000 ms" in message
+        and "+100% relative" in message
+        for message in messages
+    )
+    assert any(
+        "cdp_json_list_requests" in message
+        and "value 2 requests" in message
+        and "baseline 1 requests" in message
+        and "tolerance 0 (exact count)" in message
+        for message in messages
+    )
+    assert any(
+        "safety_gate_decider_calls" in message
+        and "value 1 calls" in message
+        and "baseline 0 calls" in message
+        for message in messages
+    )
+    assert any(
+        "observe_payload_bytes" in message
+        and "value 25001 bytes" in message
+        and "baseline 20000 bytes" in message
+        and "+25% relative" in message
+        for message in messages
+    )
+    assert not any("prepare_image_passthrough_ms" in message for message in messages)

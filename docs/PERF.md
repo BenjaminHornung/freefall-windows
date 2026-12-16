@@ -13,13 +13,42 @@ imports both `dexter_server` and `freefall` source trees:
 ```powershell
 dexter-server/server/.venv/Scripts/python.exe scripts/perf_smoke.py
 dexter-server/server/.venv/Scripts/python.exe scripts/perf_smoke.py --json
+dexter-server/server/.venv/Scripts/python.exe scripts/perf_smoke.py --json --check-baseline
 dexter-server/server/.venv/Scripts/python.exe scripts/perf_smoke.py --update-baseline
 ```
 
 Linux/macOS use `dexter-server/server/.venv/bin/python`. The table prints
 `name value unit (baseline)` where the baseline is read from
-`scripts/perf_baseline.json`; `--json` prints the same rows as JSON. Use
-`--update-baseline` only after an intended change on the named machine.
+`scripts/perf_baseline.json`; `--json` prints the same rows as JSON.
+`--baseline PATH` compares against or updates a different baseline file.
+The table and `--json` exit 0 by default; add `--check-baseline` to enforce the
+regression rule.
+
+### CI regression gate
+
+The `perf-smoke` job in `.github/workflows/ci.yml` runs
+`scripts/perf_smoke.py --json --check-baseline` on `ubuntu-latest` with CPU
+dependencies only, independent of the brain and GPU dexter suites. It fails
+with exit code 1 and prints lines to stderr naming the metric, measured value,
+baseline and tolerance when:
+
+- a timing row (`ms`) is more than 100% slower than its baseline
+  (`value > baseline * 2`); the wide relative tolerance absorbs CPU
+  microbenchmark noise on shared runners while still catching real stalls;
+- a size row (`observe_payload_bytes`, `bytes`) is more than 25% larger than
+  its baseline (`value > baseline * 1.25`);
+- a count row (`cdp_json_list_requests`, `safety_gate_decider_calls`) exceeds
+  its baseline with zero tolerance (exact baseline for zero-valued rows);
+- a metric has no baseline entry.
+
+### Updating the baseline deliberately
+
+1. Make and verify the intended improvement on the current tree.
+2. Run `scripts/perf_smoke.py --update-baseline` (or update
+   `scripts/perf_baseline.json` deliberately) on a quiet representative machine
+   and copy the new baseline column into this document.
+3. Review and commit `scripts/perf_baseline.json` together with the change.
+   Never lower a baseline just to make the CI gate pass.
 
 Regression test (CPU-only): from `dexter-server/server`, run
 `pytest -q tests/test_perf_smoke_harness.py`.
@@ -32,19 +61,20 @@ Regenerate them with `python scripts/generate_ground_fixtures.py`.
 
 ## Metrics
 
-Baseline values were measured on this Windows machine on 2026-12-16. They are
-host-dependent snapshots, not fixed budgets.
+Baseline values were regenerated on this Windows machine on 2026-12-16 from
+main @ 57c33e7 with the merged perf work. They are host-dependent snapshots,
+not fixed budgets.
 
 | Metric | Unit | Baseline | Meaning |
 | --- | ---: | ---: | --- |
-| `ground_http_roundtrip_ms` | ms | 0.595 | Median POST `/v1/chat/completions` round trip to an in-process loopback stub child on the reused `http_json` socket, with a 1280x800 frame payload. |
-| `prepare_image_passthrough_ms` | ms | 0.016 | Median `prepare_image` cost for an already-capped 1280x800 JPEG; the header-only passthrough must return the same bytes without decoding. |
-| `click_region_mad_ms` | ms | 8.132 | Median `local_click_region_mad` cost on two 1280x800 JPEG frames (paint before, dialog after) in the 48 px click box. |
+| `ground_http_roundtrip_ms` | ms | 0.322 | Median POST `/v1/chat/completions` round trip to an in-process loopback stub child on the reused `http_json` socket, with a 1280x800 frame payload. |
+| `prepare_image_passthrough_ms` | ms | 0.013 | Median `prepare_image` cost for an already-capped 1280x800 JPEG; the header-only passthrough must return the same bytes without decoding. |
+| `click_region_mad_ms` | ms | 6.954 | Median `local_click_region_mad` cost on two 1280x800 JPEG frames (paint before, dialog after) in the 48 px click box. |
 | `cdp_json_list_requests` | requests | 1 | `/json/list` GET count across 8 `CdpBrowser.eval` RPCs against a fake CDP HTTP/WebSocket endpoint; the warm tab cache should list once. |
 | `safety_gate_decider_calls` | calls | 0 | Risk-decider calls made by `SafetyGate` in live `auto` approval mode across 4 allowed click commands. |
-| `observe_payload_bytes` | bytes | 22587 | `json.dumps(...).encode()` size of a text `observe` payload (`include_ui_tree`, `include_ocr`) for a seeded 86-element, 60-OCR-line, 6-window, 21-task session. |
-| `frame_ring_wake_p50_ms` | ms | 0.184 | Median latency from a capture-thread `FrameRing.push` to `wait_for` returning. |
-| `frame_ring_wake_p95_ms` | ms | 0.417 | 95th-percentile latency for the same 32-sample wake measurement. |
+| `observe_payload_bytes` | bytes | 18009 | `json.dumps(...).encode()` size of a text `observe` payload (`include_ui_tree`, `include_ocr`) for a seeded 86-element, 60-OCR-line, 6-window, 21-task session. |
+| `frame_ring_wake_p50_ms` | ms | 0.145 | Median latency from a capture-thread `FrameRing.push` to `wait_for` returning. |
+| `frame_ring_wake_p95_ms` | ms | 0.337 | 95th-percentile latency for the same 32-sample wake measurement. |
 
 ## Where the time goes (click path stages)
 

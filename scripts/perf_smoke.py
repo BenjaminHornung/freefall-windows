@@ -44,6 +44,9 @@ CLICK_MAD_SAMPLES = 9
 CDP_WARM_RPCS = 8
 SAFETY_AUTO_COMMANDS = 4
 FRAME_RING_SAMPLES = 32
+TIMING_RELATIVE_TOLERANCE = 1.0
+SIZE_RELATIVE_TOLERANCE = 0.25
+COUNT_METRICS = frozenset({"cdp_json_list_requests", "safety_gate_decider_calls"})
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,27 @@ class Metric:
     name: str
     value: int | float
     unit: str
+
+
+@dataclass(frozen=True)
+class Regression:
+    name: str
+    value: int | float
+    baseline: int | float | None
+    unit: str
+    tolerance: str
+
+    def message(self) -> str:
+        baseline_text = (
+            "none"
+            if self.baseline is None
+            else f"{_format_value(self.baseline, self.unit)} {self.unit}"
+        )
+        return (
+            f"performance regression: {self.name} value "
+            f"{_format_value(self.value, self.unit)} {self.unit} exceeds baseline "
+            f"{baseline_text} (tolerance {self.tolerance})"
+        )
 
 
 @dataclass(frozen=True)
@@ -669,6 +693,61 @@ def render_table(metrics: list[Metric], baseline: dict[str, int | float]) -> str
     return "\n".join(lines)
 
 
+def check_baseline(
+    metrics: list[Metric],
+    baseline: dict[str, int | float],
+) -> list[Regression]:
+    """Regressions over the checked-in baseline.
+
+    Count rows have zero tolerance. Timing rows use a 100% relative tolerance
+    because CPU microbenchmarks on shared runners vary run to run; payload size
+    uses a 25% relative tolerance.
+    """
+    regressions: list[Regression] = []
+    for metric in metrics:
+        base = baseline.get(metric.name)
+        if base is None:
+            regressions.append(
+                Regression(
+                    metric.name,
+                    metric.value,
+                    None,
+                    metric.unit,
+                    "missing baseline",
+                )
+            )
+            continue
+        if metric.name in COUNT_METRICS:
+            if float(metric.value) > float(base):
+                regressions.append(
+                    Regression(
+                        metric.name,
+                        metric.value,
+                        base,
+                        metric.unit,
+                        "0 (exact count)",
+                    )
+                )
+            continue
+        relative = (
+            TIMING_RELATIVE_TOLERANCE
+            if metric.unit == "ms"
+            else SIZE_RELATIVE_TOLERANCE
+        )
+        limit = float(base) * (1.0 + relative)
+        if float(metric.value) > limit:
+            regressions.append(
+                Regression(
+                    metric.name,
+                    metric.value,
+                    base,
+                    metric.unit,
+                    f"+{relative * 100:g}% relative",
+                )
+            )
+    return regressions
+
+
 def render_json(
     metrics: list[Metric], baseline: dict[str, int | float]
 ) -> str:
@@ -701,16 +780,32 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Write the measured values to scripts/perf_baseline.json.",
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=BASELINE_PATH,
+        help="Baseline JSON to compare against or update (default: scripts/perf_baseline.json).",
+    )
+    parser.add_argument(
+        "--check-baseline",
+        action="store_true",
+        help="Exit non-zero if a metric regresses beyond its baseline tolerance.",
+    )
     args = parser.parse_args(argv)
     metrics = collect_metrics()
     if args.update_baseline:
-        save_baseline(metrics)
-    baseline = load_baseline()
+        save_baseline(metrics, args.baseline)
+    baseline = load_baseline(args.baseline)
     if args.as_json:
         print(render_json(metrics, baseline))
     else:
         print(render_table(metrics, baseline))
-    return 0
+    regressions = (
+        check_baseline(metrics, baseline) if args.check_baseline else []
+    )
+    for regression in regressions:
+        print(regression.message(), file=sys.stderr)
+    return 1 if regressions else 0
 
 
 if __name__ == "__main__":
