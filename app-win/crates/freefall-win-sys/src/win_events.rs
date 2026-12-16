@@ -107,7 +107,10 @@ impl WinEventBus {
             return now_gen;
         }
         let notified = self.notify.notified();
-        // Re-check after registering the waiter to avoid missed wakeups.
+        tokio::pin!(notified);
+        // Register the waiter BEFORE rechecking generation so a concurrent
+        // `notify_waiters()` can never be lost before the first poll.
+        notified.as_mut().enable();
         let recheck = self.generation.load(Ordering::Acquire);
         if recheck != seen_gen {
             return recheck;
@@ -120,6 +123,8 @@ impl WinEventBus {
 pub struct WinEventMonitor {
     bus: Arc<WinEventBus>,
     #[cfg(windows)]
+    stopping: Arc<AtomicBool>,
+    #[cfg(windows)]
     thread_id: Arc<AtomicU64>,
     #[cfg(windows)]
     join: Option<std::thread::JoinHandle<()>>,
@@ -130,9 +135,12 @@ impl WinEventMonitor {
         let bus = WinEventBus::new();
         #[cfg(windows)]
         {
-            let (thread_id, join) = win_impl::spawn_hook_thread(Arc::clone(&bus));
+            let stopping = Arc::new(AtomicBool::new(false));
+            let (thread_id, join) =
+                win_impl::spawn_hook_thread(Arc::clone(&bus), Arc::clone(&stopping));
             Self {
                 bus,
+                stopping,
                 thread_id,
                 join: Some(join),
             }
@@ -155,15 +163,23 @@ impl WinEventMonitor {
 #[cfg(windows)]
 impl Drop for WinEventMonitor {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         let tid = self.thread_id.load(Ordering::Acquire) as u32;
         if tid != 0 {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                    tid,
-                    windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
+            for _ in 0..10 {
+                let posted = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        tid,
+                        windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    )
+                    .is_ok()
+                };
+                if posted {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         if let Some(handle) = self.join.take() {
@@ -191,8 +207,8 @@ mod win_impl {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetAncestor, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible, TranslateMessage, GA_ROOT, MSG, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS,
+        IsWindowVisible, PeekMessageW, TranslateMessage, GA_ROOT, MSG, PM_NOREMOVE,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     };
 
     thread_local! {
@@ -290,13 +306,27 @@ mod win_impl {
 
     pub fn spawn_hook_thread(
         bus: Arc<WinEventBus>,
+        stopping: Arc<std::sync::atomic::AtomicBool>,
     ) -> (Arc<AtomicU64>, std::thread::JoinHandle<()>) {
         let thread_id = Arc::new(AtomicU64::new(0));
         let tid_clone = Arc::clone(&thread_id);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<u32>(1);
         let handle = std::thread::Builder::new()
             .name("freefall-win-events".into())
             .spawn(move || unsafe {
-                tid_clone.store(GetCurrentThreadId() as u64, Ordering::Release);
+                let tid = GetCurrentThreadId();
+                // Force creation of the Win32 thread message queue BEFORE
+                // advertising `tid` so `PostThreadMessageW(WM_QUIT)` in Drop
+                // can never fail with ERROR_INVALID_THREAD_ID.
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                tid_clone.store(tid as u64, Ordering::Release);
+                let _ = ready_tx.send(tid);
+
+                if stopping.load(Ordering::Acquire) {
+                    return;
+                }
+
                 HOOK_BUS.with(|slot| {
                     *slot.borrow_mut() = Some(Arc::clone(&bus));
                 });
@@ -313,9 +343,12 @@ mod win_impl {
                     || !h4.is_invalid();
                 bus.active.store(any_ok, Ordering::Release);
 
-                if any_ok {
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if any_ok && !stopping.load(Ordering::Acquire) {
+                    loop {
+                        let res = GetMessageW(&mut msg, None, 0, 0);
+                        if res.0 <= 0 {
+                            break;
+                        }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -332,6 +365,7 @@ mod win_impl {
                 });
             })
             .expect("spawn freefall-win-events thread");
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
         (thread_id, handle)
     }
 }
@@ -381,5 +415,13 @@ mod tests {
         let notice = bus.take_latest().expect("latest notice");
         assert_eq!(notice.kind, "dialog_start");
         assert_eq!(notice.title, "Zellen formatieren");
+    }
+
+    #[test]
+    fn monitor_immediate_start_and_drop_never_deadlocks() {
+        let started = std::time::Instant::now();
+        let monitor = WinEventMonitor::start();
+        drop(monitor);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

@@ -315,7 +315,7 @@ async def _resolve_semantic_lookup(session, target_value: Target, frame=None) ->
 
 
 async def _resolve_semantic(session, target_value) -> tuple[int, int] | None:
-    """Self-healing semantic resolver: UIA -> Dexter -> OCR -> local grounder."""
+    """Self-healing semantic resolver: UIA -> OCR -> local grounder -> Dexter."""
     if not isinstance(target_value, Target):
         return None
     return (await _resolve_semantic_lookup(session, target_value)).point
@@ -357,7 +357,12 @@ async def _expect_matches(session, target_value, *, ocr: bool = True) -> bool:
             if isinstance(line, dict)
         )
     if target_value.kind == "window":
+        # Ignore closing/hiding events so dismissing a window never falsely
+        # satisfies `expect window:"..."`.
+        closing_kinds = {"window_hide", "window_destroy", "dialog_end"}
         for event in reversed(session.recent_events):
+            if str(event.get("kind") or "").lower() in closing_kinds:
+                continue
             if needle in str(event.get("title") or "").lower():
                 return True
         windows = await session.window_list()
@@ -874,14 +879,17 @@ class WireSink(Executor):
                             )
                         )
                         t_event = asyncio.create_task(wait_ev(ev_seq, step))
-                        done, pending = await asyncio.wait(
-                            {t_frame, t_event}, return_when=asyncio.FIRST_COMPLETED
-                        )
-                        for p in pending:
-                            p.cancel()
-                        await asyncio.gather(*pending, return_exceptions=True)
-                        if t_event in done and not t_event.cancelled():
-                            ev_seq = t_event.result()
+                        try:
+                            done, pending = await asyncio.wait(
+                                {t_frame, t_event}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if t_event in done and not t_event.cancelled():
+                                ev_seq = t_event.result()
+                        finally:
+                            for task in (t_frame, t_event):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(t_frame, t_event, return_exceptions=True)
                     else:
                         await s.ring.wait_for(
                             lambda f, prior=seen: prior is None or f.seq > prior, step

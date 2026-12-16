@@ -1502,7 +1502,8 @@ pub fn handle_workspace_op_ex(
                     .unwrap_or_else(|| status_before.recommended_mode.clone())
             };
             let was_pip_open = pip_window::is_pip_open();
-            let was_rdp_open = rdp_child::is_rdp_child_open();
+            let was_rdp_open =
+                rdp_child::is_rdp_child_open() || rdp_child::has_persistent_rdp_child();
             let was_open = was_pip_open || was_rdp_open;
             let pip_close_result = pip_window::close_pip();
             let rdp_close_result = rdp_child::close_rdp_child();

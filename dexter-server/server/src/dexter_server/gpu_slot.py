@@ -320,6 +320,7 @@ class VramMemory:
 
             gc.collect()
             with torch.cuda.device(index):
+                torch.cuda.synchronize(index)
                 torch.cuda.empty_cache()
         except Exception:
             pass

@@ -2487,17 +2487,21 @@ class Session:
                     explicit_crop = list(crop) if crop is not None else None
                     if explicit_crop is not None:
                         if baseline is not None:
-                            base_crop, _, _ = crop_zoom_jpeg(
-                                bytes(baseline),
-                                crop=explicit_crop,
-                                quality=90,
-                            )
-                            curr_crop, _, _ = crop_zoom_jpeg(
-                                f.jpeg,
-                                crop=explicit_crop,
-                                quality=90,
-                            )
-                            _, unchanged = compute_diff_crop(base_crop, curr_crop)
+                            base_bytes = bytes(baseline)
+                            if base_bytes == f.jpeg:
+                                unchanged = True
+                            else:
+                                base_crop, _, _ = crop_zoom_jpeg(
+                                    base_bytes,
+                                    crop=explicit_crop,
+                                    quality=90,
+                                )
+                                curr_crop, _, _ = crop_zoom_jpeg(
+                                    f.jpeg,
+                                    crop=explicit_crop,
+                                    quality=90,
+                                )
+                                _, unchanged = compute_diff_crop(base_crop, curr_crop)
                         else:
                             unchanged = False
                         diff_rect = explicit_crop if not unchanged else None

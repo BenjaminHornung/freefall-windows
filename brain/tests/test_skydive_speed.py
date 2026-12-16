@@ -607,4 +607,17 @@ def test_session_window_event_wakes_wait_ui_event_immediately():
         assert elapsed < 0.5
         assert sess.recent_events[-1]["kind"] == "dialog_start"
 
+        # Closing/hiding events must NOT falsely satisfy `expect window:"..."`.
+        from freefall.commands import Target
+        from freefall.server.dispatch import _expect_matches
+
+        sess.recent_events.clear()
+        await sess.receive(json.dumps({"type": "window.event", "data": {"kind": "dialog_end", "title": "Zellen formatieren"}}))
+        await sess.receive(json.dumps({"type": "window.event", "data": {"kind": "window_destroy", "title": "Zellen formatieren"}}))
+        sess.window_list = lambda: asyncio.sleep(0, result=[])
+        assert await _expect_matches(sess, Target("window", "Zellen formatieren")) is False
+
+        await sess.receive(json.dumps({"type": "window.event", "data": {"kind": "dialog_start", "title": "Zellen formatieren"}}))
+        assert await _expect_matches(sess, Target("window", "Zellen formatieren")) is True
+
     asyncio.run(_run())

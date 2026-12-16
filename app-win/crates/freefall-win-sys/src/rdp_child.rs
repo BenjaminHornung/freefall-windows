@@ -1392,6 +1392,7 @@ mod win_impl {
         }
         let mut runtime = lock_runtime();
         runtime.open = false;
+        runtime.visible = false;
         runtime.window_hwnd = None;
         runtime.handle_info = None;
     }
@@ -1596,7 +1597,7 @@ mod win_impl {
 
     pub fn active_rdp_child_hwnd() -> Option<isize> {
         let runtime = lock_runtime();
-        if !runtime.open {
+        if !runtime.open || !runtime.visible {
             return None;
         }
         let hwnd = runtime.window_hwnd?;
