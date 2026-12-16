@@ -1178,7 +1178,7 @@ class Session:
         stt_spec = getattr(self.cfg, "voice_stt", "") or self.cfg.stt
         stt = make_stt(stt_spec, self.cfg)
         profile = (self._voice_profile or "fastlane-only").strip().lower()
-        router_mode = "dictate_to_chat" if profile == "dictate-to-chat" else "fastlane"
+        router_mode = "dictate_to_chat" if profile == "dictate-to-chat" else "ptt"
         reflex = None
         if profile not in {"", "off", "none", "fastlane-only", "dictate-to-chat"}:
             reflex = create_reflex_brain(
@@ -1204,24 +1204,52 @@ class Session:
             async def workspace(self, op: str, *, target: str | None = None):
                 return await session_ref.call("workspace", subop=op, target=target)
 
+            async def stop(self):
+                return await session_ref.stop(notify=True)
+
         async def _on_state(state: str):
             await self.emit("voice.state", state=state, mode=self._voice_mode)
+
+        def _record_voice_entry(entry: dict):
+            raw_kind = str(entry.get("kind") or "")
+            if raw_kind == "handoff":
+                kind = "handoff"
+            elif raw_kind == "stop":
+                kind = "preempted"
+            elif raw_kind in {"fastlane", "reflex", "dictate"}:
+                kind = "action"
+            else:
+                kind = "utterance"
+            summary = str(entry.get("utterance") or entry.get("reason") or raw_kind)[:500]
+            lines = entry.get("lines")
+            detail = {
+                k: v
+                for k, v in entry.items()
+                if k not in {"utterance", "lines"}
+            }
+            return self.ledger.append(
+                source="voice",
+                kind=kind,
+                summary=summary,
+                lines=list(lines) if isinstance(lines, list) else None,
+                ok=not bool(entry.get("error")),
+                detail=detail,
+            )
 
         self._voice_router = VoiceRouter(
             stt,
             mode=router_mode,
             reflex_brain=reflex,
             executor=_SessionVoiceExecutor(),
-            ledger=self.ledger,
-            on_state=_on_state,
-            on_stop=lambda: self.stop(notify=True),
+            ledger=_record_voice_entry,
+            on_state_change=_on_state,
         )
         return self._voice_router
 
     async def _handle_voice_ptt_audio(self, pcm: bytes, mode: str):
         try:
             router = await self._get_voice_router()
-            result = await router.handle_audio(pcm, rate=16000)
+            result = await router.process_audio(pcm, sample_rate=16000)
             detail = result.utterance or result.reason or result.kind
             await self.emit(
                 "voice.state",

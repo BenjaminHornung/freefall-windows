@@ -332,3 +332,37 @@ def test_bridge_exposes_shared_hub_mode(monkeypatch, tmp_path):
             await bridge.close()
 
     asyncio.run(run())
+
+
+def test_session_voice_ptt_routes_local_stt_and_emits_voice_state():
+    from freefall.server.session import HEADER
+
+    async def run():
+        async with hub_session() as (ws, s):
+            s.cfg.voice_stt = "local:fake:Scroll runter"
+            await s.receive(json.dumps({"type": "voice.mode", "data": {"mode": "ptt", "profile": "fastlane-only"}}))
+            await s.receive(json.dumps({"type": "voice.ptt", "data": {"active": True, "mode": "ptt"}}))
+            pcm_frame = HEADER.pack(2, 0.1, 1) + (b"\x00\x01" * 1600)
+            await s.receive(pcm_frame)
+            await s.receive(json.dumps({"type": "voice.ptt", "data": {"active": False, "mode": "ptt"}}))
+            assert s.transcription is not None
+            await asyncio.wait_for(s.transcription, 2)
+            assert s.last_error is None
+            voice_states = []
+            while True:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), 0.15)
+                except asyncio.TimeoutError:
+                    break
+                if isinstance(raw, str):
+                    msg = json.loads(raw)
+                    if msg.get("type") == "voice.state":
+                        voice_states.append(msg["data"]["state"])
+            assert "recording" in voice_states
+            assert "transcribing" in voice_states
+            assert voice_states[-1] == "idle"
+            entries, seq = s.ledger.read_since(0)
+            assert seq >= 1
+            assert any("scroll 0 -5" in str(e.get("lines") or "") for e in entries)
+
+    asyncio.run(run())
