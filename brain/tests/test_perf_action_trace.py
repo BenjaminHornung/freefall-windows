@@ -381,6 +381,84 @@ def test_ground_http_failure_still_logs_a_usable_trace(caplog):
     assert _stage_sum(trace) == trace["total_ms"]
 
 
+def test_trace_inside_budget_has_no_over_budget_marker(caplog):
+    caplog.set_level(logging.WARNING, logger="freefall.trace")
+    trace = trace_module.ActionTrace()
+    trace.add_ms("frame_age_ms", 30.0)
+    trace.add_ms("prep_ms", 10.0)
+    trace.add_ms("ground_ms", 250.0)
+    trace.add_ms("dispatch_ms", 30.0)
+    trace.add_ms("settle_ms", 100.0)
+    trace.add_ms("verify_ms", 50.0)
+    snapshot = trace_module.finish_trace(trace)
+    assert "over_budget" not in snapshot
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "action trace" in record.getMessage()
+    ]
+
+
+def test_trace_over_budget_marks_exact_stage_and_warns(caplog):
+    caplog.set_level(logging.WARNING, logger="freefall.trace")
+    trace = trace_module.ActionTrace()
+    trace.add_ms("frame_age_ms", 5.0)
+    trace.add_ms("prep_ms", 2.0)
+    trace.add_ms("ground_ms", 300.0)
+    trace.add_ms("dispatch_ms", 4.0)
+    trace.add_ms("settle_ms", 40.0)
+    trace.add_ms("verify_ms", 10.0)
+    snapshot = trace_module.finish_trace(trace)
+    assert snapshot["over_budget"] == ["ground_ms"]
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "over budget" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "ground_ms" in message and "300.0" in message and "250.0" in message
+
+    # The derived settle+verify budget marks only that logical stage.
+    other = trace_module.ActionTrace()
+    other.add_ms("frame_age_ms", 5.0)
+    other.add_ms("prep_ms", 2.0)
+    other.add_ms("dexter_ms", 100.0)
+    other.add_ms("dispatch_ms", 4.0)
+    other.add_ms("settle_ms", 100.0)
+    other.add_ms("verify_ms", 60.0)
+    snapshot2 = trace_module.finish_trace(other)
+    assert snapshot2["over_budget"] == ["settle_verify_ms"]
+
+
+def test_missing_stage_is_not_marked(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="freefall.trace")
+    trace = trace_module.ActionTrace()
+    trace.note(lane="direct", frame_seq=1)
+    trace.add_ms("prep_ms", 2.0)
+    snapshot = trace_module.finish_trace(trace)
+    assert "ground_ms" not in snapshot and "dexter_ms" not in snapshot
+    assert "over_budget" not in snapshot
+
+    # Even a zero budget for an absent stage invents no violation.
+    monkeypatch.setattr(trace_module, "STAGE_BUDGETS_MS", {
+        "prep_ms": 10.0,
+        "ground_ms": 0.0,
+        "dexter_ms": 0.0,
+        "settle_verify_ms": 0.0,
+    })
+    snapshot2 = trace_module.finish_trace(trace)
+    assert "over_budget" not in snapshot2
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "over budget" in record.getMessage()
+    ]
+
+
 def test_dexter_pointer_trace_records_step_count_and_total():
     from test_pointer import dexter, masked_jpeg, ring_with, rows
 

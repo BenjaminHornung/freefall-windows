@@ -5,6 +5,21 @@ milliseconds through mark()/add_since()/add_ms(). Nothing here raises: a
 failed mark or stage leaves the other stages usable. The snapshot is a flat
 JSON-safe dict (rounded to 0.1 ms) whose stage keys plus ``other_ms`` sum to
 ``total_ms``.
+
+Per-stage performance budgets (milliseconds) live in the plain module-level
+dict ``STAGE_BUDGETS_MS`` below, so they can be overridden from config or the
+environment later. Defaults:
+
+  frame_age_ms       30   frame captured -> request start
+  prep_ms            10   brain-side image prep / encode
+  ground_ms         250   ground lane client round trip (or dexter_ms)
+  dexter_ms         250   dexter lane total (or ground_ms)
+  dispatch_ms        30   command dispatched -> client acknowledged
+  settle_verify_ms  150   settle_ms + verify_ms (+ inline_verify_ms)
+
+A recorded stage above its budget is listed in the snapshot's ``over_budget``
+array (the key is absent when everything fits) and logged once at WARNING
+with stage, value and budget. Stages missing from a trace are never checked.
 """
 from __future__ import annotations
 
@@ -17,9 +32,56 @@ from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
+# Plain module-level table (milliseconds) so callers/config can override later.
+# "settle_verify_ms" is derived: settle_ms + verify_ms (+ inline_verify_ms).
+STAGE_BUDGETS_MS: dict[str, float] = {
+    "frame_age_ms": 30.0,
+    "prep_ms": 10.0,
+    "ground_ms": 250.0,
+    "dexter_ms": 250.0,
+    "dispatch_ms": 30.0,
+    "settle_verify_ms": 150.0,
+}
+
 _CURRENT: contextvars.ContextVar["ActionTrace | None"] = contextvars.ContextVar(
     "freefall_action_trace", default=None
 )
+
+
+def _budget_violations(snapshot: dict[str, Any]) -> list[tuple[str, float, float]]:
+    """(stage, value_ms, budget_ms) for recorded stages over their budget."""
+    violations: list[tuple[str, float, float]] = []
+    try:
+        for stage, raw_budget in list(STAGE_BUDGETS_MS.items()):
+            try:
+                budget = float(raw_budget)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(budget):
+                continue
+            if stage == "settle_verify_ms":
+                keys = [
+                    key
+                    for key in ("settle_ms", "verify_ms", "inline_verify_ms")
+                    if key in snapshot
+                ]
+                if not keys:
+                    continue
+                value = round(
+                    sum(float(snapshot.get(key, 0.0)) for key in keys), 1
+                )
+            else:
+                if stage not in snapshot:
+                    continue
+                raw_value = snapshot.get(stage)
+                if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                    continue
+                value = float(raw_value)
+            if value > budget:
+                violations.append((str(stage), value, budget))
+    except Exception:
+        return violations
+    return violations
 
 
 def perf_now() -> float:
@@ -146,6 +208,9 @@ class ActionTrace:
                 if key.endswith("_ms") and key != "total_ms" and isinstance(value, (int, float))
             )
             out["total_ms"] = round(stage_sum, 1)
+            violations = _budget_violations(out)
+            if violations:
+                out["over_budget"] = [stage for stage, _value, _budget in violations]
             return out
         except Exception:
             return {"lane": "unknown", "other_ms": 0.0, "total_ms": 0.0}
@@ -174,11 +239,21 @@ def reset_action_trace(token) -> None:
 
 
 def finish_trace(trace: ActionTrace, *, total_ms: float | None = None) -> dict[str, Any]:
-    """Snapshot the trace and log one debug line; never raises."""
+    """Snapshot the trace, log over-budget warnings and one debug line; never raises."""
     try:
         snapshot = trace.snapshot(total_ms=total_ms)
     except Exception:
         snapshot = {"lane": "unknown", "other_ms": 0.0, "total_ms": 0.0}
+    try:
+        for stage, value, budget in _budget_violations(snapshot):
+            logger.warning(
+                "action trace over budget: %s %.1f ms > %.1f ms",
+                stage,
+                value,
+                budget,
+            )
+    except Exception:
+        pass
     try:
         logger.debug(
             "action trace %s",
