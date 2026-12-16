@@ -1449,10 +1449,13 @@ pub fn handle_workspace_op_ex(
             let was_rdp_open = rdp_child::is_rdp_child_open();
             let was_open = was_pip_open || was_rdp_open;
             let pip_close_result = pip_window::close_pip();
-            let rdp_close_result = rdp_child::close_rdp_child();
+            // Hide the RDP child viewer instead of disconnecting so the user's
+            // authenticated Windows Child Session stays alive across reopen.
+            // Explicit `workspace close` still performs a full disconnect.
+            let rdp_hide_result = rdp_child::hide_rdp_child();
             let restored = unpark_all();
             pip_close_result?;
-            rdp_close_result?;
+            rdp_hide_result?;
             let (active_target, active_display_id, active_mode) = {
                 let runtime = lock_runtime();
                 (
@@ -1474,6 +1477,8 @@ pub fn handle_workspace_op_ex(
                 "closed": was_open,
                 "pip_closed": was_pip_open,
                 "rdp_child_closed": was_rdp_open,
+                "rdp_child_hidden": was_rdp_open,
+                "rdp_child_session_preserved": rdp_child::has_persistent_rdp_child(),
                 "unparked": restored,
             });
             Ok(response_with_extras(

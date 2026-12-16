@@ -207,10 +207,16 @@ mod win_impl {
         GetClientRect, GetMessageW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage,
         RegisterClassExW, SendMessageW, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
         IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
+
+    // Explicit disconnect + destroy message sent only by `close_rdp_child()`
+    // (workspace close / shutdown). Ordinary `WM_CLOSE` (clicking X / Close)
+    // hides the viewer window instead so the authenticated Windows Child
+    // Session stays alive across PiP close/reopen with a single login.
+    const WM_APP_FORCE_CLOSE: u32 = 0x800B;
 
     const IID_IMSRDP_EXTENDED_SETTINGS: GUID = GUID::from_values(
         0x302D8188,
@@ -348,6 +354,7 @@ mod win_impl {
     #[derive(Default)]
     struct RdpChildRuntime {
         open: bool,
+        visible: bool,
         window_hwnd: Option<isize>,
         handle_info: Option<RdpChildHandleInfo>,
         thread: Option<JoinHandle<()>>,
@@ -637,6 +644,8 @@ mod win_impl {
             if let Ok(advanced) = dispatch_get_dispatch(&dispatch, adv_name) {
                 let _ = dispatch_put(&advanced, "SmartSizing", VARIANT::from(true));
                 let _ = dispatch_put(&advanced, "EnableCredSspSupport", VARIANT::from(true));
+                let _ = dispatch_put(&advanced, "NegotiateSecurityLayer", VARIANT::from(true));
+                let _ = dispatch_put(&advanced, "AuthenticationLevel", VARIANT::from(2i32));
                 break;
             }
         }
@@ -1092,6 +1101,16 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_CLOSE => {
+                // Keep the authenticated child session alive in the background
+                // on ordinary Close/X so reopening PiP requires no second login.
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let mut runtime = lock_runtime();
+                if runtime.window_hwnd == Some(hwnd.0 as isize) {
+                    runtime.visible = false;
+                }
+                LRESULT(0)
+            }
+            WM_APP_FORCE_CLOSE => {
                 disconnect_rdp_control();
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -1428,6 +1447,10 @@ mod win_impl {
             }
         };
         if let Some(info) = existing {
+            {
+                let mut runtime = lock_runtime();
+                runtime.visible = true;
+            }
             unsafe {
                 let target = hwnd_from_isize(info.hwnd);
                 let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
@@ -1447,6 +1470,7 @@ mod win_impl {
         let stale_thread = {
             let mut runtime = lock_runtime();
             runtime.open = false;
+            runtime.visible = false;
             runtime.window_hwnd = None;
             runtime.handle_info = None;
             runtime.thread.take()
@@ -1475,6 +1499,7 @@ mod win_impl {
             Ok(info) => {
                 let mut runtime = lock_runtime();
                 runtime.open = true;
+                runtime.visible = true;
                 runtime.window_hwnd = Some(info.hwnd);
                 runtime.handle_info = Some(info.clone());
                 runtime.thread = Some(handle);
@@ -1485,6 +1510,32 @@ mod win_impl {
                 Err(err)
             }
         }
+    }
+
+    /// Hides the RDP child PiP window without disconnecting the authenticated
+    /// Windows Child Session, so a later `open_rdp_child()` reappears instantly
+    /// without prompting for Windows credentials again.
+    pub fn hide_rdp_child() -> Result<bool> {
+        let _api = api_lock();
+        let (window_hwnd, was_visible) = {
+            let mut runtime = lock_runtime();
+            let valid = runtime.open
+                && runtime
+                    .window_hwnd
+                    .map(|hwnd| unsafe { IsWindow(hwnd_from_isize(hwnd)).as_bool() })
+                    .unwrap_or(false);
+            let was_visible = valid && runtime.visible;
+            if valid {
+                runtime.visible = false;
+            }
+            (if valid { runtime.window_hwnd } else { None }, was_visible)
+        };
+        if let Some(hwnd) = window_hwnd {
+            unsafe {
+                let _ = ShowWindow(hwnd_from_isize(hwnd), SW_HIDE);
+            }
+        }
+        Ok(was_visible)
     }
 
     pub fn close_rdp_child() -> Result<bool> {
@@ -1499,6 +1550,7 @@ mod win_impl {
             let hwnd = runtime.window_hwnd.take();
             let thread = runtime.thread.take();
             runtime.open = false;
+            runtime.visible = false;
             runtime.handle_info = None;
             (hwnd, thread, was_open)
         };
@@ -1506,9 +1558,9 @@ mod win_impl {
             let target = hwnd_from_isize(hwnd);
             unsafe {
                 if IsWindow(target).as_bool()
-                    && PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err()
+                    && PostMessageW(target, WM_APP_FORCE_CLOSE, WPARAM(0), LPARAM(0)).is_err()
                 {
-                    let _ = SendMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let _ = SendMessageW(target, WM_APP_FORCE_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -1520,9 +1572,20 @@ mod win_impl {
         Ok(was_open)
     }
 
-    pub fn is_rdp_child_open() -> bool {
+    pub fn has_persistent_rdp_child() -> bool {
         let runtime = lock_runtime();
         if !runtime.open {
+            return false;
+        }
+        match runtime.window_hwnd {
+            Some(hwnd) => unsafe { IsWindow(hwnd_from_isize(hwnd)).as_bool() },
+            None => false,
+        }
+    }
+
+    pub fn is_rdp_child_open() -> bool {
+        let runtime = lock_runtime();
+        if !runtime.open || !runtime.visible {
             return false;
         }
         match runtime.window_hwnd {
@@ -1651,8 +1714,16 @@ mod stub_impl {
         Ok(lock_stub().open(width, height, title))
     }
 
+    pub fn hide_rdp_child() -> Result<bool> {
+        Ok(lock_stub().close())
+    }
+
     pub fn close_rdp_child() -> Result<bool> {
         Ok(lock_stub().close())
+    }
+
+    pub fn has_persistent_rdp_child() -> bool {
+        lock_stub().is_open()
     }
 
     pub fn is_rdp_child_open() -> bool {
@@ -1670,14 +1741,14 @@ mod stub_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    active_child_session_id, active_rdp_child_hwnd, close_rdp_child, is_rdp_child_open,
-    open_rdp_child, probe_wts_child_sessions,
+    active_child_session_id, active_rdp_child_hwnd, close_rdp_child, has_persistent_rdp_child,
+    hide_rdp_child, is_rdp_child_open, open_rdp_child, probe_wts_child_sessions,
 };
 
 #[cfg(not(windows))]
 pub use stub_impl::{
-    active_child_session_id, active_rdp_child_hwnd, close_rdp_child, is_rdp_child_open,
-    open_rdp_child, probe_wts_child_sessions,
+    active_child_session_id, active_rdp_child_hwnd, close_rdp_child, has_persistent_rdp_child,
+    hide_rdp_child, is_rdp_child_open, open_rdp_child, probe_wts_child_sessions,
 };
 
 #[cfg(test)]
