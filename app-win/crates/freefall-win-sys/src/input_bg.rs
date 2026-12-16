@@ -24,6 +24,7 @@ use crate::window_find::{
 pub struct CachedUiaSnapshot {
     pub seq: u64,
     pub age_ms: u64,
+    pub target_rect: Option<[i32; 4]>,
     pub elements: Vec<AxElement>,
     pub from_cache: bool,
 }
@@ -42,6 +43,7 @@ struct UiaCacheKey {
 struct UiaCacheEntry {
     seq: u64,
     captured_at: Instant,
+    target_rect: Option<[i32; 4]>,
     elements: Vec<AxElement>,
     dirty: bool,
     last_refresh_trigger: Option<Instant>,
@@ -115,6 +117,7 @@ fn store_fresh_snapshot(
         UiaCacheEntry {
             seq,
             captured_at,
+            target_rect: snapshot.windows.first().copied(),
             elements: snapshot.elements.clone(),
             dirty: false,
             last_refresh_trigger,
@@ -620,6 +623,7 @@ impl WinBackgroundActuator {
         Ok(CachedUiaSnapshot {
             seq,
             age_ms: 0,
+            target_rect: snapshot.windows.first().copied(),
             elements: snapshot.elements,
             from_cache: false,
         })
@@ -767,6 +771,7 @@ fn lookup_cached_snapshot(
     Some(CachedUiaSnapshot {
         seq: entry.seq,
         age_ms,
+        target_rect: entry.target_rect,
         elements: entry.elements.clone(),
         from_cache: true,
     })
@@ -1880,6 +1885,7 @@ mod tests {
             UiaCacheEntry {
                 seq: 7,
                 captured_at: Instant::now(),
+                target_rect: None,
                 elements,
                 dirty: false,
                 last_refresh_trigger: None,

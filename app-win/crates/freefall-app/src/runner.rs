@@ -951,12 +951,17 @@ async fn query_ax_cached_async(
 ) -> Result<(AxSnapshot, u64, u64)> {
     run_uia_blocking(actuator, move |bg| {
         let cached = bg.query_cached(Some(target_app.as_str()), max_age_ms, fresh)?;
-        let windows: Vec<[i32; 4]> = list_visible_windows_cached(Duration::from_millis(
-            VISIBLE_WINDOWS_TTL_MS,
-        ))
-        .unwrap_or_default()
+        let mut windows: Vec<[i32; 4]> = Vec::new();
+        if let Some(target_rect) = cached.target_rect {
+            if target_rect[2] > 0 && target_rect[3] > 0 {
+                windows.push(target_rect);
+            }
+        }
+        for w in list_visible_windows_cached(Duration::from_millis(VISIBLE_WINDOWS_TTL_MS))
+            .unwrap_or_default()
             .into_iter()
             .filter(|w| !freefall_win_sys::window_find::is_freefall_pip_window(w))
+            .filter(|w| !w.title.starts_with("Freefall Overlay"))
             .filter(|w| {
                 target_app.trim().is_empty() || {
                     let tl = target_app.trim().to_ascii_lowercase();
@@ -964,8 +969,11 @@ async fn query_ax_cached_async(
                         || w.title.to_ascii_lowercase().contains(&tl)
                 }
             })
-            .map(|w| w.rect)
-            .collect();
+        {
+            if windows.first() != Some(&w.rect) {
+                windows.push(w.rect);
+            }
+        }
         let frame = windows.first().map(|r| [r[2], r[3]]);
         Ok((
             AxSnapshot {
