@@ -67,6 +67,18 @@ SAFE_COMBOS = [
     {"cmd", "="}, {"cmd", "-"}, {"shift", "tab"}, {"cmd", "shift", "tab"}, {"control", "tab"},
 ]
 CHECK_VERBS = {"click", "double", "drag", "type", "press"}
+APPROVAL_MODES = {"auto", "per-task", "per-action"}
+
+
+def normalize_approval_mode(value: str | None, *, default: str = "per-task") -> str:
+    raw = (value or "").strip().lower().replace("_", "-")
+    if raw in {"auto", "auto-approve", "all", "allow-all"}:
+        return "auto"
+    if raw in {"per-task", "once", "once-per-task", "task"}:
+        return "per-task"
+    if raw in {"per-action", "each", "strict", "every-action"}:
+        return "per-action"
+    return default
 
 _RAW_PRESS = re.compile(r"^\s*(?:press|key|hotkey|keypress)\s+(.+?)\s*$", re.I)
 
@@ -109,6 +121,7 @@ class SafetyGate:
         levels: int = 5,
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
+        approval_mode: str = "per-action",
     ):
         self.decider = decider
         self.fallback = LocalDecider()
@@ -118,7 +131,14 @@ class SafetyGate:
         self.levels = levels
         self.confirm = confirm
         self.live = live
+        self.approval_mode = normalize_approval_mode(approval_mode, default="per-action")
+        self._task_approved: bool = False
+        self._task_label: str = ""
         self.held: set[str] = set()
+
+    def reset_task_approval(self, task_label: str = "") -> None:
+        self._task_approved = False
+        self._task_label = task_label.strip()
 
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb == "type" and DENY_TEXT.search(cmd.args["text"]):
@@ -200,16 +220,27 @@ class SafetyGate:
         """Ask the user for confirmation in command order."""
         v = self.ordered_verdict(cmd, v)
         if v.action == "confirm" and self.live:
-            ok = False
-            if self.confirm is not None:
-                try:
-                    ok = await self.confirm(cmd, v)
-                except Exception:
-                    ok = False
-            if ok:
-                v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+            if self.approval_mode == "auto":
+                v.action = "allow"
+                v.reason = (v.reason + " (auto-approved)").strip()
+            elif self.approval_mode == "per-task" and self._task_approved:
+                v.action = "allow"
+                v.reason = (v.reason + " (approved for task)").strip()
             else:
-                v.action, v.reason = "deny", v.reason + " (not confirmed)"
+                ok = False
+                if self.confirm is not None:
+                    try:
+                        ok = await self.confirm(cmd, v)
+                    except Exception:
+                        ok = False
+                if ok:
+                    if self.approval_mode == "per-task":
+                        self._task_approved = True
+                        v.action, v.reason = "allow", (v.reason + " (task approved by user)").strip()
+                    else:
+                        v.action, v.reason = "allow", (v.reason + " (confirmed by user)").strip()
+                else:
+                    v.action, v.reason = "deny", (v.reason + " (not confirmed)").strip()
         if v.action != "deny":
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])

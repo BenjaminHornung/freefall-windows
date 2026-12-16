@@ -172,6 +172,7 @@ pub struct PopoverLayout {
     pub checkboxes_row: [i32; 4],
     pub drive_consent: [i32; 4],
     pub keep_awake: [i32; 4],
+    pub auto_approve: [i32; 4],
     /// Live-voice strip: PTT/mic toggle, CLI profile selector and keycap hint.
     pub voice_card: [i32; 4],
     pub voice_hint: [i32; 4],
@@ -227,8 +228,9 @@ pub fn compute_popover_layout(width: i32, height: i32) -> PopoverLayout {
             map([288, 159, 133, 30]),
         ],
         checkboxes_row: map([16, 202, 408, 22]),
-        drive_consent: map([18, 202, 140, 22]),
-        keep_awake: map([166, 202, 130, 22]),
+        drive_consent: map([18, 202, 134, 22]),
+        keep_awake: map([158, 202, 120, 22]),
+        auto_approve: map([284, 202, 138, 22]),
         voice_card: map([16, 232, 408, 64]),
         voice_hint: map([262, 242, 150, 16]),
         voice_toggle: map([28, 262, 108, 28]),
@@ -1278,6 +1280,7 @@ mod tests {
             layout.checkboxes_row,
             layout.drive_consent,
             layout.keep_awake,
+            layout.auto_approve,
             layout.voice_card,
             layout.voice_hint,
             layout.voice_toggle,
@@ -1344,7 +1347,10 @@ mod tests {
             ],
         );
         assert_children(layout.mode_track, &layout.mode_pills);
-        assert_children(layout.checkboxes_row, &[layout.drive_consent, layout.keep_awake]);
+        assert_children(
+            layout.checkboxes_row,
+            &[layout.drive_consent, layout.keep_awake, layout.auto_approve],
+        );
         assert_children(
             layout.voice_card,
             &[

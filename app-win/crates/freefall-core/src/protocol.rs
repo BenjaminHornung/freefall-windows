@@ -42,6 +42,8 @@ pub struct SessionCreateData {
     pub input_backend: String,
     pub drive_consent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target_app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,

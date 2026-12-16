@@ -237,6 +237,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
         url: "ws://127.0.0.1:8765/v1/session".into(),
         mode: "dry-run".into(),
         drive_consent: false,
+        approval_mode: std::env::var("FREEFALL_APPROVAL_MODE").ok(),
         target_app: None,
         keep_awake: false,
         fps: 4.0,

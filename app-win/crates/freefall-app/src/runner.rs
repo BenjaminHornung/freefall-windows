@@ -132,6 +132,7 @@ pub struct SessionRunConfig {
     pub url: String,
     pub mode: String,
     pub drive_consent: bool,
+    pub approval_mode: Option<String>,
     pub target_app: Option<String>,
     pub keep_awake: bool,
     pub fps: f64,
@@ -181,6 +182,7 @@ pub enum UiCommand {
         profile: String,
     },
     VoiceAudioPcm(Vec<u8>),
+    SetApprovalMode(String),
 }
 
 pub fn find_freefall_brain_executable() -> PathBuf {
@@ -900,6 +902,7 @@ pub async fn run_client_session(
         mode: config.mode.clone(),
         input_backend: "windows".into(),
         drive_consent: config.drive_consent,
+        approval_mode: config.approval_mode.clone(),
         target_app: config.target_app.clone(),
         capabilities: Some(vec![
             "ax.query".into(),
@@ -1141,6 +1144,17 @@ pub async fn run_client_session(
                         if !pcm.is_empty() {
                             handle.send_pcm16_audio(Bytes::from(pcm)).await?;
                         }
+                    }
+                    UiCommand::SetApprovalMode(approval_mode) => {
+                        let _ = handle
+                            .send_event(
+                                "client.state",
+                                json!({
+                                    "held": held.snapshot(),
+                                    "approval_mode": approval_mode,
+                                }),
+                            )
+                            .await;
                     }
                 }
             }

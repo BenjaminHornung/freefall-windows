@@ -104,6 +104,7 @@ async fn rust_client_talks_to_python_brain_over_websocket() {
         mode: "dry-run".into(),
         input_backend: "windows".into(),
         drive_consent: false,
+        approval_mode: None,
         target_app: None,
         capabilities: Some(vec!["ax.query".into()]),
     };

@@ -125,6 +125,7 @@ mod win_gui {
     const ID_OFFSCREEN: usize = 118;
     const ID_VOICE_TOGGLE: usize = 119;
     const ID_VOICE_PROFILE: usize = 120;
+    const ID_AUTO_APPROVE: usize = 121;
 
     const ID_CONFIRM_APPROVE: usize = 201;
     const ID_CONFIRM_DENY: usize = 202;
@@ -280,6 +281,7 @@ mod win_gui {
         voice_profile_index: usize,
         drive_consent: bool,
         keep_awake: bool,
+        auto_approve: bool,
         offscreen: bool,
         workspace_text: String,
         workspace_active: bool,
@@ -851,7 +853,7 @@ mod win_gui {
         let label = get_window_string(dis.hwnd_item);
         let userdata = GetWindowLongPtrW(dis.hwnd_item, GWLP_USERDATA);
         match ctl_id {
-            ID_DRIVE_CONSENT | ID_KEEP_AWAKE | ID_OFFSCREEN => {
+            ID_DRIVE_CONSENT | ID_KEEP_AWAKE | ID_AUTO_APPROVE | ID_OFFSCREEN => {
                 paint_checkbox(dis.hdc, origin, canvas, &label, userdata != 0);
             }
             ID_MODE_DRY_RUN | ID_MODE_BACKGROUND | ID_MODE_DRIVE => {
@@ -2021,6 +2023,21 @@ mod win_gui {
         match id {
             ID_DRIVE_CONSENT => state.drive_consent = next,
             ID_KEEP_AWAKE => state.keep_awake = next,
+            ID_AUTO_APPROVE => {
+                state.auto_approve = next;
+                let mode = if next { "auto" } else { "per-task" };
+                append_log(
+                    state,
+                    if next {
+                        "Approval: Auto-Approve (all allowed, hard-deny stays active)."
+                    } else {
+                        "Approval: Once per task (1x confirm per task)."
+                    },
+                );
+                if let Some(tx) = state.cmd_tx.as_ref() {
+                    let _ = tx.send(UiCommand::SetApprovalMode(mode.to_string()));
+                }
+            }
             ID_OFFSCREEN => state.offscreen = next,
             _ => {}
         }
@@ -2118,6 +2135,11 @@ mod win_gui {
             url: "ws://127.0.0.1:8765/v1/session".into(),
             mode,
             drive_consent: state.drive_consent,
+            approval_mode: Some(if state.auto_approve {
+                "auto".into()
+            } else {
+                "per-task".into()
+            }),
             target_app,
             keep_awake: state.keep_awake,
             fps: 4.0,
@@ -2753,7 +2775,10 @@ mod win_gui {
                                         ID_MODE_DRY_RUN => select_mode(state, 0),
                                         ID_MODE_BACKGROUND => select_mode(state, 1),
                                         ID_MODE_DRIVE => select_mode(state, 2),
-                                        ID_DRIVE_CONSENT | ID_KEEP_AWAKE | ID_OFFSCREEN => {
+                                        ID_DRIVE_CONSENT
+                                        | ID_KEEP_AWAKE
+                                        | ID_AUTO_APPROVE
+                                        | ID_OFFSCREEN => {
                                             toggle_checkbox(state, control_hwnd, id);
                                         }
                                         ID_PIP_OPEN => handle_workspace_action(state, "pip_open"),
@@ -3215,6 +3240,15 @@ mod win_gui {
             let _ = SetWindowLongPtrW(drive_consent, GWLP_USERDATA, 0);
             let keep_awake = button(ID_KEEP_AWAKE, "Keep Awake", layout.keep_awake)?;
             let _ = SetWindowLongPtrW(keep_awake, GWLP_USERDATA, 1);
+            let initial_auto_approve = std::env::var("FREEFALL_APPROVAL_MODE")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "auto" | "auto-approve" | "all"))
+                .unwrap_or(false);
+            let auto_approve_btn = button(ID_AUTO_APPROVE, "Auto-Approve", layout.auto_approve)?;
+            let _ = SetWindowLongPtrW(
+                auto_approve_btn,
+                GWLP_USERDATA,
+                if initial_auto_approve { 1 } else { 0 },
+            );
 
             let combo_rect = layout.target_combo;
             let target_combo =
@@ -3456,6 +3490,7 @@ mod win_gui {
                     voice_profile_index: 0,
                     drive_consent: false,
                     keep_awake: true,
+                    auto_approve: initial_auto_approve,
                     offscreen: true,
                     workspace_text: "Checking workspace...".to_string(),
                     workspace_active: false,

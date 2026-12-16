@@ -164,27 +164,42 @@ class WireGate(SafetyGate):
             confirm=self.ask,
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
+            approval_mode=getattr(session, "approval_mode", "per-task"),
         )
 
         self.held = session.held
+        self._task_approved = bool(getattr(session, "_task_approved", False))
+        self._task_label = str(getattr(session, "_task_label", "") or "")
 
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
+        base_summary = cmd.raw + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else "")
+        if self.approval_mode == "per-task":
+            task_label = self._task_label or getattr(s, "_task_label", "")
+            if task_label:
+                summary = f"Approve task once: {task_label} (first step: {base_summary})"
+            else:
+                summary = f"Approve task once ({base_summary})"
+        else:
+            summary = base_summary
         approved = await s.request(
             key,
             "confirm.request",
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=cmd.raw + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+            summary=summary,
             countdown_s=60,
         )
         await s.label("Working")
         return approved is True
 
     async def finalize(self, cmd, v):
+        self.approval_mode = getattr(self.s, "approval_mode", self.approval_mode)
+        self._task_approved = bool(getattr(self.s, "_task_approved", self._task_approved))
+        self._task_label = str(getattr(self.s, "_task_label", self._task_label) or "")
         v = self.ordered_verdict(cmd, v)
         s = self.s
         await s.emit(
@@ -194,7 +209,10 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        return await super().finalize(cmd, v)
+        res = await super().finalize(cmd, v)
+        if self._task_approved:
+            self.s._task_approved = True
+        return res
 
 
 class DryRunOnly(ValueError):

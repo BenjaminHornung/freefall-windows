@@ -77,6 +77,7 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "dexter_allow_cleartext",
         "dexter_key",
         "confirmations",
+        "approval_mode",
         # Voice can launch subscription CLIs and shell hooks. A cloned repo's
         # freefall.toml must never be able to configure or auto-arm those.
         "voice",
@@ -171,6 +172,7 @@ class Config:
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
+    approval_mode: str = "per-action"  # "auto" | "per-task" (once per task) | "per-action"
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and

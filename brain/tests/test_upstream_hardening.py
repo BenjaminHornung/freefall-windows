@@ -278,3 +278,42 @@ def test_live_provider_disconnect_releases_session_without_deadlock():
         assert all(task.done() for task in agent.loops)
 
     asyncio.run(run())
+
+
+def test_approval_modes_auto_and_per_task_preserve_hard_deny():
+    from freefall.commands import parse_line
+    from freefall.safety.gate import SafetyGate
+
+    async def run():
+        asks: list[str] = []
+
+        async def ask(cmd, verdict):
+            asks.append(cmd.raw)
+            return True
+
+        # 1. auto mode: drags run with 0 confirmations, hard deny still blocked
+        gate_auto = SafetyGate(live=True, confirm=ask, approval_mode="auto")
+        v_drag = await gate_auto.check(parse_line("drag 10 10 50 50"))
+        assert v_drag.action == "allow"
+        assert asks == []
+        v_deny = await gate_auto.check(parse_line("press win+l"))
+        assert v_deny.action == "deny"
+        assert asks == []
+
+        # 2. per-task mode: asks ONCE on first drag, auto-allows subsequent drags,
+        # resets on next task, and still hard-denies win+l
+        gate_task = SafetyGate(live=True, confirm=ask, approval_mode="per-task")
+        gate_task.reset_task_approval("Paint house")
+        v1 = await gate_task.check(parse_line("drag 10 10 20 20"))
+        v2 = await gate_task.check(parse_line("drag 20 20 30 30"))
+        assert v1.action == "allow" and v2.action == "allow"
+        assert len(asks) == 1
+        assert (await gate_task.check(parse_line("press win+l"))).action == "deny"
+
+        # New task resets approval -> asks once again
+        gate_task.reset_task_approval("Second task")
+        v3 = await gate_task.check(parse_line("drag 30 30 40 40"))
+        assert v3.action == "allow"
+        assert len(asks) == 2
+
+    asyncio.run(run())

@@ -217,6 +217,13 @@ class Session:
         self.status = "Listening"
         self.fresh_after = None
         self._voice_fresh_after = None
+        from ..safety.gate import normalize_approval_mode
+
+        self.approval_mode = normalize_approval_mode(
+            getattr(cfg, "approval_mode", "per-task"), default="per-task"
+        )
+        self._task_approved = False
+        self._task_label = ""
         self.capture = None
         self.transcription = None
         self.display = 0
@@ -379,6 +386,13 @@ class Session:
         self.modes = MODES.intersection(modes) | {"dry-run"}
         self.consent = data.get("drive_consent") is True
         self.mode = data.get("mode", "dry-run")
+        if "approval_mode" in data and isinstance(data.get("approval_mode"), str):
+            from ..safety.gate import normalize_approval_mode
+
+            self.approval_mode = normalize_approval_mode(
+                data.get("approval_mode"), default=self.approval_mode
+            )
+            self._task_approved = False
         self.validate_mode(self.mode)
         if data.get("displays"):
             self.display = data["displays"][0]["id"]
@@ -506,6 +520,15 @@ class Session:
                     if not self.consent and self.mode == "drive":
                         await self.stop()
                         self.mode = "dry-run"
+                if "approval_mode" in d and isinstance(d.get("approval_mode"), str):
+                    from ..safety.gate import normalize_approval_mode
+
+                    next_mode = normalize_approval_mode(
+                        d.get("approval_mode"), default=self.approval_mode
+                    )
+                    if next_mode != self.approval_mode:
+                        self.approval_mode = next_mode
+                        self._task_approved = False
             case "computer.command.results":
                 for r in d["results"]:
                     if r["cmd_id"] in self.pending:
@@ -678,6 +701,8 @@ class Session:
             raise DryRunOnly()
         previous = self.mode
         self.mode = mode or self.mode
+        self._task_approved = False
+        self._task_label = text.strip()[:160]
         try:
             b = self.brain(provider, decider, planning=True)
         except Exception:
