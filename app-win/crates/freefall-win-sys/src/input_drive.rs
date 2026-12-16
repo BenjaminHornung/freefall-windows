@@ -374,10 +374,18 @@ impl InputActuator for WinDriveActuator {
                 ParsedCommand::Drag { x1, y1, x2, y2 } => {
                     let (a1, b1) = map_xy(*x1, *y1);
                     let (a2, b2) = map_xy(*x2, *y2);
-                    Self::dispatch_inputs(&[
-                        Self::mouse_event(a1, b1, 0, abs_flags),
-                        Self::mouse_event(a1, b1, 0, abs_flags | MOUSEEVENTF_LEFTDOWN),
-                    ])?;
+                    // Settle cursor at the start point for one UI frame (~16 ms)
+                    // before pressing down so WinUI3 / XAML canvases (e.g. Paint)
+                    // process pointer-enter at (x1, y1) instead of latching on
+                    // the first interpolated step.
+                    Self::dispatch_inputs(&[Self::mouse_event(a1, b1, 0, abs_flags)])?;
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    Self::dispatch_inputs(&[Self::mouse_event(
+                        a1,
+                        b1,
+                        0,
+                        abs_flags | MOUSEEVENTF_LEFTDOWN,
+                    )])?;
                     std::thread::sleep(std::time::Duration::from_millis(16));
                     for step in 1..=6 {
                         let ix = a1 + ((a2 - a1) * step) / 6;
@@ -385,6 +393,7 @@ impl InputActuator for WinDriveActuator {
                         Self::dispatch_inputs(&[Self::mouse_event(ix, iy, 0, abs_flags)])?;
                         std::thread::sleep(std::time::Duration::from_millis(4));
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
                     Self::dispatch_inputs(&[Self::mouse_event(
                         a2,
                         b2,

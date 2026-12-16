@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use freefall_core::activity::ActivityGate;
 #[cfg(any(windows, test))]
-use freefall_core::safety::is_our_injected_event;
+use freefall_core::safety::{is_our_injected_event, is_synthetic_hotkey_pulse};
 use freefall_core::safety::InputInterrupt;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -123,7 +123,9 @@ fn hook_thread_main(tid_tx: std::sync::mpsc::SyncSender<u32>) {
     unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam.0 != 0 {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            if !is_our_injected_event(kb.dwExtraInfo) {
+            if !is_our_injected_event(kb.dwExtraInfo)
+                && !is_synthetic_hotkey_pulse(kb.vkCode, kb.scanCode, kb.flags.0)
+            {
                 let msg = wparam.0 as u32;
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     if kb.vkCode == VK_ESCAPE.0 as u32 {

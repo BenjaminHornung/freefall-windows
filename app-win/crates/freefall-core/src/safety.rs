@@ -24,6 +24,14 @@ pub fn is_our_injected_event(extra_info: usize) -> bool {
     extra_info == OUR_TAG
 }
 
+/// Synthetic F13-F24 hotkey pulses injected by third-party macro tools (e.g.
+/// Stream Deck software uses F15 as an internal virtual hotkey). They arrive
+/// without a scan code and are not a human taking over the desktop.
+pub fn is_synthetic_hotkey_pulse(vk: u32, scan_code: u32, flags: u32) -> bool {
+    const LLKHF_INJECTED: u32 = 0x10;
+    (flags & LLKHF_INJECTED) != 0 && scan_code == 0 && (0x7C..=0x87).contains(&vk)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HeldTracker {
     keys: BTreeSet<String>,
@@ -99,6 +107,14 @@ mod tests {
         assert!(is_our_injected_event(OUR_TAG));
         assert!(!is_our_injected_event(0));
         assert!(!is_our_injected_event(0x1234));
+        assert!(is_synthetic_hotkey_pulse(0x7E, 0, 0x10));
+        assert!(is_synthetic_hotkey_pulse(0x7C, 0, 0x10));
+        assert!(is_synthetic_hotkey_pulse(0x87, 0, 0x10));
+        assert!(!is_synthetic_hotkey_pulse(0x7E, 0, 0));
+        assert!(!is_synthetic_hotkey_pulse(0x7B, 0, 0x10));
+        assert!(!is_synthetic_hotkey_pulse(0x88, 0, 0x10));
+        assert!(!is_synthetic_hotkey_pulse(0x41, 0, 0x10));
+        assert!(!is_synthetic_hotkey_pulse(0x7E, 0x20, 0x10));
 
         let mut held = HeldTracker::default();
         held.observe(&ParsedCommand::HoldKey { key: "shift".into() });
