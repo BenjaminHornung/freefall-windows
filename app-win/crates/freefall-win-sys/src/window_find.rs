@@ -1,6 +1,11 @@
 use anyhow::Result;
 use freefall_core::traits::{WindowFinder, WindowSummary};
 
+fn is_freefall_pip_window(w: &WindowSummary) -> bool {
+    let title_low = w.title.trim().to_ascii_lowercase();
+    title_low.starts_with("freefall pip") || title_low.starts_with("freefall rdp")
+}
+
 pub fn match_target_window<'a>(
     windows: &'a [WindowSummary],
     target_app: &str,
@@ -9,8 +14,12 @@ pub fn match_target_window<'a>(
     if needle.is_empty() {
         return None;
     }
+    let allow_pip = needle.contains("freefall pip") || needle.contains("freefall rdp");
     let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
     for w in windows {
+        if !allow_pip && is_freefall_pip_window(w) {
+            continue;
+        }
         let exe_low = w.exe.to_ascii_lowercase();
         let exe_stem = exe_low.strip_suffix(".exe").unwrap_or(&exe_low);
         if exe_low == needle || exe_stem == needle_stem {
@@ -18,6 +27,9 @@ pub fn match_target_window<'a>(
         }
     }
     for w in windows {
+        if !allow_pip && is_freefall_pip_window(w) {
+            continue;
+        }
         let exe_low = w.exe.to_ascii_lowercase();
         let title_low = w.title.to_ascii_lowercase();
         if exe_low.contains(&needle) || title_low.contains(&needle) {
@@ -369,5 +381,26 @@ mod tests {
         assert_eq!(match_target_window(&wins, "notepad").unwrap().id, 2);
         assert_eq!(match_target_window(&wins, "notepad.exe").unwrap().id, 2);
         assert_eq!(match_target_window(&wins, "docs").unwrap().id, 1);
+    }
+
+    #[test]
+    fn match_target_window_ignores_freefall_pip_preview_windows() {
+        let wins = vec![
+            WindowSummary {
+                id: 10,
+                pid: 100,
+                exe: "freefall-client.exe".into(),
+                title: "Freefall PiP · Unbenannt - Paint".into(),
+                rect: [1200, 700, 640, 400],
+            },
+            WindowSummary {
+                id: 20,
+                pid: 200,
+                exe: "mspaint.exe".into(),
+                title: "Unbenannt - Paint".into(),
+                rect: [12000, 0, 1920, 1140],
+            },
+        ];
+        assert_eq!(match_target_window(&wins, "Paint").unwrap().id, 20);
     }
 }

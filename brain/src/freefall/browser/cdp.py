@@ -169,6 +169,8 @@ class CdpBrowser:
             f"--user-data-dir={self._profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
         ]
         if headless:
             cmd.append("--headless=new")
