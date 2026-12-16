@@ -77,6 +77,15 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "dexter_allow_cleartext",
         "dexter_key",
         "confirmations",
+        # Voice can launch subscription CLIs and shell hooks. A cloned repo's
+        # freefall.toml must never be able to configure or auto-arm those.
+        "voice",
+        "voice_mode",
+        "voice_stt",
+        "voice_backend",
+        "voice_cli_command",
+        "voice_hotkey",
+        "on_voice_complete",
     }
 )
 
@@ -86,7 +95,7 @@ def _normalized_config_key(key: str) -> str:
 
 
 def _is_cwd_untrusted_key(key: str) -> bool:
-    normalized = _normalized_config_key(key)
+    normalized = _normalized_config_key(key).lower()
     return normalized in CWD_CONFIG_UNTRUSTED or normalized.startswith("risk_")
 
 
@@ -187,6 +196,14 @@ class Config:
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
+    # voice / Skyfall Live Voice
+    voice_mode: str = "off"  # "ptt" | "hands_free" | "dictate_to_chat" | "off"
+    voice_stt: str = "local:cohere-nano"
+    voice_backend: str = "claude-haiku"  # "claude-haiku" | "agy-hydrogen" | "pi-fast" | "fastlane-only"
+    voice_cli_command: str = ""  # optional custom warm stream-CLI command template
+    voice_hotkey: str = "ctrl+shift+space"
+    on_voice_complete: str = ""  # optional hook template (never trusted from cwd config)
+
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
@@ -225,6 +242,24 @@ class Config:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
+_VOICE_SECTION_ALIASES: dict[str, str] = {
+    "mode": "voice_mode",
+    "voice_mode": "voice_mode",
+    "stt": "voice_stt",
+    "voice_stt": "voice_stt",
+    "backend": "voice_backend",
+    "voice_backend": "voice_backend",
+    "cli_command": "voice_cli_command",
+    "command": "voice_cli_command",
+    "voice_cli_command": "voice_cli_command",
+    "hotkey": "voice_hotkey",
+    "voice_hotkey": "voice_hotkey",
+    "on_complete": "on_voice_complete",
+    "hook": "on_voice_complete",
+    "on_voice_complete": "on_voice_complete",
+}
+
+
 def _apply(cfg: Config, data: dict[str, Any]) -> None:
     names = {f.name for f in fields(cfg)}
     for key, value in data.items():
@@ -234,6 +269,11 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
                 cfg.set_key_env(vendor, str(env_name))
         elif key == "base_urls" and isinstance(value, dict):
             cfg.base_urls.update({k: str(v) for k, v in value.items()})
+        elif key == "voice" and isinstance(value, dict):
+            for raw_key, raw_value in value.items():
+                field_name = _VOICE_SECTION_ALIASES.get(str(raw_key).replace("-", "_").lower())
+                if field_name is not None:
+                    setattr(cfg, field_name, raw_value)
         elif key in names:
             setattr(cfg, key, value)
 
