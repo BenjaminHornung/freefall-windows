@@ -78,6 +78,14 @@ PEAK_ESTIMATES_MB: dict[tuple[str, str], int] = {
     ("deixis", "none"): 1150,
     ("deixis", "int8"): 1150,
     ("deixis", "q4_k_m"): 1150,
+    # GUI-Owl-1.5-2B-Instruct (MIT) runs in the same supervised llama-server
+    # child (Q4_K_M + mmproj-Q8_0, measured +2583 MB VRAM delta on RTX PRO 500).
+    ("gui-owl-1.5-2b", "none"): 2700,
+    ("gui-owl-1.5-2b", "int8"): 2700,
+    ("gui-owl-1.5-2b", "q4_k_m"): 2700,
+    ("gui-owl", "none"): 2700,
+    ("gui-owl", "int8"): 2700,
+    ("gui-owl", "q4_k_m"): 2700,
 }
 
 HOLO_FORCED_PREFIX = '{"x":'

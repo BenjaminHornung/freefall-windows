@@ -789,7 +789,7 @@ def test_the_runner_reports_the_measured_peak(lanes, farm):
 
 
 def test_deixis_is_default_via_auto_with_holo_fallback(monkeypatch):
-    assert GROUND_MODELS == ("auto", "deixis-0.8b", "holo-0.8b")
+    assert GROUND_MODELS == ("auto", "deixis-0.8b", "gui-owl-1.5-2b", "holo-0.8b")
     assert DEFAULT_GROUND_MODEL == "auto"
 
     monkeypatch.setattr(deixis_runner, "deixis_assets_available", lambda: (True, ""))
@@ -963,3 +963,52 @@ def test_stopping_the_server_stops_the_ground_lane(monkeypatch, runner):
 
     asyncio.run(scenario())
     assert calls == ["close"]
+
+
+def test_gui_owl_parser_accepts_pair_and_json_and_refusal():
+    geom = ImageGeometry.resized((960, 600), max_edge=1280)
+
+    pair_res = deixis_runner.parse_gui_owl_output('{"x": [594, 712], "y": [701, 712]}', geom)
+    assert pair_res.found is True
+    assert pair_res.model == "gui-owl-1.5-2b-q4_k_m"
+    assert pair_res.x == 570
+    assert pair_res.y == 427
+
+    json_res = deixis_runner.parse_gui_owl_output('{"x": 500, "y": 500}', geom)
+    assert json_res.found is True
+    assert json_res.x == 480
+    assert json_res.y == 300
+
+    refused = deixis_runner.parse_gui_owl_output('{"not_found": true}', geom)
+    assert refused.found is False
+    assert refused.reason == "not_found"
+    assert refused.model == "gui-owl-1.5-2b-q4_k_m"
+
+
+def test_gui_owl_runner_budget_and_routing(monkeypatch, tmp_path):
+    exe = tmp_path / "llama-server.exe"
+    model = tmp_path / "GUI-Owl-1.5-2B-Instruct.Q4_K_M.gguf"
+    mmproj = tmp_path / "GUI-Owl-1.5-2B-Instruct.mmproj-Q8_0.gguf"
+    for p in (exe, model, mmproj):
+        p.write_bytes(b"stub")
+    monkeypatch.setenv("FREEFALL_LLAMA_SERVER_EXE", str(exe))
+    monkeypatch.setenv("FREEFALL_GUI_OWL_MODEL", str(model))
+    monkeypatch.setenv("FREEFALL_GUI_OWL_MMPROJ", str(mmproj))
+
+    paths = DeixisPaths.resolve("gui-owl-1.5-2b")
+    assert paths.model == model
+    assert paths.mmproj == mmproj
+
+    runner = deixis_runner.DeixisRunner(paths=paths, model_name="gui-owl-1.5-2b")
+    assert runner.peak_estimate_mb == 2700
+    assert runner.model_label == "gui-owl-1.5-2b-q4_k_m"
+    assert cli.is_llama_ground_model("gui-owl-1.5-2b") is True
+    assert cli.is_llama_ground_model("gui-owl") is True
+    assert cli.is_deixis_model("gui-owl-1.5-2b") is False
+
+    payload = deixis_runner.build_gui_owl_payload("Click Save", b"\xff\xd8\xff")
+    assert payload["model"] == "gui-owl-1.5-2b"
+    content = payload["messages"][0]["content"]
+    assert any("Click Save" in str(part.get("text") or "") for part in content)
+    image_url = next(part["image_url"]["url"] for part in content if "image_url" in part)
+    assert image_url.startswith("data:image/jpeg;base64,")

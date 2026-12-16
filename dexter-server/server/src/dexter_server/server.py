@@ -37,6 +37,7 @@ from dexter_server.config import (
     GROUND_MODELS,
     GROUND_QUANTIZE_MODES,
     GROUND_ROUTE,
+    GUI_OWL_ALIASES,
     HEALTH_ROUTE,
     HOLO_MODEL,
     HTTP_HOST,
@@ -244,6 +245,11 @@ def is_deixis_model(model: str) -> bool:
     return str(model).strip().lower() in DEIXIS_ALIASES
 
 
+def is_llama_ground_model(model: str) -> bool:
+    """Whether the ground lane runs a GGUF model in a supervised llama-server child."""
+    return str(model).strip().lower() in (*DEIXIS_ALIASES, *GUI_OWL_ALIASES)
+
+
 def resolve_ground_model(requested: str) -> str:
     """Resolve ``auto`` to Deixis-0.8B when its binary and GGUFs exist, else Holo."""
     normalized = str(requested or DEFAULT_GROUND_MODEL).strip().lower()
@@ -307,7 +313,7 @@ def load_ground_runner(
     model: str, device: str, quantize: str, use_cuda_graphs: bool
 ) -> object:
     """Loads the grounder lazily, so a dexter-only server needs no grounder."""
-    if is_deixis_model(model):
+    if is_llama_ground_model(model):
         return load_deixis_runner(model, device, quantize, use_cuda_graphs)
     try:
         from dexter_server.ground_runner import GroundRunner  # noqa: PLC0415

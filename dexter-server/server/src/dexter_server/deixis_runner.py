@@ -49,12 +49,18 @@ from dexter_model.grounder import (
     ImageGeometry,
     filter_result_by_confidence,
 )
-from dexter_server.config import DEIXIS_ALIASES, DEIXIS_MODEL
+from dexter_server.config import (
+    DEIXIS_ALIASES,
+    DEIXIS_MODEL,
+    GUI_OWL_ALIASES,
+    GUI_OWL_MODEL,
+)
 from dexter_server.ground_runner import GroundRequest, GroundResult
 
 log = logging.getLogger(__name__)
 
 MODEL_LABEL = "deixis-0.8b-q4_k_m"
+GUI_OWL_MODEL_LABEL = "gui-owl-1.5-2b-q4_k_m"
 GGUF_QUANTIZE = "q4_k_m"
 HOST = "127.0.0.1"
 HEALTH_PATH = "/health"
@@ -84,6 +90,8 @@ CPU_DEVICE = "none"
 LLAMA_SERVER_VARIABLE = "FREEFALL_LLAMA_SERVER_EXE"
 MODEL_VARIABLE = "FREEFALL_DEIXIS_MODEL"
 MMPROJ_VARIABLE = "FREEFALL_DEIXIS_MMPROJ"
+GUI_OWL_MODEL_VARIABLE = "FREEFALL_GUI_OWL_MODEL"
+GUI_OWL_MMPROJ_VARIABLE = "FREEFALL_GUI_OWL_MMPROJ"
 DEVICE_VARIABLE = "FREEFALL_DEIXIS_DEVICE"
 IMAGE_MIN_TOKENS_VARIABLE = "FREEFALL_DEIXIS_IMAGE_MIN_TOKENS"
 
@@ -93,6 +101,17 @@ WINDOWS_LLAMA_SERVER = Path(
 WINDOWS_DEIXIS_DIR = Path(r"C:\IFI_SourceCode\models\deixis-0.8b")
 WINDOWS_DEIXIS_MODEL = WINDOWS_DEIXIS_DIR / "Deixis-0.8B-Q4_K_M.gguf"
 WINDOWS_DEIXIS_MMPROJ = WINDOWS_DEIXIS_DIR / "mmproj-Deixis-0.8B-Q8_0.gguf"
+WINDOWS_GUI_OWL_DIR = Path(r"C:\IFI_SourceCode\Models\gui-owl-1.5-2b")
+WINDOWS_GUI_OWL_MODEL = WINDOWS_GUI_OWL_DIR / "GUI-Owl-1.5-2B-Instruct.Q4_K_M.gguf"
+WINDOWS_GUI_OWL_MMPROJ = WINDOWS_GUI_OWL_DIR / "GUI-Owl-1.5-2B-Instruct.mmproj-Q8_0.gguf"
+
+GUI_OWL_PROMPT_TEMPLATE = (
+    "You are a GUI grounding assistant. Locate the UI element described below on the screenshot.\n"
+    'Return ONLY a JSON object: {"x": <int 0..1000>, "y": <int 0..1000>} in normalized 0..1000 coordinates '
+    '(origin top-left), or {"not_found": true} if the element is not visible.\n'
+    "Target: {target}"
+)
+_PAIR_RE = re.compile(r"[\[(]\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*[\])]")
 
 # The official prompt, byte for byte. It is a Python-format-shaped string with
 # JSON braces in it, so seed it with `replace`, never with `format`.
@@ -153,7 +172,22 @@ class DeixisPaths:
     mmproj: Path
 
     @classmethod
-    def resolve(cls) -> "DeixisPaths":
+    def resolve(cls, model_name: str = DEIXIS_MODEL) -> "DeixisPaths":
+        normalized = str(model_name or DEIXIS_MODEL).strip().lower()
+        if normalized in GUI_OWL_ALIASES:
+            return cls(
+                llama_exe=resolve_llama_server(),
+                model=resolve_gguf(
+                    GUI_OWL_MODEL_VARIABLE,
+                    WINDOWS_GUI_OWL_MODEL,
+                    "GUI-Owl-1.5-2B Q4_K_M GGUF",
+                ),
+                mmproj=resolve_gguf(
+                    GUI_OWL_MMPROJ_VARIABLE,
+                    WINDOWS_GUI_OWL_MMPROJ,
+                    "GUI-Owl-1.5-2B projector GGUF",
+                ),
+            )
         return cls(
             llama_exe=resolve_llama_server(),
             model=resolve_gguf(
@@ -289,6 +323,61 @@ def build_deixis_payload(instruction: str, image_jpeg: bytes) -> dict[str, Any]:
             }
         ],
     }
+
+
+def build_gui_owl_payload(instruction: str, image_jpeg: bytes) -> dict[str, Any]:
+    encoded = base64.b64encode(image_jpeg).decode("ascii")
+    return {
+        "model": GUI_OWL_MODEL,
+        "temperature": 0.0,
+        "max_tokens": 48,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                    },
+                    {
+                        "type": "text",
+                        "text": GUI_OWL_PROMPT_TEMPLATE.replace("{target}", instruction),
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def parse_gui_owl_output(
+    text: str,
+    geometry: ImageGeometry,
+    *,
+    timings: dict[str, float] | None = None,
+    tokens: int = 0,
+) -> GroundResult:
+    """Parse GUI-Owl-1.5-2B output (JSON {"x", "y"} or normalized [x, y] pair)."""
+    base = parse_deixis_output(text, geometry, timings=timings, tokens=tokens)
+    if base.found or base.reason == "not_found":
+        return replace(base, model=GUI_OWL_MODEL_LABEL)
+    match = _PAIR_RE.search(text or "")
+    if match is not None:
+        nx, ny = float(match.group(1)), float(match.group(2))
+        if math.isfinite(nx) and math.isfinite(ny) and 0.0 <= nx <= 1000.0 and 0.0 <= ny <= 1000.0:
+            norm = (round(nx), round(ny))
+            px, py = geometry.map_norm(norm)
+            return GroundResult(
+                found=True,
+                x=px,
+                y=py,
+                norm=norm,
+                confidence=1.0,
+                model=GUI_OWL_MODEL_LABEL,
+                timings=dict(timings or {}),
+                tokens=int(tokens),
+                reason=None,
+            )
+    return replace(base, model=GUI_OWL_MODEL_LABEL)
 
 
 def prepare_image(
@@ -699,6 +788,7 @@ class DeixisRunner:
         self,
         *,
         paths: DeixisPaths,
+        model_name: str = DEIXIS_MODEL,
         device: str = "cpu",
         llama_device: str | None = None,
         image_min_tokens: int = DEFAULT_IMAGE_MIN_TOKENS,
@@ -709,6 +799,11 @@ class DeixisRunner:
         launcher: Launcher | None = None,
     ) -> None:
         self.paths = paths
+        normalized = str(model_name or DEIXIS_MODEL).strip().lower()
+        self.model_name = GUI_OWL_MODEL if normalized in GUI_OWL_ALIASES else DEIXIS_MODEL
+        self.model_label = (
+            GUI_OWL_MODEL_LABEL if self.model_name == GUI_OWL_MODEL else MODEL_LABEL
+        )
         self.device = str(device)
         self.llama_device = (
             default_llama_device(device) if llama_device is None else str(llama_device)
@@ -738,11 +833,13 @@ class DeixisRunner:
         launcher: Launcher | None = None,
     ) -> "DeixisRunner":
         """Resolves the files and starts the child, ready for ``/v1/ground``."""
-        if str(model).strip().lower() not in DEIXIS_ALIASES:
+        normalized = str(model).strip().lower()
+        if normalized not in (*DEIXIS_ALIASES, *GUI_OWL_ALIASES):
             raise ValueError(
                 f"Unsupported grounding model {model!r}; the supervised "
-                f"llama-server lane serves {', '.join(DEIXIS_ALIASES)} only"
+                f"llama-server lane serves {', '.join((*DEIXIS_ALIASES, *GUI_OWL_ALIASES))} only"
             )
+        canonical = GUI_OWL_MODEL if normalized in GUI_OWL_ALIASES else DEIXIS_MODEL
         log.info(
             "loading %s from llama-server (gguf=%s, cuda_graphs=%s)",
             model,
@@ -754,12 +851,13 @@ class DeixisRunner:
             log.warning(
                 "%s always serves the %s GGUF, so --ground-quantize %s has no "
                 "effect on this lane",
-                DEIXIS_MODEL,
+                canonical,
                 GGUF_QUANTIZE,
                 asked,
             )
         runner = cls(
-            paths=paths if paths is not None else DeixisPaths.resolve(),
+            paths=paths if paths is not None else DeixisPaths.resolve(canonical),
+            model_name=canonical,
             device=device,
             image_min_tokens=default_image_min_tokens(),
             launcher=launcher,
@@ -784,7 +882,7 @@ class DeixisRunner:
         A property rather than the static method of the PyTorch runner: this
         lane has exactly one GGUF, so there is nothing to look up per request.
         """
-        return PEAK_ESTIMATES_MB[(DEIXIS_MODEL, GGUF_QUANTIZE)]
+        return PEAK_ESTIMATES_MB[(self.model_name, GGUF_QUANTIZE)]
 
     def command(self, port: int) -> list[str]:
         """The one launch line, so the lane is reproducible from a shell."""
@@ -892,7 +990,11 @@ class DeixisRunner:
             prepared, geometry, prep_ms = prepare_image(
                 request.image_jpeg, self.max_edge
             )
-            payload = build_deixis_payload(request.instruction, prepared)
+            payload = (
+                build_gui_owl_payload(request.instruction, prepared)
+                if self.model_name == GUI_OWL_MODEL
+                else build_deixis_payload(request.instruction, prepared)
+            )
             try:
                 reply = http_json(chat_url(port), payload, self.timeout_s)
             except DeixisTimeoutError as error:
@@ -922,8 +1024,14 @@ class DeixisRunner:
             prompt_ms=prompt_ms,
             predicted_ms=predicted_ms,
         )
-        result = parse_deixis_output(
-            reply_text(reply), geometry, timings=timings, tokens=tokens
+        result = (
+            parse_gui_owl_output(
+                reply_text(reply), geometry, timings=timings, tokens=tokens
+            )
+            if self.model_name == GUI_OWL_MODEL
+            else parse_deixis_output(
+                reply_text(reply), geometry, timings=timings, tokens=tokens
+            )
         )
         found, reason = filter_result_by_confidence(
             result.found,
@@ -954,7 +1062,7 @@ class DeixisRunner:
             y=None,
             norm=None,
             confidence=0.0,
-            model=MODEL_LABEL,
+            model=self.model_label,
             timings=ground_timings(
                 total_ms=elapsed_ms(started), wake_ms=wake_ms, prep_ms=prep_ms
             ),
@@ -963,11 +1071,12 @@ class DeixisRunner:
         )
 
     def _require_model(self, model: str | None) -> None:
-        if model is None or str(model).strip().lower() in DEIXIS_ALIASES:
+        allowed = GUI_OWL_ALIASES if self.model_name == GUI_OWL_MODEL else DEIXIS_ALIASES
+        if model is None or str(model).strip().lower() in allowed:
             return
         raise ValueError(
             f"GroundRequest.model {model!r} does not match loaded model "
-            f"{DEIXIS_MODEL!r}"
+            f"{self.model_name!r}"
         )
 
     def _alive(self) -> bool:

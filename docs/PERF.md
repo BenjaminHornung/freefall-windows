@@ -103,3 +103,19 @@ not fixed budgets.
    tokens (`observe_payload_bytes`). Browser work reuses the warm CDP tab
    cache instead of fetching `/json/list` on every RPC
    (`cdp_json_list_requests`).
+
+## Optional grounding model shootout
+
+Measured 2026-12-16 on RTX PRO 500 under the 4 GB VRAM cap, sequential
+`llama-server` runs on the same 8 positive + 2 absent targets at 960x600:
+
+| Model (Q4_K_M) | Hits | Mean error | New-frame p50 | Same-frame p50 | Peak VRAM delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Deixis-0.8B (default) | 6/8 | 41.7 px | 476.9 ms | 453.1 ms | +1089 MB |
+| GUI-Owl-1.5-2B-Instruct (opt-in) | 8/8 | 5.5 px | 1025.7 ms | 226.4 ms | +2583 MB |
+
+Both models refused neither absent-target probe in this run (`0/2`); a clean
+coordinate parse sets `confidence=1.0`, so `min_confidence` cannot replace
+real refusals. Deixis remains the `auto` default; enable GUI-Owl with
+`--ground-model gui-owl-1.5-2b` (or `gui-owl`) when accuracy matters more
+than VRAM headroom and first-frame latency.
