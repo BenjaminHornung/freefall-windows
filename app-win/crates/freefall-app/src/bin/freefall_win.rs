@@ -2778,8 +2778,9 @@ mod win_gui {
                 if lparam.0 != 0 {
                     let mmi = &mut *(lparam.0 as *mut MinMaxInfo);
                     let dpi = current_dpi();
-                    let min_cw = theme::scale_px(380, dpi);
-                    let min_ch = theme::scale_px(620, dpi);
+                    // Never let the user shrink the panel below the design layout:
+                    // every child rect is laid out against that minimum.
+                    let (min_cw, min_ch) = theme::min_client_size(dpi);
                     let panel_style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
                     let (min_ow, min_oh) = window_outer_size_for_dpi(
                         panel_style,

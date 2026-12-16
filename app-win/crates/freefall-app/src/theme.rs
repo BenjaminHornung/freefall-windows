@@ -209,6 +209,12 @@ pub fn compute_popover_layout_for_dpi(dpi: u32) -> PopoverLayout {
     }
 }
 
+/// Smallest client size the responsive popover renders without collapsing: the
+/// design layout at `dpi`. Bigger viewports stretch, smaller ones are clamped.
+pub fn min_client_size(dpi: u32) -> (i32, i32) {
+    (scale_px(POPOVER_WIDTH, dpi), scale_px(POPOVER_HEIGHT, dpi))
+}
+
 /// Computes a responsive popover layout for an arbitrary physical `client_w` x
 /// `client_h` window size at `dpi`. Horizontal resize stretches cards, inputs,
 /// combos, and evenly distributes the PiP action buttons; vertical resize grows
@@ -219,8 +225,7 @@ pub fn compute_popover_layout_for_client(
     dpi: u32,
 ) -> PopoverLayout {
     let base = compute_popover_layout_for_dpi(dpi);
-    let min_w = scale_px(380, dpi);
-    let min_h = scale_px(620, dpi);
+    let (min_w, min_h) = min_client_size(dpi);
     let cw = client_w.max(min_w);
     let ch = client_h.max(min_h);
     let dw = cw - base.panel[2];
@@ -1856,8 +1861,11 @@ mod tests {
         // Resizable layout: larger and narrower viewports stay contained with zero overlap.
         for (cw, ch, dpi) in [(720, 1080, 120u32), (400, 640, 96), (900, 1100, 144)] {
             let resized = compute_popover_layout_for_client(cw, ch, dpi);
-            assert_eq!(resized.panel[2], cw.max(scale_px(380, dpi)));
-            assert_eq!(resized.panel[3], ch.max(scale_px(620, dpi)));
+            let (min_w, min_h) = min_client_size(dpi);
+            assert_eq!(resized.panel[2], cw.max(min_w));
+            assert_eq!(resized.panel[3], ch.max(min_h));
+            assert_eq!(resized.panel[2], scale_px(POPOVER_WIDTH, dpi).max(cw));
+            assert_eq!(resized.panel[3], scale_px(POPOVER_HEIGHT, dpi).max(ch));
             assert_all_inside_panel(&resized, resized.panel[2], resized.panel[3]);
             assert_hierarchy_and_non_overlap(&resized);
         }
