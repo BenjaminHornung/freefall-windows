@@ -942,6 +942,16 @@ def build_parser() -> argparse.ArgumentParser:
     ledger.add_argument("--format", choices=["json", "md"], default="json")
     ledger.add_argument("--limit", type=int, default=50)
     ledger.set_defaults(func=cmd_ledger)
+    st = sub.add_parser("steer", help="send a live steering note to the running Freefall session")
+    st.add_argument("text", help="live correction or follow-up instruction")
+    st_mode = st.add_mutually_exclusive_group()
+    st_mode.add_argument("--queue", action="store_const", dest="mode", const="queue",
+                         help="queue without interrupting the active batch (default)")
+    st_mode.add_argument("--auto", action="store_const", dest="mode", const="auto",
+                         help="interrupt on stop words, otherwise queue cleanly")
+    st_mode.add_argument("--interrupt", action="store_const", dest="mode", const="interrupt",
+                         help="cancel the active batch immediately and queue the note")
+    st.set_defaults(mode="queue", func=cmd_steer)
     w = sub.add_parser("workspace", help="manage parallel Windows VDD and PiP workspaces")
     w.add_argument("op", nargs="?", default="status", choices=["status", "pip-open", "pip-close", "unpark", "vdd"],
                    help="workspace operation (default: status)")
@@ -1041,6 +1051,41 @@ async def _query_ledger(since: int = 0, limit: int = 50) -> dict:
         value.setdefault("seq", 0)
         return value
     return {"entries": [], "seq": 0}
+
+
+async def _send_steer(text: str, mode: str = "queue") -> dict:
+    from .server import socket_path
+    from .server.ipc import open_control_connection
+
+    path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
+    try:
+        reader, writer, token = await open_control_connection(path)
+    except Exception:
+        return {"ok": False, "offline": True, "error": "no running Freefall hub"}
+    try:
+        payload = {"op": "steer", "text": text, "mode": mode}
+        if token is not None:
+            payload["token"] = token
+        writer.write(json.dumps(payload).encode() + b"\n")
+        await writer.drain()
+        raw = await reader.readline()
+        response = json.loads(raw) if raw else {}
+    except Exception as exc:
+        return {"ok": False, "offline": True, "error": str(exc)}
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+    if isinstance(response, dict) and "value" in response:
+        return response["value"]
+    return response if isinstance(response, dict) else {"ok": False}
+
+
+def cmd_steer(args) -> int:
+    res = asyncio.run(_send_steer(args.text, args.mode))
+    print(json.dumps(res, indent=2, ensure_ascii=False, default=str))
+    return 0 if isinstance(res, dict) and res.get("ok") else 1
 
 
 def cmd_ledger(args) -> int:

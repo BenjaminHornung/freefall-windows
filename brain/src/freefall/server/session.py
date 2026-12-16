@@ -6,6 +6,7 @@ import inspect
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -33,6 +34,10 @@ from .ledger import ActivityLedger
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+_HARD_STOP_STEER = re.compile(
+    r"(?:^|\b)(?:stopp?|abort|abbrechen|cancel|halt|sofort\s+stoppen)(?:\b|$)",
+    re.I,
+)
 
 
 def _normalize_workspace_result(reply, op: str) -> dict:
@@ -80,6 +85,9 @@ def _subop(op: str, args: dict) -> str:
 
 def _mutating_owner(op: str, args: dict) -> str | None:
     """Return the lease owner for a mutating call; read-only ops return None."""
+    if op == "act" and args.get("background"):
+        # Background act acquires and releases the lease inside its own task lifecycle.
+        return None
     if op in ("act", "run_task", "set_mode"):
         return "mcp"
     sub = _subop(op, args)
@@ -258,6 +266,8 @@ class Session:
         self.fresh_after = None
         self._voice_fresh_after = None
         self._pending_steer: list[str] = []
+        self._active_batch: dict | None = None
+        self._last_batch: dict | None = None
         from ..safety.gate import normalize_approval_mode
 
         self.approval_mode = normalize_approval_mode(
@@ -697,7 +707,7 @@ class Session:
                 self._pointer.ui_snapshot_fn = self._pointer_ui_snapshot
         return self._pointer
 
-    def brain(self, provider=None, decider=None, planning=False):
+    def brain(self, provider=None, decider=None, planning=False, *, consume_steer: bool = True):
         """planning=True: the provider writes the lines (a task), not the owner (`act`)."""
         cfg = self.cfg
         if decider is None and not planning:
@@ -745,11 +755,12 @@ class Session:
         )
         if self.state:
             b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
-        steering = self.consume_steering()
-        if steering:
-            b.hints.append(
-                "User steering (apply before the next action): " + json.dumps(steering)[:1024]
-            )
+        if consume_steer:
+            steering = self.consume_steering()
+            if steering:
+                b.hints.append(
+                    "User steering (apply before the next action): " + json.dumps(steering)[:1024]
+                )
         return b
 
     def idle(self):
@@ -1314,22 +1325,49 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
-    async def steer(self, text: str) -> dict:
-        """Queue a correction and cancel the active batch, if there is one.
+    async def steer(
+        self,
+        text: str,
+        *,
+        interrupt: bool | None = None,
+        mode: str | None = None,
+    ) -> dict:
+        """Queue a live user correction for the running or next action.
 
-        Steering never auto-restarts a cancelled batch. The note stays queued
-        even when no task was running, and the next `brain()` build consumes
-        it as a prompt hint so "use the other window" reaches the next step.
+        Modes:
+        - ``interrupt`` (legacy default when omitted): cancel any active batch and queue the note.
+        - ``queue``: non-interrupting live steer — let the active batch finish cleanly, then
+          deliver the note in the batch result / next observe turn.
+        - ``auto``: interrupt only on explicit stop words (stop/stopp/abbrechen/cancel/abort),
+          otherwise queue non-destructively.
         """
         instruction = str(text or "").strip()
         if not instruction:
             raise ValueError("steer requires text")
         queued = instruction[:500]
+        if mode is not None:
+            resolved_mode = str(mode).strip().lower()
+            if resolved_mode not in ("interrupt", "queue", "auto"):
+                raise ValueError("steer mode must be interrupt, queue, or auto")
+            if resolved_mode == "queue":
+                should_interrupt = False
+            elif resolved_mode == "auto":
+                should_interrupt = bool(_HARD_STOP_STEER.search(queued))
+            else:
+                should_interrupt = True
+        elif interrupt is not None:
+            should_interrupt = bool(interrupt)
+            resolved_mode = "interrupt" if should_interrupt else "queue"
+        else:
+            should_interrupt = True
+            resolved_mode = "interrupt"
+
         self._pending_steer.append(queued)
-        cancelled_active = await self._cancel_active_job()
-        self._record_steer(queued, cancelled_active)
+        cancelled_active = await self._cancel_active_job() if should_interrupt else False
+        self._record_steer(queued, cancelled_active, mode=resolved_mode)
         return {
             "ok": True,
+            "mode": resolved_mode,
             "queued": True,
             "restarted": False,
             "cancelled_active": cancelled_active,
@@ -1369,9 +1407,12 @@ class Session:
         finally:
             self.stopping = False
 
-    def _record_steer(self, instruction: str, cancelled_active: bool) -> None:
+    def _record_steer(
+        self, instruction: str, cancelled_active: bool, *, mode: str = "interrupt"
+    ) -> None:
         detail = {
             "op": "steer",
+            "mode": mode,
             "steer": instruction,
             "interrupted": cancelled_active,
             "cancelled_active": cancelled_active,
@@ -1638,6 +1679,12 @@ class Session:
                     if self.recent_events:
                         out["events"] = list(self.recent_events)
                         self.recent_events.clear()
+                    if self._pending_steer:
+                        out["steering"] = self.consume_steering()
+                    if self._active_batch is not None:
+                        out["active_batch"] = dict(self._active_batch)
+                    elif self._last_batch is not None:
+                        out["last_batch"] = dict(self._last_batch)
                     timings["total_ms"] = self._elapsed_ms(t_total)
                     out["timings"] = timings
                     return out
@@ -1699,6 +1746,12 @@ class Session:
                 if self.recent_events:
                     out["events"] = list(self.recent_events)
                     self.recent_events.clear()
+                if self._pending_steer:
+                    out["steering"] = self.consume_steering()
+                if self._active_batch is not None:
+                    out["active_batch"] = dict(self._active_batch)
+                elif self._last_batch is not None:
+                    out["last_batch"] = dict(self._last_batch)
                 timings["total_ms"] = self._elapsed_ms(t_total)
                 out["timings"] = timings
                 return out
@@ -1734,17 +1787,105 @@ class Session:
                 await self.stop()
                 return dict(stopped=True)
             case "steer":
-                return await self.steer(str(args.get("text") or ""))
+                return await self.steer(
+                    str(args.get("text") or ""),
+                    interrupt=args.get("interrupt"),
+                    mode=args.get("mode"),
+                )
             case "run_task":
                 return await self.start(**args)
             case "act":
                 t_total = self.clock.now()
                 self.idle()
                 self.validate_mode(self.mode)
+                lines = list(args["lines"])
+                background = bool(args.get("background", False))
                 return_frame = bool(args.get("return_frame", False))
                 verify_inline = bool(args.get("verify_inline", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
                 annotate_ui = bool(args.get("annotate_ui", False))
+
+                if background:
+                    from ..commands import Command, parse_line
+
+                    frame = self.ring.newest()
+                    if not frame or not lines:
+                        raise ValueError("need a frame and at least one command")
+                    parsed = [parse_line(line, width=frame.width, height=frame.height) for line in lines]
+                    if any(
+                        not isinstance(c, Command) or "\n" in line or "\r" in line
+                        for c, line in zip(parsed, lines)
+                    ):
+                        raise ValueError("invalid command batch")
+                    token = self.lease.acquire("mcp")
+                    batch_id = "b_" + uuid.uuid4().hex[:10]
+                    self._active_batch = {
+                        "batch_id": batch_id,
+                        "state": "running",
+                        "lines": len(lines),
+                    }
+                    self._last_batch = None
+
+                    async def _bg_act():
+                        bg_verify_timings: dict[str, float] = {}
+                        try:
+                            bg_before = (
+                                await self._inline_verify_state(bg_verify_timings, "before")
+                                if verify_inline
+                                else None
+                            )
+                            t_exec = self.clock.now()
+                            await self.fresh()
+                            bg_results = await self.brain(consume_steer=False).raw(lines)
+                            bg_timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
+                            if verify_inline and wait_change_ms > 0:
+                                bg_timings["wait_ms"] = await self._post_action_settle(wait_change_ms)
+                            bg_out: dict = {
+                                "batch_id": batch_id,
+                                "state": "done",
+                                "results": bg_results,
+                                "timings": bg_timings,
+                            }
+                            if verify_inline:
+                                bg_verify_timings["settle_ms"] = bg_timings.get("wait_ms", 0.0)
+                                bg_out["verify"] = await self._inline_verify_round(
+                                    bg_before, bg_verify_timings
+                                )
+                            bg_steering = self.consume_steering()
+                            if bg_steering:
+                                bg_out["steering"] = bg_steering
+                            bg_timings["total_ms"] = self._elapsed_ms(t_total)
+                            self._last_batch = bg_out
+                            self._record_action("mcp", "act", {"lines": lines}, bg_out)
+                        except asyncio.CancelledError:
+                            self._last_batch = {
+                                "batch_id": batch_id,
+                                "state": "cancelled",
+                                "steering": self.consume_steering(),
+                            }
+                            raise
+                        except Exception as exc:
+                            self._last_batch = {
+                                "batch_id": batch_id,
+                                "state": "error",
+                                "error": f"{type(exc).__name__}: {exc}"[:300],
+                                "steering": self.consume_steering(),
+                            }
+                            self._record_action("mcp", "act", {"lines": lines}, error=str(exc))
+                        finally:
+                            self._active_batch = None
+                            await self.label("Listening")
+                            token.release()
+
+                    self.job = asyncio.create_task(_bg_act())
+                    return {
+                        "ok": True,
+                        "background": True,
+                        "batch_id": batch_id,
+                        "state": "running",
+                        "lines": len(lines),
+                    }
+
                 verify_timings: dict[str, float] = {}
                 before_state = (
                     await self._inline_verify_state(verify_timings, "before")
@@ -1755,7 +1896,7 @@ class Session:
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    return await self.brain(consume_steer=False).raw(lines)
 
                 self.job = asyncio.create_task(act())
                 try:
@@ -1768,7 +1909,11 @@ class Session:
                     await self.label("Listening")
 
                 timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
+                steering = self.consume_steering()
                 if not return_frame and not verify_inline:
+                    if steering:
+                        timings["total_ms"] = self._elapsed_ms(t_total)
+                        return dict(results=results, steering=steering, timings=timings)
                     return results
                 t_wait = self.clock.now()
                 timings["wait_ms"] = (
@@ -1784,6 +1929,8 @@ class Session:
                     verify_timings["settle_ms"] = timings["wait_ms"]
                     out["verify"] = await self._inline_verify_round(before_state, verify_timings)
                     timings["verify_ms"] = self._elapsed_ms(t_verify)
+                if steering:
+                    out["steering"] = steering
                 timings["total_ms"] = self._elapsed_ms(t_total)
                 out["timings"] = timings
                 return out

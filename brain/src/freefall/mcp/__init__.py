@@ -240,8 +240,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         wait_change_ms: int = 800,
         annotate_ui: bool = False,
         verify_inline: bool = False,
+        background: bool = False,
     ):
-        """Run validated command lines in order through safety in the current mode. Set return_frame=True to auto-observe in one turn; verify_inline=True adds a compact UIA/window/CDP diff."""
+        """Run a multi-step command batch in one turn to minimize LLM roundtrips.
+        Bundle related steps together: click ui:"Name", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 150 1000, expect window:"Word" 3000, point "Click Save".
+        Prefer verify_inline=True (compact UIA/window diff, no image) over extra observe turns; set return_frame=True only when visual proof is needed, or background=True to execute asynchronously while continuing to plan."""
         t0 = time.perf_counter()
         res = await bridge.call(
             "act",
@@ -250,14 +253,17 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             wait_change_ms=wait_change_ms,
             annotate_ui=annotate_ui,
             verify_inline=verify_inline,
+            background=background,
         )
-        if not return_frame:
+        if background or not return_frame:
             return res
         frame = res.pop("frame")
         jpeg = frame.pop("jpeg", None)
         payload = {"results": res["results"], "frame": frame}
         if "verify" in res:
             payload["verify"] = res["verify"]
+        if "steering" in res:
+            payload["steering"] = res["steering"]
         timings = res.get("timings")
         if not isinstance(timings, dict):
             timings = {}
@@ -276,8 +282,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         lane: Literal["auto", "ground", "dexter"] = "auto",
     ):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane.
-        lane=auto routes clicks to Ground (Holo) and drags/servo to Dexter; lane=ground|dexter overrides.
-        Its clicks, moves and scrolls run through safety in the current mode. Set return_frame=True to auto-observe."""
+        lane=auto routes clicks to Ground (Deixis-0.8B / Holo fallback) and drags/servo to Dexter; lane=ground|dexter overrides.
+        For multi-step workflows, prefer putting `point "..."` lines inside a bundled `freefall_act` call."""
         t0 = time.perf_counter()
         if lane not in ("auto", "ground", "dexter"):
             raise ValueError("lane must be auto, ground, or dexter")

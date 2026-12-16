@@ -311,6 +311,24 @@ class WireSink(Executor):
         if cmd.verb == "wait_settle" and s.local:
             await s.wait_settle(cmd.args.get("quiet_ms", 120), cmd.args.get("max_ms", 1200))
             return ExecResult(cmd, posted_t=s.clock.now())
+        if cmd.verb == "clipboard":
+            if s.mode == "dry-run":
+                return ExecResult(cmd, posted_t=s.clock.now())
+            res = await s._call("clipboard", subop="write", text=cmd.args["text"])
+            if isinstance(res, dict) and res.get("ok") is False:
+                return ExecResult(cmd, error=str(res.get("error") or "clipboard write failed"))
+            s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+            return ExecResult(cmd, posted_t=s.clock.now())
+        if cmd.verb == "focus":
+            if s.mode == "dry-run":
+                return ExecResult(cmd, posted_t=s.clock.now())
+            res = await s._call("window", subop="focus", target=cmd.args["text"])
+            if isinstance(res, dict) and res.get("ok") is False:
+                return ExecResult(
+                    cmd, error=str(res.get("error") or f"window not found: {cmd.args['text']}")
+                )
+            s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+            return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb == "expect":
             if await _wait_expect(s, cmd):
                 return ExecResult(cmd, posted_t=s.clock.now())
@@ -449,9 +467,10 @@ class SessionBrain(Brain):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
         for i, cmd in enumerate(commands, 1):
+            step_frame = frame if i == 1 else (self.ring.newest() or frame)
             t = self.clock.now()
             await self._dispatch(
-                cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame
+                cmd, ActionTiming(1, i, cmd.raw, step_frame.t, t, t, t, t), step_frame
             )
             if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
                 break

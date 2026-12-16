@@ -8,6 +8,7 @@ One command per line; a line is executed as soon as its newline arrives.
     wait_settle [QUIET_MS] [MAX_MS]    expect ui:".."|text:".."|window:".." [MS]
     click ui:"Name" | ui#e12 | text:"OK"    type ui:"Name" "value"
     hold mouse [left|right|middle] | release mouse
+    clipboard "text"            focus "window title"
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
@@ -28,6 +29,7 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
     "wait", "wait_change", "wait_ui", "wait_settle", "expect",
+    "clipboard", "focus",
     "inspect", "say", "done", "task", "note", "point",
 }
 VERB_ALIASES = {
@@ -37,11 +39,12 @@ VERB_ALIASES = {
     "finish": "done", "write": "type",
 }
 # Commands that change the outside world (used by safety and timing).
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll"}
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "clipboard", "focus"}
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
-STRING_VERBS = {"type", "say", "done", "note", "point"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "clipboard", "focus"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
+MAX_CLIPBOARD_CHARS = 16_000
 MAX_POINT_CHARS = 200
 POINT_LANES = {"auto", "ground", "dexter"}
 
@@ -306,10 +309,14 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if rest.startswith(":"):
             rest = rest[1:].strip()
         text = _unquote(rest)
-        if verb in {"type"} and not text:
-            return bad("type needs text")
+        if verb in {"type", "clipboard", "focus"} and not text:
+            return bad(f"{verb} needs text")
         if verb == "type" and len(text) > MAX_TYPE_CHARS:
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
+        if verb == "clipboard" and len(text) > MAX_CLIPBOARD_CHARS:
+            return bad(f"clipboard text longer than {MAX_CLIPBOARD_CHARS} chars")
+        if verb == "focus" and (not text.strip() or len(text) > 256):
+            return bad("focus needs a window title (1-256 chars)")
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]

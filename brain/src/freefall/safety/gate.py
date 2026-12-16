@@ -141,7 +141,7 @@ class SafetyGate:
         self._task_label = task_label.strip()
 
     def rule_check(self, cmd: Command) -> Verdict | None:
-        if cmd.verb == "type" and DENY_TEXT.search(cmd.args["text"]):
+        if cmd.verb in {"type", "clipboard"} and DENY_TEXT.search(cmd.args["text"]):
             return Verdict("deny", "dangerous shell text")
         if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
             return Verdict("confirm", "persistent input or drag")

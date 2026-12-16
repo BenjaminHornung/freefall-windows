@@ -35,6 +35,8 @@ class _ActWs:
         self.windows = [{"id": 1, "title": "Paint", "exe": "mspaint.exe", "rect": [0, 0, 320, 240]}]
         self.ax_queries: list[dict] = []
         self.window_queries: list[dict] = []
+        self.clipboard_ops: list[dict] = []
+        self.command_delay_s: float = 0.0
 
     def _snapshot(self) -> list[dict]:
         if not self.snapshots:
@@ -76,7 +78,18 @@ class _ActWs:
                     "data": {"windows": list(self.windows)},
                 },
             }))
+        elif kind == "clipboard.op":
+            self.clipboard_ops.append(dict(data))
+            await self.session.receive(json.dumps({
+                "type": "clipboard.result",
+                "id": "r_clip",
+                "session": self.session.id,
+                "ts": 1.15,
+                "data": {"req_id": data["req_id"], "ok": True, "text": data.get("text") or ""},
+            }))
         elif kind == "computer.commands":
+            if self.command_delay_s > 0:
+                await asyncio.sleep(self.command_delay_s)
             results = [
                 {"cmd_id": cmd["cmd_id"], "at": 1, "ok": True, "error": ""}
                 for cmd in data.get("cmds", [])
@@ -318,6 +331,146 @@ def test_mcp_act_forwards_verify_inline_and_keeps_exactly_14_tools():
             plain = await act(lines=["wait 10"], wait_change_ms=0)
             assert bridge.calls[-1][1]["verify_inline"] is False
             assert plain == ["wait 10 (ok)"]
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_multistep_bundle_clipboard_and_focus_and_deny_guard():
+    async def _run():
+        sess, ws = _online_session([[_swatch("A1")]])
+        sess.capabilities.add("clipboard.op")
+        sess.approval_mode = "auto"
+        try:
+            res = await sess.call(
+                "act",
+                lines=[
+                    'clipboard "Produkt\\tQ1\\nAlpha\\t120"',
+                    'focus "Word"',
+                    "wait 10",
+                ],
+                wait_change_ms=0,
+            )
+            assert len(res) == 3
+            assert all("(ok)" in item for item in res)
+            assert ws.clipboard_ops[-1]["op"] == "write"
+            assert ws.clipboard_ops[-1]["text"] == "Produkt\tQ1\nAlpha\t120"
+            assert any(
+                q.get("op") == "focus" and q.get("target") == "Word"
+                for q in ws.window_queries
+            )
+
+            # Dangerous shell text must be denied even via clipboard!
+            denied = await sess.call(
+                "act",
+                lines=['clipboard "rm -rf /tmp/everything"'],
+                wait_change_ms=0,
+            )
+            assert any("denied" in item.lower() for item in denied)
+            assert len(ws.clipboard_ops) == 1
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_async_background_act_with_non_interrupting_live_steer_and_hard_stop():
+    from freefall.mcp import build
+
+    class LocalBridge:
+        def __init__(self, session: Session):
+            self.session = session
+
+        async def call(self, op, **args):
+            return await self.session.call(op, **args)
+
+        async def close(self):
+            pass
+
+    async def _run():
+        sess, ws = _online_session([[_swatch("Excel A1")], [_swatch("Excel B2")]])
+        ws.command_delay_s = 0.08
+        bridge = LocalBridge(sess)
+        server = build(bridge)
+        act = server._tool_manager._tools["freefall_act"].fn
+        try:
+            assert len(server._tool_manager._tools) == 14
+            started = await act(
+                lines=["wait 10", "wait 10"],
+                background=True,
+                verify_inline=True,
+                wait_change_ms=0,
+            )
+            assert started["ok"] is True
+            assert started["background"] is True
+            assert started["state"] == "running"
+
+            # Soft live steer in auto mode must NOT interrupt the running Excel batch.
+            soft = await sess.call(
+                "steer", text="Mach Spalte B noch fett", mode="auto"
+            )
+            assert soft["mode"] == "auto"
+            assert soft["cancelled_active"] is False
+            assert soft["interrupted"] is False
+            assert sess.job is not None and not sess.job.done()
+
+            # Wait for background batch to finish cleanly and verify steering was attached.
+            await sess.job
+            obs = await sess.call("observe", mode="text")
+            assert "active_batch" not in obs
+            assert obs["last_batch"]["state"] == "done"
+            assert obs["last_batch"]["steering"] == ["Mach Spalte B noch fett"]
+            assert obs["last_batch"]["verify"]["changed"] is True
+
+            # Hard stop word in auto mode MUST interrupt an active background batch.
+            started2 = await act(
+                lines=["wait 10", "wait 10", "wait 10"],
+                background=True,
+                wait_change_ms=0,
+            )
+            assert started2["state"] == "running"
+            hard = await sess.call(
+                "steer", text="Stopp! Sofort abbrechen!", mode="auto"
+            )
+            assert hard["cancelled_active"] is True
+            assert hard["interrupted"] is True
+            assert sess.job is None
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_multistep_batch_refreshes_frame_between_steps_without_false_stale():
+    async def _run():
+        sess, ws = _online_session([[_swatch("Step1")]])
+        sess.approval_mode = "auto"
+
+        orig_send = ws.send
+        step_count = 0
+
+        async def advancing_send(payload: str):
+            nonlocal step_count
+            ev = json.loads(payload)
+            if ev.get("type") == "computer.commands":
+                step_count += 1
+                if step_count == 1:
+                    # Simulate a screen update 2.5s later during a multi-step batch.
+                    sess.ring.push(
+                        Frame(_make_jpeg(320, 240, color=(20, 180, 60)), 320, 240, 3.5),
+                        seq=2,
+                    )
+            await orig_send(payload)
+
+        ws.send = advancing_send  # type: ignore[assignment]
+        try:
+            res = await sess.call(
+                "act",
+                lines=["click 40 40", "click 80 80"],
+                wait_change_ms=0,
+            )
+            assert res == ["click 40 40 (ok)", "click 80 80 (ok)"]
         finally:
             await sess.close()
 

@@ -27,10 +27,14 @@ double X Y
 drag X1 Y1 X2 Y2
 scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels)
 type "text"               (types into the focused field; \\n for newline)
+clipboard "text"          (sets clipboard text; supports \\t and \\n for tables, then press {mod}+v)
+focus "Window title"      (focuses a target window mid-batch, e.g. focus "Word")
 press KEY[+KEY]           (e.g. press {info.address_bar_shortcut}, press return, press {mod}+shift+t)
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
+wait_settle [QUIET] [MAX] (waits until the UI stops changing, e.g. wait_settle 150 1200)
+expect ui:".."|text:".."|window:".." [MS] (fail-fast check before continuing the batch)
 inspect X Y W H           (zoom into a region; you get it next turn)
 say "short reply"         (spoken/printed to the user, keep it brief)
 note "text"               (remember something for later turns)
@@ -39,8 +43,8 @@ done "summary"            (the whole task is complete)
 
 How to work:
 - Start with the single most useful command immediately; speed matters.
-- Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
-- End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
+- Bundle confident multi-step sequences into one turn (up to 12 commands) using `clipboard`, `press`, `focus`, `wait_settle`, and `expect` instead of spending extra turns. For spreadsheets/tables, prefer `clipboard "A\\tB\\n1\\t2"` + `press {mod}+v` over typing cell by cell.
+- End the turn only when you genuinely need a new screenshot (unexpected dialog, unknown layout, or final verification).
 - Prefer keyboard shortcuts: {launcher_hint}, {info.address_bar_shortcut} focuses a browser address bar, {mod}+t opens a new tab, {info.app_switch_shortcut} switches apps.
 - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut ({mod}+o, {mod}+s, {mod}+,), or {help_hint}.
 - Click the center of targets. Never guess coordinates outside the screenshot.
