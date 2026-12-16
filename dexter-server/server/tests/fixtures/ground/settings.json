@@ -1,0 +1,60 @@
+{
+  "image": "settings.png",
+  "width": 1280,
+  "height": 800,
+  "license": "Synthetic screenshot drawn with Pillow (scripts/generate_ground_fixtures.py); no third-party image content.",
+  "point_note": "expected_point is an approximate center in image pixels for the named control; a predicted point inside the matching bbox counts as a hit.",
+  "targets": [
+    {
+      "id": "settings_apply",
+      "target_text": "Apply",
+      "instruction": "Click the \"Apply\" button",
+      "expected_point": [
+        850,
+        742
+      ],
+      "bbox": [
+        780,
+        716,
+        920,
+        768
+      ]
+    },
+    {
+      "id": "settings_reset",
+      "target_text": "Reset",
+      "instruction": "Click the \"Reset\" button",
+      "expected_point": [
+        700,
+        742
+      ],
+      "bbox": [
+        640,
+        716,
+        760,
+        768
+      ]
+    },
+    {
+      "id": "settings_dark",
+      "target_text": "Dark",
+      "instruction": "Select the \"Dark\" theme",
+      "expected_point": [
+        842,
+        354
+      ],
+      "bbox": [
+        772,
+        332,
+        912,
+        376
+      ]
+    }
+  ],
+  "negative_targets": [
+    {
+      "id": "neg_settings_bluetooth",
+      "instruction": "Click the \"Bluetooth\" tab"
+    }
+  ]
+}
