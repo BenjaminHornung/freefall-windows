@@ -642,15 +642,18 @@ def serve(
         lanes=(DEXTER_LANE, *served),
         device=device,
     )
-    slot.register(DEXTER_LANE, runner)
+    slot.register(DEXTER_LANE, runner, resident=(GROUND_LANE not in served))
     runner.bind_slot(slot, DEXTER_LANE)
     ground = None
     if GROUND_LANE in served:
+        # Offload dexter before loading the ground lane so two CUDA models
+        # are never resident simultaneously at startup.
+        runner.sleep()
         try:
             ground = load_ground_runner(ground_model, device, ground_quantize, graphs)
         except GroundUnavailableError as error:
             raise click.ClickException(str(error)) from error
-        slot.register(GROUND_LANE, ground)
+        slot.register(GROUND_LANE, ground, resident=True)
         process_log.info(
             "loaded the ground lane %s (quantize=%s, cuda_graphs=%s)",
             ground_model,

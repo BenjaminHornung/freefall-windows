@@ -363,13 +363,17 @@ class ResidentSlot:
                 for lane in self._lanes
             }
 
-    def register(self, lane: str, runner: SlotRunner) -> None:
+    def register(
+        self, lane: str, runner: SlotRunner, *, resident: bool = False
+    ) -> None:
         """Makes a lane's runner known to the slot."""
         name = normalize_lane(lane)
         with self._state:
             self._runners[name] = runner
             if name not in self._lanes:
                 self._lanes.append(name)
+            if resident:
+                self._resident = name
 
     def health(self) -> dict[str, Any]:
         with self._state:
