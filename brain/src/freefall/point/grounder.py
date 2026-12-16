@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 
+from ..trace import current_trace
 from .dexter import PointResult, PointerError, is_loopback
 
 logger = logging.getLogger(__name__)
@@ -317,6 +318,11 @@ class GroundPointer:
             raise PointerError("ground health returned invalid JSON")
         return body
 
+    async def warm(self) -> str:
+        """Reachability probe that primes the pooled /v1/ground connection."""
+        body = await self.health()
+        return f"health ok, resident={body.get('resident') or 'none'}"
+
     async def point(
         self,
         instruction: str,
@@ -338,14 +344,25 @@ class GroundPointer:
             except Exception as exc:
                 return PointResult("error", f"frame guard: {exc}", lane="ground")
 
+        trace = current_trace()
+        prep_mark = trace.mark() if trace is not None else None
+        if trace is not None:
+            trace.note(lane="ground")
         t0 = time.perf_counter()
         payload = {
             "instruction": text,
             "image_jpeg_b64": base64.b64encode(frame.jpeg).decode("ascii"),
             "min_confidence": self.min_confidence,
         }
+        if trace is not None:
+            trace.add_since("prep_ms", prep_mark)
+            http_mark = trace.mark()
         try:
-            resp = await self._post_json(payload)
+            try:
+                resp = await self._post_json(payload)
+            finally:
+                if trace is not None:
+                    trace.add_since("ground_ms", http_mark)
         except httpx.TimeoutException:
             return PointResult("timeout", "timeout", lane="ground")
         except httpx.HTTPError as exc:
@@ -363,6 +380,20 @@ class GroundPointer:
             return PointResult("error", "parse_error", lane="ground")
         if not isinstance(body, dict):
             return PointResult("error", "parse_error", lane="ground")
+        if trace is not None:
+            raw_timings = body.get("timings")
+            if isinstance(raw_timings, dict):
+                timings = {}
+                for key in ("prep_ms", "prefill_ms", "decode_ms", "total_ms", "wake_ms"):
+                    value = raw_timings.get(key)
+                    if (
+                        isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and math.isfinite(value)
+                    ):
+                        timings[key] = round(float(value), 2)
+                if timings:
+                    trace.note(ground_timings=timings)
         found = body.get("found")
         if not isinstance(found, bool):
             return PointResult("error", "parse_error", lane="ground")

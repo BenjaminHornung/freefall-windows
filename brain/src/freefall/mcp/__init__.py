@@ -264,6 +264,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             payload["verify"] = res["verify"]
         if "steering" in res:
             payload["steering"] = res["steering"]
+        if "trace_ms" in res:
+            payload["trace_ms"] = res["trace_ms"]
         timings = res.get("timings")
         if not isinstance(timings, dict):
             timings = {}
@@ -300,6 +302,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         frame = res.pop("frame")
         jpeg = frame.pop("jpeg", None)
         payload = {"results": res["results"], "frame": frame}
+        if "trace_ms" in res:
+            payload["trace_ms"] = res["trace_ms"]
         timings = res.get("timings")
         if not isinstance(timings, dict):
             timings = {}
