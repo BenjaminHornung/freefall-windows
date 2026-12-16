@@ -450,6 +450,8 @@ class Session:
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self._ui_event_seq: int = 0
+        self._ui_event_signal: asyncio.Event = asyncio.Event()
         self.ledger = ledger if ledger is not None else ActivityLedger()
         self.lease = lease if lease is not None else ActionLease(self.ledger)
         if self.lease.ledger is None:
@@ -1138,8 +1140,9 @@ class Session:
                 self.resolve(d["req_id"], d)
             case "workspace.result":
                 self.resolve(d["req_id"], d)
-            case "window.event":
+            case "window.event" | "ui.changed":
                 self.recent_events.append(dict(d))
+                self._signal_ui_event()
             case "voice.mode":
                 mode = str(d.get("mode") or "off").strip().lower()
                 profile = str(d.get("profile") or self._voice_profile or "fastlane-only").strip().lower()
@@ -1652,6 +1655,25 @@ class Session:
         timeout = min(10.0, max_ms / 1000.0 + 1.0)
         reply = await self.request(key, "computer.commands", timeout, cmds=[item])
         return bool(reply and reply.get("ok") is True)
+
+    def _signal_ui_event(self) -> None:
+        self._ui_event_seq += 1
+        ev = self._ui_event_signal
+        self._ui_event_signal = asyncio.Event()
+        ev.set()
+
+    async def wait_ui_event(self, seen_seq: int, timeout: float) -> int:
+        """Wait for a pushed window.event/ui.changed notification or timeout."""
+        if self._ui_event_seq != seen_seq:
+            return self._ui_event_seq
+        ev = self._ui_event_signal
+        if self._ui_event_seq != seen_seq:
+            return self._ui_event_seq
+        try:
+            await asyncio.wait_for(ev.wait(), max(0.001, timeout))
+        except asyncio.TimeoutError:
+            pass
+        return self._ui_event_seq
 
     async def _post_action_settle(
         self, wait_change_ms: int, quiet_ms: int = 120, *, since: float | None = None

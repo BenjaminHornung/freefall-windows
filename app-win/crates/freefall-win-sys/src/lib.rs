@@ -10,6 +10,7 @@ pub mod pip_window;
 pub mod rdp_child;
 pub mod session;
 pub mod thread_priority;
+pub mod win_events;
 pub mod window_find;
 pub mod workspace;
 

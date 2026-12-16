@@ -37,6 +37,7 @@ use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, W
 use freefall_win_sys::ocr::OcrWorker;
 use freefall_win_sys::session::is_session_locked;
 use freefall_win_sys::thread_priority::boost_capture_thread;
+use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor};
 use freefall_win_sys::window_find::{
     focus_window, invalidate_visible_windows_cache, launch_app, list_visible_windows,
     list_visible_windows_cached, match_target_window, normalize_window_onto_work_area,
@@ -1537,6 +1538,9 @@ pub async fn run_client_session(
     }
     let (_hook_handle, mut interrupt_rx) =
         start_interrupt_hooks_with_activity(Some(Arc::clone(&activity)))?;
+    let win_event_monitor = WinEventMonitor::start();
+    let win_event_bus = win_event_monitor.bus();
+    let mut last_win_event_gen = win_event_bus.generation();
     let mut voice_mode = String::from("ptt");
     let shared_cap = Arc::new(SharedCapture {
         ctrl: (
@@ -1655,6 +1659,21 @@ pub async fn run_client_session(
 
     loop {
         tokio::select! {
+            new_gen = win_event_bus.wait_change(last_win_event_gen, Duration::from_secs(3600)) => {
+                if new_gen != last_win_event_gen {
+                    last_win_event_gen = new_gen;
+                    if shared_cap.activity.is_active() {
+                        if let Some(notice) = win_event_bus.take_latest() {
+                            let _ = handle
+                                .send_window_event(&notice.kind, &notice.title, &notice.exe)
+                                .await;
+                        }
+                        // Trigger an immediate frame capture on foreground/dialog
+                        // transitions instead of waiting for the next 250 ms tick.
+                        shared_cap.trigger_now();
+                    }
+                }
+            }
             _ = shared_cap.wire_notify.notified() => {
                 if shared_cap.activity.is_active() {
                     let win_ev = shared_cap.latest_event.lock().unwrap().take();
@@ -1981,6 +2000,7 @@ pub async fn run_client_session(
                                                 let ocr_index = ocr_worker.index();
                                                 let q_low = text.to_ascii_lowercase();
                                                 let mut matched = false;
+                                                let mut ev_gen = win_event_bus.generation();
                                                 while Instant::now() < deadline {
                                                     if !ocr_index.lock().unwrap().find(text).is_empty() {
                                                         matched = true;
@@ -2011,10 +2031,13 @@ pub async fn run_client_session(
                                                     if remaining.is_zero() {
                                                         break;
                                                     }
-                                                    tokio::time::sleep(
-                                                        remaining.min(Duration::from_millis(60)),
-                                                    )
-                                                    .await;
+                                                    let step = remaining.min(Duration::from_millis(60));
+                                                    tokio::select! {
+                                                        next_gen = win_event_bus.wait_change(ev_gen, step) => {
+                                                            ev_gen = next_gen;
+                                                        }
+                                                        _ = shared_cap.wire_notify.notified() => {}
+                                                    }
                                                 }
                                                 if matched {
                                                     Ok(())
@@ -2029,13 +2052,14 @@ pub async fn run_client_session(
                                                 let deadline = Instant::now()
                                                     + Duration::from_millis(*timeout_ms);
                                                 let ocr_index = ocr_worker.index();
+                                                let mut ev_gen = win_event_bus.generation();
                                                 let mut satisfied;
                                                 loop {
                                                     satisfied = match target {
                                                         ExpectTarget::Window(pat) => {
                                                             let wins = list_visible_windows_cached(
-                                                                Duration::from_millis(
-                                                                    VISIBLE_WINDOWS_TTL_MS,
+                                                                effective_windows_ttl(
+                                                                    win_event_bus.is_active(),
                                                                 ),
                                                             )
                                                             .unwrap_or_default();
@@ -2066,10 +2090,13 @@ pub async fn run_client_session(
                                                     }
                                                     let remaining = deadline
                                                         .saturating_duration_since(Instant::now());
-                                                    tokio::time::sleep(
-                                                        remaining.min(Duration::from_millis(50)),
-                                                    )
-                                                    .await;
+                                                    let step = remaining.min(Duration::from_millis(50));
+                                                    tokio::select! {
+                                                        next_gen = win_event_bus.wait_change(ev_gen, step) => {
+                                                            ev_gen = next_gen;
+                                                        }
+                                                        _ = shared_cap.wire_notify.notified() => {}
+                                                    }
                                                 }
                                                 if satisfied {
                                                     Ok(())

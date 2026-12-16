@@ -585,3 +585,26 @@ def test_observe_diff_honors_explicit_crop():
         assert third["width"] == 120 and third["height"] == 80
 
     asyncio.run(_run())
+
+
+def test_session_window_event_wakes_wait_ui_event_immediately():
+    import time as _time
+
+    async def _run():
+        sess = Session(Config(decider="local"))
+        seq0 = sess._ui_event_seq
+        t0 = _time.monotonic()
+
+        async def _push():
+            await asyncio.sleep(0.015)
+            await sess.receive(json.dumps({"type": "ui.changed", "data": {"kind": "dialog_start", "title": "Format"}}))
+
+        task = asyncio.create_task(_push())
+        seq1 = await sess.wait_ui_event(seq0, 2.0)
+        await task
+        elapsed = _time.monotonic() - t0
+        assert seq1 == seq0 + 1
+        assert elapsed < 0.5
+        assert sess.recent_events[-1]["kind"] == "dialog_start"
+
+    asyncio.run(_run())

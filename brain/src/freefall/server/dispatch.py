@@ -367,6 +367,7 @@ async def _wait_expect(session, cmd: Command) -> bool:
     timeout_ms = int(cmd.args.get("timeout_ms") or 0) or 2000
     deadline = session.clock.now() + timeout_ms / 1000.0
     seen = None
+    ev_seq = getattr(session, "_ui_event_seq", 0)
     while True:
         frame = session.ring.newest()
         seq = frame.seq if frame is not None else None
@@ -376,9 +377,14 @@ async def _wait_expect(session, cmd: Command) -> bool:
         if await _expect_matches(session, target_value, ocr=seq is None or seq != seen):
             return True
         seen = seq
-        if session.clock.now() >= deadline:
+        remaining = deadline - session.clock.now()
+        if remaining <= 0:
             return False
-        await asyncio.sleep(0.06)
+        wait_ev = getattr(session, "wait_ui_event", None)
+        if callable(wait_ev):
+            ev_seq = await wait_ev(ev_seq, min(0.06, remaining))
+        else:
+            await asyncio.sleep(min(0.06, remaining))
 
 
 def stale(cmd, frame, latest, now):
@@ -843,6 +849,7 @@ class WireSink(Executor):
                 needle = cmd.args["text"].lower()
                 deadline = s.clock.now() + cmd.args["ms"] / 1000.0
                 seen = None
+                ev_seq = getattr(s, "_ui_event_seq", 0)
                 while s.clock.now() < deadline:
                     frame = s.ring.newest()
                     seq = frame.seq if frame is not None else None
@@ -853,12 +860,29 @@ class WireSink(Executor):
                         hits = await s.ocr_query(query=needle)
                         if hits and hits.get("lines"):
                             return ExecResult(cmd, posted_t=s.clock.now())
-                    # Wake on the next frame instead of polling: the wait is
-                    # bounded by the old 80 ms cadence so a static screen keeps
-                    # the same deadline behaviour.
-                    await s.ring.wait_for(
-                        lambda f, prior=seen: prior is None or f.seq > prior, 0.08
-                    )
+                    # Wake on the next frame OR a pushed window.event/ui.changed
+                    # signal, bounded by the 80 ms polling fallback cadence.
+                    step = min(0.08, max(0.005, deadline - s.clock.now()))
+                    wait_ev = getattr(s, "wait_ui_event", None)
+                    if callable(wait_ev):
+                        t_frame = asyncio.create_task(
+                            s.ring.wait_for(
+                                lambda f, prior=seen: prior is None or f.seq > prior, step
+                            )
+                        )
+                        t_event = asyncio.create_task(wait_ev(ev_seq, step))
+                        done, pending = await asyncio.wait(
+                            {t_frame, t_event}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for p in pending:
+                            p.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        if t_event in done and not t_event.cancelled():
+                            ev_seq = t_event.result()
+                    else:
+                        await s.ring.wait_for(
+                            lambda f, prior=seen: prior is None or f.seq > prior, step
+                        )
                 failure = action_failure(
                     "timeout", f"wait_ui timed out waiting for {cmd.args['text']!r}"
                 )
