@@ -8,6 +8,8 @@ pub mod keep_awake_and_credman;
 pub mod ocr;
 pub mod pip_window;
 pub mod rdp_child;
+pub mod session;
+pub mod thread_priority;
 pub mod window_find;
 pub mod workspace;
 

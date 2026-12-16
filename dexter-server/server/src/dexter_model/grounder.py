@@ -635,6 +635,7 @@ class StaticHybridCache:
         self._recurrent_buffers: list[torch.Tensor | None] = [None] * self.num_layers
         self.seen_tokens = 0
         self.decode_ready = False
+        self._prefill_start: int | None = None
 
     def __len__(self) -> int:
         return self.num_layers
@@ -648,6 +649,9 @@ class StaticHybridCache:
     def begin_prefill(self) -> None:
         self.seen_tokens = 0
         self.decode_ready = False
+        # Grounder prefills from position 0; keeping it on the host avoids
+        # reading the CUDA cache_position tensor in update().
+        self._prefill_start = 0
 
     def _ensure_kv_buffers(
         self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor
@@ -698,7 +702,9 @@ class StaticHybridCache:
             key_buf.index_copy_(2, pos, key_states)
             value_buf.index_copy_(2, pos, value_states)
             return key_buf, value_buf
-        if cache_position is not None:
+        if self._prefill_start is not None and not self.decode_ready:
+            start = self._prefill_start
+        elif cache_position is not None:
             start = int(cache_position[0].item())
         else:
             start = int(self.seen_tokens)
@@ -753,6 +759,7 @@ class StaticHybridCache:
                 with torch.no_grad():
                     buf.copy_(rec)
                 self.recurrent_states[idx] = buf
+        self._prefill_start = None
         self.decode_ready = True
 
     def snapshot_decode_states(self, position: int) -> dict[str, Any]:
@@ -806,6 +813,7 @@ class StaticHybridCache:
         self._recurrent_buffers = [None] * self.num_layers
         self.seen_tokens = 0
         self.decode_ready = False
+        self._prefill_start = None
 
 
 @dataclass

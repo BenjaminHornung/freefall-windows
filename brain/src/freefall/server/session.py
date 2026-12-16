@@ -22,7 +22,12 @@ from .._jpeg import jpeg_size
 from .._win32 import KeepAwake
 from ..audio.stt import make_stt
 from ..brain import BrainConfig
-from ..capture.annotate import crop_zoom_jpeg, draw_set_of_mark, format_ui_tree_compact
+from ..capture.annotate import (
+    compute_diff_crop,
+    crop_zoom_jpeg,
+    draw_set_of_mark,
+    format_ui_tree_compact,
+)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..decide import Question, get_decider
@@ -45,6 +50,12 @@ logger = logging.getLogger(__name__)
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
 POINTER_WARMUP_TIMEOUT_S = 1.5
+OBSERVE_DETAILS = ("brief", "normal", "full")
+BRIEF_UI_LIMIT = 8
+BRIEF_OCR_LIMIT = 12
+BRIEF_WINDOW_LIMIT = 3
+DETAIL_MAX_EDGE = {"brief": 960, "normal": 1280, "full": 1600}
+STARTUP_FACTS_TIMEOUT_S = 0.25
 _HARD_STOP_STEER = re.compile(
     r"(?:^|\b)(?:stopp?|abort|abbrechen|cancel|halt|sofort\s+stoppen)(?:\b|$)",
     re.I,
@@ -167,7 +178,11 @@ def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
     element before and after; `removed` keeps identity, because the box of a
     gone element can no longer be clicked.
     """
-    prev_map = {str(el.get("id", "")): el for el in (previous or [])}
+    if previous is None:
+        # No baseline yet: there is no change to report. Sending every
+        # element as "added" would repeat the summary as a diff.
+        return {}
+    prev_map = {str(el.get("id", "")): el for el in previous}
     curr_map = {str(el.get("id", "")): el for el in current}
     changed = []
     for key, after in curr_map.items():
@@ -180,15 +195,20 @@ def _ui_diff(previous: list[dict] | None, current: list[dict]) -> dict:
             if before.get(name) != after.get(name)
         }
         changed.append({"id": key, "title": after.get("title") or "", "fields": fields})
-    return {
-        "added": [el for el in current if str(el.get("id", "")) not in prev_map],
-        "removed": [
-            {"id": str(el.get("id", "")), "title": el.get("title") or ""}
-            for el in (previous or [])
-            if str(el.get("id", "")) not in curr_map
-        ],
-        "changed": changed,
-    }
+    out: dict = {}
+    added = [el for el in current if str(el.get("id", "")) not in prev_map]
+    removed = [
+        {"id": str(el.get("id", "")), "title": el.get("title") or ""}
+        for el in previous
+        if str(el.get("id", "")) not in curr_map
+    ]
+    if added:
+        out["added"] = added
+    if removed:
+        out["removed"] = removed
+    if changed:
+        out["changed"] = changed
+    return out
 
 
 def _element_refs(elements: list[dict]) -> list[dict]:
@@ -243,6 +263,9 @@ def _collect_inline_verify_delta(
 
 def _ocr_diff(previous: list[dict] | None, current: list[dict]) -> dict:
     """OCR lines added or removed since the previous observe turn."""
+    if previous is None:
+        return {}
+
     def key(line: dict) -> tuple:
         return (
             str(line.get("text", "")),
@@ -256,10 +279,145 @@ def _ocr_diff(previous: list[dict] | None, current: list[dict]) -> dict:
     curr_lines = [line for line in current if isinstance(line, dict)]
     prev_keys = {key(line) for line in prev_lines}
     curr_keys = {key(line) for line in curr_lines}
-    return {
-        "added": [line for line in curr_lines if key(line) not in prev_keys],
-        "removed": [line for line in prev_lines if key(line) not in curr_keys],
-    }
+    out: dict = {}
+    added = [line for line in curr_lines if key(line) not in prev_keys]
+    removed = [line for line in prev_lines if key(line) not in curr_keys]
+    if added:
+        out["added"] = added
+    if removed:
+        out["removed"] = removed
+    return out
+
+
+def _norm_num(value):
+    """Integers instead of integral floats, so JSON stays compact."""
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _compact_value(value):
+    """Drop nulls/empty containers/empty strings and normalize numbers."""
+    if isinstance(value, dict):
+        out: dict = {}
+        for key, item in value.items():
+            if item is None:
+                continue
+            compact = _compact_value(item)
+            if compact is None:
+                continue
+            if isinstance(compact, str) and compact == "":
+                continue
+            if isinstance(compact, (list, dict)) and len(compact) == 0:
+                continue
+            out[key] = compact
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_compact_value(item) for item in value]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return _norm_num(value)
+    return value
+
+
+def _compact_ocr_line(line: dict) -> dict:
+    """Short OCR line shape: text plus [x, y] and [w, h] coordinate pairs."""
+    out: dict = {}
+    text = str(line.get("text") or "")
+    if text:
+        out["text"] = text
+    if all(k in line and line[k] is not None for k in ("x", "y", "w", "h")):
+        out["xy"] = [_norm_num(line["x"]), _norm_num(line["y"])]
+        out["wh"] = [_norm_num(line["w"]), _norm_num(line["h"])]
+    else:
+        for key in ("x", "y", "w", "h"):
+            if line.get(key) is not None:
+                out[key] = _norm_num(line[key])
+    return out
+
+
+def _compact_window(window: dict) -> dict:
+    out: dict = {}
+    for key in ("id", "title", "exe"):
+        value = window.get(key)
+        if value not in (None, ""):
+            out[key] = _norm_num(value) if isinstance(value, (int, float)) else value
+    rect = window.get("rect")
+    if isinstance(rect, (list, tuple)) and len(rect) == 4:
+        out["rect"] = [_norm_num(v) for v in rect]
+    if window.get("focused") is not None:
+        out["focused"] = bool(window["focused"])
+    return out
+
+
+def _present_ui_diff(
+    raw: dict,
+    *,
+    detail: str,
+    include_tree: bool,
+    shipped_summary: list[dict],
+) -> dict:
+    """Serve the compact diff shape, referencing bodies already in this payload."""
+    if not raw:
+        return {}
+    out: dict = {}
+    if raw.get("changed"):
+        out["changed"] = raw["changed"]
+    if raw.get("removed"):
+        out["removed"] = raw["removed"]
+    added = raw.get("added") or []
+    if added:
+        if include_tree:
+            out["added"] = [{"id": str(el.get("id", ""))} for el in added]
+        elif detail == "brief":
+            known = {str(el.get("id", "")) for el in shipped_summary}
+            refs = [{"id": str(el.get("id", ""))} for el in added if str(el.get("id", "")) in known]
+            bodies = [el for el in added if str(el.get("id", "")) not in known][:BRIEF_UI_LIMIT]
+            shown = len(refs) + len(bodies)
+            if shown:
+                out["added"] = refs + bodies
+            if len(added) > shown:
+                out["added_more"] = len(added) - shown
+        else:
+            out["added"] = added
+    return out
+
+
+def _present_ocr_diff(
+    raw: dict,
+    *,
+    detail: str,
+    include_ocr: bool,
+    shipped_ocr: list[dict],
+) -> dict:
+    """Reference OCR lines already shipped in `ocr`, else send compact lines."""
+    if not raw:
+        return {}
+    out: dict = {}
+    shipped_texts = {str(line.get("text") or "") for line in shipped_ocr}
+    added = raw.get("added") or []
+    if added:
+        if include_ocr:
+            out["added"] = [{"text": str(line.get("text") or "")} for line in added]
+        else:
+            refs = [
+                {"text": str(line.get("text") or "")}
+                for line in added
+                if str(line.get("text") or "") in shipped_texts
+            ]
+            rest = [line for line in added if str(line.get("text") or "") not in shipped_texts]
+            limit = BRIEF_OCR_LIMIT if detail == "brief" else len(rest)
+            bodies = [_compact_ocr_line(line) for line in rest[:limit]]
+            shown = len(refs) + len(bodies)
+            if shown:
+                out["added"] = refs + bodies
+            if len(added) > shown:
+                out["added_more"] = len(added) - shown
+    removed = raw.get("removed") or []
+    if removed:
+        out["removed"] = [{"text": str(line.get("text") or "")} for line in removed]
+    return out
 
 
 def _ui_summary(elements: list[dict], limit: int = 32) -> list[dict]:
@@ -337,6 +495,11 @@ class Session:
         self._warmup_task: asyncio.Task | None = None
         self.warmup_ms = 0.0
         self.warmup_errors: list[str] = []
+        self._pointer_facts: dict[str, str] = {}
+        self._startup_task: asyncio.Task | None = None
+        self._startup_line: str | None = None
+        self._startup_sent = False
+        self._startup_prompt_sent = False
         self._prefetch: dict[str, tuple[int, asyncio.Task]] = {}
         self._prefetch_tasks: set[asyncio.Task] = set()
         self.display = 0
@@ -353,6 +516,7 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self._last_ui_snapshot: list[dict] | None = None
+        self._last_observed_jpeg: bytes | None = None
         self._last_ocr_lines: list[dict] | None = None
         self.guard_refresh = None
         self.guard_stopped = False
@@ -524,6 +688,7 @@ class Session:
         await self.emit("computer.label.updated", label=self.status)
         self._start_stt_warm()
         self._start_warmup()
+        self._start_startup_facts()
 
     # --------------------------------------------------------------- warmup
     def _warmup_failed(self, part: str, exc: BaseException) -> None:
@@ -565,7 +730,18 @@ class Session:
     async def _warm_pointer_lanes(self) -> None:
         spec = (getattr(self.cfg, "pointer", "") or "").strip()
         if not spec or spec.lower() in ("off", "none"):
+            self._pointer_facts = {"ground": "off", "dexter": "off"}
             return
+        try:
+            from ..point import pointer_urls
+
+            names = list(pointer_urls(spec, self.cfg))
+        except Exception:
+            names = ["ground", "dexter"] if spec.lower().startswith("auto") else ["ground"]
+        self._pointer_facts = {"ground": "off", "dexter": "off"}
+        for name in names:
+            if name in self._pointer_facts:
+                self._pointer_facts[name] = "degraded"
         try:
             await asyncio.to_thread(_import_pointer_module)
         except Exception as exc:
@@ -605,7 +781,11 @@ class Session:
             if isinstance(result, asyncio.CancelledError):
                 raise result
             if isinstance(result, BaseException):
+                if name in self._pointer_facts:
+                    self._pointer_facts[name] = "down"
                 self._warmup_failed(f"{name} warmup", result)
+            elif name in self._pointer_facts:
+                self._pointer_facts[name] = "ok"
 
     async def _warm_brain_modules(self) -> None:
         cfg = self.cfg
@@ -637,6 +817,98 @@ class Session:
 
     async def _close_warmup(self) -> None:
         task, self._warmup_task = self._warmup_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _start_startup_facts(self) -> None:
+        if self._startup_task is not None and not self._startup_task.done():
+            return
+        if self._startup_line is not None:
+            return
+        try:
+            self._startup_task = asyncio.get_running_loop().create_task(
+                self._collect_startup_facts()
+            )
+        except RuntimeError:
+            pass  # no event loop (unit tests)
+
+    def _pointer_facts_snapshot(self) -> dict[str, str]:
+        if self._pointer_facts:
+            return dict(self._pointer_facts)
+        spec = (getattr(self.cfg, "pointer", "") or "").strip()
+        if not spec or spec.lower() in ("off", "none"):
+            return {"ground": "off", "dexter": "off"}
+        try:
+            from ..point import pointer_urls
+
+            names = list(pointer_urls(spec, self.cfg))
+        except Exception:
+            names = ["ground", "dexter"] if spec.lower().startswith("auto") else ["ground"]
+        facts = {"ground": "off", "dexter": "off"}
+        for name in names:
+            if name in facts:
+                facts[name] = "degraded"
+        return facts
+
+    async def _collect_startup_facts(self) -> None:
+        """Build the one-line lane health fact once, off the create path."""
+        try:
+            warm = self._warmup_task
+            if warm is not None and warm is not asyncio.current_task() and not warm.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(warm), 2.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            pointer = self._pointer_facts_snapshot()
+            try:
+                from ..cli import lane_health
+
+                extra = await asyncio.wait_for(
+                    asyncio.to_thread(lane_health, self.cfg, set(self.capabilities)),
+                    0.5,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                extra = {"cdp": "degraded", "mic": "degraded", "ocr": "degraded"}
+            facts = {
+                "ground": "off",
+                "dexter": "off",
+                "cdp": "degraded",
+                "mic": "degraded",
+                "ocr": "degraded",
+            }
+            facts.update({k: str(v) for k, v in extra.items() if k in ("cdp", "mic", "ocr")})
+            facts.update({k: str(v) for k, v in pointer.items() if k in ("ground", "dexter")})
+            from ..brain.prompt import startup_line
+
+            self._startup_line = startup_line(facts)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("startup facts failed", exc_info=True)
+
+    async def _ensure_startup_facts(self, timeout: float | None = None) -> str | None:
+        if self._startup_line is not None:
+            return self._startup_line
+        self._start_startup_facts()
+        task = self._startup_task
+        if task is not None and timeout is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+            except Exception:
+                pass
+        return self._startup_line
+
+    async def _close_startup(self) -> None:
+        task, self._startup_task = self._startup_task, None
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -942,9 +1214,21 @@ class Session:
         task it ever ran on each turn. `freefall_tasks` still returns all."""
         tasks = self.tasks.list()
         done = [t.id for t in tasks if t.status == "done"]
-        keep = {t.id for t in tasks if t.status != "done"}
-        keep.update(done[-done_limit:] if done_limit > 0 else [])
-        return [self.describe(t) for t in tasks if t.id in keep]
+        keep_done = set(done[-done_limit:]) if done_limit > 0 else set()
+        out: list[dict] = []
+        for t in tasks:
+            if t.status != "done":
+                out.append(_compact_value(self.describe(t)))
+                continue
+            if t.id not in keep_done:
+                continue
+            desc = self.describe(t)
+            notes = desc.pop("notes", None) or []
+            one_line = " ".join(str(notes[-1]).split()) if notes else ""
+            if one_line:
+                desc["summary"] = one_line[:160]
+            out.append(_compact_value(desc))
+        return out
 
     async def _pointer_ui_snapshot(self, fresh: bool = False) -> tuple[tuple[str, str, str, str], ...] | None:
         """Compact UIA fingerprint for verifying clicks that update a remote control (e.g. Paint Color 1)."""
@@ -1038,6 +1322,9 @@ class Session:
                     "User steering (apply before the next action): "
                     + _compact_json(steering)[:1024]
                 )
+        if self._startup_line is not None and not self._startup_prompt_sent:
+            b.hints.append(self._startup_line)
+            self._startup_prompt_sent = True
         return b
 
     def idle(self):
@@ -1696,6 +1983,7 @@ class Session:
                     self.fresh_after = None
                     self._voice_fresh_after = None
                 await self.fresh()
+                await self.label("Acting")
                 try:
                     result = await self.brain().raw(lines)
                 except Exception as exc:
@@ -1905,7 +2193,7 @@ class Session:
                     raise
 
             async def window(self, op: str, *, target: str | None = None):
-                return await session_ref.call("window", op=op, target=target)
+                return await session_ref.call("window", subop=op, target=target)
 
             async def workspace(self, op: str, *, target: str | None = None):
                 return await session_ref.call("workspace", subop=op, target=target)
@@ -1952,20 +2240,80 @@ class Session:
         )
         return self._voice_router
 
+    async def _build_voice_context(self, *, include_screen: bool) -> dict:
+        """Build lightweight live context for the warm reflex voice brain."""
+        active_window = str(self.target_app or "")
+        screen_parts: list[str] = []
+        if include_screen:
+            try:
+                wins = await asyncio.wait_for(self.window_list(), timeout=0.6)
+            except Exception:
+                wins = []
+            if wins:
+                if not active_window:
+                    active_window = str(wins[0].get("title") or wins[0].get("exe") or "")
+                win_names = [
+                    str(w.get("title") or w.get("exe") or "")
+                    for w in wins[:8]
+                    if w.get("title") or w.get("exe")
+                ]
+                if win_names:
+                    screen_parts.append("Windows: " + " | ".join(win_names))
+            if "ax.query" in self.capabilities:
+                try:
+                    els = await asyncio.wait_for(self.ax_query(fresh=False), timeout=0.8)
+                except Exception:
+                    els = []
+                if els:
+                    compact = format_ui_tree_compact(els)[:40]
+                    ui_lines = [
+                        f"{e.get('id', '')} {e.get('role', '')} {e.get('name', '')}".strip()
+                        for e in compact
+                        if e.get("name")
+                    ]
+                    if ui_lines:
+                        screen_parts.append("UI: " + "; ".join(ui_lines))
+        ledger_tail = ""
+        try:
+            ledger_tail = self.ledger.format_markdown(since=0, limit=8)
+        except Exception:
+            ledger_tail = ""
+        return {
+            "active_window": active_window,
+            "screen_summary": "\n".join(screen_parts),
+            "ledger_tail": ledger_tail,
+            "mode": self.mode,
+        }
+
     async def _handle_voice_ptt_audio(self, pcm: bytes, mode: str):
         try:
             router = await self._get_voice_router()
-            result = await router.process_audio(pcm, sample_rate=16000)
+            ctx = await self._build_voice_context(
+                include_screen=router.reflex_brain is not None
+            )
+            result = await router.process_audio(pcm, sample_rate=16000, ctx=ctx)
+            steered = False
             if result.kind == "handoff" and result.utterance:
                 try:
                     await self.steer(result.utterance, mode="auto")
+                    steered = True
                 except Exception:
                     pass
             stt_ms = round(float((result.timings or {}).get("stt_ms", 0.0)))
             if result.error:
                 detail = f"{result.utterance or result.kind}: {result.error}"
             elif result.utterance:
-                detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
+                if steered:
+                    active_mcp = bool(self._active_batch or (self.job and not self.job.done()))
+                    if active_mcp:
+                        detail = f'Steer -> Agent ({stt_ms} ms): "{result.utterance}"'
+                    else:
+                        detail = (
+                            f'Gehoert ({stt_ms} ms): "{result.utterance}" '
+                            "(Steer queued · fuer Direkt-Ausfuehrung Claude Haiku / AGY / Pi waehlen)"
+                        )
+                else:
+                    detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
             else:
                 detail = result.reason or result.kind
             await self.emit(
@@ -1980,6 +2328,7 @@ class Session:
 
     async def close(self):
         await self._close_warmup()
+        await self._close_startup()
         await self._close_prefetch()
         await self.stop(False)
         await self.live_stop()
@@ -2079,19 +2428,98 @@ class Session:
                 crop = args.get("crop")
                 zoom = float(args.get("zoom") or 1.0)
                 max_edge = args.get("max_edge")
-                quality = int(args.get("quality") or 78)
+                quality = int(args.get("quality") or 68)
                 annotate_ui = bool(args.get("annotate_ui"))
                 include_ui_tree = bool(args.get("include_ui_tree"))
                 include_ocr = bool(args.get("include_ocr"))
                 view_mode = str(args.get("mode") or "image").lower()
-                if view_mode not in ("image", "text", "auto"):
+                if view_mode not in ("image", "text", "auto", "diff"):
                     raise ValueError(f"unknown observe mode {view_mode!r}")
+                detail = str(args.get("detail") or "brief").lower()
+                if detail not in OBSERVE_DETAILS:
+                    raise ValueError(f"unknown observe detail {detail!r}")
+                if detail == "brief" and (include_ui_tree or include_ocr):
+                    detail = "normal"
+                if detail == "full":
+                    include_ui_tree = True
+                    include_ocr = True
+                diff_baseline = args.get("diff_baseline")
                 fresh = bool(args.get("fresh", False))
                 if fresh:
                     self.fresh_after = None
                     self._voice_fresh_after = None
                     self.lease.note_fresh_observe()
                 timings: dict[str, float] = {}
+
+                async def finish(out: dict) -> dict:
+                    if args.get("startup"):
+                        await self._ensure_startup_facts(STARTUP_FACTS_TIMEOUT_S)
+                    if self._startup_line is not None and not self._startup_sent:
+                        out["startup"] = self._startup_line
+                        self._startup_sent = True
+                    return _compact_value(out)
+
+                if view_mode == "diff":
+                    baseline = diff_baseline if isinstance(diff_baseline, (bytes, bytearray)) else self._last_observed_jpeg
+                    t_img = self.clock.now()
+                    diff_rect, unchanged = compute_diff_crop(
+                        bytes(baseline) if baseline is not None else None,
+                        f.jpeg,
+                        changed_rect=f.meta.get("changed_rect") if diff_baseline is None else None,
+                    )
+                    out = dict(
+                        width=f.width,
+                        height=f.height,
+                        full_width=f.width,
+                        full_height=f.height,
+                        seq=f.seq,
+                        label=self.status,
+                        mode=self.mode,
+                        observe_mode="diff",
+                        unchanged=unchanged,
+                        diff_crop=False,
+                        image_included=False,
+                        tasks=self._recent_tasks(),
+                    )
+                    if not unchanged:
+                        edge = (
+                            int(max_edge)
+                            if max_edge is not None
+                            else DETAIL_MAX_EDGE.get(detail, 960)
+                        )
+                        encode_crop = diff_rect if diff_rect is not None else [0, 0, f.width, f.height]
+                        jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+                            f.jpeg,
+                            crop=encode_crop,
+                            zoom=zoom,
+                            max_edge=edge,
+                            quality=min(quality, 68),
+                        )
+                        out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
+                        out["width"], out["height"] = out_w, out_h
+                        out["image_included"] = True
+                        if diff_rect is not None:
+                            out["diff_crop"] = True
+                            out["crop_rect"] = diff_rect
+                            out["coord_note"] = (
+                                "click coordinates use full_width x full_height "
+                                "(add crop_rect[0], crop_rect[1] to crop-local pixels, "
+                                'or use click ui:"..." / point "...")'
+                            )
+                    self._last_observed_jpeg = f.jpeg
+                    timings["image_ms"] = self._elapsed_ms(t_img)
+                    if self.recent_events:
+                        out["events"] = list(self.recent_events)
+                        self.recent_events.clear()
+                    if self._pending_steer:
+                        out["steering"] = self.consume_steering()
+                    if self._active_batch is not None:
+                        out["active_batch"] = dict(self._active_batch)
+                    elif self._last_batch is not None:
+                        out["last_batch"] = dict(self._last_batch)
+                    timings["total_ms"] = self._elapsed_ms(t_total)
+                    out["timings"] = timings
+                    return await finish(out)
 
                 if view_mode in ("text", "auto"):
                     t_uia = self.clock.now()
@@ -2107,13 +2535,33 @@ class Session:
                     t_win = self.clock.now()
                     windows = await self.window_list()
                     timings["window_ms"] = self._elapsed_ms(t_win)
-                    compact = format_ui_tree_compact(raw_elements)
-                    summary = _ui_summary(compact)
+                    compact = [_compact_value(el) for el in format_ui_tree_compact(raw_elements)]
+                    ui_limit = BRIEF_UI_LIMIT if detail == "brief" else 32
+                    summary = _ui_summary(compact, limit=ui_limit)
                     ui_diff = _ui_diff(self._last_ui_snapshot, compact)
                     ocr_diff = _ocr_diff(self._last_ocr_lines, ocr_lines)
                     self._last_ui_snapshot = compact
                     self._last_ocr_lines = list(ocr_lines)
                     text_summary = _text_summary(summary, windows, ocr_lines)
+                    ocr_compact = [_compact_ocr_line(line) for line in ocr_lines]
+                    if detail == "brief":
+                        shipped_ocr_raw = ocr_lines[:BRIEF_OCR_LIMIT]
+                        shipped_ocr = ocr_compact[:BRIEF_OCR_LIMIT]
+                        shipped_windows = [_compact_window(w) for w in windows[:BRIEF_WINDOW_LIMIT]]
+                    else:
+                        shipped_ocr_raw = ocr_lines
+                        shipped_ocr = ocr_compact
+                        shipped_windows = [_compact_window(w) for w in windows]
+                    focus = ""
+                    if windows:
+                        focus = str(windows[0].get("title") or windows[0].get("exe") or "")
+                    if not focus:
+                        focus = str(self.target_app or "")
+                    summary_payload = (
+                        _element_refs(summary)
+                        if include_ui_tree
+                        else [_compact_value(el) for el in summary]
+                    )
                     # The full lists below repeat what ui_tree and ocr already
                     # carry: reference those bodies by id / text instead of
                     # shipping the same element or line a second time.
@@ -2125,28 +2573,37 @@ class Session:
                         mode=self.mode,
                         observe_mode=view_mode,
                         tasks=self._recent_tasks(),
-                        ui_summary=_element_refs(summary) if include_ui_tree else summary,
+                        ui_summary=summary_payload,
                         ui_count=len(compact),
                         text_summary=text_summary,
-                        ui_diff=(
-                            {**ui_diff, "added": _element_refs(ui_diff["added"])}
-                            if include_ui_tree
-                            else ui_diff
+                        ui_diff=_present_ui_diff(
+                            ui_diff,
+                            detail=detail,
+                            include_tree=include_ui_tree,
+                            shipped_summary=summary,
                         ),
-                        ocr=ocr_lines,
-                        ocr_diff=(
-                            {**ocr_diff, "added": _text_refs(ocr_diff["added"])}
-                            if include_ocr
-                            else ocr_diff
+                        ocr=shipped_ocr,
+                        ocr_count=len(ocr_lines),
+                        ocr_diff=_present_ocr_diff(
+                            ocr_diff,
+                            detail=detail,
+                            include_ocr=include_ocr,
+                            shipped_ocr=shipped_ocr_raw,
                         ),
-                        windows=windows,
+                        windows=shipped_windows,
                     )
+                    if focus:
+                        out["focus"] = focus
                     if include_ui_tree:
                         out["ui_tree"] = compact
                     sparse = not raw_elements and not ocr_lines
                     if view_mode == "auto" and sparse:
                         t_img = self.clock.now()
-                        edge = 1024 if max_edge is None else min(int(max_edge), 1024)
+                        edge = (
+                            int(max_edge)
+                            if max_edge is not None
+                            else DETAIL_MAX_EDGE.get(detail, 960)
+                        )
                         # crop_zoom_jpeg only re-encodes after resizing when crop is
                         # set (its passthrough check runs after the resize), so pass
                         # the full frame explicitly to guarantee the compact JPEG.
@@ -2156,7 +2613,7 @@ class Session:
                             crop=encode_crop,
                             zoom=zoom,
                             max_edge=edge,
-                            quality=70,
+                            quality=66,
                         )
                         if annotate_ui and raw_elements:
                             jpeg_bytes = draw_set_of_mark(
@@ -2164,11 +2621,13 @@ class Session:
                                 raw_elements,
                                 crop=crop,
                                 zoom=zoom,
-                                quality=70,
+                                quality=66,
                             )
                         out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
                         out["width"], out["height"] = out_w, out_h
+                        out["full_width"], out["full_height"] = f.width, f.height
                         out["image_included"] = True
+                        self._last_observed_jpeg = f.jpeg
                         timings["image_ms"] = self._elapsed_ms(t_img)
                     else:
                         out["image_included"] = False
@@ -2183,7 +2642,7 @@ class Session:
                         out["last_batch"] = dict(self._last_batch)
                     timings["total_ms"] = self._elapsed_ms(t_total)
                     out["timings"] = timings
-                    return out
+                    return await finish(out)
 
                 raw_elements = None
                 t_uia = self.clock.now()
@@ -2192,11 +2651,16 @@ class Session:
                     timings["uia_ms"] = self._elapsed_ms(t_uia)
 
                 t_img = self.clock.now()
+                edge = (
+                    int(max_edge)
+                    if max_edge is not None
+                    else DETAIL_MAX_EDGE.get(detail, 1280)
+                )
                 jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
                     f.jpeg,
                     crop=crop,
                     zoom=zoom,
-                    max_edge=int(max_edge) if max_edge else None,
+                    max_edge=edge,
                     quality=quality,
                 )
                 if annotate_ui and raw_elements:
@@ -2207,6 +2671,7 @@ class Session:
                         zoom=zoom,
                         quality=quality,
                     )
+                self._last_observed_jpeg = f.jpeg
                 timings["image_ms"] = self._elapsed_ms(t_img)
 
                 b64 = (
@@ -2218,14 +2683,16 @@ class Session:
                     jpeg=b64,
                     width=out_w,
                     height=out_h,
+                    full_width=f.width,
+                    full_height=f.height,
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     observe_mode=view_mode,
                     image_included=True,
-                    tasks=await self.call("tasks"),
+                    tasks=self._recent_tasks(),
                 )
-                compact = format_ui_tree_compact(raw_elements or [])
+                compact = [_compact_value(el) for el in format_ui_tree_compact(raw_elements or [])]
                 if raw_elements is not None:
                     self._last_ui_snapshot = compact
                 if include_ui_tree:
@@ -2236,7 +2703,7 @@ class Session:
                     ocr_lines = [
                         line for line in ((ocr_res or {}).get("lines") or []) if isinstance(line, dict)
                     ]
-                    out["ocr"] = ocr_lines
+                    out["ocr"] = [_compact_ocr_line(line) for line in ocr_lines]
                     self._last_ocr_lines = list(ocr_lines)
                     timings["ocr_ms"] = self._elapsed_ms(t_ocr)
                 if self.recent_events:
@@ -2250,7 +2717,7 @@ class Session:
                     out["last_batch"] = dict(self._last_batch)
                 timings["total_ms"] = self._elapsed_ms(t_total)
                 out["timings"] = timings
-                return out
+                return await finish(out)
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
             case "ledger":
@@ -2297,10 +2764,27 @@ class Session:
                 self.validate_mode(self.mode)
                 lines = list(args["lines"])
                 background = bool(args.get("background", False))
-                return_frame = bool(args.get("return_frame", False))
+                annotate_ui = bool(args.get("annotate_ui", False))
+                raw_return_frame = args.get("return_frame", False)
+                if isinstance(raw_return_frame, str):
+                    rf_mode = raw_return_frame.strip().lower()
+                    if rf_mode in ("", "false", "none", "off"):
+                        return_frame_mode: str | None = None
+                    elif rf_mode == "image":
+                        return_frame_mode = "image"
+                    elif rf_mode in ("true", "diff"):
+                        return_frame_mode = "image" if annotate_ui else "diff"
+                    elif rf_mode in ("text", "auto"):
+                        return_frame_mode = rf_mode
+                    else:
+                        raise ValueError(f"unknown return_frame mode {raw_return_frame!r}")
+                else:
+                    # Boolean return_frame=True automatically uses smart diff-crop (~80% fewer
+                    # vision tokens on localized changes; full 1024px frame on large changes).
+                    return_frame_mode = ("image" if annotate_ui else "diff") if bool(raw_return_frame) else None
+                return_frame = return_frame_mode is not None
                 verify_inline = bool(args.get("verify_inline", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
-                annotate_ui = bool(args.get("annotate_ui", False))
 
                 if background:
                     from ..commands import Command, parse_line
@@ -2309,11 +2793,12 @@ class Session:
                     if not frame or not lines:
                         raise ValueError("need a frame and at least one command")
                     parsed = [parse_line(line, width=frame.width, height=frame.height) for line in lines]
-                    if any(
-                        not isinstance(c, Command) or "\n" in line or "\r" in line
-                        for c, line in zip(parsed, lines)
-                    ):
-                        raise ValueError("invalid command batch")
+                    for idx, (c, line) in enumerate(zip(parsed, lines), 1):
+                        if "\n" in line or "\r" in line:
+                            raise ValueError(f"invalid command batch: line {idx} contains newline ({line!r})")
+                        if not isinstance(c, Command):
+                            reason = getattr(c, "reason", "unrecognized command")
+                            raise ValueError(f"invalid command batch: line {idx} ({line!r}): {reason}")
                     token = self.lease.acquire("mcp")
                     batch_id = "b_" + uuid.uuid4().hex[:10]
                     self._active_batch = {
@@ -2329,6 +2814,7 @@ class Session:
                         bg_trace_logged = False
                         bg_verify_timings: dict[str, float] = {}
                         try:
+                            await self.label("Acting")
                             bg_before = (
                                 await self._inline_verify_state(bg_verify_timings, "before")
                                 if verify_inline
@@ -2401,6 +2887,9 @@ class Session:
                     }
 
                 verify_timings: dict[str, float] = {}
+                before_frame_obj = self.ring.newest() if return_frame else None
+                before_jpeg = before_frame_obj.jpeg if before_frame_obj is not None else None
+                before_seq = before_frame_obj.seq if before_frame_obj is not None else None
                 before_state = (
                     await self._inline_verify_state(verify_timings, "before")
                     if verify_inline
@@ -2412,6 +2901,7 @@ class Session:
                     await self.fresh()
                     return await self.brain(consume_steer=False).raw(lines)
 
+                await self.label("Acting")
                 self.job = asyncio.create_task(act())
                 try:
                     results = await self.job
@@ -2438,7 +2928,24 @@ class Session:
                 out: dict = dict(results=results)
                 if return_frame:
                     t_obs = self.clock.now()
-                    out["frame"] = await self.call("observe", annotate_ui=annotate_ui)
+                    # Ensure we never return a stale pre-act frame when capture lags by a tick.
+                    if (
+                        before_seq is not None
+                        and wait_change_ms > 0
+                        and self.ring.newest() is not None
+                        and self.ring.newest().seq == before_seq
+                    ):
+                        await self.ring.wait_for(
+                            lambda f, prev=before_seq: f.seq > prev,
+                            min(wait_change_ms / 1000.0, 0.35),
+                        )
+                    obs_kwargs: dict = {
+                        "mode": return_frame_mode or "image",
+                        "annotate_ui": annotate_ui,
+                    }
+                    if return_frame_mode == "diff" and before_jpeg is not None:
+                        obs_kwargs["diff_baseline"] = before_jpeg
+                    out["frame"] = await self._call("observe", **obs_kwargs)
                     timings["observe_ms"] = self._elapsed_ms(t_obs)
                     if trace is not None:
                         trace.add_ms("observe_ms", timings["observe_ms"])

@@ -17,6 +17,8 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 
+from ..act.errors import action_failure, classify_point_failure
+from ..act.verify import changed_frame, safe_ui_snapshot, verify_click, verify_frame_diff
 from ..trace import current_trace
 from .dexter import PointResult
 
@@ -122,6 +124,20 @@ async def _call_lane(
     return await method(instruction, **kwargs)
 
 
+def _attach_failure(result: PointResult) -> PointResult:
+    if getattr(result, "reason_code", None) is None:
+        failure = classify_point_failure(result.status, result.detail)
+        result.reason_code = failure.reason_code
+        result.hint = failure.hint
+    return result
+
+
+def _attach_attempts(result: PointResult, attempts: list[str]) -> PointResult:
+    result.strategy = result.lane
+    result.attempts = list(attempts)
+    return result
+
+
 class DualLanePointer:
     name = "auto"
 
@@ -143,6 +159,11 @@ class DualLanePointer:
         self.verify_change = bool(verify_change)
         self.verify_timeout_s = float(verify_timeout_s)
         self.ui_snapshot_fn = ui_snapshot_fn
+
+    def set_window_identity(self, identity) -> None:
+        setter = getattr(self.ground, "set_window_identity", None)
+        if callable(setter):
+            setter(identity)
 
     async def close(self) -> None:
         for lane in (self.ground, self.dexter):
@@ -167,9 +188,14 @@ class DualLanePointer:
         if choice == "auto":
             choice = str(getattr(instruction, "lane", None) or "auto").strip().lower()
         if choice not in ("auto", "ground", "dexter"):
-            return PointResult("error", f"unknown lane {choice!r}", lane=choice)
+            failure = action_failure("error", f"unknown lane {choice!r}")
+            result = PointResult("error", failure.detail, lane=choice)
+            result.reason_code, result.hint = failure.reason_code, failure.hint
+            return result
 
         presses = 0
+        attempts: list[str] = []
+        ui_task: asyncio.Task | None = None
 
         def budgeted(inner: Callable[[str], Awaitable[bool]]) -> Callable[[str], Awaitable[bool]]:
             async def run(line: str) -> bool:
@@ -185,8 +211,9 @@ class DualLanePointer:
             return run
 
         async def call_dexter(inner_dispatch, existing: PointResult | None = None, reason: str = "") -> PointResult:
+            attempts.append("dexter")
             if self.dexter is None:
-                return PointResult("error", "dexter lane not configured", lane="dexter")
+                return _attach_failure(PointResult("error", "dexter lane not configured", lane="dexter"))
             if reason:
                 logger.info("pointer fallback to dexter: %s", reason)
             try:
@@ -199,7 +226,8 @@ class DualLanePointer:
                     stop_after_press=stop_after_press,
                 )
             except Exception as exc:
-                return PointResult("error", f"dexter: {type(exc).__name__}", lane="dexter")
+                result = PointResult("error", f"dexter: {type(exc).__name__}", lane="dexter")
+                return _attach_attempts(_attach_failure(result), attempts)
             if existing is not None:
                 result.lines = [*existing.lines, *result.lines]
                 result.steps += existing.steps
@@ -207,30 +235,51 @@ class DualLanePointer:
                 result.inference_ms = [*existing.inference_ms, *result.inference_ms]
                 if result.first_press_ms is None:
                     result.first_press_ms = existing.first_press_ms
-            return result
+            if result.status not in ("done", "pressed"):
+                _attach_failure(result)
+            return _attach_attempts(result, attempts)
 
         async def call_ground(inner_dispatch) -> PointResult:
+            attempts.append("ground")
             if self.ground is None:
-                return PointResult("error", "ground lane not configured", lane="ground")
+                return _attach_failure(PointResult("error", "ground lane not configured", lane="ground"))
+            async def gated_dispatch(line: str) -> bool:
+                # The baseline UI snapshot must exist before the click leaves,
+                # but its query can overlap the grounder HTTP round trip.
+                if ui_task is not None and not ui_task.done():
+                    wait_mark = trace.mark() if trace is not None else None
+                    try:
+                        await asyncio.shield(ui_task)
+                    finally:
+                        if trace is not None:
+                            trace.add_since("verify_ms", wait_mark)
+                return await inner_dispatch(line)
             try:
-                return await _call_lane(
+                result = await _call_lane(
                     self.ground,
                     instruction,
                     frames=frames,
-                    dispatch=budgeted(inner_dispatch),
+                    dispatch=budgeted(gated_dispatch),
                     should_stop=should_stop,
                     stop_after_press=stop_after_press,
                 )
             except Exception as exc:
-                return PointResult("error", f"ground: {type(exc).__name__}", lane="ground")
+                result = PointResult("error", f"ground: {type(exc).__name__}", lane="ground")
+            if result.status not in ("done", "pressed"):
+                _attach_failure(result)
+            return result
 
         if choice == "dexter":
-            return await call_dexter(dispatch)
+            before_frame = await _read_frame(frames) if self.verify_change and not stop_after_press else None
+            result = await call_dexter(dispatch)
+            return await self._verify_low_risk(frames, before_frame, result)
         if choice == "ground":
-            return await call_ground(dispatch)
+            return _attach_attempts(await call_ground(dispatch), attempts)
 
         if route_instruction(instruction) == "dexter":
-            return await call_dexter(dispatch)
+            before_frame = await _read_frame(frames) if self.verify_change and not stop_after_press else None
+            result = await call_dexter(dispatch)
+            return await self._verify_low_risk(frames, before_frame, result)
 
         if self.ground is None:
             if self.dexter is not None:
@@ -244,103 +293,95 @@ class DualLanePointer:
             and not stop_after_press
             and self.ui_snapshot_fn is not None
         )
-        # Both snapshots belong to the state before the click; take them
-        # concurrently so the UI query is not paid on top of the frame read.
+        before_ui = None
         if want_ui:
-            verify_mark = trace.mark() if trace is not None else None
-            before_frame, before_ui = await asyncio.gather(
-                _read_frame(frames), self._safe_ui_snapshot(fresh=False)
-            )
-            if trace is not None:
-                trace.add_since("verify_ms", verify_mark)
+            ui_task = asyncio.create_task(self._safe_ui_snapshot(fresh=False))
+            await asyncio.sleep(0)
+            before_frame = await _read_frame(frames)
         else:
             before_frame = await _read_frame(frames)
-            before_ui = None
-        ground_result = await call_ground(dispatch)
+        try:
+            ground_result = await call_ground(dispatch)
 
-        if ground_result.status not in ("done", "pressed"):
-            if ground_result.status == "stopped":
-                return ground_result
-            if self.fallback == "dexter" and self.dexter is not None and presses < self.max_presses and not should_stop():
-                return await call_dexter(dispatch, ground_result, reason=ground_result.detail or ground_result.status)
-            return ground_result
-
-        clicked = presses > presses_before or any(_is_press(line) for line in ground_result.lines)
-        if self.verify_change and clicked and not stop_after_press:
-            verify_mark = trace.mark() if trace is not None else None
-            matched = await self._click_verified(frames, before_frame, ground_result, before_ui)
-            if trace is not None:
-                trace.add_since("verify_ms", verify_mark)
-            if not matched:
+            if ground_result.status not in ("done", "pressed"):
+                if ground_result.status == "stopped":
+                    return _attach_attempts(ground_result, attempts)
                 if self.fallback == "dexter" and self.dexter is not None and presses < self.max_presses and not should_stop():
-                    return await call_dexter(dispatch, ground_result, reason="ground click changed no frame")
-                return ground_result
-        return ground_result
+                    return await call_dexter(dispatch, ground_result, reason=ground_result.detail or ground_result.status)
+                return _attach_attempts(ground_result, attempts)
+
+            clicked = presses > presses_before or any(_is_press(line) for line in ground_result.lines)
+            if self.verify_change and clicked and not stop_after_press:
+                if ui_task is not None:
+                    try:
+                        if not ui_task.done():
+                            wait_mark = trace.mark() if trace is not None else None
+                            try:
+                                before_ui = await ui_task
+                            finally:
+                                if trace is not None:
+                                    trace.add_since("verify_ms", wait_mark)
+                        else:
+                            before_ui = await ui_task
+                    except Exception:
+                        before_ui = None
+                verify_mark = trace.mark() if trace is not None else None
+                verdict = await self._verify_click(frames, before_frame, ground_result, before_ui)
+                if trace is not None:
+                    trace.add_since("verify_ms", verify_mark)
+                ground_result.verified = verdict.verified
+                ground_result.verify_method = verdict.method
+                if not verdict.verified:
+                    ground_result.verify_detail = verdict.detail
+                    if self.fallback == "dexter" and self.dexter is not None and presses < self.max_presses and not should_stop():
+                        return await call_dexter(dispatch, ground_result, reason="ground click changed no frame")
+                    ground_result.reason_code = verdict.reason_code or "occluded"
+                    ground_result.hint = action_failure(ground_result.reason_code).hint
+                    return _attach_attempts(ground_result, attempts)
+            else:
+                ground_result.verified = None
+                ground_result.verify_method = None
+            return _attach_attempts(ground_result, attempts)
+        finally:
+            if ui_task is not None:
+                if not ui_task.done():
+                    ui_task.cancel()
+                await asyncio.gather(ui_task, return_exceptions=True)
+
+    async def _verify_low_risk(self, frames, before, result: PointResult) -> PointResult:
+        """Low-risk verbs verify from the frame diff only; no UIA or OCR."""
+        if before is not None and result.status in ("done", "pressed"):
+            try:
+                verdict = await verify_frame_diff(frames, before)
+                result.verified = verdict.verified
+                result.verify_method = verdict.method or "frame"
+                if not verdict.verified:
+                    result.verify_detail = verdict.detail
+            except Exception:
+                result.verified = None
+                result.verify_method = "frame"
+        return result
 
     async def _safe_ui_snapshot(self, *, fresh: bool) -> object | None:
-        if self.ui_snapshot_fn is None:
-            return None
-        try:
-            return await asyncio.wait_for(self.ui_snapshot_fn(fresh), timeout=0.6)
-        except Exception:
-            logger.debug("pointer UI snapshot failed; continuing without UI diff", exc_info=True)
-            return None
+        return await safe_ui_snapshot(self.ui_snapshot_fn, fresh=fresh)
 
     async def _click_verified(self, frames, before, result: PointResult, before_ui: object | None = None) -> bool:
-        after = await self._changed_frame(frames, before)
-        if after is not None and before is not None:
-            x = getattr(result, "x", None)
-            y = getattr(result, "y", None)
-            if x is None or y is None:
-                return True  # coordinates unavailable: global change check already passed
-            try:
-                if await local_click_region_changed_async(
-                    before.jpeg, after.jpeg, int(x), int(y)
-                ):
-                    return True
-            except Exception:
-                logger.debug("local click verification failed; using global change", exc_info=True)
-                return True
-        if before_ui is not None:
-            after_ui = await self._safe_ui_snapshot(fresh=True)
-            if after_ui is not None and after_ui != before_ui:
-                return True
-        return False
+        verdict = await self._verify_click(frames, before, result, before_ui)
+        return verdict.verified
+
+    async def _verify_click(self, frames, before, result: PointResult, before_ui: object | None = None):
+        return await verify_click(
+            frames,
+            before,
+            getattr(result, "x", None),
+            getattr(result, "y", None),
+            before_ui=before_ui,
+            ui_snapshot_fn=self.ui_snapshot_fn,
+            timeout_s=self.verify_timeout_s,
+        )
 
     async def _changed_frame(self, frames, before):
-        if before is None:
-            return None
-        before_seq = getattr(before, "seq", 0)
-
-        def changed(frame) -> bool:
-            if frame is None or frame is before:
-                return False
-            if not getattr(frame, "changed", True):
-                return False
-            seq = getattr(frame, "seq", 0)
-            if before_seq or seq:
-                return seq > before_seq
-            return True
-
-        wait_for = getattr(frames, "wait_for", None)
-        if callable(wait_for):
-            try:
-                found = await wait_for(changed, self.verify_timeout_s)
-                if found is not None:
-                    return found
-                newest = frames.newest()
-                return newest if changed(newest) else None
-            except Exception:
-                pass
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.verify_timeout_s
-        while True:
-            newest = frames.newest()
-            if changed(newest):
-                return newest
-            if loop.time() >= deadline:
-                return None
-            await asyncio.sleep(0.02)
+        return await changed_frame(frames, before, self.verify_timeout_s)
 
     async def _frame_changed(self, frames, before) -> bool:
         return await self._changed_frame(frames, before) is not None

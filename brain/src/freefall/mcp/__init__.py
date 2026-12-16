@@ -22,6 +22,11 @@ from ..server.lease import BusyVoiceError
 Mode = Literal["dry-run", "background", "drive"]
 
 
+def _tool_json(value) -> str:
+    """Compact UTF-8 JSON for host-model tool results."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
 class LocalHTTP(FastMCP):
     def streamable_http_app(self):
         token = os.environ.get("FREEFALL_MCP_TOKEN", "")
@@ -109,6 +114,7 @@ def is_shared_hub(bridge=None) -> bool:
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     bridge = bridge or Bridge()
     observe_cursor = 0
+    startup_pending = True
 
     @asynccontextmanager
     async def lifespan(server):
@@ -136,13 +142,24 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         include_ui_tree: bool = False,
         include_ocr: bool = False,
         max_edge: int | None = None,
-        mode: Literal["image", "text", "auto"] = "image",
+        mode: Literal["auto", "diff", "image", "text"] = "auto",
+        detail: Literal["brief", "normal", "full"] = "brief",
         fresh: bool = False,
         since: int | None = None,
     ):
-        """Return the latest frame in image, text, or auto mode plus unread voice_events/ledger_seq (text omits the JPEG and returns UIA/OCR diffs and window list; auto adds a compact JPEG only when UIA+OCR are empty)."""
-        nonlocal observe_cursor
+        """Return screen state plus unread voice_events/ledger_seq.
+        Default mode='auto' is text-first (UIA/OCR diffs + windows = 0 vision tokens; attaches a compact JPEG only when UIA+OCR are empty).
+        mode='text' never attaches an image; mode='diff' sends only the changed-region crop (~80% fewer vision tokens, or none if unchanged); mode='image' sends the frame.
+        detail='brief' (default) gives focus, top windows/elements/OCR; 'normal' gives the full summaries; 'full' adds the complete ui_tree and OCR for reading text.
+        Image resolution follows detail (brief<=960px, normal<=1280px, full<=1600px) unless max_edge overrides it. The first observe of a session carries one compact 'startup' lane-health line."""
+        nonlocal observe_cursor, startup_pending
         t0 = time.perf_counter()
+        effective_mode = (
+            "image"
+            if mode == "auto"
+            and (annotate_ui or crop is not None or zoom > 1.01 or max_edge is not None)
+            else mode
+        )
         data = await bridge.call(
             "observe",
             crop=crop,
@@ -151,11 +168,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             include_ui_tree=include_ui_tree,
             include_ocr=include_ocr,
             max_edge=max_edge,
-            mode=mode,
+            mode=effective_mode,
+            detail=detail,
+            startup=startup_pending,
             fresh=fresh,
         )
         if not isinstance(data, dict):
             data = {"value": data}
+        if "startup" in data:
+            startup_pending = False
         has_bridge_cursor = hasattr(bridge, "_voice_ledger_seq")
         current_cursor = int(getattr(bridge, "_voice_ledger_seq", 0) or 0) if has_bridge_cursor else observe_cursor
         cursor = max(0, int(since)) if since is not None else current_cursor
@@ -168,12 +189,16 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         raw_entries = page.get("entries")
         if not isinstance(raw_entries, list):
             raw_entries = []
-        data["voice_events"] = [
+        voice_events = [
             entry
             for entry in raw_entries
             if isinstance(entry, dict)
             and (entry.get("source") == "voice" or entry.get("kind") == "handoff")
         ]
+        if voice_events:
+            data["voice_events"] = voice_events
+        else:
+            data.pop("voice_events", None)
         ledger_seq = page.get("seq", page.get("latest_seq", cursor))
         try:
             ledger_seq = max(0, int(ledger_seq))
@@ -191,7 +216,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             data["timings"] = timings
         timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
         jpeg = data.pop("jpeg", None)
-        content = [TextContent(type="text", text=json.dumps(data))]
+        content = [TextContent(type="text", text=_tool_json(data))]
         if jpeg:
             content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return content
@@ -209,7 +234,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             page = {"entries": [], "seq": 0, "offline": True, "error": str(exc)[:200]}
         if not isinstance(page, dict):
             page = {"entries": [], "seq": 0}
-        return json.dumps(page)
+        return _tool_json(page)
 
     @m.tool()
     async def freefall_run_task(
@@ -236,15 +261,17 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def freefall_act(
         lines: list[str],
-        return_frame: bool = False,
+        return_frame: bool | Literal["diff", "image", "text", "auto"] = False,
         wait_change_ms: int = 800,
         annotate_ui: bool = False,
         verify_inline: bool = False,
         background: bool = False,
     ):
-        """Run a multi-step command batch in one turn to minimize LLM roundtrips.
-        Bundle related steps together: click ui:"Name", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 150 1000, expect window:"Word" 3000, point "Click Save".
-        Prefer verify_inline=True (compact UIA/window diff, no image) over extra observe turns; set return_frame=True only when visual proof is needed, or background=True to execute asynchronously while continuing to plan."""
+        """Run a multi-step command batch in one turn to minimize LLM roundtrips and vision quota.
+        Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 120 1500, expect window:"Word" 5000, point "Click Save".
+        Semantic clicks (click ui:"..." / click text:"...") self-heal locally via UIA -> OCR -> local Deixis-0.8B (~150 ms, 0 cloud tokens), so prefer them over guessing pixel coordinates.
+        Keep wait_settle quiet_ms small (100-250 ms). Avoid follow-up freefall_observe calls: pass return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
+        If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""
         t0 = time.perf_counter()
         res = await bridge.call(
             "act",
@@ -255,7 +282,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             verify_inline=verify_inline,
             background=background,
         )
-        if background or not return_frame:
+        want_frame = (
+            bool(return_frame)
+            if isinstance(return_frame, bool)
+            else str(return_frame).strip().lower() not in ("", "false", "none", "off")
+        )
+        if background or not want_frame:
             return res
         frame = res.pop("frame")
         jpeg = frame.pop("jpeg", None)
@@ -271,7 +303,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             timings = {}
         timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
         payload["timings"] = timings
-        content = [TextContent(type="text", text=json.dumps(payload))]
+        content = [TextContent(type="text", text=_tool_json(payload))]
         if jpeg:
             content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return content
@@ -309,7 +341,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             timings = {}
         timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
         payload["timings"] = timings
-        content = [TextContent(type="text", text=json.dumps(payload))]
+        content = [TextContent(type="text", text=_tool_json(payload))]
         if jpeg:
             content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return content
@@ -348,7 +380,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
                 timings = {}
                 res["timings"] = timings
             timings.setdefault("total_ms", round((time.perf_counter() - t0) * 1000.0, 1))
-            content = [TextContent(type="text", text=json.dumps({**res, "frame": frame}))]
+            content = [TextContent(type="text", text=_tool_json({**res, "frame": frame}))]
             if jpeg:
                 content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
             return content
@@ -448,7 +480,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         if op == "screenshot" and isinstance(res, dict) and res.get("jpeg"):
             jpeg = res.pop("jpeg")
             return [
-                TextContent(type="text", text=json.dumps({"ok": True})),
+                TextContent(type="text", text=_tool_json({"ok": True})),
                 ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
             ]
         return res

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "metrics": {
+    "ground_http_roundtrip_ms": 0.595,
+    "prepare_image_passthrough_ms": 0.016,
+    "click_region_mad_ms": 8.132,
+    "cdp_json_list_requests": 1,
+    "safety_gate_decider_calls": 0,
+    "observe_payload_bytes": 22587,
+    "frame_ring_wake_p50_ms": 0.184,
+    "frame_ring_wake_p95_ms": 0.417
+  }
+}

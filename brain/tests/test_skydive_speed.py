@@ -208,27 +208,26 @@ def test_observe_text_and_auto_modes_with_diffs_and_timings():
         mcp = build(_SessionBridge(sess))
         obs_fn = mcp._tool_manager._tools["freefall_observe"].fn
 
-        # text mode: no JPEG, UIA summary + diff + OCR + windows + timings
+        # text mode default (brief): no JPEG, focus + top elements + OCR + windows + timings
         res = await obs_fn(mode="text")
         assert len(res) == 1 and res[0].type == "text"
         meta = json.loads(res[0].text)
         assert "jpeg" not in meta and meta["observe_mode"] == "text"
         assert [el["title"] for el in meta["ui_summary"]] == ["Apply"]
-        assert meta["ui_diff"]["added"][0]["id"] == "e1"
-        assert meta["ui_diff"]["removed"] == [] and meta["ui_diff"]["changed"] == []
+        assert meta["focus"] == "Notepad"
         assert meta["ocr"][0]["text"] == "Apply"
-        assert meta["ocr_diff"]["added"][0]["text"] == "Apply"
+        assert meta["ocr"][0]["xy"] == [12, 22] and meta["ocr"][0]["wh"] == [45, 18]
+        assert "ui_diff" not in meta and "ocr_diff" not in meta  # no baseline yet, no empty lists
         assert meta["windows"][0]["title"] == "Notepad"
         assert "text_summary" in meta and "Apply" in meta["text_summary"]
         assert meta["timings"]["total_ms"] >= 0
         assert "uia_ms" in meta["timings"] and "ocr_ms" in meta["timings"]
         assert ws.ax_requests[-1]["fresh"] is False
 
-        # second turn with identical tree: empty diff
+        # second turn with identical tree: no diff keys at all instead of empty lists
         res2 = await obs_fn(mode="text")
         meta2 = json.loads(res2[0].text)
-        assert meta2["ui_diff"] == {"added": [], "removed": [], "changed": []}
-        assert meta2["ocr_diff"] == {"added": [], "removed": []}
+        assert "ui_diff" not in meta2 and "ocr_diff" not in meta2
 
         # changed UIA/OCR diff
         ws.elements = [
@@ -236,20 +235,20 @@ def test_observe_text_and_auto_modes_with_diffs_and_timings():
             {"id": "e2", "role": "Edit", "title": "Name", "x": 80, "y": 20, "w": 80, "h": 24},
         ]
         ws.ocr_lines = [{"text": "Save", "x": 12, "y": 22, "w": 40, "h": 18}]
-        res3 = await obs_fn(mode="text")
+        res3 = await obs_fn(mode="text", detail="normal")
         meta3 = json.loads(res3[0].text)
         assert meta3["ui_diff"]["changed"][0]["id"] == "e1"
         assert meta3["ui_diff"]["added"][0]["id"] == "e2"
-        assert meta3["ui_diff"]["removed"] == []
-        assert meta3["ocr_diff"]["added"][0]["text"] == "Save"
-        assert meta3["ocr_diff"]["removed"][0]["text"] == "Apply"
+        assert "removed" not in meta3["ui_diff"]
+        assert meta3["ocr_diff"]["added"][0] == {"text": "Save"}
+        assert meta3["ocr_diff"]["removed"][0] == {"text": "Apply"}
 
         # auto with UIA+OCR coverage stays text-only
         res_auto = await obs_fn(mode="auto")
         assert len(res_auto) == 1
         meta_auto = json.loads(res_auto[0].text)
         assert "jpeg" not in meta_auto and meta_auto["image_included"] is False
-        assert "ui_diff" in meta_auto and "ocr_diff" in meta_auto
+        assert meta_auto["ui_summary"] and meta_auto["windows"]
         assert "timings" in meta_auto
 
         # auto with empty UIA+OCR includes a compact JPEG
@@ -259,19 +258,36 @@ def test_observe_text_and_auto_modes_with_diffs_and_timings():
         assert len(res_empty) == 2 and res_empty[1].mimeType == "image/jpeg"
         meta_empty = json.loads(res_empty[0].text)
         assert meta_empty["image_included"] is True
-        assert meta_empty["ui_summary"] == [] and meta_empty["ocr"] == []
+        assert "ui_summary" not in meta_empty and "ocr" not in meta_empty
+        assert meta_empty["ui_count"] == 0 and meta_empty["ocr_count"] == 0
         img = Image.open(BytesIO(base64.b64decode(res_empty[1].data)))
-        assert max(img.size) <= 1024
+        assert max(img.size) <= 960
         assert meta_empty["width"] == img.width and meta_empty["height"] == img.height
 
-        # default mode remains image + metadata (backward compatible)
+        # default mode is now text-first ("auto") when UIA+OCR are present,
+        # while explicit mode="image" continues to return JPEG + metadata.
         ws.elements = [element]
         ws.ocr_lines = [{"text": "Apply", "x": 12, "y": 22, "w": 45, "h": 18}]
         res_default = await obs_fn()
-        assert len(res_default) == 2 and res_default[1].mimeType == "image/jpeg"
+        assert len(res_default) == 1
         meta_default = json.loads(res_default[0].text)
-        assert (meta_default["width"], meta_default["height"]) == (1600, 1200)
+        assert meta_default["observe_mode"] == "auto" and meta_default["image_included"] is False
         assert meta_default["timings"]["total_ms"] >= 0
+
+        res_image = await obs_fn(mode="image")
+        assert len(res_image) == 2 and res_image[1].mimeType == "image/jpeg"
+        meta_image = json.loads(res_image[0].text)
+        assert max(meta_image["width"], meta_image["height"]) <= 960
+        assert meta_image["timings"]["total_ms"] >= 0
+
+        # Reading text (full detail) keeps native resolution; explicit max_edge wins.
+        res_full = await obs_fn(mode="image", detail="full")
+        meta_full = json.loads(res_full[0].text)
+        assert (meta_full["width"], meta_full["height"]) == (1600, 1200)
+        res_capped = await obs_fn(mode="image", max_edge=640)
+        meta_capped = json.loads(res_capped[0].text)
+        assert max(meta_capped["width"], meta_capped["height"]) <= 640
+        assert {"width", "height", "image_included", "observe_mode", "timings"} <= set(meta_capped)
 
         # freefall_ui tree forwards fresh and returns timings
         ui_fn = mcp._tool_manager._tools["freefall_ui"].fn

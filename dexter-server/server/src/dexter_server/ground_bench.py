@@ -1,8 +1,10 @@
 """CLI benchmark for the one-shot grounding lane (dexter-server ground-bench).
 
-Runs the 9 measured UI grounding fixtures plus negative "target not present"
+Runs the 9 synthetic UI grounding targets plus negative "target not present"
 cases, logs GPU clocks, and reports stage p50/p95, hit rate, mean center pixel
-error, peak CUDA memory reserved, and confidence calibration JSON.
+error, peak CUDA memory reserved, and confidence calibration JSON. The
+synthetic screenshots and their target manifests live under
+``tests/fixtures/ground`` so the benchmark works from a clean checkout.
 """
 
 from __future__ import annotations
@@ -20,9 +22,8 @@ from typing import Any
 import click
 from PIL import Image
 
-# The fixtures are captures of a real demo UI, so they are not part of the
-# checkout: the directory comes from FREEFALL_GROUND_FIXTURES when it is set,
-# else from the fixtures folder of this checkout.
+# Synthetic UI fixtures live in the checkout; FREEFALL_GROUND_FIXTURES can
+# point at a different screenshot set (for example private real captures).
 FIXTURES_VARIABLE = "FREEFALL_GROUND_FIXTURES"
 SCREENSHOT_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "ground"
 
@@ -36,92 +37,93 @@ def default_fixtures_dir() -> Path:
 
 
 IMAGE_SPECS: dict[str, dict[str, Any]] = {
-    "panel": {"file": "p3_after_opus_panel.png", "size": (442, 719)},
-    "desktop": {"file": "p3_after_opus_desktop.png", "size": (1920, 1200)},
-    "pip": {"file": "watch_paint_pip_freehand.png", "size": (672, 472)},
+    "paint": {"file": "paint.png", "size": (1280, 800)},
+    "dialog": {"file": "dialog.png", "size": (1280, 800)},
+    "settings": {"file": "settings.png", "size": (1280, 800)},
 }
 
+# Targets and expected boxes mirror the JSON manifests beside the fixtures.
 POSITIVE_TASKS: list[dict[str, Any]] = [
     {
-        "id": "panel_connect",
-        "image": "panel",
-        "target": "Connect",
-        "instruction": 'Click the "Connect" button',
-        "bbox": [269, 50, 364, 77],
+        "id": "paint_save",
+        "image": "paint",
+        "target": "Save",
+        "instruction": "Click the Save button",
+        "bbox": [216, 82, 304, 120],
     },
     {
-        "id": "panel_open_pip",
-        "image": "panel",
-        "target": "Open PiP",
-        "instruction": 'Click the "Open PiP" button',
-        "bbox": [29, 366, 156, 397],
+        "id": "paint_fill",
+        "image": "paint",
+        "target": "Fill",
+        "instruction": "Click the Fill tool",
+        "bbox": [24, 224, 120, 280],
     },
     {
-        "id": "panel_background",
-        "image": "panel",
-        "target": "Background",
-        "instruction": 'Click the "Background" tab',
-        "bbox": [153, 195, 284, 229],
+        "id": "paint_text",
+        "image": "paint",
+        "target": "Text",
+        "instruction": "Click the Text tool",
+        "bbox": [24, 292, 120, 348],
     },
     {
-        "id": "panel_refresh",
-        "image": "panel",
-        "target": "Refresh",
-        "instruction": 'Click the "Refresh" button',
-        "bbox": [341, 286, 412, 309],
+        "id": "paint_clear",
+        "image": "paint",
+        "target": "Clear Canvas",
+        "instruction": "Click the Clear Canvas button in the Colors panel",
+        "bbox": [1000, 650, 1240, 700],
     },
     {
-        "id": "desktop_send",
-        "image": "desktop",
-        "target": "Send",
-        "instruction": 'Click the "Send" button',
-        "bbox": [1723, 525, 1792, 564],
+        "id": "dialog_save",
+        "image": "dialog",
+        "target": "Save",
+        "instruction": 'Click the "Save" button',
+        "bbox": [690, 490, 820, 546],
     },
     {
-        "id": "desktop_keys",
-        "image": "desktop",
-        "target": "Keys",
-        "instruction": 'Click the "Keys" button',
-        "bbox": [1825, 447, 1878, 474],
+        "id": "dialog_cancel",
+        "image": "dialog",
+        "target": "Cancel",
+        "instruction": 'Click the "Cancel" button',
+        "bbox": [540, 490, 670, 546],
     },
     {
-        "id": "desktop_start",
-        "image": "desktop",
-        "target": "Windows Start",
-        "instruction": "Click the Windows Start button",
-        "bbox": [26, 1156, 54, 1184],
+        "id": "settings_apply",
+        "image": "settings",
+        "target": "Apply",
+        "instruction": 'Click the "Apply" button',
+        "bbox": [780, 716, 920, 768],
     },
     {
-        "id": "pip_unpark",
-        "image": "pip",
-        "target": "Unpark",
-        "instruction": 'Click the "Unpark" button',
-        "bbox": [485, 426, 541, 448],
+        "id": "settings_reset",
+        "image": "settings",
+        "target": "Reset",
+        "instruction": 'Click the "Reset" button',
+        "bbox": [640, 716, 760, 768],
     },
     {
-        "id": "pip_close",
-        "image": "pip",
-        "target": "Close",
-        "instruction": 'Click the "Close" button',
-        "bbox": [601, 426, 647, 448],
+        "id": "settings_dark",
+        "image": "settings",
+        "target": "Dark",
+        "instruction": 'Select the "Dark" theme',
+        "bbox": [772, 332, 912, 376],
     },
 ]
 
 NEGATIVE_TASKS: list[dict[str, Any]] = [
     {
-        "id": "neg_panel_calendar",
-        "image": "panel",
-        "instruction": 'Click the "Calendar" tab',
+        "id": "neg_paint_print",
+        "image": "paint",
+        "instruction": 'Click the "Print" button',
     },
     {
-        "id": "neg_desktop_firefox",
-        "image": "desktop",
-        "instruction": 'Click the "Firefox" taskbar icon',
+        "id": "neg_dialog_delete",
+        "image": "dialog",
+        "instruction": 'Click the "Delete" button',
     },
     {
-        "id": "neg_pip_settings",
-        "image": "pip",
-        "instruction": 'Click the "Settings" button',
+        "id": "neg_settings_bluetooth",
+        "image": "settings",
+        "instruction": 'Click the "Bluetooth" tab',
     },
 ]
 

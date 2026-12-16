@@ -7,6 +7,7 @@ use freefall_app::{
     SessionRunConfig, UiBridgeEvent, UiCommand,
 };
 use freefall_core::frame_gate::FrameGate;
+use freefall_core::activity::ActivityGate;
 use freefall_core::traits::{Capturer, PixelFormat};
 use freefall_win_sys::capture::{
     bgra_to_rgba_in_place, downscale_4ch_max_edge, encode_jpeg_into, encode_jpeg_rgba, WinCapturer,
@@ -243,6 +244,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
         fps: 4.0,
         max_edge: env_max_edge,
         initial_text: None,
+        activity: std::sync::Arc::new(ActivityGate::new()),
     };
 
     let mut i = 0;

@@ -41,7 +41,13 @@ impl OcrWorker {
         let stop_bg = Arc::clone(&stop);
         let _ = std::thread::Builder::new()
             .name("freefall-ocr-bg".into())
-            .spawn(move || loop {
+            .spawn(move || {
+                let _ = crate::thread_priority::set_background_priority();
+                #[cfg(windows)]
+                {
+                    let _ = with_ocr_engine(|_| Ok(()));
+                }
+                loop {
                 let job = {
                     let (lock, cv) = &*slot_bg;
                     let mut guard = lock.lock().unwrap();
@@ -64,6 +70,7 @@ impl OcrWorker {
                             idx.update_full(j.full_size, lines);
                         }
                     }
+                }
                 }
             });
 

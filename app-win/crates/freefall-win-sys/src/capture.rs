@@ -6,7 +6,7 @@ use freefall_core::protocol::DisplayInfo;
 use freefall_core::traits::{CaptureTick, CapturedFrame, Capturer, PixelFormat, RawFrame};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
-use crate::displays::{enumerate_displays, virtual_desktop_bounds};
+use crate::displays::{cached_displays, virtual_desktop_bounds};
 #[cfg(windows)]
 use crate::window_find::{
     list_visible_windows_cached, match_target_window, VISIBLE_WINDOWS_TTL_MS,
@@ -205,6 +205,16 @@ impl WinCapturer {
         self.max_edge
     }
 
+    /// Drops cached duplication/frame state before resuming from idle so the
+    /// first frame after unlock/reconnect is a fresh desktop capture.
+    pub fn prepare_for_fresh_capture(&mut self) {
+        #[cfg(windows)]
+        {
+            self.dxgi = None;
+            self.last_raw_sync = None;
+        }
+    }
+
     /// Captures a specific window handle directly with PrintWindow, reusing
     /// this capturer's cached DIB section. Used for off-screen parked PiP sources.
     pub fn capture_hwnd_raw(&mut self, hwnd: isize) -> Result<RawFrame> {
@@ -242,7 +252,7 @@ impl WinCapturer {
 
 impl Capturer for WinCapturer {
     fn displays(&self) -> Result<Vec<DisplayInfo>> {
-        enumerate_displays()
+        cached_displays()
     }
 
     fn virtual_desktop(&self) -> Result<VirtualDesktopBounds> {
@@ -300,7 +310,7 @@ impl Capturer for WinCapturer {
                 }
             }
 
-            let displays = enumerate_displays()?;
+            let displays = cached_displays()?;
             let d = displays
                 .iter()
                 .find(|d| d.id == display_id)
@@ -340,7 +350,7 @@ impl Capturer for WinCapturer {
                     if let Some(cached) = self.last_raw_sync.as_ref() {
                         return Ok(cached.clone());
                     }
-                    let displays = enumerate_displays()?;
+                    let displays = cached_displays()?;
                     let d = displays
                         .iter()
                         .find(|d| d.id == display_id)

@@ -13,6 +13,7 @@ from io import BytesIO
 from PIL import Image
 
 from freefall.config import Config
+from freefall.mcp import build
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -149,31 +150,64 @@ def _seed_tasks(sess: Session, done: int = 18, open_tasks: int = 2, notes: int =
     sess.tasks.add("Aktuelle Aufgabe: Rechteck zeichnen und beschriften", activate=True)
 
 
-def test_text_observe_keeps_every_schema_key_without_repeating_bodies():
+def _has_empty(value) -> bool:
+    if isinstance(value, dict):
+        return any(_has_empty(v) for v in value.values()) or not value
+    if isinstance(value, list):
+        return any(_has_empty(v) for v in value) or not value
+    return value is None
+
+
+def test_observe_detail_levels_and_schema_without_repeating_bodies():
     async def _run():
         sess, _ = _session()
         _seed_tasks(sess)
         try:
-            plain = await sess.call("observe", mode="text")
+            brief = await sess.call("observe", mode="text")
+            normal = await sess.call("observe", mode="text", detail="normal")
+            full = await sess.call("observe", mode="text", detail="full")
         finally:
             await sess.close()
 
-        assert PAYLOAD_KEYS <= set(plain), "no schema key is dropped"
-        assert "ui_tree" not in plain, "the tree stays opt-in"
-        # without a tree the summary and the diff carry the real element bodies
-        assert plain["ui_summary"] and all("role" in el for el in plain["ui_summary"])
-        assert plain["ui_diff"]["added"] and all("box" in el for el in plain["ui_diff"]["added"])
-        assert plain["ocr"] and plain["ocr_diff"]["added"]
+        assert PAYLOAD_KEYS - {"ui_diff", "ocr_diff"} <= set(normal), "no core schema key is dropped"
+        assert "ui_tree" not in brief and "ui_tree" not in normal
+        assert "ui_tree" in full and len(full["ui_tree"]) == full["ui_count"] == 86
+        assert len(brief["ui_summary"]) == 8 and len(brief["ocr"]) == 12
+        assert len(brief["windows"]) == 3 and brief["focus"] == "Unbenannt - Paint"
+        assert len(normal["ui_summary"]) == 32 and len(normal["ocr"]) == 60
+        assert len(normal["windows"]) == 6 and normal["focus"] == "Unbenannt - Paint"
+        assert brief["ui_summary"] and all("role" in el for el in brief["ui_summary"])
+        assert brief["ui_summary"][0]["box"] == [10, 4, 54, 22]
+        assert brief["ocr"][0] == {
+            "text": "Zeile 1 der Farbpalette",
+            "xy": [330, 34],
+            "wh": [150, 12],
+        }
+        assert all(not _has_empty(payload) for payload in (brief, normal, full))
+        assert "ui_diff" not in brief and "ocr_diff" not in brief
+        tree_ids = {el["id"] for el in full["ui_tree"]}
+        assert {el["id"] for el in full["ui_summary"]} <= tree_ids
+        assert all(set(el) == {"id"} for el in full["ui_summary"]), "bodies live in ui_tree"
+        assert "Farbe 1: Schwarz" in full["text_summary"]
 
     asyncio.run(_run())
 
 
 def test_observe_with_tree_and_ocr_ships_each_body_once():
     async def _run():
-        sess, _ = _session()
+        sess, ws = _session()
         _seed_tasks(sess)
         try:
             payload = await sess.call(
+                "observe", mode="text", include_ui_tree=True, include_ocr=True
+            )
+            ws.elements = [el for el in _elements(colour="Grün") if el["id"] != "c40"]
+            ws.elements.append(
+                {"id": "c41", "role": "ListItem", "title": "Farbe 41: Blau", "value": "#4180ff",
+                 "x": 700, "y": 400, "w": 32, "h": 30, "patterns": ["invoke", "select"]}
+            )
+            ws.ocr_lines = _ocr_lines(suffix=" geändert")
+            next_payload = await sess.call(
                 "observe", mode="text", include_ui_tree=True, include_ocr=True
             )
         finally:
@@ -182,11 +216,15 @@ def test_observe_with_tree_and_ocr_ships_each_body_once():
         tree_ids = {el["id"] for el in payload["ui_tree"]}
         assert {el["id"] for el in payload["ui_summary"]} <= tree_ids
         assert all(set(el) == {"id"} for el in payload["ui_summary"]), "bodies live in ui_tree"
-        assert all(set(el) == {"id"} for el in payload["ui_diff"]["added"])
-        assert all(set(line) == {"text"} for line in payload["ocr_diff"]["added"])
+        assert "ui_diff" not in payload and "ocr_diff" not in payload  # first turn: baseline only
+        assert all(set(el) == {"id"} for el in next_payload["ui_diff"]["added"])
+        assert next_payload["ui_diff"]["changed"][0]["id"] == "c1"
+        assert next_payload["ui_diff"]["removed"] == [{"id": "c40", "title": "Farbe 40: Grau"}]
+        assert all(set(line) == {"text"} for line in next_payload["ocr_diff"]["added"])
+        assert all(set(line) == {"text"} for line in next_payload["ocr_diff"]["removed"])
         # the full OCR list is present, so the diff only names the added lines
-        assert {line["text"] for line in payload["ocr"]} >= {
-            line["text"] for line in payload["ocr_diff"]["added"]
+        assert {line["text"] for line in next_payload["ocr"]} >= {
+            line["text"] for line in next_payload["ocr_diff"]["added"]
         }
         # text_summary still spells out the top elements for a text-first agent
         assert "Farbe 1: Schwarz" in payload["text_summary"]
@@ -251,7 +289,181 @@ def test_observe_payload_stays_under_the_measured_budget():
         finally:
             await sess.close()
         size = len(json.dumps(payload).encode())
-        # pre-change payload for this same fixture was 41083 B (~10271 est. tokens)
+        # pre-change payload for this same fixture was 41083 B (~10271 est. tokens);
+        # brief default is far smaller, full detail stays well under the old size.
         assert size < 26000, size
 
     asyncio.run(_run())
+
+
+class _SessionBridge:
+    def __init__(self, session: Session):
+        self.session = session
+
+    async def call(self, op, **kwargs):
+        return await self.session.call(op, **kwargs)
+
+    async def close(self):
+        pass
+
+
+def _json_bytes(payload) -> int:
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode())
+
+
+def test_progressive_detail_levels_measure_smaller_than_the_old_payload():
+    async def _run():
+        sess, _ = _session()
+        _seed_tasks(sess)
+        try:
+            brief = await sess.call("observe", mode="text")
+            normal = await sess.call("observe", mode="text", detail="normal")
+            full = await sess.call("observe", mode="text", detail="full")
+        finally:
+            await sess.close()
+        return brief, normal, full
+
+    brief, normal, full = asyncio.run(_run())
+    brief_bytes, normal_bytes, full_bytes = map(_json_bytes, (brief, normal, full))
+    assert brief_bytes < normal_bytes < full_bytes
+    # pre-change compact text payload on the same fixture was 24153 B
+    assert brief_bytes < 0.25 * 24153, brief_bytes
+    assert normal_bytes < 0.60 * 24153, normal_bytes
+    assert full_bytes <= 16958, full_bytes  # old include_ui_tree+include_ocr payload
+    assert len(brief["ui_summary"]) == 8 and len(normal["ui_summary"]) == 32
+    assert len(full["ui_tree"]) == 86 and len(full["ocr"]) == 60
+    assert "ui_diff" not in brief and "ocr_diff" not in brief
+
+
+def test_observe_mcp_serialization_is_compact_and_sends_startup_once(monkeypatch):
+    monkeypatch.setattr(
+        "freefall.cli.lane_health",
+        lambda cfg, caps=(): {"cdp": "degraded", "mic": "ok", "ocr": "ok"},
+    )
+
+    async def _run():
+        sess, _ = _session()
+        _seed_tasks(sess)
+        try:
+            fn = build(_SessionBridge(sess))._tool_manager._tools["freefall_observe"].fn
+            first = await fn(mode="text")
+            second = await fn(mode="text")
+        finally:
+            await sess.close()
+        return first, second
+
+    first, second = asyncio.run(_run())
+    text = first[0].text
+    parsed = json.loads(text)
+    assert text == json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+    assert parsed["startup"] == "lanes ground=off dexter=off cdp=degraded mic=ok ocr=ok"
+    assert "voice_events" not in parsed, "no empty event list per observe"
+    assert "startup" not in json.loads(second[0].text)
+    assert len(text.encode()) < 6000
+    assert "jpeg" not in parsed and parsed["image_included"] is False
+
+
+def test_long_session_history_payload_stops_growing_in_all_observe_modes():
+    async def _run(extra_history: int):
+        sess, _ = _session()
+        for i in range(extra_history):
+            task = sess.tasks.add(f"Alte Aufgabe {i}")
+            sess.tasks.note("erledigt", task.id)
+            sess.tasks.done(task.id)
+        _seed_tasks(sess, done=18, open_tasks=2, notes=3)
+        try:
+            text = await sess.call("observe", mode="text")
+            image = await sess.call("observe", mode="image")
+            diff = await sess.call("observe", mode="diff")
+        finally:
+            await sess.close()
+        return text, image, diff
+
+    small_text, small_image, small_diff = asyncio.run(_run(0))
+    big_text, big_image, big_diff = asyncio.run(_run(160))
+    for payload in (small_text, small_image, small_diff, big_text, big_image, big_diff):
+        assert len(payload["tasks"]) == 9, "open tasks plus the last 6 done"
+        done = [task for task in payload["tasks"] if task["state"] == "done"]
+        assert len(done) == 6
+        assert all("notes" not in task and task.get("summary") for task in done)
+        assert all("\n" not in str(task.get("summary", "")) for task in done)
+    for small, big in (
+        (small_text, big_text),
+        (small_image, big_image),
+        (small_diff, big_diff),
+    ):
+        def shape(payload):
+            tasks = [{k: v for k, v in task.items() if k != "task_id"}
+                     for task in payload["tasks"]]
+            return {**{k: v for k, v in payload.items() if k not in ("timings", "tasks")},
+                    "tasks": tasks}
+
+        assert shape(small)["tasks"] == shape(big)["tasks"]
+        assert _json_bytes(shape(small)) == _json_bytes(shape(big))
+        # the whole payload only differs in timing noise once history is windowed
+        assert shape(small) == shape(big)
+
+
+def test_image_modes_only_when_needed_and_resolution_follows_detail():
+    async def _run():
+        sess, _ = _session()
+        sess.ring.push(Frame(_jpeg(1600, 1200), 1600, 1200, 2.0), seq=2)
+        _seed_tasks(sess)
+        try:
+            text_full = await sess.call("observe", mode="text", detail="full")
+            auto_text = await sess.call("observe", mode="auto")
+            auto_sparse = None
+            brief = await sess.call("observe", mode="image", detail="brief")
+            normal = await sess.call("observe", mode="image", detail="normal")
+            full = await sess.call("observe", mode="image", detail="full")
+            capped = await sess.call("observe", mode="image", max_edge=500)
+            ws = sess.ws
+            ws.elements = []
+            ws.ocr_lines = []
+            auto_sparse = await sess.call("observe", mode="auto")
+        finally:
+            await sess.close()
+        return text_full, auto_text, brief, normal, full, capped, auto_sparse
+
+    text_full, auto_text, brief, normal, full, capped, auto_sparse = asyncio.run(_run())
+    assert "jpeg" not in text_full and text_full["image_included"] is False
+    assert "ui_tree" in text_full and len(text_full["ocr"]) == 60
+    assert "jpeg" not in auto_text and auto_text["image_included"] is False
+    assert (brief["width"], brief["height"]) == (960, 720)
+    assert (normal["width"], normal["height"]) == (1280, 960)
+    assert (full["width"], full["height"]) == (1600, 1200)
+    assert (capped["width"], capped["height"]) == (500, 375)
+    for payload in (brief, normal, full, capped):
+        assert {"width", "height", "full_width", "full_height", "seq", "label",
+                "mode", "observe_mode", "image_included", "tasks", "timings"} <= set(payload)
+        assert payload["image_included"] is True and payload["jpeg"]
+    assert auto_sparse["image_included"] is True and auto_sparse["jpeg"]
+    assert max(auto_sparse["width"], auto_sparse["height"]) <= 960
+
+
+def test_compact_payload_normalizes_exact_ints_and_has_no_nulls_or_empty_lists():
+    async def _run():
+        sess, ws = _session()
+        ws.elements = [
+            {"id": "e1", "role": "Button", "title": "Apply", "x": 10.0, "y": 20.0,
+             "w": 60.0, "h": 24.0, "patterns": ["invoke"], "value": None},
+            {"id": "e2", "role": "", "title": "", "x": 1, "y": 2, "w": 3, "h": 4},
+        ]
+        ws.ocr_lines = [{"text": "Apply", "x": 12.0, "y": 22.5, "w": 45.0, "h": 18.0}]
+        ws.windows = [{"id": 1, "title": "Notepad", "exe": "", "rect": [0.0, 0.0, 320.0, 240.0]}]
+        try:
+            payload = await sess.call("observe", mode="text")
+        finally:
+            await sess.close()
+        return payload
+
+    payload = asyncio.run(_run())
+    assert payload["ui_summary"][0]["box"] == [10, 20, 60, 24]
+    assert payload["ui_summary"][1]["box"] == [1, 2, 3, 4]
+    assert "title" not in payload["ui_summary"][1] and "role" not in payload["ui_summary"][1]
+    assert payload["ocr"][0] == {"text": "Apply", "xy": [12, 22.5], "wh": [45, 18]}
+    assert payload["windows"][0] == {"id": 1, "title": "Notepad", "rect": [0, 0, 320, 240]}
+    assert payload["focus"] == "Notepad"
+    assert not _has_empty(payload)
+    assert "null" not in json.dumps(payload)
+    assert "[]" not in json.dumps(payload, separators=(",", ":"))

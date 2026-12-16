@@ -33,7 +33,7 @@ press KEY[+KEY]           (e.g. press {info.address_bar_shortcut}, press return,
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
-wait_settle [QUIET] [MAX] (waits until the UI stops changing, e.g. wait_settle 150 1200)
+wait_settle [QUIET] [MAX] (waits until the UI stops changing; keep QUIET small like 120-250 ms, e.g. wait_settle 120 1500)
 expect ui:".."|text:".."|window:".." [MS] (fail-fast check before continuing the batch)
 inspect X Y W H           (zoom into a region; you get it next turn)
 say "short reply"         (spoken/printed to the user, keep it brief)
@@ -63,6 +63,14 @@ Pointer lane (available in this session):
 point "Click the \\"Apply\\" button"   (one short mouse step: click, double click, right click, drag or scroll; a fast pointer model finds the target and acts)
 - Prefer point over guessing coordinates for small or hard-to-find targets. One target per point line. Type and press keys yourself.
 """
+
+STARTUP_LANES = ("ground", "dexter", "cdp", "mic", "ocr")
+
+
+def startup_line(lanes: dict[str, str]) -> str:
+    """One compact line naming every optional lane and its health."""
+    parts = " ".join(f"{name}={lanes.get(name) or 'unknown'}" for name in STARTUP_LANES)
+    return "lanes " + parts
 
 
 def system_prompt(space: str = "pixels", *, pointer: bool = False, platform: str | None = None) -> str:

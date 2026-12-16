@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .act.errors import error_message
 
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
@@ -43,6 +44,8 @@ MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "clipb
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 STRING_VERBS = {"type", "say", "done", "note", "point", "clipboard", "focus"}
 MAX_WAIT_MS = 10_000
+MAX_SETTLE_QUIET_MS = 500
+MAX_SETTLE_TIMEOUT_MS = 30_000
 MAX_TYPE_CHARS = 2_000
 MAX_CLIPBOARD_CHARS = 16_000
 MAX_POINT_CHARS = 200
@@ -326,7 +329,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if xy is None:
             return bad(f"{verb} needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
         if not in_bounds(*xy):
-            return bad(f"point {xy[0]},{xy[1]} outside screenshot")
+            return bad(error_message("offscreen", f"point {xy[0]},{xy[1]} outside screenshot"))
         return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
 
     if verb == "click":
@@ -343,7 +346,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if xy is None:
             return bad("click needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
         if not in_bounds(*xy):
-            return bad(f"point {xy[0]},{xy[1]} outside screenshot")
+            return bad(error_message("offscreen", f"point {xy[0]},{xy[1]} outside screenshot"))
         button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
         count = 1
         for t in tokens[2:]:
@@ -363,7 +366,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if v is None:
             return bad("drag needs X1 Y1 X2 Y2")
         if not (in_bounds(v[0], v[1]) and in_bounds(v[2], v[3])):
-            return bad("drag point outside screenshot")
+            return bad(error_message("offscreen", "drag point outside screenshot"))
         return Command("drag", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
 
     if verb == "scroll":
@@ -371,7 +374,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if v is None:
             return bad("scroll needs X Y DX DY")
         if not in_bounds(v[0], v[1]):
-            return bad("scroll point outside screenshot")
+            return bad(error_message("offscreen", "scroll point outside screenshot"))
         return Command("scroll", {"x": v[0], "y": v[1], "dx": v[2], "dy": v[3]}, raw, index)
 
     if verb == "inspect":
@@ -412,7 +415,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if v is None:
             return bad("wait needs MS")
         if not 0 <= v[0] <= MAX_WAIT_MS:
-            return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
+            return bad(error_message("timeout", f"wait must be 0-{MAX_WAIT_MS} ms"))
         return Command("wait", {"ms": v[0]}, raw, index)
 
     if verb == "wait_change":
@@ -424,7 +427,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         else:
             ms = 1000
         if not 1 <= ms <= MAX_WAIT_MS:
-            return bad(f"wait_change must be 1-{MAX_WAIT_MS} ms")
+            return bad(error_message("timeout", f"wait_change must be 1-{MAX_WAIT_MS} ms"))
         return Command("wait_change", {"ms": ms}, raw, index)
 
     if verb == "wait_ui":
@@ -452,7 +455,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if not needle.strip():
             return bad("wait_ui needs non-empty needle")
         if not 1 <= ms <= MAX_WAIT_MS:
-            return bad(f"wait_ui must be 1-{MAX_WAIT_MS} ms")
+            return bad(error_message("timeout", f"wait_ui must be 1-{MAX_WAIT_MS} ms"))
         return Command("wait_ui", {"text": needle, "ms": ms}, raw, index)
 
     if verb == "wait_settle":
@@ -471,10 +474,13 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         except ValueError as exc:
             return bad(str(exc))
         if quiet_ms > MAX_WAIT_MS:
-            return bad(f"wait_settle quiet_ms must be 0-{MAX_WAIT_MS} ms")
-        if max_ms > MAX_WAIT_MS:
-            return bad(f"wait_settle max_ms must be 0-{MAX_WAIT_MS} ms")
-        return Command("wait_settle", {"quiet_ms": quiet_ms, "max_ms": max_ms}, raw, index)
+            return bad(error_message("timeout", f"wait_settle quiet_ms must be 0-{MAX_WAIT_MS} ms"))
+        if max_ms > MAX_SETTLE_TIMEOUT_MS:
+            return bad(error_message("timeout", f"wait_settle max_ms must be 0-{MAX_SETTLE_TIMEOUT_MS} ms"))
+        # Keep quiet_ms snappy (<= 500 ms) so models confusing quiet_ms for a full
+        # sleep do not stall every step for 1.5-3.0 seconds while waiting for quiet.
+        effective_quiet_ms = min(quiet_ms, MAX_SETTLE_QUIET_MS)
+        return Command("wait_settle", {"quiet_ms": effective_quiet_ms, "max_ms": max_ms}, raw, index)
 
     if verb == "expect":
         if not rest:
@@ -499,8 +505,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
                 timeout_ms = _parse_uint(toks[1], "expect timeout_ms")
             except ValueError as exc:
                 return bad(str(exc))
-            if timeout_ms > MAX_WAIT_MS:
-                return bad(f"expect timeout_ms must be 0-{MAX_WAIT_MS} ms")
+            if timeout_ms > MAX_SETTLE_TIMEOUT_MS:
+                return bad(error_message("timeout", f"expect timeout_ms must be 0-{MAX_SETTLE_TIMEOUT_MS} ms"))
         return Command("expect", {"target": target, "timeout_ms": timeout_ms}, raw, index)
 
     if verb == "task":

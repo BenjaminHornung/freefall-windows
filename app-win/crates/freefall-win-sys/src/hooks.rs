@@ -1,12 +1,15 @@
 use std::sync::OnceLock;
 
 use anyhow::Result;
+use freefall_core::activity::ActivityGate;
 #[cfg(any(windows, test))]
 use freefall_core::safety::is_our_injected_event;
 use freefall_core::safety::InputInterrupt;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 static HOOK_SENDER: OnceLock<std::sync::Mutex<Option<UnboundedSender<InputInterrupt>>>> =
+    OnceLock::new();
+static HOOK_ACTIVITY: OnceLock<std::sync::Mutex<Option<std::sync::Arc<ActivityGate>>>> =
     OnceLock::new();
 
 pub struct WinHookHandle {
@@ -18,6 +21,12 @@ pub struct WinHookHandle {
 impl Drop for WinHookHandle {
     fn drop(&mut self) {
         if let Ok(mut guard) = HOOK_SENDER
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        {
+            *guard = None;
+        }
+        if let Ok(mut guard) = HOOK_ACTIVITY
             .get_or_init(|| std::sync::Mutex::new(None))
             .lock()
         {
@@ -38,6 +47,12 @@ impl Drop for WinHookHandle {
 }
 
 pub fn start_interrupt_hooks() -> Result<(WinHookHandle, UnboundedReceiver<InputInterrupt>)> {
+    start_interrupt_hooks_with_activity(None)
+}
+
+pub fn start_interrupt_hooks_with_activity(
+    activity: Option<std::sync::Arc<ActivityGate>>,
+) -> Result<(WinHookHandle, UnboundedReceiver<InputInterrupt>)> {
     let (tx, rx) = mpsc::unbounded_channel::<InputInterrupt>();
     {
         let mut guard = HOOK_SENDER
@@ -45,6 +60,13 @@ pub fn start_interrupt_hooks() -> Result<(WinHookHandle, UnboundedReceiver<Input
             .lock()
             .unwrap();
         *guard = Some(tx);
+    }
+    {
+        let mut guard = HOOK_ACTIVITY
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap();
+        *guard = activity;
     }
 
     #[cfg(windows)]
@@ -71,6 +93,13 @@ pub fn start_interrupt_hooks() -> Result<(WinHookHandle, UnboundedReceiver<Input
 
 #[cfg(windows)]
 fn emit_interrupt(ev: InputInterrupt) {
+    if let Some(lock) = HOOK_ACTIVITY.get() {
+        if let Ok(guard) = lock.lock() {
+            if guard.as_ref().is_some_and(|gate| !gate.is_active()) {
+                return;
+            }
+        }
+    }
     if let Some(lock) = HOOK_SENDER.get() {
         if let Ok(guard) = lock.lock() {
             if let Some(tx) = guard.as_ref() {
@@ -125,6 +154,7 @@ fn hook_thread_main(tid_tx: std::sync::mpsc::SyncSender<u32>) {
         CallNextHookEx(HHOOK::default(), code, wparam, lparam)
     }
 
+    let _boost = crate::thread_priority::boost_input_thread();
     unsafe {
         let tid = GetCurrentThreadId();
         let _ = tid_tx.send(tid);
@@ -153,5 +183,31 @@ mod tests {
     fn hook_filter_distinguishes_our_tag_from_human_input() {
         assert!(is_our_injected_event(OUR_TAG));
         assert!(!is_our_injected_event(0));
+    }
+
+    #[test]
+    fn interrupt_emission_pauses_when_locked_and_resumes_on_unlock() {
+        let gate = std::sync::Arc::new(ActivityGate::new());
+        gate.set_session_connected(true);
+        gate.set_locked(true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *HOOK_SENDER.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = Some(tx);
+        *HOOK_ACTIVITY
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = Some(std::sync::Arc::clone(&gate));
+
+        emit_interrupt(InputInterrupt::Escape);
+        assert!(rx.try_recv().is_err(), "locked session must not emit input interrupts");
+
+        gate.set_locked(false);
+        emit_interrupt(InputInterrupt::Escape);
+        assert!(matches!(rx.try_recv(), Ok(InputInterrupt::Escape)));
+
+        *HOOK_SENDER.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = None;
+        *HOOK_ACTIVITY
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
     }
 }
