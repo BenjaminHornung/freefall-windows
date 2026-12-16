@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import http.client
 import io
 import json
 import logging
@@ -34,13 +35,12 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -68,6 +68,14 @@ DEFAULT_STOP_TIMEOUT_S = 5.0
 # Without 1024 the vision encoder downsamples the screenshot and accuracy drops
 # from 9/9 to 4/9 on the click fixtures, so the flag is not optional.
 DEFAULT_IMAGE_MIN_TOKENS = 1024
+# llama-server takes 'on', 'off' or 'auto' here; the lane asks for 'on' so the
+# attention kernel of a ~1024-token image prefill is not left to the probe.
+FLASH_ATTN = "on"
+# Both batch sizes are written out rather than inherited, so a llama.cpp default
+# change cannot silently re-chunk the ~1024-token image prefill. 2048/512 are the
+# values llama.cpp documents; raising -ub needs a GPU measurement first.
+BATCH_SIZE = 2048
+UBATCH_SIZE = 512
 HEALTH_TIMEOUT_S = 2.0
 POLL_S = 0.05
 CUDA_DEVICE = "CUDA0"
@@ -292,15 +300,18 @@ def prepare_image(
         raise ValueError("image_jpeg is empty")
     with Image.open(io.BytesIO(image_jpeg)) as raw:
         source_format = raw.format
+        # The header alone answers the passthrough question, so the frame the
+        # capturer already capped is never decoded just to be handed on as is.
+        original_size = raw.size
+        geometry = ImageGeometry.resized(original_size, max_edge=max_edge)
+        resized = geometry.content_size
+        if resized == original_size and source_format == "JPEG":
+            prep_ms = (time.perf_counter() - started) * 1000.0
+            return image_jpeg, geometry, prep_ms
         image = raw.convert("RGB")
-    original_size = image.size
-    geometry = ImageGeometry.resized(original_size, max_edge=max_edge)
-    resized = geometry.content_size
     if resized != original_size:
         image = image.resize(resized, Image.Resampling.LANCZOS)
     prep_ms = (time.perf_counter() - started) * 1000.0
-    if resized == original_size and source_format == "JPEG":
-        return image_jpeg, geometry, prep_ms
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=DEFAULT_JPEG_QUALITY)
     return buffer.getvalue(), geometry, prep_ms
@@ -512,35 +523,118 @@ def spawn(command: list[str]) -> ChildProcess:
     return proc
 
 
+# One keep-alive socket per (host, port): the child lives across clicks, so a
+# fresh TCP connect for every health probe and every completion is pure
+# overhead. The lock guards the table only; llama-server answers one click at a
+# time anyway.
+_CONNECTIONS: dict[tuple[str, int], http.client.HTTPConnection] = {}
+_CONNECTION_LOCK = threading.Lock()
+
+
+def _split_url(url: str) -> tuple[str, int, str]:
+    """The (host, port, request path) of a loopback URL."""
+    parts = urlsplit(url)
+    host = parts.hostname or HOST
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = parts.path or "/"
+    return host, port, f"{path}?{parts.query}" if parts.query else path
+
+
+def _take_connection(
+    host: str, port: int, timeout_s: float
+) -> tuple[http.client.HTTPConnection, bool]:
+    """The cached socket for this child or a fresh one, and whether it is reused."""
+    with _CONNECTION_LOCK:
+        connection = _CONNECTIONS.pop((host, port), None)
+    if connection is None:
+        return http.client.HTTPConnection(host, port, timeout=timeout_s), False
+    connection.timeout = timeout_s
+    if connection.sock is not None:
+        connection.sock.settimeout(timeout_s)
+    return connection, True
+
+
+def _keep_connection(
+    host: str, port: int, connection: http.client.HTTPConnection
+) -> None:
+    with _CONNECTION_LOCK:
+        previous = _CONNECTIONS.pop((host, port), None)
+        _CONNECTIONS[(host, port)] = connection
+    if previous is not None and previous is not connection:
+        with suppress(OSError):
+            previous.close()
+
+
+def close_http_connection(host: str, port: int) -> None:
+    """Drops the cached socket of one child, so a restarted child starts clean."""
+    with _CONNECTION_LOCK:
+        connection = _CONNECTIONS.pop((host, port), None)
+    if connection is not None:
+        with suppress(OSError):
+            connection.close()
+
+
+def close_http_connections() -> None:
+    """Drops every cached socket; the next call reconnects."""
+    with _CONNECTION_LOCK:
+        cached = list(_CONNECTIONS.values())
+        _CONNECTIONS.clear()
+    for connection in cached:
+        with suppress(OSError):
+            connection.close()
+
+
+atexit.register(close_http_connections)
+
+
 def http_json(
     url: str, payload: dict[str, Any] | None = None, timeout_s: float = DEFAULT_TIMEOUT_S
 ) -> dict[str, Any]:
-    """One JSON round trip to the loopback child, with a strict timeout."""
+    """One JSON round trip to the loopback child, on a reused socket.
+
+    The socket is kept per (host, port) and handed back after the body is read,
+    so a click pays one connect for the whole lane rather than one per call. A
+    socket the child already dropped costs exactly one reconnect; timeouts and
+    every failure keep the exception mapping this function always had.
+    """
     body = None
+    headers: dict[str, str] = {}
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url, data=body, method="POST" if body is not None else "GET"
-    )
-    if body is not None:
-        request.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as reply:
+        headers["Content-Type"] = "application/json"
+    host, port, path = _split_url(url)
+    method = "POST" if body is not None else "GET"
+    reconnected = False
+    while True:
+        connection, reused = _take_connection(host, port, timeout_s)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            reply = connection.getresponse()
             raw = reply.read()
-    except urllib.error.HTTPError as error:
-        raise DeixisServerError(f"{url} answered {error.code}") from error
-    except TimeoutError as error:
-        raise DeixisTimeoutError(
-            f"{url} did not answer within {timeout_s:.1f}s"
-        ) from error
-    except urllib.error.URLError as error:
-        if isinstance(error.reason, TimeoutError):
+        except TimeoutError as error:
+            # A socket whose read timed out cannot carry the next request.
+            with suppress(OSError):
+                connection.close()
             raise DeixisTimeoutError(
                 f"{url} did not answer within {timeout_s:.1f}s"
             ) from error
-        raise DeixisServerError(f"{url} is not answering: {error.reason}") from error
-    except OSError as error:
-        raise DeixisServerError(f"{url} is not answering: {error}") from error
+        except (http.client.HTTPException, OSError) as error:
+            with suppress(OSError):
+                connection.close()
+            if reused and not reconnected:
+                reconnected = True
+                continue
+            raise DeixisServerError(f"{url} is not answering: {error}") from error
+        if reply.status >= 400:
+            with suppress(OSError):
+                connection.close()
+            raise DeixisServerError(f"{url} answered {reply.status}")
+        if reply.will_close:
+            with suppress(OSError):
+                connection.close()
+        else:
+            _keep_connection(host, port, connection)
+        break
     try:
         parsed = json.loads(raw.decode("utf-8") or "{}")
     except ValueError as error:
@@ -710,6 +804,15 @@ class DeixisRunner:
             "99" if self.llama_device != CPU_DEVICE else "0",
             "--ctx-size",
             "4096",
+            # One click prefills about 1024 image tokens plus the prompt tail, so
+            # flash attention is the win there and both batch sizes are pinned
+            # rather than left to whatever llama.cpp defaults to.
+            "--flash-attn",
+            FLASH_ATTN,
+            "-b",
+            str(BATCH_SIZE),
+            "-ub",
+            str(UBATCH_SIZE),
             "--reasoning-budget",
             "0",
             "--parallel",
@@ -887,8 +990,11 @@ class DeixisRunner:
     def _stop_child(self) -> bool:
         """Ends the child and forgets it; True when one still had to be stopped."""
         process, self._process = self._process, None
-        self._port = None
+        port, self._port = self._port, None
         self._pending_wake_ms = 0.0
+        if port is not None:
+            # The keep-alive socket belongs to that child, not to the port.
+            close_http_connection(HOST, port)
         if process is None:
             return False
         code = process.poll()

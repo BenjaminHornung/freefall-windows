@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import statistics
 import subprocess
 import time
@@ -19,10 +20,20 @@ from typing import Any
 import click
 from PIL import Image
 
-SCREENSHOT_DIR = Path(
-    "C:/Users/hornung/.gemini/antigravity-cli/brain/"
-    "11e367b6-2490-4b96-90e5-fa1b694b29e6"
-)
+# The fixtures are captures of a real demo UI, so they are not part of the
+# checkout: the directory comes from FREEFALL_GROUND_FIXTURES when it is set,
+# else from the fixtures folder of this checkout.
+FIXTURES_VARIABLE = "FREEFALL_GROUND_FIXTURES"
+SCREENSHOT_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "ground"
+
+
+def default_fixtures_dir() -> Path:
+    """``FREEFALL_GROUND_FIXTURES``, else the fixtures folder of the checkout."""
+    named = os.environ.get(FIXTURES_VARIABLE)
+    if named and named.strip():
+        return Path(named.strip()).expanduser()
+    return SCREENSHOT_DIR
+
 
 IMAGE_SPECS: dict[str, dict[str, Any]] = {
     "panel": {"file": "p3_after_opus_panel.png", "size": (442, 719)},
@@ -247,11 +258,13 @@ def run_ground_bench(
     warmup: int = 3,
     repeats: int = 5,
     max_edge: int = 1280,
-    fixtures_dir: Path | str = SCREENSHOT_DIR,
+    fixtures_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     from dexter_server.ground_runner import GroundRequest, GroundRunner  # noqa: PLC0415
 
-    fixtures = Path(fixtures_dir)
+    fixtures = (
+        Path(fixtures_dir) if fixtures_dir is not None else default_fixtures_dir()
+    )
     missing = [
         str(fixtures / spec["file"])
         for spec in IMAGE_SPECS.values()
@@ -259,7 +272,9 @@ def run_ground_bench(
     ]
     if missing:
         raise FileNotFoundError(
-            "ground-bench fixtures missing: " + ", ".join(missing)
+            "ground-bench fixtures missing: "
+            + ", ".join(missing)
+            + f"; point --fixtures-dir or {FIXTURES_VARIABLE} at the screenshots"
         )
 
     jpegs = {
@@ -454,9 +469,12 @@ def run_ground_bench(
 @click.option("--max-edge", default=1280, show_default=True, type=click.IntRange(64, 8192))
 @click.option(
     "--fixtures-dir",
-    default=str(SCREENSHOT_DIR),
-    show_default=True,
+    default=None,
     type=click.Path(path_type=Path),
+    help=(
+        "Directory of the benchmark screenshots "
+        f"(default: ${FIXTURES_VARIABLE}, else {SCREENSHOT_DIR})."
+    ),
 )
 @click.option(
     "--output",
@@ -472,7 +490,7 @@ def main(
     warmup: int,
     repeats: int,
     max_edge: int,
-    fixtures_dir: Path,
+    fixtures_dir: Path | None,
     output: Path | None,
 ) -> None:
     report = run_ground_bench(
