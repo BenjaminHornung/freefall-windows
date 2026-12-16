@@ -209,6 +209,109 @@ pub fn compute_popover_layout_for_dpi(dpi: u32) -> PopoverLayout {
     }
 }
 
+/// Computes a responsive popover layout for an arbitrary physical `client_w` x
+/// `client_h` window size at `dpi`. Horizontal resize stretches cards, inputs,
+/// combos, and evenly distributes the PiP action buttons; vertical resize grows
+/// or shrinks the Activity log card cleanly.
+pub fn compute_popover_layout_for_client(
+    client_w: i32,
+    client_h: i32,
+    dpi: u32,
+) -> PopoverLayout {
+    let base = compute_popover_layout_for_dpi(dpi);
+    let min_w = scale_px(380, dpi);
+    let min_h = scale_px(620, dpi);
+    let cw = client_w.max(min_w);
+    let ch = client_h.max(min_h);
+    let dw = cw - base.panel[2];
+    let dh = ch - base.panel[3];
+    if dw == 0 && dh == 0 {
+        return base;
+    }
+
+    let shift_x = |r: [i32; 4]| [r[0] + dw, r[1], r[2], r[3]];
+    let grow_w = |r: [i32; 4]| [r[0], r[1], (r[2] + dw).max(scale_px(40, dpi)), r[3]];
+
+    // Evenly distribute the 3 PiP buttons inside the stretched workspace card.
+    let ws = grow_w(base.workspace_card);
+    let pad = scale_px(12, dpi);
+    let gap = scale_px(6, dpi);
+    let pip_y = base.open_pip_button[1];
+    let pip_h = base.open_pip_button[3];
+    let inner_x = ws[0] + pad;
+    let inner_w = (ws[2] - pad * 2).max(scale_px(120, dpi));
+    let btn_w = ((inner_w - gap * 2) / 3).max(scale_px(40, dpi));
+    let open_pip = [inner_x, pip_y, btn_w, pip_h];
+    let unpark = [inner_x + btn_w + gap, pip_y, btn_w, pip_h];
+    let close_x = unpark[0] + btn_w + gap;
+    let close_pip = [close_x, pip_y, (inner_x + inner_w - close_x).max(scale_px(40, dpi)), pip_h];
+
+    let mut log_card = grow_w(base.activity_log_card);
+    log_card[3] = (log_card[3] + dh).max(scale_px(80, dpi));
+    let mut log_edit = grow_w(base.activity_log);
+    log_edit[3] = (log_edit[3] + dh).max(scale_px(40, dpi));
+
+    let mode_track = grow_w(base.mode_track);
+    let p_pad = scale_px(3, dpi).max(2);
+    let p_gap = scale_px(2, dpi).max(1);
+    let p_w = ((mode_track[2] - p_pad * 2 - p_gap * 2) / 3).max(scale_px(30, dpi));
+    let p_y = mode_track[1] + p_pad;
+    let p_h = (mode_track[3] - p_pad * 2).max(1);
+    let p0 = [mode_track[0] + p_pad, p_y, p_w, p_h];
+    let p1 = [p0[0] + p_w + p_gap, p_y, p_w, p_h];
+    let p2_x = p1[0] + p_w + p_gap;
+    let p2 = [p2_x, p_y, (mode_track[0] + mode_track[2] - p_pad - p2_x).max(1), p_h];
+
+    let checkboxes_row = grow_w(base.checkboxes_row);
+    let cb_gap = scale_px(4, dpi).max(2);
+    let cb_w = ((checkboxes_row[2] - cb_gap * 2) / 3).max(scale_px(30, dpi));
+    let cb0 = [checkboxes_row[0], checkboxes_row[1], cb_w, checkboxes_row[3]];
+    let cb1 = [cb0[0] + cb_w + cb_gap, checkboxes_row[1], cb_w, checkboxes_row[3]];
+    let cb2_x = cb1[0] + cb_w + cb_gap;
+    let cb2 = [
+        cb2_x,
+        checkboxes_row[1],
+        (checkboxes_row[0] + checkboxes_row[2] - cb2_x).max(1),
+        checkboxes_row[3],
+    ];
+
+    PopoverLayout {
+        panel: [0, 0, cw, ch],
+        header: grow_w(base.header),
+        status_dot: base.status_dot,
+        connect_button: shift_x(base.connect_button),
+        creds_button: shift_x(base.creds_button),
+        ask_card: grow_w(base.ask_card),
+        shortcut_hint: shift_x(base.shortcut_hint),
+        ask_input: grow_w(base.ask_input),
+        send_button: shift_x(base.send_button),
+        stop_button: shift_x(base.stop_button),
+        mode_track,
+        mode_pills: [p0, p1, p2],
+        checkboxes_row,
+        drive_consent: cb0,
+        keep_awake: cb1,
+        auto_approve: cb2,
+        voice_card: grow_w(base.voice_card),
+        voice_hint: shift_x(base.voice_hint),
+        voice_toggle: base.voice_toggle,
+        voice_profile_combo: grow_w(base.voice_profile_combo),
+        workspace_card: ws,
+        status_badge: grow_w(base.status_badge),
+        refresh_button: shift_x(base.refresh_button),
+        target_combo: grow_w(base.target_combo),
+        open_pip_button: open_pip,
+        unpark_button: unpark,
+        close_pip_button: close_pip,
+        offscreen_hint: grow_w(base.offscreen_hint),
+        offscreen_toggle: shift_x(base.offscreen_toggle),
+        provider_row: grow_w(base.provider_row),
+        provider_input: grow_w(base.provider_input),
+        activity_log_card: log_card,
+        activity_log: log_edit,
+    }
+}
+
 /// Two full-width mode pills (`Background` and `Drive`) inside `mode_track`.
 pub fn two_mode_pills(track: [i32; 4], dpi: u32) -> [[i32; 4]; 2] {
     let pad = scale_px(3, dpi).max(2);
@@ -1749,5 +1852,14 @@ mod tests {
         }
         assert_eq!(scale_px(-12, 144), -18);
         assert_eq!(scale_px(440, 144), 660);
+
+        // Resizable layout: larger and narrower viewports stay contained with zero overlap.
+        for (cw, ch, dpi) in [(720, 1080, 120u32), (400, 640, 96), (900, 1100, 144)] {
+            let resized = compute_popover_layout_for_client(cw, ch, dpi);
+            assert_eq!(resized.panel[2], cw.max(scale_px(380, dpi)));
+            assert_eq!(resized.panel[3], ch.max(scale_px(620, dpi)));
+            assert_all_inside_panel(&resized, resized.panel[2], resized.panel[3]);
+            assert_hierarchy_and_non_overlap(&resized);
+        }
     }
 }

@@ -65,10 +65,10 @@ mod win_gui {
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE,
         WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
         WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_MEASUREITEM,
-        WM_NCACTIVATE, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-        WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-        WS_VISIBLE,
+        WM_NCACTIVATE, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+        WS_TABSTOP, WS_VISIBLE,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -101,7 +101,17 @@ mod win_gui {
     const WM_GETFONT_MSG: u32 = 0x0031;
     const WM_SETTINGCHANGE_MSG: u32 = 0x001A;
     const WM_DPICHANGED_MSG: u32 = 0x02E0;
+    const WM_GETMINMAXINFO_MSG: u32 = 0x0024;
     const WM_SETFOCUS_MSG: u32 = 0x0007;
+
+    #[repr(C)]
+    struct MinMaxInfo {
+        pt_reserved: POINT,
+        pt_max_size: POINT,
+        pt_max_position: POINT,
+        pt_min_track_size: POINT,
+        pt_max_track_size: POINT,
+    }
     const WM_KILLFOCUS_MSG: u32 = 0x0008;
     const WM_NCDESTROY_MSG: u32 = 0x0082;
     const CBN_SELCHANGE_CODE: u32 = 1;
@@ -322,6 +332,8 @@ mod win_gui {
             const { std::cell::Cell::new(ThemeMode::Dark) };
         static PANEL_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
         static PANEL_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(theme::BASE_DPI) };
+        static PANEL_CLIENT: std::cell::Cell<(i32, i32)> =
+            const { std::cell::Cell::new((theme::POPOVER_WIDTH, theme::POPOVER_HEIGHT)) };
         static EDIT_SUBCLASSES: RefCell<HashMap<isize, EditSubclass>> = RefCell::new(HashMap::new());
     }
 
@@ -464,7 +476,8 @@ mod win_gui {
     }
 
     fn panel_layout() -> PopoverLayout {
-        theme::compute_popover_layout_for_dpi(current_dpi())
+        let (cw, ch) = PANEL_CLIENT.with(|c| c.get());
+        theme::compute_popover_layout_for_client(cw, ch, current_dpi())
     }
 
     unsafe fn set_control_font(hwnd: HWND, height: i32, weight: i32) {
@@ -2761,6 +2774,45 @@ mod win_gui {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_GETMINMAXINFO_MSG => {
+                if lparam.0 != 0 {
+                    let mmi = &mut *(lparam.0 as *mut MinMaxInfo);
+                    let dpi = current_dpi();
+                    let min_cw = theme::scale_px(380, dpi);
+                    let min_ch = theme::scale_px(620, dpi);
+                    let panel_style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+                    let (min_ow, min_oh) = window_outer_size_for_dpi(
+                        panel_style,
+                        WINDOW_EX_STYLE(0),
+                        min_cw,
+                        min_ch,
+                        dpi,
+                    );
+                    mmi.pt_min_track_size.x = min_ow;
+                    mmi.pt_min_track_size.y = min_oh;
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                // Ignore SIZE_MINIMIZED (1); relayout smoothly on resize / restore / maximize.
+                if wparam.0 != 1 {
+                    let cw = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let ch = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if cw > 0 && ch > 0 {
+                        let prev = PANEL_CLIENT.with(|c| c.replace((cw, ch)));
+                        if prev != (cw, ch) {
+                            STATE.with(|cell| {
+                                if let Ok(guard) = cell.try_borrow() {
+                                    if let Some(state) = guard.as_ref() {
+                                        relayout_panel_for_dpi(hwnd, state);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             WM_DPICHANGED_MSG => {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 72 {
@@ -2770,9 +2822,10 @@ mod win_gui {
                     } else {
                         None
                     };
-                    let panel_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+                    let panel_style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
                     let client_w = theme::scale_px(PANEL_W, new_dpi);
                     let client_h = theme::scale_px(PANEL_H, new_dpi);
+                    PANEL_CLIENT.with(|c| c.set((client_w, client_h)));
                     let (outer_w, outer_h) = window_outer_size_for_dpi(
                         panel_style,
                         WINDOW_EX_STYLE(0),
@@ -3460,11 +3513,12 @@ mod win_gui {
             let (work_l, work_t, work_r, work_b) = primary_work_area();
             let startup_dpi = query_window_dpi(HWND::default());
             PANEL_DPI.with(|d| d.set(startup_dpi));
-            // Only a close button: the panel hides on close and is toggled with
-            // Ctrl+Space or the tray icon, so min/max boxes would be noise.
-            let panel_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+            // Resizable window with minimize/maximize + thick frame; close hides
+            // to the system tray and Ctrl+Space toggles visibility.
+            let panel_style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
             let init_client_w = theme::scale_px(PANEL_W, startup_dpi);
             let init_client_h = theme::scale_px(PANEL_H, startup_dpi);
+            PANEL_CLIENT.with(|c| c.set((init_client_w, init_client_h)));
             let (panel_w, panel_h) = window_outer_size_for_dpi(
                 panel_style,
                 WINDOW_EX_STYLE(0),
@@ -3493,6 +3547,7 @@ mod win_gui {
                 PANEL_DPI.with(|d| d.set(actual_dpi));
                 let cw = theme::scale_px(PANEL_W, actual_dpi);
                 let ch = theme::scale_px(PANEL_H, actual_dpi);
+                PANEL_CLIENT.with(|c| c.set((cw, ch)));
                 let (ow, oh) = window_outer_size_for_dpi(
                     panel_style,
                     WINDOW_EX_STYLE(0),

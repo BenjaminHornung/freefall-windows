@@ -27,6 +27,11 @@ pub fn match_target_window<'a>(
     if needle.is_empty() {
         return None;
     }
+    if let Ok(hwnd_id) = needle.parse::<u64>() {
+        if let Some(found) = windows.iter().find(|w| w.id == hwnd_id) {
+            return Some(found);
+        }
+    }
     let allow_pip = needle.contains("freefall pip") || needle.contains("freefall rdp");
     let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
     let exact_matches: Vec<&'a WindowSummary> = windows

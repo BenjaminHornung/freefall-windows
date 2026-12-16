@@ -107,26 +107,43 @@ fn primary_center_rect(width: i32, height: i32) -> [i32; 4] {
     ]
 }
 
-/// Minimum desktop dimensions for off-screen parked source windows so complex
-/// ribbons (Excel, Word, Paint) never collapse into cramped 9-row layouts.
+/// Clean landscape desktop dimensions for off-screen parked source windows so
+/// complex ribbons (Excel, Word, Paint) never collapse or inherit portrait
+/// vertical-monitor dimensions.
 pub const MIN_OFFSCREEN_SOURCE_W: i32 = 1440;
 pub const MIN_OFFSCREEN_SOURCE_H: i32 = 900;
+pub const MAX_OFFSCREEN_SOURCE_W: i32 = 1920;
+pub const MAX_OFFSCREEN_SOURCE_H: i32 = 1200;
 
-/// Computes the off-screen source window dimensions, keeping at least
-/// `MIN_OFFSCREEN_SOURCE_W` x `MIN_OFFSCREEN_SOURCE_H` while preserving any
-/// larger explicit or current window dimensions.
+/// Computes clean landscape off-screen source dimensions (`1440x900..=1920x1200`).
+/// Ignores portrait heights inherited from vertical monitors so PiP previews
+/// stay crisp landscape without huge black sidebars.
 pub fn resolve_offscreen_source_size(
     requested_w: Option<i32>,
     requested_h: Option<i32>,
     current_w: i32,
     current_h: i32,
 ) -> (i32, i32) {
-    let base_w = requested_w.unwrap_or(current_w).max(current_w);
-    let base_h = requested_h.unwrap_or(current_h).max(current_h);
-    (
-        base_w.max(MIN_OFFSCREEN_SOURCE_W),
-        base_h.max(MIN_OFFSCREEN_SOURCE_H),
-    )
+    let valid_current_landscape = current_w >= MIN_OFFSCREEN_SOURCE_W
+        && current_h >= MIN_OFFSCREEN_SOURCE_H
+        && current_w >= current_h;
+    let base_w = match requested_w {
+        Some(w) if w >= MIN_OFFSCREEN_SOURCE_W => w,
+        _ if valid_current_landscape => current_w,
+        _ => MIN_OFFSCREEN_SOURCE_W,
+    };
+    let base_h = match requested_h {
+        Some(h) if h >= MIN_OFFSCREEN_SOURCE_H => h,
+        _ if valid_current_landscape => current_h,
+        _ => MIN_OFFSCREEN_SOURCE_H,
+    };
+    let w = base_w.clamp(MIN_OFFSCREEN_SOURCE_W, MAX_OFFSCREEN_SOURCE_W);
+    let h = base_h.clamp(MIN_OFFSCREEN_SOURCE_H, MAX_OFFSCREEN_SOURCE_H);
+    if h > w {
+        (MIN_OFFSCREEN_SOURCE_W, MIN_OFFSCREEN_SOURCE_H)
+    } else {
+        (w, h)
+    }
 }
 
 /// Returns true when `hwnd` is currently parked off-screen by Freefall.
@@ -1362,8 +1379,8 @@ pub fn handle_workspace_op_ex(
             let (source_hwnd, window) = resolve_pip_source(target, exe, active_target)?;
             let source_title = resolve_window_title(window.as_ref(), source_hwnd);
             let title = format_pip_title(&source_title);
-            let pip_width = width.unwrap_or(720).clamp(240, 3840);
-            let pip_height = height.unwrap_or(450).clamp(160, 2160);
+            let pip_width = width.unwrap_or(720).clamp(320, 1280);
+            let pip_height = height.unwrap_or(450).clamp(200, 800);
             let should_park = should_park_offscreen(&effective_mode, offscreen);
             let parked = if should_park {
                 park_window_offscreen(source_hwnd, None, None)?;
