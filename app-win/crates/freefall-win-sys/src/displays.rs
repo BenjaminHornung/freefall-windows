@@ -220,7 +220,7 @@ pub fn enumerate_display_details() -> Result<Vec<DisplayDetail>> {
 /// Primary monitor work area in virtual screen coordinates as
 /// `(left, top, right, bottom)`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn primary_work_area() -> (i32, i32, i32, i32) {
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
     #[cfg(windows)]
     {
         use std::mem::size_of;

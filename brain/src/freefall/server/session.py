@@ -1419,6 +1419,7 @@ class Session:
                     self.fresh_after = None
                     self._voice_fresh_after = None
                 await self.fresh()
+                await self.label("Acting")
                 try:
                     result = await self.brain().raw(lines)
                 except Exception as exc:
@@ -1628,7 +1629,7 @@ class Session:
                     raise
 
             async def window(self, op: str, *, target: str | None = None):
-                return await session_ref.call("window", op=op, target=target)
+                return await session_ref.call("window", subop=op, target=target)
 
             async def workspace(self, op: str, *, target: str | None = None):
                 return await session_ref.call("workspace", subop=op, target=target)
@@ -1675,20 +1676,80 @@ class Session:
         )
         return self._voice_router
 
+    async def _build_voice_context(self, *, include_screen: bool) -> dict:
+        """Build lightweight live context for the warm reflex voice brain."""
+        active_window = str(self.target_app or "")
+        screen_parts: list[str] = []
+        if include_screen:
+            try:
+                wins = await asyncio.wait_for(self.window_list(), timeout=0.6)
+            except Exception:
+                wins = []
+            if wins:
+                if not active_window:
+                    active_window = str(wins[0].get("title") or wins[0].get("exe") or "")
+                win_names = [
+                    str(w.get("title") or w.get("exe") or "")
+                    for w in wins[:8]
+                    if w.get("title") or w.get("exe")
+                ]
+                if win_names:
+                    screen_parts.append("Windows: " + " | ".join(win_names))
+            if "ax.query" in self.capabilities:
+                try:
+                    els = await asyncio.wait_for(self.ax_query(fresh=False), timeout=0.8)
+                except Exception:
+                    els = []
+                if els:
+                    compact = format_ui_tree_compact(els)[:40]
+                    ui_lines = [
+                        f"{e.get('id', '')} {e.get('role', '')} {e.get('name', '')}".strip()
+                        for e in compact
+                        if e.get("name")
+                    ]
+                    if ui_lines:
+                        screen_parts.append("UI: " + "; ".join(ui_lines))
+        ledger_tail = ""
+        try:
+            ledger_tail = self.ledger.format_markdown(since=0, limit=8)
+        except Exception:
+            ledger_tail = ""
+        return {
+            "active_window": active_window,
+            "screen_summary": "\n".join(screen_parts),
+            "ledger_tail": ledger_tail,
+            "mode": self.mode,
+        }
+
     async def _handle_voice_ptt_audio(self, pcm: bytes, mode: str):
         try:
             router = await self._get_voice_router()
-            result = await router.process_audio(pcm, sample_rate=16000)
+            ctx = await self._build_voice_context(
+                include_screen=router.reflex_brain is not None
+            )
+            result = await router.process_audio(pcm, sample_rate=16000, ctx=ctx)
+            steered = False
             if result.kind == "handoff" and result.utterance:
                 try:
                     await self.steer(result.utterance, mode="auto")
+                    steered = True
                 except Exception:
                     pass
             stt_ms = round(float((result.timings or {}).get("stt_ms", 0.0)))
             if result.error:
                 detail = f"{result.utterance or result.kind}: {result.error}"
             elif result.utterance:
-                detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
+                if steered:
+                    active_mcp = bool(self._active_batch or (self.job and not self.job.done()))
+                    if active_mcp:
+                        detail = f'Steer -> Agent ({stt_ms} ms): "{result.utterance}"'
+                    else:
+                        detail = (
+                            f'Gehoert ({stt_ms} ms): "{result.utterance}" '
+                            "(Steer queued · fuer Direkt-Ausfuehrung Claude Haiku / AGY / Pi waehlen)"
+                        )
+                else:
+                    detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
             else:
                 detail = result.reason or result.kind
             await self.emit(
@@ -1996,11 +2057,12 @@ class Session:
                     if not frame or not lines:
                         raise ValueError("need a frame and at least one command")
                     parsed = [parse_line(line, width=frame.width, height=frame.height) for line in lines]
-                    if any(
-                        not isinstance(c, Command) or "\n" in line or "\r" in line
-                        for c, line in zip(parsed, lines)
-                    ):
-                        raise ValueError("invalid command batch")
+                    for idx, (c, line) in enumerate(zip(parsed, lines), 1):
+                        if "\n" in line or "\r" in line:
+                            raise ValueError(f"invalid command batch: line {idx} contains newline ({line!r})")
+                        if not isinstance(c, Command):
+                            reason = getattr(c, "reason", "unrecognized command")
+                            raise ValueError(f"invalid command batch: line {idx} ({line!r}): {reason}")
                     token = self.lease.acquire("mcp")
                     batch_id = "b_" + uuid.uuid4().hex[:10]
                     self._active_batch = {
@@ -2013,6 +2075,7 @@ class Session:
                     async def _bg_act():
                         bg_verify_timings: dict[str, float] = {}
                         try:
+                            await self.label("Acting")
                             bg_before = (
                                 await self._inline_verify_state(bg_verify_timings, "before")
                                 if verify_inline
@@ -2084,6 +2147,7 @@ class Session:
                     await self.fresh()
                     return await self.brain(consume_steer=False).raw(lines)
 
+                await self.label("Acting")
                 self.job = asyncio.create_task(act())
                 try:
                     results = await self.job

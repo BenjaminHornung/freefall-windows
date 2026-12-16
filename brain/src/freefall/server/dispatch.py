@@ -482,11 +482,12 @@ class SessionBrain(Brain):
         commands = [
             parse_line(line, width=frame.width, height=frame.height) for line in lines
         ]
-        if any(
-            not isinstance(c, Command) or "\n" in line or "\r" in line
-            for c, line in zip(commands, lines)
-        ):
-            raise ValueError("invalid command batch")
+        for idx, (c, line) in enumerate(zip(commands, lines), 1):
+            if "\n" in line or "\r" in line:
+                raise ValueError(f"invalid command batch: line {idx} contains newline ({line!r})")
+            if not isinstance(c, Command):
+                reason = getattr(c, "reason", "unrecognized command")
+                raise ValueError(f"invalid command batch: line {idx} ({line!r}): {reason}")
         self.task = "Direct commands"
         # Assess the whole batch at once so the gate's model calls overlap
         # instead of running one per step; rules still deny per command and
@@ -507,6 +508,8 @@ class SessionBrain(Brain):
         ]
         try:
             for i, cmd in enumerate(commands, 1):
+                if self.interrupted.is_set():
+                    break
                 step_frame = frame if i == 1 else (self.ring.newest() or frame)
                 t = self.clock.now()
                 await self._dispatch(

@@ -43,6 +43,8 @@ MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "clipb
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 STRING_VERBS = {"type", "say", "done", "note", "point", "clipboard", "focus"}
 MAX_WAIT_MS = 10_000
+MAX_SETTLE_QUIET_MS = 500
+MAX_SETTLE_TIMEOUT_MS = 30_000
 MAX_TYPE_CHARS = 2_000
 MAX_CLIPBOARD_CHARS = 16_000
 MAX_POINT_CHARS = 200
@@ -472,9 +474,12 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad(str(exc))
         if quiet_ms > MAX_WAIT_MS:
             return bad(f"wait_settle quiet_ms must be 0-{MAX_WAIT_MS} ms")
-        if max_ms > MAX_WAIT_MS:
-            return bad(f"wait_settle max_ms must be 0-{MAX_WAIT_MS} ms")
-        return Command("wait_settle", {"quiet_ms": quiet_ms, "max_ms": max_ms}, raw, index)
+        if max_ms > MAX_SETTLE_TIMEOUT_MS:
+            return bad(f"wait_settle max_ms must be 0-{MAX_SETTLE_TIMEOUT_MS} ms")
+        # Keep quiet_ms snappy (<= 500 ms) so models confusing quiet_ms for a full
+        # sleep do not stall every step for 1.5-3.0 seconds while waiting for quiet.
+        effective_quiet_ms = min(quiet_ms, MAX_SETTLE_QUIET_MS)
+        return Command("wait_settle", {"quiet_ms": effective_quiet_ms, "max_ms": max_ms}, raw, index)
 
     if verb == "expect":
         if not rest:
@@ -499,8 +504,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
                 timeout_ms = _parse_uint(toks[1], "expect timeout_ms")
             except ValueError as exc:
                 return bad(str(exc))
-            if timeout_ms > MAX_WAIT_MS:
-                return bad(f"expect timeout_ms must be 0-{MAX_WAIT_MS} ms")
+            if timeout_ms > MAX_SETTLE_TIMEOUT_MS:
+                return bad(f"expect timeout_ms must be 0-{MAX_SETTLE_TIMEOUT_MS} ms")
         return Command("expect", {"target": target, "timeout_ms": timeout_ms}, raw, index)
 
     if verb == "task":

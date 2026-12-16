@@ -520,3 +520,48 @@ def test_drive_mode_enables_pointer_without_target_app_and_skips_pip():
             await sess.close()
 
     asyncio.run(_run())
+
+
+def test_wait_settle_cap_batch_error_detail_and_acting_label_lifecycle():
+    from freefall.commands import Command, parse_line
+
+    # wait_settle up to 30_000 ms timeout is valid and clamps huge quiet_ms to <= 500 ms.
+    cmd = parse_line("wait_settle 2000 12000")
+    assert isinstance(cmd, Command)
+    assert cmd.args["max_ms"] == 12000
+    assert cmd.args["quiet_ms"] == 500
+
+    async def _run():
+        sess, ws = _online_session([[_swatch("Excel")]])
+        labels: list[str] = []
+        orig_label = sess.label
+
+        async def _capture_label(text: str):
+            labels.append(text)
+            await orig_label(text)
+
+        sess.label = _capture_label  # type: ignore[assignment]
+        try:
+            res = await sess.call("act", lines=["wait 10"], wait_change_ms=0)
+            assert res == ["wait 10 (ok)"]
+            assert "Acting" in labels
+            assert labels[-1] == "Listening"
+
+            # Invalid batch must report the exact line index and reason.
+            err_msg = ""
+            try:
+                await sess.call("act", lines=["wait 10", "wait_settle 100 99999"], wait_change_ms=0)
+            except ValueError as exc:
+                err_msg = str(exc)
+            assert "line 2" in err_msg
+            assert "30000" in err_msg
+
+            # Voice reflex context includes live windows and recent ledger.
+            ctx = await sess._build_voice_context(include_screen=True)
+            assert ctx["mode"] == sess.mode
+            assert "ledger_tail" in ctx
+            assert "screen_summary" in ctx
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())

@@ -1044,7 +1044,7 @@ mod win_gui {
         match state.hud_label.trim().to_ascii_lowercase().as_str() {
             "recording" | "recording..." => ("Recording...", CUTAWAY, false),
             "transcribing" | "transcribing..." => ("Transcribing...", SKY, false),
-            "working" | "acting" | "executing" | "thinking" => {
+            "working" | "acting" | "executing" | "thinking" | "pointing" | "running" | "driving" => {
                 if drive_mode {
                     ("CONTROL ACTIVE · Esc×2", CUTAWAY, true)
                 } else {
@@ -2253,12 +2253,17 @@ mod win_gui {
         let _ = InvalidateRect(hwnd, None, true);
     }
 
+    fn is_active_drive_label(label: &str) -> bool {
+        matches!(
+            label.trim().to_ascii_lowercase().as_str(),
+            "working" | "acting" | "executing" | "thinking" | "pointing" | "running" | "driving"
+        )
+    }
+
     unsafe fn sync_drive_border(state: &GuiRuntime) {
-        let paused = matches!(
-            state.hud_label.trim().to_ascii_lowercase().as_str(),
-            "paused" | "offline" | "idle"
-        );
-        let active = state.session_active && state.mode_index == 1 && !paused;
+        let active = state.session_active
+            && state.mode_index == 1
+            && is_active_drive_label(&state.hud_label);
         if let Some(ov) = state.overlay.as_ref() {
             ov.set_drive_border(active);
         }
@@ -2610,7 +2615,13 @@ mod win_gui {
                 state.hud_label = label.clone();
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.set_status(&label, buddy);
+                    if !detail.is_empty()
+                        && !matches!(voice_state.as_str(), "armed" | "recording" | "transcribing")
+                    {
+                        ov.set_speech(&detail, 3800);
+                    }
                 }
+                sync_drive_border(state);
                 if let Some(hud) = state.controls.hud {
                     let _ = InvalidateRect(hud, None, false);
                 }
@@ -2632,9 +2643,11 @@ mod win_gui {
             }
             UiBridgeEvent::Log(line) => append_log(state, &line),
             UiBridgeEvent::Error(err) => {
+                state.hud_label = "Error".to_string();
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.set_status("Error", OverlayBuddyState::Error);
                 }
+                sync_drive_border(state);
                 append_log(state, &format!("ERROR: {err}"));
             }
             UiBridgeEvent::Disconnected => {
@@ -4028,6 +4041,19 @@ mod win_gui {
                     "Dictate to Active Chat",
                 ]
             );
+        }
+
+        #[test]
+        fn drive_border_active_only_during_control_labels() {
+            assert!(is_active_drive_label("Acting"));
+            assert!(is_active_drive_label("Working"));
+            assert!(is_active_drive_label("Thinking"));
+            assert!(is_active_drive_label("Pointing"));
+            assert!(!is_active_drive_label("Listening"));
+            assert!(!is_active_drive_label("Idle"));
+            assert!(!is_active_drive_label("Paused"));
+            assert!(!is_active_drive_label("Offline"));
+            assert!(!is_active_drive_label("Error"));
         }
     }
 }

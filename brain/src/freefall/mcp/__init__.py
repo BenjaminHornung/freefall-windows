@@ -243,8 +243,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         background: bool = False,
     ):
         """Run a multi-step command batch in one turn to minimize LLM roundtrips.
-        Bundle related steps together: click ui:"Name", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 150 1000, expect window:"Word" 3000, point "Click Save".
-        Prefer verify_inline=True (compact UIA/window diff, no image) over extra observe turns; set return_frame=True only when visual proof is needed, or background=True to execute asynchronously while continuing to plan."""
+        Bundle related steps together: click ui:"Name", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 120 1500, expect window:"Word" 5000, point "Click Save".
+        Keep wait_settle quiet_ms small (100-250 ms; larger values add pure idle delay). Prefer click ui:"..." or point "..." (fast local Deixis-0.8B) over guessing pixel coordinates.
+        Prefer verify_inline=True (compact UIA/window diff, no image) over extra observe turns; set return_frame=True only when visual proof is needed, or background=True to execute asynchronously.
+        If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""
         t0 = time.perf_counter()
         res = await bridge.call(
             "act",
