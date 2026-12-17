@@ -61,8 +61,11 @@ VALID_DSL_VERBS: frozenset[str] = frozenset({
 })
 
 _QUOTED_LABEL_RE = re.compile(r"""'[^']*'|"[^"]*""" + '"')
+_QUOTED_TITLE_RE = re.compile(r"'(?P<sq>[^']*)'|\"(?P<dq>[^\"]*)\"")
 _A11Y_ID_RE = re.compile(r"#([a-zA-Z0-9_-]+)")
 _DSL_UI_REF_RE = re.compile(r"\bui#([a-zA-Z0-9_-]+)")
+MAX_PROMPT_TREE_CHARS = 3200
+MAX_PROMPT_TITLE_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,66 @@ def format_microplanner_prompt(
         f"[Compressed A11y Tree]\n{(a11y_tree or '').strip()}\n"
         f"[Task Goal]\n{(task_goal or '').strip()}"
     )
+
+
+def _trim_long_quoted_titles(line: str, *, max_title_chars: int = MAX_PROMPT_TITLE_CHARS) -> str:
+    """Truncate quoted labels > ``max_title_chars`` while leaving `<role>#<id>` tokens intact."""
+
+    def _replace(match: re.Match[str]) -> str:
+        single = match.group("sq")
+        quote = "'" if single is not None else '"'
+        content = single if single is not None else (match.group("dq") or "")
+        if len(content) <= max_title_chars:
+            return match.group(0)
+        if max_title_chars <= 3:
+            return f"{quote}{content[:max_title_chars]}{quote}"
+        trimmed = content[: max_title_chars - 3].rstrip() + "..."
+        return f"{quote}{trimmed}{quote}"
+
+    return _QUOTED_TITLE_RE.sub(_replace, line)
+
+
+def compact_a11y_for_planner(a11y_tree: str, *, max_chars: int = MAX_PROMPT_TREE_CHARS) -> str:
+    """Bound a compressed A11y tree for fast Intel Arc prefill / KV-cache reuse.
+
+    Keeps `<role>#<id>` tokens intact, trims quoted titles longer than 60 chars,
+    drops duplicate blank lines, and stops adding whole lines once ``max_chars``
+    is reached so token boundaries are never cut mid-line.
+    """
+    try:
+        limit = int(max_chars)
+    except (TypeError, ValueError):
+        limit = MAX_PROMPT_TREE_CHARS
+    if limit <= 0:
+        return ""
+    raw = str(a11y_tree or "")
+    if not raw.strip():
+        return ""
+
+    normalized: list[str] = []
+    prev_blank = False
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if not normalized or prev_blank:
+                continue
+            normalized.append("")
+            prev_blank = True
+            continue
+        prev_blank = False
+        normalized.append(_trim_long_quoted_titles(line))
+    while normalized and normalized[-1] == "":
+        normalized.pop()
+
+    kept: list[str] = []
+    used = 0
+    for line in normalized:
+        added = len(line) + (1 if kept else 0)
+        if used + added > limit:
+            break
+        kept.append(line)
+        used += added
+    return "\n".join(kept)
 
 
 def extract_allowed_ui_ids(a11y_tree: str) -> set[str]:
@@ -268,7 +331,8 @@ class MicroPlannerClient:
     ) -> MicroPlanResult:
         """Request a grounded DSL batch or cloud escalation from the local micro-planner."""
         started = time.perf_counter()
-        user_prompt = format_microplanner_prompt(active_window, ui_epoch, a11y_tree, task_goal)
+        compacted_tree = compact_a11y_for_planner(a11y_tree)
+        user_prompt = format_microplanner_prompt(active_window, ui_epoch, compacted_tree, task_goal)
         chat_payload = {
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -329,7 +393,7 @@ class MicroPlannerClient:
             raw_text = _extract_response_text(body)
             result = validate_microplanner_output(
                 raw_text,
-                a11y_tree=a11y_tree,
+                a11y_tree=compacted_tree,
                 min_confidence=self.min_confidence,
             )
             return replace(result, available=True, ms=elapsed_ms)
