@@ -50,6 +50,7 @@ from dexter_server.config import (
     MLX_DEVICE,
     NOT_FOUND,
     PING_S,
+    REFUSED,
     RETRY_AFTER_S,
     SESSION_OVER,
     VRAM_CAP_VARIABLE,
@@ -106,7 +107,7 @@ def key_matches(offered: str | None, key: str) -> bool:
 class SessionServer:
     def __init__(
         self,
-        runner: Runner,
+        runner: Runner | None,
         key: str | None,
         idle_unload_s: float = 0.0,
         slot: ResidentSlot | None = None,
@@ -119,7 +120,9 @@ class SessionServer:
         self.key = key
         self.idle_unload_s = idle_unload_s
         self.slot = slot
-        self.thin_config = build_thin_config(runner.checkpoint)
+        self.thin_config = (
+            None if runner is None else build_thin_config(runner.checkpoint)
+        )
         self.checked_sizes: set[tuple[int, int]] = set()
         self.occupant: ServerConnection | None = None
         self.clients: set[ServerConnection] = set()
@@ -174,6 +177,8 @@ class SessionServer:
     async def sleep_when_idle_once(self, idle_unload_s: float) -> list[str]:
         """Unloads the idle model, through the slot when there is one."""
         if self.slot is None:
+            if self.runner is None:
+                return []
             slept = await self.runner.sleep_if_idle(idle_unload_s)
             return [self.runner.lane] if slept else []
         loop = asyncio.get_running_loop()
@@ -194,6 +199,9 @@ class SessionServer:
                 self.occupant = None
 
     async def serve_client(self, ws: ServerConnection) -> None:
+        if self.runner is None:
+            await ws.close(*dexter_unavailable())
+            return
         try:
             first = await ws.recv(decode=False)
         except ConnectionClosed:
@@ -212,9 +220,20 @@ class SessionServer:
             return NOT_FOUND, f"the server speaks on {WEBSOCKET_ROUTE} only"
         if self.stopped.done():
             return SESSION_OVER, "the server is stopping"
+        if self.runner is None:
+            return dexter_unavailable()
         if self.occupant is not None and self.occupant.state is State.OPEN:
             return BUSY, "another client is connected to this server"
         return None
+
+
+def dexter_unavailable() -> tuple[int, str]:
+    """The close code and reason for /ws when only the ground lane is served."""
+    return (
+        REFUSED,
+        f"the {DEXTER_LANE} lane is not served here; "
+        f"serve with --lanes {DEXTER_LANE},{GROUND_LANE} to enable {WEBSOCKET_ROUTE}",
+    )
 
 
 def read_key() -> str | None:
@@ -517,7 +536,7 @@ async def http_front(app: web.Application | None, host: str, port: int):
 
 
 async def serve_until_stopped(
-    runner: Runner,
+    runner: Runner | None,
     key: str | None,
     host: str,
     port: int,
@@ -693,6 +712,7 @@ def serve(
 ) -> None:
     key = read_key()
     served = parse_lanes(lanes)
+    ground_only = DEXTER_LANE not in served
     graphs = resolve_cuda_graphs(device, use_cuda_graphs)
     auto_ground = str(ground_model).strip().lower() == AUTO_GROUND_MODEL
     resolved_ground = (
@@ -701,9 +721,11 @@ def serve(
     try:
         budget = resolve_vram_budget(device, vram_cap_mb, i_accept_vram_risk)
         quantize = resolve_quantize(device, quantize, budget.total_mb)
-        # The cap only binds a measured card, and /ws always serves dexter.
+        # The cap only binds a measured card. A ground-only server never loads
+        # the PyTorch dexter lane, so it needs no budget for it.
         if budget.total_mb is not None:
-            validate_lane_budget(DEXTER_LANE, DEXTER_MODEL, quantize, budget.cap_mb)
+            if not ground_only:
+                validate_lane_budget(DEXTER_LANE, DEXTER_MODEL, quantize, budget.cap_mb)
             if GROUND_LANE in served:
                 validate_lane_budget(
                     GROUND_LANE, resolved_ground, ground_quantize, budget.cap_mb
@@ -711,43 +733,55 @@ def serve(
     except VramBudgetError as error:
         raise click.ClickException(str(error)) from error
     ground_model = resolved_ground
-    fraction = apply_vram_cap(device, budget.cap_mb, budget.total_mb)
+    # A ground-only server runs the Deixis llama-server child, so it never
+    # initializes PyTorch CUDA in the parent; a PyTorch grounder still needs
+    # the cap.
+    needs_torch_cap = not (ground_only and is_llama_ground_model(ground_model))
+    fraction = (
+        apply_vram_cap(device, budget.cap_mb, budget.total_mb)
+        if needs_torch_cap
+        else None
+    )
     process_log.info(
         "vram cap: %d MB%s",
         budget.cap_mb,
         "" if fraction is None else f" (memory fraction {fraction:.3f})",
     )
-    try:
-        runner = load_runner(
-            download_model_dir(),
-            device,
-            dtype=dtype,
-            compile_model=compile_model,
-            quantize=quantize,
-            use_cuda_graphs=graphs,
-        )
-    except ModelDirError as error:
-        raise click.ClickException(str(error)) from error
-    process_log.info(
-        "loaded the model on %s (dtype=%s, quantize=%s, cuda_graphs=%s)",
-        device,
-        dtype,
-        quantize,
-        graphs,
-    )
     slot = ResidentSlot(
         cap_mb=budget.cap_mb,
-        # /ws always serves dexter, so dexter always takes the slot as well.
-        lanes=(DEXTER_LANE, *served),
+        # A ground-only server serves no dexter lane, so the slot only knows
+        # the ground lane. Otherwise /ws always serves dexter.
+        lanes=served if ground_only else (DEXTER_LANE, *served),
         device=device,
     )
-    slot.register(DEXTER_LANE, runner, resident=(GROUND_LANE not in served))
-    runner.bind_slot(slot, DEXTER_LANE)
+    runner: Runner | None = None
+    if not ground_only:
+        try:
+            runner = load_runner(
+                download_model_dir(),
+                device,
+                dtype=dtype,
+                compile_model=compile_model,
+                quantize=quantize,
+                use_cuda_graphs=graphs,
+            )
+        except ModelDirError as error:
+            raise click.ClickException(str(error)) from error
+        process_log.info(
+            "loaded the model on %s (dtype=%s, quantize=%s, cuda_graphs=%s)",
+            device,
+            dtype,
+            quantize,
+            graphs,
+        )
+        slot.register(DEXTER_LANE, runner, resident=(GROUND_LANE not in served))
+        runner.bind_slot(slot, DEXTER_LANE)
     ground = None
     if GROUND_LANE in served:
         # Offload dexter before loading the ground lane so two CUDA models
         # are never resident simultaneously at startup.
-        runner.sleep()
+        if runner is not None:
+            runner.sleep()
         try:
             ground = load_ground_runner(ground_model, device, ground_quantize, graphs)
         except GroundUnavailableError as error:
@@ -787,7 +821,7 @@ def serve(
                 slot=slot,
                 ground=ground,
                 key=key,
-                executor=runner.executor,
+                executor=None if runner is None else runner.executor,
                 ground_model=ground_model,
             )
         except GroundUnavailableError as error:
