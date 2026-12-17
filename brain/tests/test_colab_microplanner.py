@@ -72,6 +72,16 @@ def test_notebook_required_stages_and_guards() -> None:
         "--grammar-file",
         "batch_grammar.gbnf",
         "runtime.unassign()",
+        "pyarrow.parquet",
+        "HfFileSystem",
+        "cua-lite/OpenCUA",
+        "cua-lite/ScaleCUA",
+        "browser.use",
+        "MIN_REAL_PUBLIC_ROWS",
+        "unique_ratio >= 0.85",
+        "batch_recall",
+        "CANARY_CASES",
+        "errors=\"replace\"",
     ):
         assert token in full_text, f"Missing expected notebook token: {token}"
 
