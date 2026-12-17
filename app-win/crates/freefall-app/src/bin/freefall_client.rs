@@ -44,18 +44,50 @@ fn print_help() {
 }
 
 const DOCTOR_PROBE_TIMEOUT_MS: u64 = 150;
+const DOCTOR_PROBE_HOST: &str = "127.0.0.1";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LocalServiceStatus {
-    brain_8765: bool,
-    grounder_8771: bool,
-    verifier_8782: bool,
-    microplanner_8082: bool,
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ServiceProbe {
+    reachable: bool,
+    latency_ms: Option<f64>,
 }
 
-fn probe_local_tcp(port: u16) -> bool {
+impl ServiceProbe {
+    fn round2(latency_ms: f64) -> f64 {
+        (latency_ms * 100.0).round() / 100.0
+    }
+
+    fn to_json(&self, port: u16) -> serde_json::Value {
+        json!({
+            "reachable": self.reachable,
+            "host": DOCTOR_PROBE_HOST,
+            "port": port,
+            "latency_ms": self.latency_ms.map(Self::round2),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct LocalServiceStatus {
+    brain_8765: ServiceProbe,
+    grounder_8771: ServiceProbe,
+    verifier_8782: ServiceProbe,
+    microplanner_8082: ServiceProbe,
+}
+
+fn probe_local_tcp(port: u16) -> ServiceProbe {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(DOCTOR_PROBE_TIMEOUT_MS)).is_ok()
+    let started = Instant::now();
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(DOCTOR_PROBE_TIMEOUT_MS)) {
+        Ok(_) => ServiceProbe {
+            reachable: true,
+            latency_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+        },
+        Err(_) => ServiceProbe {
+            reachable: false,
+            latency_ms: None,
+        },
+    }
 }
 
 fn probe_local_services() -> LocalServiceStatus {
@@ -82,6 +114,8 @@ fn build_doctor_json(
         credential_map.insert((*name).to_string(), json!(*present));
     }
     json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": "windows",
         "dpi_v2_enabled": dpi_v2_enabled,
         "virtual_desktop": {
             "left": virtual_desktop.left,
@@ -93,10 +127,10 @@ fn build_doctor_json(
         "visible_windows": visible_windows,
         "brain_binary": brain_binary.display().to_string(),
         "services": {
-            "brain_8765": services.brain_8765,
-            "grounder_8771": services.grounder_8771,
-            "verifier_8782": services.verifier_8782,
-            "microplanner_8082": services.microplanner_8082,
+            "brain_8765": services.brain_8765.to_json(8765),
+            "grounder_8771": services.grounder_8771.to_json(8771),
+            "verifier_8782": services.verifier_8782.to_json(8782),
+            "microplanner_8082": services.microplanner_8082.to_json(8082),
         },
         "credentials": credential_map,
     })
@@ -148,10 +182,12 @@ fn run_doctor(args: &[String]) -> Result<()> {
     }
     println!("  visible windows:    {}", windows.len());
     println!("  brain binary:       {}", brain_bin.display());
-    println!(
-        "  brain 127.0.0.1:8765: {}",
-        if services.brain_8765 { "reachable" } else { "not running" }
-    );
+    match services.brain_8765.latency_ms {
+        Some(ms) if services.brain_8765.reachable => {
+            println!("  brain 127.0.0.1:8765: reachable ({ms:.2} ms)");
+        }
+        _ => println!("  brain 127.0.0.1:8765: not running"),
+    }
     println!("  credentials (names only, never secrets):");
     for (name, present) in &credentials {
         println!("    - {:<22} {}", name, if *present { "set" } else { "missing" });
@@ -1157,10 +1193,22 @@ mod tests {
             origin: [0.0, 0.0],
         }];
         let services = LocalServiceStatus {
-            brain_8765: true,
-            grounder_8771: false,
-            verifier_8782: true,
-            microplanner_8082: false,
+            brain_8765: ServiceProbe {
+                reachable: true,
+                latency_ms: Some(1.2345),
+            },
+            grounder_8771: ServiceProbe {
+                reachable: false,
+                latency_ms: None,
+            },
+            verifier_8782: ServiceProbe {
+                reachable: true,
+                latency_ms: Some(0.5),
+            },
+            microplanner_8082: ServiceProbe {
+                reachable: false,
+                latency_ms: None,
+            },
         };
         let credentials = [
             ("OPENROUTER_API_KEY", true),
@@ -1176,6 +1224,8 @@ mod tests {
             &credentials,
         );
 
+        assert_eq!(payload["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(payload["os"], json!("windows"));
         assert_eq!(payload["dpi_v2_enabled"], json!(true));
         assert_eq!(payload["virtual_desktop"]["width"], json!(3840));
         assert_eq!(payload["displays"].as_array().unwrap().len(), 1);
@@ -1192,26 +1242,38 @@ mod tests {
             .map(String::as_str)
             .collect();
         let expected_services = [
-            "brain_8765",
-            "grounder_8771",
-            "verifier_8782",
-            "microplanner_8082",
+            ("brain_8765", 8765u16, true),
+            ("grounder_8771", 8771, false),
+            ("verifier_8782", 8782, true),
+            ("microplanner_8082", 8082, false),
         ];
-        for key in expected_services {
-            assert!(
-                payload["services"].get(key).is_some(),
-                "missing service key {key}"
-            );
-            assert!(
-                payload["services"][key].is_boolean(),
-                "service {key} must be a boolean"
-            );
+        for (key, port, reachable) in expected_services {
+            let entry = payload["services"]
+                .get(key)
+                .unwrap_or_else(|| panic!("missing service key {key}"));
+            assert_eq!(entry["reachable"], json!(reachable), "reachable for {key}");
+            assert_eq!(entry["host"], json!("127.0.0.1"), "host for {key}");
+            assert_eq!(entry["port"], json!(port), "port for {key}");
+            let latency = entry
+                .get("latency_ms")
+                .unwrap_or_else(|| panic!("missing latency_ms for {key}"));
+            if reachable {
+                let ms = latency
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("latency_ms for {key} must be numeric"));
+                assert!(ms >= 0.0, "latency_ms for {key} must be non-negative");
+                assert_eq!(
+                    (ms * 100.0).round() / 100.0,
+                    ms,
+                    "latency_ms for {key} must be rounded to 2 decimals"
+                );
+            } else {
+                assert!(latency.is_null(), "failed probe latency_ms must be null");
+            }
         }
         assert_eq!(service_keys.len(), expected_services.len());
-        assert_eq!(payload["services"]["brain_8765"], json!(true));
-        assert_eq!(payload["services"]["grounder_8771"], json!(false));
-        assert_eq!(payload["services"]["verifier_8782"], json!(true));
-        assert_eq!(payload["services"]["microplanner_8082"], json!(false));
+        assert_eq!(payload["services"]["brain_8765"]["latency_ms"], json!(1.23));
+        assert_eq!(payload["services"]["verifier_8782"]["latency_ms"], json!(0.5));
 
         let creds = payload["credentials"]
             .as_object()
