@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Any
 
@@ -32,6 +32,43 @@ _PACE_CODE_TO_DECISION: dict[int, str] = {
 }
 
 
+def _finite_number(value: Any) -> int | float | None:
+    """Return a finite int/float unchanged, or None for bool/NaN/Inf/non-numeric."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def _parse_coord(value: Any) -> int | None:
+    num = _finite_number(value)
+    if num is None:
+        return None
+    return int(round(num))
+
+
+def _normalize_crop_box(crop_box: Sequence[int]) -> tuple[int, int, int, int]:
+    try:
+        raw = tuple(crop_box)
+    except TypeError:
+        raise ValueError("crop_box must be [x, y, w, h]") from None
+    if len(raw) != 4:
+        raise ValueError("crop_box must be [x, y, w, h]")
+    values: list[int] = []
+    for value in raw:
+        num = _finite_number(value)
+        if num is None:
+            raise ValueError(f"crop_box coordinates must be finite numbers, got {value!r}")
+        values.append(int(num))
+    bx, by, bw, bh = values
+    if bw <= 0 or bh <= 0:
+        raise ValueError(f"crop_box width and height must be positive, got {(bw, bh)}")
+    return bx, by, bw, bh
+
+
 def compute_shift_crop(
     width: int,
     height: int,
@@ -40,19 +77,30 @@ def compute_shift_crop(
     crop_frac: float = DEFAULT_CROP_FRAC,
 ) -> list[int]:
     """Return ``[x, y, w, h]`` shifted inward at image edges without shrinking."""
-    if width <= 0 or height <= 0:
+    w_num = _finite_number(width)
+    h_num = _finite_number(height)
+    if w_num is None or h_num is None or w_num <= 0 or h_num <= 0:
         raise ValueError(f"image dimensions must be positive, got {(width, height)}")
-    if not (0.0 < crop_frac <= 1.0):
+    frac = _finite_number(crop_frac)
+    if frac is None or not (0.0 < frac <= 1.0):
         raise ValueError(f"crop_frac must be in (0, 1], got {crop_frac}")
+    cx = _finite_number(center_x)
+    cy = _finite_number(center_y)
+    if cx is None or cy is None:
+        raise ValueError(
+            f"crop center must be finite, got {(center_x, center_y)}"
+        )
 
-    crop_w = max(1, min(int(width), int(round(width * crop_frac))))
-    crop_h = max(1, min(int(height), int(round(height * crop_frac))))
+    width_i = int(w_num)
+    height_i = int(h_num)
+    crop_w = max(1, min(width_i, int(round(width_i * float(frac)))))
+    crop_h = max(1, min(height_i, int(round(height_i * float(frac)))))
 
-    x = int(round(center_x - crop_w / 2.0))
-    y = int(round(center_y - crop_h / 2.0))
+    x = int(round(cx - crop_w / 2.0))
+    y = int(round(cy - crop_h / 2.0))
 
-    x = max(0, min(int(width) - crop_w, x))
-    y = max(0, min(int(height) - crop_h, y))
+    x = max(0, min(width_i - crop_w, x))
+    y = max(0, min(height_i - crop_h, y))
     return [x, y, crop_w, crop_h]
 
 
@@ -62,8 +110,12 @@ def crop_to_full(
     crop_box: Sequence[int],
 ) -> tuple[int, int]:
     """Map crop-local pixel coordinates back to full-frame pixel coordinates."""
+    cx = _finite_number(crop_x)
+    cy = _finite_number(crop_y)
+    if cx is None or cy is None:
+        raise ValueError(f"crop coordinates must be finite, got {(crop_x, crop_y)}")
     bx, by, _, _ = crop_box
-    return int(round(bx + crop_x)), int(round(by + crop_y))
+    return int(round(bx + cx)), int(round(by + cy))
 
 
 def full_to_crop(
@@ -72,8 +124,45 @@ def full_to_crop(
     crop_box: Sequence[int],
 ) -> tuple[int, int]:
     """Map full-frame pixel coordinates into crop-local pixel coordinates."""
+    fx = _finite_number(full_x)
+    fy = _finite_number(full_y)
+    if fx is None or fy is None:
+        raise ValueError(f"full-frame coordinates must be finite, got {(full_x, full_y)}")
     bx, by, _, _ = crop_box
-    return int(round(full_x - bx)), int(round(full_y - by))
+    return int(round(fx - bx)), int(round(fy - by))
+
+
+def _crop_image_bytes_with_box(
+    image_jpeg: bytes,
+    crop_box: Sequence[int],
+    *,
+    quality: int = 85,
+) -> tuple[bytes, tuple[int, int, int, int]]:
+    bx, by, bw, bh = _normalize_crop_box(crop_box)
+    if not image_jpeg:
+        raise ValueError("image bytes must not be empty")
+    with Image.open(BytesIO(image_jpeg)) as img:
+        width, height = img.size
+        if width <= 0 or height <= 0:
+            raise ValueError(f"image dimensions must be positive, got {(width, height)}")
+        left = max(0, min(width, bx))
+        top = max(0, min(height, by))
+        right = max(left, min(width, bx + bw))
+        bottom = max(top, min(height, by + bh))
+        if right <= left or bottom <= top:
+            raise ValueError("crop_box does not intersect image")
+        rgb = img if img.mode == "RGB" else img.convert("RGB")
+        try:
+            cropped = rgb.crop((left, top, right, bottom))
+            try:
+                buf = BytesIO()
+                cropped.save(buf, format="JPEG", quality=quality)
+                return buf.getvalue(), (left, top, right - left, bottom - top)
+            finally:
+                cropped.close()
+        finally:
+            if rgb is not img:
+                rgb.close()
 
 
 def crop_image_bytes(
@@ -82,19 +171,34 @@ def crop_image_bytes(
     *,
     quality: int = 85,
 ) -> bytes:
-    """Crop ``image_jpeg`` to ``[x, y, w, h]`` and return JPEG bytes."""
-    bx, by, bw, bh = (int(v) for v in crop_box)
-    with Image.open(BytesIO(image_jpeg)) as img:
-        rgb = img.convert("RGB")
-        cropped = rgb.crop((bx, by, bx + bw, by + bh))
-        buf = BytesIO()
-        cropped.save(buf, format="JPEG", quality=quality)
-        return buf.getvalue()
+    """Crop ``image_jpeg`` to ``[x, y, w, h]`` and return JPEG bytes.
+
+    The box is clamped to the decoded image bounds and must overlap the image.
+    RGB images are cropped in place without a redundant ``convert("RGB")`` copy.
+    """
+    cropped, _ = _crop_image_bytes_with_box(image_jpeg, crop_box, quality=quality)
+    return cropped
 
 
 def _image_size(image_jpeg: bytes) -> tuple[int, int]:
+    if not image_jpeg:
+        raise ValueError("image bytes must not be empty")
     with Image.open(BytesIO(image_jpeg)) as img:
-        return img.size
+        width, height = img.size
+        if width <= 0 or height <= 0:
+            raise ValueError(f"image dimensions must be positive, got {(width, height)}")
+        return width, height
+
+
+def _decodable_image_size(image_jpeg: bytes) -> tuple[int, int]:
+    if not image_jpeg:
+        raise ValueError("image bytes must not be empty")
+    with Image.open(BytesIO(image_jpeg)) as img:
+        img.load()
+        width, height = img.size
+        if width <= 0 or height <= 0:
+            raise ValueError(f"image dimensions must be positive, got {(width, height)}")
+        return width, height
 
 
 @dataclass(frozen=True)
@@ -114,26 +218,68 @@ class GroundProbe:
     def from_raw(cls, raw: "GroundProbe | dict[str, Any]") -> "GroundProbe":
         if isinstance(raw, GroundProbe):
             return raw
-        timings = raw.get("timings") if isinstance(raw.get("timings"), dict) else {}
+        if not isinstance(raw, dict):
+            return cls(found=False, reason="invalid_response")
+        raw_timings = raw.get("timings")
+        timings = raw_timings if isinstance(raw_timings, dict) else {}
+        raw_found = raw.get("found", False)
+        if not isinstance(raw_found, bool):
+            return cls(found=False, reason="invalid_response")
         pace_decision = raw.get("pace_decision")
+        if not isinstance(pace_decision, str):
+            pace_decision = None
         if pace_decision is None and "pace_decision_code" in timings:
-            code = timings.get("pace_decision_code")
-            if isinstance(code, (int, float)) and not isinstance(code, bool):
+            code = _finite_number(timings.get("pace_decision_code"))
+            if code is not None:
                 pace_decision = _PACE_CODE_TO_DECISION.get(int(round(code)))
         pace_entropy = raw.get("pace_entropy")
         if pace_entropy is None and "pace_entropy" in timings:
-            val = timings.get("pace_entropy")
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                pace_entropy = float(val)
+            pace_entropy = timings.get("pace_entropy")
+        if pace_entropy is not None:
+            ent_num = _finite_number(pace_entropy)
+            pace_entropy = float(ent_num) if ent_num is not None else None
+        raw_reason = raw.get("reason")
+        reason = None if raw_reason is None else str(raw_reason)
+
+        x = _parse_coord(raw.get("x"))
+        y = _parse_coord(raw.get("y"))
+        raw_conf = raw.get("confidence", 0.0)
+        if raw_conf is None:
+            conf_num: int | float | None = 0.0
+        else:
+            conf_num = _finite_number(raw_conf)
+        if conf_num is None:
+            confidence = 0.0
+        else:
+            try:
+                confidence = float(conf_num)
+            except OverflowError:
+                confidence = 0.0
+            if not math.isfinite(confidence):
+                confidence = 0.0
+                conf_num = None
+
+        found = raw_found
+        if found:
+            if x is None or y is None:
+                found = False
+                x = None
+                y = None
+                reason = reason or "invalid_coordinates"
+            elif conf_num is None:
+                found = False
+                x = None
+                y = None
+                reason = reason or "invalid_confidence"
         return cls(
-            found=bool(raw.get("found", False)),
-            x=None if raw.get("x") is None else int(round(float(raw["x"]))),
-            y=None if raw.get("y") is None else int(round(float(raw["y"]))),
-            confidence=float(raw.get("confidence", 0.0) or 0.0),
-            reason=raw.get("reason"),
+            found=found,
+            x=x,
+            y=y,
+            confidence=confidence,
+            reason=reason,
             pace_decision=pace_decision,
             pace_entropy=pace_entropy,
-            model=str(raw.get("model", "")),
+            model=str(raw.get("model") or ""),
         )
 
 
@@ -185,9 +331,18 @@ class GroundCascade:
     ) -> None:
         self.primary_grounder = primary_grounder
         self.secondary_grounder = secondary_grounder
-        self.crop_frac = float(crop_frac)
-        self.agree_px = float(agree_px)
-        self.safe_confidence = float(safe_confidence)
+        frac = _finite_number(crop_frac)
+        if frac is None or not (0.0 < frac <= 1.0):
+            raise ValueError(f"crop_frac must be in (0, 1], got {crop_frac}")
+        agree = _finite_number(agree_px)
+        if agree is None or agree < 0:
+            raise ValueError(f"agree_px must be finite and >= 0, got {agree_px}")
+        safe_conf = _finite_number(safe_confidence)
+        if safe_conf is None or not (0.0 <= safe_conf <= 1.0):
+            raise ValueError(f"safe_confidence must be in [0, 1], got {safe_confidence}")
+        self.crop_frac = float(frac)
+        self.agree_px = float(agree)
+        self.safe_confidence = float(safe_conf)
         self.verify_safe_with_crop = bool(verify_safe_with_crop)
 
     def _effective_decision(self, probe: GroundProbe) -> str:
@@ -199,6 +354,87 @@ class GroundCascade:
             return "refuse"
         return "safe" if probe.confidence >= self.safe_confidence else "zoom"
 
+    @staticmethod
+    def _point_in_bounds(x: Any, y: Any, width: int, height: int) -> bool:
+        if x is None or y is None:
+            return False
+        x_num = _finite_number(x)
+        y_num = _finite_number(y)
+        if x_num is None or y_num is None:
+            return False
+        return 0 <= x_num < width and 0 <= y_num < height
+
+    def _sanitize_probe(self, probe: GroundProbe, width: int, height: int) -> GroundProbe:
+        conf = _finite_number(probe.confidence)
+        if conf is None:
+            return replace(
+                probe,
+                found=False,
+                x=None,
+                y=None,
+                confidence=0.0,
+                reason="invalid_confidence",
+            )
+        if probe.found and not self._point_in_bounds(probe.x, probe.y, width, height):
+            return replace(
+                probe,
+                found=False,
+                x=None,
+                y=None,
+                reason="invalid_coordinates",
+            )
+        return probe
+
+    async def _detail_crop_probe(
+        self,
+        grounder: GrounderCallable,
+        instruction: str,
+        image_jpeg: bytes,
+        width: int,
+        height: int,
+        point_x: int,
+        point_y: int,
+    ) -> tuple[tuple[int, int, float, str] | None, int, str | None]:
+        """Verify a point on a 50% shift crop, falling back to full frame if crop fails."""
+        try:
+            box = compute_shift_crop(
+                width, height, point_x, point_y, crop_frac=self.crop_frac
+            )
+            crop_jpeg, effective_box = _crop_image_bytes_with_box(image_jpeg, box)
+        except Exception:
+            try:
+                _decodable_image_size(image_jpeg)
+            except Exception:
+                return None, 0, "invalid_image"
+            # Image is valid but could not be cropped; retry on the full frame.
+            p_full = self._sanitize_probe(
+                await _call_grounder(grounder, instruction, image_jpeg),
+                width,
+                height,
+            )
+            if p_full.found and p_full.x is not None and p_full.y is not None:
+                return (
+                    (int(p_full.x), int(p_full.y), p_full.confidence, p_full.model),
+                    1,
+                    None,
+                )
+            return None, 1, None
+
+        _, _, bw, bh = effective_box
+        p_crop = self._sanitize_probe(
+            await _call_grounder(grounder, instruction, crop_jpeg),
+            bw,
+            bh,
+        )
+        if p_crop.found and p_crop.x is not None and p_crop.y is not None:
+            cx, cy = crop_to_full(p_crop.x, p_crop.y, effective_box)
+            return (
+                (cx, cy, p_crop.confidence, p_crop.model),
+                1,
+                None,
+            )
+        return None, 1, None
+
     async def ground(
         self,
         instruction: str,
@@ -209,9 +445,39 @@ class GroundCascade:
     ) -> CascadeResult:
         """Run Stage 1 -> UI-Zoomer 50% crop -> optional Stage 2 escalation."""
         if width is None or height is None:
-            width, height = _image_size(image_jpeg)
+            try:
+                width, height = _image_size(image_jpeg)
+            except Exception:
+                return CascadeResult(
+                    found=False,
+                    x=None,
+                    y=None,
+                    confidence=0.0,
+                    stage="refused",
+                    reason="invalid_image",
+                    probes=0,
+                )
+        else:
+            w_num = _finite_number(width)
+            h_num = _finite_number(height)
+            if w_num is None or h_num is None or w_num <= 0 or h_num <= 0:
+                return CascadeResult(
+                    found=False,
+                    x=None,
+                    y=None,
+                    confidence=0.0,
+                    stage="refused",
+                    reason="invalid_frame",
+                    probes=0,
+                )
+            width = int(w_num)
+            height = int(h_num)
 
-        p1 = await _call_grounder(self.primary_grounder, instruction, image_jpeg)
+        p1 = self._sanitize_probe(
+            await _call_grounder(self.primary_grounder, instruction, image_jpeg),
+            width,
+            height,
+        )
         probes = 1
         decision = self._effective_decision(p1)
 
@@ -260,23 +526,37 @@ class GroundCascade:
             )
 
         # UI-Zoomer 50% shift-not-clip detail crop check.
-        box1 = compute_shift_crop(width, height, p1.x, p1.y, crop_frac=self.crop_frac)
-        crop1_jpeg = crop_image_bytes(image_jpeg, box1)
-        p_crop = await _call_grounder(self.primary_grounder, instruction, crop1_jpeg)
-        probes += 1
-
-        p_crop_full: tuple[int, int, float] | None = None
-        if p_crop.found and p_crop.x is not None and p_crop.y is not None:
-            cx, cy = crop_to_full(p_crop.x, p_crop.y, box1)
-            p_crop_full = (cx, cy, p_crop.confidence)
+        p_crop_full, crop_probes, crop_failure = await self._detail_crop_probe(
+            self.primary_grounder,
+            instruction,
+            image_jpeg,
+            width,
+            height,
+            p1.x,
+            p1.y,
+        )
+        probes += crop_probes
+        if crop_failure is not None:
+            return CascadeResult(
+                found=False,
+                x=None,
+                y=None,
+                confidence=0.0,
+                stage="refused",
+                reason=crop_failure,
+                model=p1.model,
+                probes=probes,
+            )
+        if p_crop_full is not None:
+            cx, cy, crop_conf, crop_model = p_crop_full
             if _distance_px(cx, cy, p1.x, p1.y) <= self.agree_px:
                 return CascadeResult(
                     found=True,
                     x=cx,
                     y=cy,
-                    confidence=max(p1.confidence, p_crop.confidence),
+                    confidence=max(p1.confidence, crop_conf),
                     stage="stage1_safe" if decision == "safe" else "stage1_zoom",
-                    model=p_crop.model or p1.model,
+                    model=crop_model or p1.model,
                     probes=probes,
                 )
 
@@ -310,11 +590,15 @@ class GroundCascade:
         height: int,
         *,
         p1: GroundProbe,
-        p_crop_full: tuple[int, int, float] | None,
+        p_crop_full: tuple[int, int, float, str] | None,
         probes: int,
     ) -> CascadeResult:
         assert self.secondary_grounder is not None
-        p2 = await _call_grounder(self.secondary_grounder, instruction, image_jpeg)
+        p2 = self._sanitize_probe(
+            await _call_grounder(self.secondary_grounder, instruction, image_jpeg),
+            width,
+            height,
+        )
         probes += 1
 
         if not p2.found or p2.x is None or p2.y is None or p2.reason == "pace_refused":
@@ -331,7 +615,7 @@ class GroundCascade:
 
         # Detail-agreement: Stage 2 agrees with Stage 1 detail crop or Stage 1 full.
         if p_crop_full is not None:
-            cx, cy, crop_conf = p_crop_full
+            cx, cy, crop_conf, _crop_model = p_crop_full
             if _distance_px(p2.x, p2.y, cx, cy) <= self.agree_px:
                 return CascadeResult(
                     found=True,
@@ -356,19 +640,35 @@ class GroundCascade:
                 )
 
         # Context-preservation & detail verification on Stage 2's own 50% crop.
-        box2 = compute_shift_crop(width, height, p2.x, p2.y, crop_frac=self.crop_frac)
-        crop2_jpeg = crop_image_bytes(image_jpeg, box2)
-        p2_crop = await _call_grounder(self.secondary_grounder, instruction, crop2_jpeg)
-        probes += 1
-
-        if p2_crop.found and p2_crop.x is not None and p2_crop.y is not None:
-            c2x, c2y = crop_to_full(p2_crop.x, p2_crop.y, box2)
+        p2_crop_full, crop_probes, crop_failure = await self._detail_crop_probe(
+            self.secondary_grounder,
+            instruction,
+            image_jpeg,
+            width,
+            height,
+            p2.x,
+            p2.y,
+        )
+        probes += crop_probes
+        if crop_failure is not None:
+            return CascadeResult(
+                found=False,
+                x=None,
+                y=None,
+                confidence=0.0,
+                stage="refused",
+                reason=crop_failure,
+                model=p2.model,
+                probes=probes,
+            )
+        if p2_crop_full is not None:
+            c2x, c2y, p2_crop_conf, _crop_model = p2_crop_full
             if _distance_px(c2x, c2y, p2.x, p2.y) <= self.agree_px:
                 return CascadeResult(
                     found=True,
                     x=c2x,
                     y=c2y,
-                    confidence=max(p2.confidence, p2_crop.confidence),
+                    confidence=max(p2.confidence, p2_crop_conf),
                     stage="stage2_owl",
                     model=p2.model,
                     probes=probes,

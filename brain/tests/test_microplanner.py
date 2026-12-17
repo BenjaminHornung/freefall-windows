@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from freefall.server.microplanner import (
+    MAX_BATCH_LINES,
     MicroPlannerClient,
     MicroPlanResult,
     check_microplanner_url,
@@ -230,6 +231,98 @@ def test_client_plan_sends_grammar_and_handles_fallback_and_errors() -> None:
             assert res.reason == "timeout"
 
     asyncio.run(_run())
+
+
+def test_check_microplanner_url_rejects_whitespace_control_and_userinfo() -> None:
+    for bad in (
+        "http://127.0.0.1:8783/foo bar",
+        "http://127.0.0.1:8783/foo\tbar",
+        "http://127.0.0.1:8783/\x00",
+        "http://127.0.0.1:8783/\x1fpath",
+    ):
+        with pytest.raises(ValueError, match="whitespace or control"):
+            check_microplanner_url(bad)
+
+    for bad in (
+        "http://user@127.0.0.1:8783",
+        "http://:pass@127.0.0.1:8783",
+        "https://127.0.0.1@example.com:8783",
+    ):
+        with pytest.raises(ValueError, match="user or password"):
+            check_microplanner_url(bad)
+
+
+def test_validate_rejects_non_finite_and_overflowing_confidence() -> None:
+    huge_int = "1" + "0" * 400
+    payloads = [
+        '{"action": "batch", "lines": ["click ui#e12"], "confidence": NaN}',
+        '{"action": "batch", "lines": ["click ui#e12"], "confidence": Infinity}',
+        '{"action": "batch", "lines": ["click ui#e12"], "confidence": -Infinity}',
+        '{"action": "batch", "lines": ["click ui#e12"], "confidence": ' + huge_int + "}",
+    ]
+    for raw in payloads:
+        res = validate_microplanner_output(raw, a11y_tree=SAMPLE_TREE)
+        assert res.action == "escalate_cloud"
+        assert res.lines == []
+        assert res.reason == "parse_error"
+
+
+def test_validate_rejects_empty_non_string_and_multiline_lines() -> None:
+    for lines in (
+        [],
+        [""],
+        [123],
+        ["click ui#e12\nclick ui#e999"],
+        ["click ui#e12\r\nclick ui#e999"],
+    ):
+        raw = json.dumps({"action": "batch", "lines": lines, "confidence": 0.95})
+        res = validate_microplanner_output(raw, a11y_tree=SAMPLE_TREE)
+        assert res.action == "escalate_cloud"
+        assert res.lines == []
+        assert res.reason == "parse_error"
+
+
+def test_validate_batch_line_count_cap() -> None:
+    ok_lines = ["wait_settle"] * MAX_BATCH_LINES
+    ok = validate_microplanner_output(
+        json.dumps({"action": "batch", "lines": ok_lines, "confidence": 0.95}),
+        a11y_tree=SAMPLE_TREE,
+    )
+    assert ok.action == "batch"
+    assert len(ok.lines) == MAX_BATCH_LINES
+
+    too_many = ["wait_settle"] * (MAX_BATCH_LINES + 1)
+    res = validate_microplanner_output(
+        json.dumps({"action": "batch", "lines": too_many, "confidence": 0.95}),
+        a11y_tree=SAMPLE_TREE,
+    )
+    assert res.action == "escalate_cloud"
+    assert res.reason == "parse_error"
+
+
+def test_client_reuses_http_client_and_closes_idempotently_across_loops() -> None:
+    client = MicroPlannerClient("http://127.0.0.1:8783")
+
+    async def _first_loop() -> object:
+        http1 = client._http()
+        assert client._http() is http1
+        await client.close()
+        await client.close()
+        assert client._client is None
+        http2 = client._http()
+        assert http2 is not http1
+        return http2
+
+    http2 = asyncio.run(_first_loop())
+
+    async def _second_loop() -> None:
+        http3 = client._http()
+        assert http3 is not http2
+        await client.close()
+        await client.close()
+        assert client._client is None
+
+    asyncio.run(_second_loop())
 
 
 def test_microplanner_from_env_and_loopback_safety(monkeypatch: pytest.MonkeyPatch) -> None:

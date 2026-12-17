@@ -8,6 +8,7 @@ loopback endpoints; remote endpoints must use `https://`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -28,6 +29,7 @@ log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_MIN_CONFIDENCE = 0.75
 DEFAULT_MAX_TOKENS = 160
+MAX_BATCH_LINES = 32
 
 SYSTEM_PROMPT = (
     "You are Freefall Micro-Planner, a universal, language-agnostic Windows desktop action planner. "
@@ -85,15 +87,20 @@ def check_microplanner_url(url: str) -> str:
     raw = str(url or "").strip().rstrip("/")
     if not raw:
         raise ValueError("empty microplanner url")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(
+            f"microplanner url must not contain whitespace or control characters: {url!r}"
+        )
     try:
         parsed = urlparse(raw)
     except ValueError:
         raise ValueError("invalid microplanner url") from None
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("microplanner url must not carry a user or password")
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"invalid microplanner url scheme {parsed.scheme or 'none'!r}")
-    if parsed.scheme == "http" and not is_loopback(parsed.hostname.lower()):
+    if scheme == "http" and not is_loopback(parsed.hostname.lower()):
         raise ValueError("non-loopback microplanner url must use https://")
     return raw
 
@@ -190,6 +197,20 @@ def _escalate(reason: str, *, confidence: float = 0.0) -> MicroPlanResult:
     )
 
 
+def _finite_confidence(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        conf = float(value)
+    except OverflowError:
+        return None
+    return conf if math.isfinite(conf) else None
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def validate_microplanner_output(
     raw_text: str,
     *,
@@ -197,11 +218,14 @@ def validate_microplanner_output(
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
 ) -> MicroPlanResult:
     """Strictly validate micro-planner JSON output and UI-ID grounding; fail closed on any anomaly."""
+    min_conf_num = _finite_confidence(min_confidence)
+    if min_conf_num is None or min_conf_num < 0.0 or min_conf_num > 1.0:
+        return _escalate("parse_error")
     text = str(raw_text or "").strip()
     if not text:
         return _escalate("parse_error")
     try:
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=_reject_json_constant)
     except Exception:
         return _escalate("parse_error")
 
@@ -217,7 +241,11 @@ def validate_microplanner_output(
         return _escalate("parse_error")
 
     raw_lines = data.get("lines")
-    if not isinstance(raw_lines, list) or not raw_lines:
+    if (
+        not isinstance(raw_lines, list)
+        or not raw_lines
+        or len(raw_lines) > MAX_BATCH_LINES
+    ):
         return _escalate("parse_error")
 
     cleaned_lines: list[str] = []
@@ -226,6 +254,8 @@ def validate_microplanner_output(
             return _escalate("parse_error")
         line = item.strip()
         if not line:
+            return _escalate("parse_error")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
             return _escalate("parse_error")
         parts = line.split(None, 1)
         verb = parts[0]
@@ -240,13 +270,11 @@ def validate_microplanner_output(
                 return _escalate(f"hallucinated_ui_id:{ui_id}")
 
     raw_conf = data.get("confidence")
-    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
-        return _escalate("parse_error")
-    conf = float(raw_conf)
-    if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+    conf = _finite_confidence(raw_conf)
+    if conf is None or conf < 0.0 or conf > 1.0:
         return _escalate("parse_error")
 
-    if conf < float(min_confidence):
+    if conf < min_conf_num:
         return _escalate("low_confidence", confidence=conf)
 
     return MicroPlanResult(
@@ -293,22 +321,31 @@ class MicroPlannerClient:
         self.max_tokens = int(max_tokens)
         self._client = client
         self._owns_client = client is None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
         resolved_grammar = grammar_path or Path(__file__).with_name("batch_grammar.gbnf")
         self._grammar_text = resolved_grammar.read_text(encoding="utf-8")
 
     def _http(self) -> httpx.AsyncClient:
-        if self._client is None:
+        if not self._owns_client:
+            assert self._client is not None
+            return self._client
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._loop is not loop:
+            # httpx pools connections per event loop; never reuse a client across loops.
             self._client = httpx.AsyncClient(timeout=self.timeout_s, trust_env=False)
+            self._loop = loop
         return self._client
 
     async def close(self) -> None:
         if self._owns_client and self._client is not None:
+            client = self._client
+            self._client = None
+            self._loop = None
             try:
-                await self._client.aclose()
+                await client.aclose()
             except Exception:
                 pass
-            self._client = None
 
     async def health(self) -> bool:
         try:

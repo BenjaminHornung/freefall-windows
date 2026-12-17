@@ -126,3 +126,71 @@ def test_stage3_telemetry_and_empty_input():
     res2 = compress_a11y_tree(noisy_raw)
     assert res1.to_dict() == res2.to_dict()
     assert res1.stats.estimated_token_savings_pct > 50.0
+
+
+def test_malformed_boxes_and_ids_fail_closed_without_crashing():
+    huge = 10**400
+    windows = [
+        {"id": ["unhashable"], "title": "Main", "rect": [0, 0, float("nan"), 100]},
+        {"id": ["modal"], "title": "Dialog", "rect": [0, 0, 100, 100], "modal": True},
+    ]
+    elements = [
+        {"id": "k1", "role": "Button", "title": None, "box": [10, 10, 50, 30]},
+        {"id": "nan", "role": "Button", "title": "N", "box": [float("nan"), 0, 10, 10]},
+        {"id": "inf", "role": "Button", "title": "I", "box": [0, float("inf"), 10, 10]},
+        {"id": "huge", "role": "Button", "title": "H", "box": [huge, 0, 10, 10]},
+        {"id": "str", "role": "Button", "title": "S", "box": ["10", 0, 10, 10]},
+        {
+            "id": "m1",
+            "role": "Button",
+            "title": "OK",
+            "box": [20, 20, 40, 20],
+            "window_id": ["unhashable"],
+            "parent_id": {"x": 1},
+        },
+    ]
+    res = compress_a11y_tree(elements, frame_w=200, frame_h=200, windows=windows)
+    assert [e["id"] for e in res.elements] == ["k1", "m1"]
+    assert res.stats.raw_count == 6
+    assert res.stats.ghost_dropped == 4
+    assert res.stats.modal_isolated is True
+
+
+def test_malformed_frame_dimensions_do_not_crash():
+    elements = [{"id": "k", "role": "Button", "title": "OK", "box": [10, 10, 40, 20]}]
+    for frame_w, frame_h in (
+        (float("nan"), 100),
+        ("bad", 100),
+        (0, 0),
+        (None, None),
+    ):
+        res = compress_a11y_tree(elements, frame_w=frame_w, frame_h=frame_h)
+        assert [e["id"] for e in res.elements] == ["k"]
+
+
+def test_deep_and_circular_payloads_do_not_break_telemetry():
+    deep = []
+    cursor = deep
+    for _ in range(4000):
+        nxt = []
+        cursor.append(nxt)
+        cursor = nxt
+
+    circular: dict = {
+        "title": "Loop",
+        "role": "Button",
+        "box": [10, 10, 40, 20],
+        "value": {},
+    }
+    circular["value"]["self"] = circular["value"]
+
+    res_deep = compress_a11y_tree([
+        {"id": "d", "role": "Button", "title": "Deep", "box": [10, 10, 40, 20], "value": deep}
+    ])
+    assert res_deep.stats.raw_count == 1
+    assert res_deep.stats.kept_count == 1
+    assert res_deep.stats.estimated_token_savings_pct == 0.0
+
+    res_cycle = compress_a11y_tree([circular])
+    assert res_cycle.stats.raw_count == 1
+    assert res_cycle.stats.kept_count == 1
