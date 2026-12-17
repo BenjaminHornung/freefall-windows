@@ -6,11 +6,28 @@
 //! notifies waiters the moment a top-level window changes foreground, opens a
 //! modal dialog, appears/disappears, or changes its title.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MENUPOPUPSTART: u32 = 0x0006;
+const EVENT_SYSTEM_MENUPOPUPEND: u32 = 0x0007;
+const EVENT_SYSTEM_DIALOGSTART: u32 = 0x0010;
+const EVENT_SYSTEM_DIALOGEND: u32 = 0x0011;
+const EVENT_OBJECT_CREATE: u32 = 0x8000;
+const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
+
+/// Bounded pending queue so an event storm cannot grow memory without bound.
+const MAX_PENDING_NOTICES: usize = 32;
+/// Identical notices inside this window are coalesced into one push.
+const NOTICE_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinEventNotice {
@@ -36,20 +53,19 @@ pub fn effective_windows_ttl(hook_active: bool) -> Duration {
 
 /// Pure predicate deciding whether a WinEvent belongs to a top-level window
 /// transition we care about, filtering out noisy child-control events.
+///
+/// Kinds match Brain's `UiEpochTracker` structural event vocabulary
+/// (`window_focus`, `dialog_opened`, `dialog_closed`, `dialog_end`,
+/// `window_create`, `window_destroy`) so pushed events advance the UI epoch
+/// without translation. Menu popups reuse the dialog open/close kinds because
+/// they are transient top-level surfaces in the same structural sense.
 pub fn classify_win_event(event: u32, id_object: i32, id_child: i32) -> Option<&'static str> {
-    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
-    const EVENT_SYSTEM_DIALOGSTART: u32 = 0x0010;
-    const EVENT_SYSTEM_DIALOGEND: u32 = 0x0011;
-    const EVENT_OBJECT_CREATE: u32 = 0x8000;
-    const EVENT_OBJECT_DESTROY: u32 = 0x8001;
-    const EVENT_OBJECT_SHOW: u32 = 0x8002;
-    const EVENT_OBJECT_HIDE: u32 = 0x8003;
-    const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
     const OBJID_WINDOW: i32 = 0;
 
     match event {
-        EVENT_SYSTEM_FOREGROUND => Some("foreground"),
-        EVENT_SYSTEM_DIALOGSTART => Some("dialog_start"),
+        EVENT_SYSTEM_FOREGROUND => Some("window_focus"),
+        EVENT_SYSTEM_MENUPOPUPSTART | EVENT_SYSTEM_DIALOGSTART => Some("dialog_opened"),
+        EVENT_SYSTEM_MENUPOPUPEND => Some("dialog_closed"),
         EVENT_SYSTEM_DIALOGEND => Some("dialog_end"),
         EVENT_OBJECT_CREATE if id_object == OBJID_WINDOW && id_child == 0 => Some("window_create"),
         EVENT_OBJECT_DESTROY if id_object == OBJID_WINDOW && id_child == 0 => Some("window_destroy"),
@@ -60,12 +76,27 @@ pub fn classify_win_event(event: u32, id_object: i32, id_child: i32) -> Option<&
     }
 }
 
+/// True for OLE helper-window destroy churn that must not wake waiters or
+/// advance Brain's UI epoch, matching `epoch_guard.py`.
+pub fn is_noisy_ole_window(kind: &str, title: &str) -> bool {
+    kind.eq_ignore_ascii_case("window_destroy")
+        && matches!(
+            title.trim().to_ascii_lowercase().as_str(),
+            "olemainthreadwndname" | "olechannelwnd"
+        )
+}
+
+struct BusState {
+    pending: VecDeque<WinEventNotice>,
+    last_accepted: Option<(WinEventNotice, Instant)>,
+}
+
 /// Shared signal bus fed by `SetWinEventHook` (and tests).
 pub struct WinEventBus {
     generation: AtomicU64,
     active: AtomicBool,
     notify: Notify,
-    latest: Mutex<Option<WinEventNotice>>,
+    state: Mutex<BusState>,
 }
 
 impl WinEventBus {
@@ -74,7 +105,10 @@ impl WinEventBus {
             generation: AtomicU64::new(0),
             active: AtomicBool::new(false),
             notify: Notify::new(),
-            latest: Mutex::new(None),
+            state: Mutex::new(BusState {
+                pending: VecDeque::new(),
+                last_accepted: None,
+            }),
         })
     }
 
@@ -86,17 +120,52 @@ impl WinEventBus {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub fn push(&self, notice: WinEventNotice) {
-        crate::window_find::invalidate_visible_windows_cache();
-        if let Ok(mut slot) = self.latest.lock() {
-            *slot = Some(notice);
+    /// Publishes a notice unless it is OLE noise or a rapid duplicate. Returns
+    /// `true` when the notice was accepted and woke subscribers.
+    pub fn push(&self, notice: WinEventNotice) -> bool {
+        self.push_at(notice, Instant::now())
+    }
+
+    fn push_at(&self, notice: WinEventNotice, now: Instant) -> bool {
+        if is_noisy_ole_window(&notice.kind, &notice.title) {
+            return false;
         }
+        {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if let Some((last, last_at)) = state.last_accepted.as_ref() {
+                if *last == notice
+                    && now.saturating_duration_since(*last_at) < NOTICE_COALESCE_WINDOW
+                {
+                    return false;
+                }
+            }
+            state.last_accepted = Some((notice.clone(), now));
+            if state.pending.len() >= MAX_PENDING_NOTICES {
+                state.pending.pop_front();
+            }
+            state.pending.push_back(notice);
+        }
+        crate::window_find::invalidate_visible_windows_cache();
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.notify.notify_waiters();
+        true
     }
 
     pub fn take_latest(&self) -> Option<WinEventNotice> {
-        self.latest.lock().ok().and_then(|mut slot| slot.take())
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.pending.pop_back())
+    }
+
+    /// Removes and returns every pending notice in arrival order.
+    pub fn drain_pending(&self) -> Vec<WinEventNotice> {
+        self.state
+            .lock()
+            .map(|mut state| state.pending.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// Wait until a new WinEvent arrives after `seen_gen`, or until `timeout`
@@ -191,7 +260,12 @@ impl Drop for WinEventMonitor {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{classify_win_event, WinEventBus, WinEventNotice};
+    use super::{
+        classify_win_event, is_noisy_ole_window, WinEventBus, WinEventNotice,
+        EVENT_SYSTEM_DIALOGEND, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
+    };
     use std::cell::RefCell;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -272,9 +346,15 @@ mod win_impl {
             return;
         }
         // Only track top-level windows (or modal dialogs); ignore child HWNDs.
-        let root = GetAncestor(hwnd, GA_ROOT);
-        if !root.0.is_null() && root != hwnd {
-            return;
+        // Popup menu windows are top-level surfaces too, but keep a bypass in
+        // case a shell menu reports its owner as the root.
+        let is_menu_popup =
+            event == EVENT_SYSTEM_MENUPOPUPSTART || event == EVENT_SYSTEM_MENUPOPUPEND;
+        if !is_menu_popup {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if !root.0.is_null() && root != hwnd {
+                return;
+            }
         }
         // Filter invisible noise on show/create/title events, but always let
         // hide/destroy/dialog_end through so closings invalidate immediately.
@@ -284,6 +364,9 @@ mod win_impl {
             return;
         }
         let (title, exe) = read_window_title_exe(hwnd);
+        if is_noisy_ole_window(kind, &title) {
+            return;
+        }
         if matches!(kind, "title" | "window_create" | "window_show")
             && title.is_empty()
             && exe.is_empty()
@@ -332,15 +415,57 @@ mod win_impl {
                 });
 
                 let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-                let h1 = SetWinEventHook(0x0003, 0x0003, None, Some(win_event_proc), 0, 0, flags);
-                let h2 = SetWinEventHook(0x0010, 0x0011, None, Some(win_event_proc), 0, 0, flags);
-                let h3 = SetWinEventHook(0x8000, 0x8003, None, Some(win_event_proc), 0, 0, flags);
-                let h4 = SetWinEventHook(0x800C, 0x800C, None, Some(win_event_proc), 0, 0, flags);
+                let h1 = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h2 = SetWinEventHook(
+                    EVENT_SYSTEM_DIALOGSTART,
+                    EVENT_SYSTEM_DIALOGEND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h3 = SetWinEventHook(
+                    EVENT_OBJECT_CREATE,
+                    EVENT_OBJECT_HIDE,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h4 = SetWinEventHook(
+                    EVENT_OBJECT_NAMECHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h5 = SetWinEventHook(
+                    EVENT_SYSTEM_MENUPOPUPSTART,
+                    EVENT_SYSTEM_MENUPOPUPEND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
 
                 let any_ok = !h1.is_invalid()
                     || !h2.is_invalid()
                     || !h3.is_invalid()
-                    || !h4.is_invalid();
+                    || !h4.is_invalid()
+                    || !h5.is_invalid();
                 bus.active.store(any_ok, Ordering::Release);
 
                 if any_ok && !stopping.load(Ordering::Acquire) {
@@ -354,7 +479,7 @@ mod win_impl {
                     }
                 }
 
-                for h in [h1, h2, h3, h4] {
+                for h in [h1, h2, h3, h4, h5] {
                     if !h.is_invalid() {
                         let _ = UnhookWinEvent(h);
                     }
@@ -375,9 +500,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_filters_child_noise_and_keeps_window_events() {
-        assert_eq!(classify_win_event(0x0003, 0, 0), Some("foreground"));
-        assert_eq!(classify_win_event(0x0010, 0, 0), Some("dialog_start"));
+    fn classify_maps_menu_and_focus_events_to_brain_epoch_kinds() {
+        assert_eq!(classify_win_event(0x0003, 0, 0), Some("window_focus"));
+        assert_eq!(classify_win_event(0x0006, 0, 0), Some("dialog_opened"));
+        assert_eq!(classify_win_event(0x0007, 0, 0), Some("dialog_closed"));
+        assert_eq!(classify_win_event(0x0010, 0, 0), Some("dialog_opened"));
         assert_eq!(classify_win_event(0x0011, 0, 0), Some("dialog_end"));
         assert_eq!(classify_win_event(0x8002, 0, 0), Some("window_show"));
         assert_eq!(classify_win_event(0x800C, 0, 0), Some("title"));
@@ -385,6 +512,68 @@ mod tests {
         assert_eq!(classify_win_event(0x8002, -4, 0), None);
         assert_eq!(classify_win_event(0x800C, 0, 1), None);
         assert_eq!(classify_win_event(0x800B, 0, 0), None);
+    }
+
+    #[test]
+    fn ole_helper_window_destroy_noise_is_filtered_out() {
+        assert!(is_noisy_ole_window(
+            "window_destroy",
+            "OleMainThreadWndName"
+        ));
+        assert!(is_noisy_ole_window("window_destroy", " OLEChannelWnd "));
+        assert!(!is_noisy_ole_window(
+            "window_destroy",
+            "Zellen formatieren"
+        ));
+        assert!(!is_noisy_ole_window(
+            "window_create",
+            "OleMainThreadWndName"
+        ));
+
+        let bus = WinEventBus::new();
+        let accepted = bus.push(WinEventNotice {
+            kind: "window_destroy".into(),
+            hwnd: 7,
+            title: "OLEChannelWnd".into(),
+            exe: "explorer.exe".into(),
+        });
+        assert!(!accepted);
+        assert_eq!(bus.generation(), 0);
+        assert!(bus.drain_pending().is_empty());
+    }
+
+    #[test]
+    fn bus_coalesces_rapid_duplicates_without_dropping_distinct_events() {
+        let bus = WinEventBus::new();
+        let t0 = Instant::now();
+        let notice = |kind: &str, hwnd: isize| WinEventNotice {
+            kind: kind.into(),
+            hwnd,
+            title: "Format".into(),
+            exe: "EXCEL.EXE".into(),
+        };
+
+        assert!(bus.push_at(notice("dialog_opened", 42), t0));
+        assert!(!bus.push_at(notice("dialog_opened", 42), t0 + Duration::from_millis(10)));
+        assert!(!bus.push_at(notice("dialog_opened", 42), t0 + Duration::from_millis(20)));
+        assert_eq!(bus.generation(), 1);
+        // Once the coalesce window elapsed, the same notice is accepted again.
+        assert!(bus.push_at(
+            notice("dialog_opened", 42),
+            t0 + NOTICE_COALESCE_WINDOW + Duration::from_millis(1)
+        ));
+        // Different kinds are never coalesced against each other.
+        assert!(bus.push_at(
+            notice("dialog_closed", 42),
+            t0 + NOTICE_COALESCE_WINDOW + Duration::from_millis(2)
+        ));
+        assert_eq!(bus.generation(), 3);
+        let drained = bus.drain_pending();
+        assert_eq!(drained.len(), 3);
+        assert_eq!(drained[0].kind, "dialog_opened");
+        assert_eq!(drained[1].kind, "dialog_opened");
+        assert_eq!(drained[2].kind, "dialog_closed");
+        assert!(bus.drain_pending().is_empty());
     }
 
     #[test]

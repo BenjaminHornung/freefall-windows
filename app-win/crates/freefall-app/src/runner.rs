@@ -37,7 +37,7 @@ use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, W
 use freefall_win_sys::ocr::OcrWorker;
 use freefall_win_sys::session::is_session_locked;
 use freefall_win_sys::thread_priority::boost_capture_thread;
-use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor};
+use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor, WinEventNotice};
 use freefall_win_sys::window_find::{
     focus_window, invalidate_visible_windows_cache, launch_app, launch_app_with_options,
     list_visible_windows, list_visible_windows_cached, match_target_window,
@@ -57,6 +57,49 @@ pub const KNOWN_CREDENTIAL_KEYS: &[&str] = &[
     "GEMINI_API_KEY",
     "FREEFALL_DEXTER_KEY",
 ];
+
+trait SessionHandleUiEvent {
+    async fn send_ui_event(&self, notice: &WinEventNotice) -> Result<()>;
+}
+
+impl SessionHandleUiEvent for SessionHandle {
+    /// Pushes a real-time WinEvent notice on the Brain UI event stream. Brain
+    /// consumes `window.event`/`ui.changed` envelopes and advances its
+    /// `UiEpochTracker` for structural kinds.
+    async fn send_ui_event(&self, notice: &WinEventNotice) -> Result<()> {
+        self.send_event(
+            "window.event",
+            json!({
+                "kind": notice.kind,
+                "title": notice.title,
+                "exe": notice.exe,
+            }),
+        )
+        .await
+    }
+}
+
+/// Structural window/dialog/menu transitions that make a cached UIA snapshot
+/// stale immediately, instead of waiting for its TTL to expire.
+fn should_invalidate_uia_cache(kind: &str) -> bool {
+    matches!(
+        kind,
+        "window_focus"
+            | "dialog_opened"
+            | "dialog_closed"
+            | "dialog_end"
+            | "window_create"
+            | "window_destroy"
+            | "window_show"
+            | "window_hide"
+    )
+}
+
+fn invalidate_uia_cache(bg_act: &SharedBgActuator) {
+    if let Ok(bg) = bg_act.lock() {
+        bg.invalidate_cache();
+    }
+}
 
 const GHOST_CURSOR_TTL_MS: u64 = 2600;
 const AX_INK_TTL_MS: u64 = 1200;
@@ -2149,14 +2192,18 @@ pub async fn run_client_session_with_drive_options(
             new_gen = win_event_bus.wait_change(last_win_event_gen, Duration::from_secs(3600)) => {
                 if new_gen != last_win_event_gen {
                     last_win_event_gen = new_gen;
+                    let notices = win_event_bus.drain_pending();
                     if shared_cap.activity.is_active() {
-                        if let Some(notice) = win_event_bus.take_latest() {
-                            let _ = handle
-                                .send_window_event(&notice.kind, &notice.title, &notice.exe)
-                                .await;
+                        let mut invalidate_uia = false;
+                        for notice in notices {
+                            let _ = handle.send_ui_event(&notice).await;
+                            invalidate_uia |= should_invalidate_uia_cache(&notice.kind);
                         }
-                        // Trigger an immediate frame capture on foreground/dialog
-                        // transitions instead of waiting for the next 250 ms tick.
+                        if invalidate_uia {
+                            invalidate_uia_cache(&bg_act);
+                        }
+                        // Trigger an immediate frame capture on foreground/dialog/menu
+                        // transitions instead of waiting for the next capture tick.
                         shared_cap.trigger_now();
                     }
                 }
@@ -2577,7 +2624,18 @@ pub async fn run_client_session_with_drive_options(
                                                     let step = remaining.min(Duration::from_millis(60));
                                                     tokio::select! {
                                                         next_gen = win_event_bus.wait_change(ev_gen, step) => {
-                                                            ev_gen = next_gen;
+                                                            if next_gen != ev_gen {
+                                                                ev_gen = next_gen;
+                                                                let mut invalidate_uia = false;
+                                                                for notice in win_event_bus.drain_pending() {
+                                                                    let _ = handle.send_ui_event(&notice).await;
+                                                                    invalidate_uia |= should_invalidate_uia_cache(&notice.kind);
+                                                                }
+                                                                if invalidate_uia {
+                                                                    invalidate_uia_cache(&bg_act);
+                                                                }
+                                                                shared_cap.trigger_now();
+                                                            }
                                                         }
                                                         _ = shared_cap.wire_notify.notified() => {}
                                                     }
@@ -2639,7 +2697,18 @@ pub async fn run_client_session_with_drive_options(
                                                     let step = remaining.min(Duration::from_millis(50));
                                                     tokio::select! {
                                                         next_gen = win_event_bus.wait_change(ev_gen, step) => {
-                                                            ev_gen = next_gen;
+                                                            if next_gen != ev_gen {
+                                                                ev_gen = next_gen;
+                                                                let mut invalidate_uia = false;
+                                                                for notice in win_event_bus.drain_pending() {
+                                                                    let _ = handle.send_ui_event(&notice).await;
+                                                                    invalidate_uia |= should_invalidate_uia_cache(&notice.kind);
+                                                                }
+                                                                if invalidate_uia {
+                                                                    invalidate_uia_cache(&bg_act);
+                                                                }
+                                                                shared_cap.trigger_now();
+                                                            }
                                                         }
                                                         _ = shared_cap.wire_notify.notified() => {}
                                                     }
@@ -3616,6 +3685,27 @@ mod tests {
             title: title.into(),
             rect: [0, 0, 800, 600],
         }
+    }
+
+    #[test]
+    fn win_event_kinds_invalidate_uia_cache_for_focus_dialog_and_menu_transitions() {
+        for kind in [
+            "window_focus",
+            "dialog_opened",
+            "dialog_closed",
+            "dialog_end",
+            "window_create",
+            "window_destroy",
+            "window_show",
+            "window_hide",
+        ] {
+            assert!(
+                should_invalidate_uia_cache(kind),
+                "{kind:?} must invalidate the stale UIA cache"
+            );
+        }
+        assert!(!should_invalidate_uia_cache("title"));
+        assert!(!should_invalidate_uia_cache("foreground"));
     }
 
     #[test]
