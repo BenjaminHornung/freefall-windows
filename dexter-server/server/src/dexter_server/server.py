@@ -63,6 +63,7 @@ from dexter_server.gpu_slot import (
     SlotBusyError,
     VramBudget,
     VramBudgetError,
+    VramMemory,
     apply_vram_cap,
     device_total_mb,
     resolve_quantize,
@@ -718,34 +719,48 @@ def serve(
             f"a {GROUND_LANE}-only server has no {WEBSOCKET_ROUTE} endpoint; "
             "set --http-port above 0 to serve the ground lane over HTTP"
         )
-    graphs = resolve_cuda_graphs(device, use_cuda_graphs)
     auto_ground = str(ground_model).strip().lower() == AUTO_GROUND_MODEL
     resolved_ground = (
         resolve_ground_model(ground_model) if GROUND_LANE in served else ground_model
     )
-    try:
-        budget = resolve_vram_budget(device, vram_cap_mb, i_accept_vram_risk)
-        quantize = resolve_quantize(device, quantize, budget.total_mb)
-        # The cap only binds a measured card. A ground-only server never loads
-        # the PyTorch dexter lane, so it needs no budget for it.
-        if budget.total_mb is not None:
-            if not ground_only:
-                validate_lane_budget(DEXTER_LANE, DEXTER_MODEL, quantize, budget.cap_mb)
-            if GROUND_LANE in served:
-                validate_lane_budget(
-                    GROUND_LANE, resolved_ground, ground_quantize, budget.cap_mb
-                )
-    except VramBudgetError as error:
-        raise click.ClickException(str(error)) from error
+    llama_ground_only = ground_only and is_llama_ground_model(resolved_ground)
+    if llama_ground_only:
+        # The llama-server child owns the CUDA context and no PyTorch runner
+        # loads in this process, so nothing here may touch torch.cuda.
+        graphs = False
+        try:
+            budget = VramBudget.resolve(
+                None, vram_cap_mb, accept_vram_risk=i_accept_vram_risk
+            )
+            quantize = resolve_quantize(device, quantize, budget.total_mb)
+        except VramBudgetError as error:
+            raise click.ClickException(str(error)) from error
+    else:
+        graphs = resolve_cuda_graphs(device, use_cuda_graphs)
+        try:
+            budget = resolve_vram_budget(device, vram_cap_mb, i_accept_vram_risk)
+            quantize = resolve_quantize(device, quantize, budget.total_mb)
+            # The cap only binds a measured card. A ground-only server never loads
+            # the PyTorch dexter lane, so it needs no budget for it.
+            if budget.total_mb is not None:
+                if not ground_only:
+                    validate_lane_budget(
+                        DEXTER_LANE, DEXTER_MODEL, quantize, budget.cap_mb
+                    )
+                if GROUND_LANE in served:
+                    validate_lane_budget(
+                        GROUND_LANE, resolved_ground, ground_quantize, budget.cap_mb
+                    )
+        except VramBudgetError as error:
+            raise click.ClickException(str(error)) from error
     ground_model = resolved_ground
     # A ground-only server runs the Deixis llama-server child, so it never
     # initializes PyTorch CUDA in the parent; a PyTorch grounder still needs
     # the cap.
-    needs_torch_cap = not (ground_only and is_llama_ground_model(ground_model))
     fraction = (
-        apply_vram_cap(device, budget.cap_mb, budget.total_mb)
-        if needs_torch_cap
-        else None
+        None
+        if llama_ground_only
+        else apply_vram_cap(device, budget.cap_mb, budget.total_mb)
     )
     process_log.info(
         "vram cap: %d MB%s",
@@ -758,6 +773,9 @@ def serve(
         # the ground lane. Otherwise /ws always serves dexter.
         lanes=served if ground_only else (DEXTER_LANE, *served),
         device=device,
+        # A llama-server child keeps its VRAM outside this process, so the
+        # health probe must not initialize PyTorch CUDA to read counters.
+        memory=VramMemory(None) if llama_ground_only else None,
     )
     runner: Runner | None = None
     if not ground_only:
@@ -798,6 +816,13 @@ def serve(
                     HOLO_MODEL,
                 )
                 try:
+                    if llama_ground_only:
+                        # The PyTorch fallback now loads in this process: resolve
+                        # its card budget and graphs before pinning the cap.
+                        budget = resolve_vram_budget(
+                            device, vram_cap_mb, i_accept_vram_risk
+                        )
+                        graphs = resolve_cuda_graphs(device, use_cuda_graphs)
                     if budget.total_mb is not None:
                         validate_lane_budget(
                             GROUND_LANE, HOLO_MODEL, ground_quantize, budget.cap_mb
@@ -806,6 +831,9 @@ def serve(
                     # A ground-only Deixis start skipped the PyTorch cap; the
                     # HOLO fallback runs in-process and must be pinned first.
                     apply_vram_cap(device, budget.cap_mb, budget.total_mb)
+                    if llama_ground_only:
+                        slot.memory = VramMemory(device)
+                        slot.cap_mb = budget.cap_mb
                     ground = load_ground_runner(
                         ground_model, device, ground_quantize, graphs
                     )

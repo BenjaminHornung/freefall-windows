@@ -231,6 +231,54 @@ def test_dexter_and_ground_lanes_still_load_both_runners(monkeypatch):
     assert len(ground.requests) == 1
 
 
+def test_ground_only_deixis_boot_never_touches_torch_cuda(monkeypatch):
+    import torch
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "PyTorch CUDA must not be initialized for ground-only llama lane!"
+        )
+
+    monkeypatch.setattr(torch.cuda, "is_available", forbidden)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", forbidden)
+    ground = FakeGroundRunner()
+    loads: list[tuple] = []
+    monkeypatch.setattr(
+        cli,
+        "load_ground_runner",
+        lambda model, device, quantize, graphs: loads.append(
+            (model, device, quantize, graphs)
+        )
+        or ground,
+    )
+    captured = capture_serve(monkeypatch, probe=True)
+
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "1",
+            "--device",
+            "auto",
+            "--lanes",
+            "ground",
+            "--ground-model",
+            "deixis-0.8b",
+            "--http-port",
+            str(free_port()),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert loads == [("deixis-0.8b", "auto", "none", False)]
+    assert captured["http"]["health"]["ok"] is True
+    assert captured["http"]["health"]["vram"]["reserved_mb"] == 0.0
+    assert captured["http"]["ground"]["found"] is True
+
+
 def test_holo_fallback_after_deixis_failure_applies_vram_cap_first(monkeypatch):
     events: list[str] = []
     ground = FakeGroundRunner()
