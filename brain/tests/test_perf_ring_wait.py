@@ -44,7 +44,13 @@ def test_push_wakes_the_waiter_without_waiting_for_a_poll_tick():
         return readings
 
     readings = asyncio.run(run())
-    assert max(readings) < 5.0, f"wake latency ms: {[round(r, 2) for r in readings]}"
+    ordered = sorted(readings)
+    median_ms = ordered[len(ordered) // 2]
+    p75_ms = ordered[(len(ordered) * 3) // 4]
+    # A 15.6 ms poll loop yields median ~7.8 ms / p75 ~11.7 ms; checking median
+    # and p75 catches poll regressions tightly without flaking on one Windows
+    # scheduler preemption spike during full-suite runs.
+    assert median_ms < 2.5 and p75_ms < 5.0, f"wake latency ms: {[round(r, 2) for r in readings]}"
 
 
 def test_push_sets_the_registered_waiter_event():
