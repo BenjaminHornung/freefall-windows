@@ -161,6 +161,104 @@ def _action_ok(result) -> bool:
     return True
 
 
+_DIRTY_STEP_TOKENS = (
+    "denied",
+    "error",
+    "failed",
+    "busy",
+    "aborted",
+    "veto",
+    "skipped",
+    "interrupted",
+    "blocked",
+)
+
+
+def _act_step_ok(item) -> bool:
+    """Return True only for an explicitly clean act step result."""
+    if isinstance(item, dict):
+        if item.get("ok") is False:
+            return False
+        if item.get("aborted"):
+            return False
+        error = item.get("error")
+        if isinstance(error, str) and error.strip():
+            return False
+        for key in ("denied", "veto", "blocked"):
+            if item.get(key):
+                return False
+        outcome = str(item.get("status") or item.get("verdict") or "").strip().lower()
+        if outcome and any(token in outcome for token in _DIRTY_STEP_TOKENS):
+            return False
+        return bool(item.get("ok", True))
+    text = str(item or "").lower()
+    return not any(token in text for token in _DIRTY_STEP_TOKENS)
+
+
+def _act_batch_results_clean(results, expected_count: int) -> bool:
+    if expected_count < 2:
+        return False
+    if not isinstance(results, (list, tuple)):
+        return False
+    if len(results) < expected_count:
+        return False
+    tail = results[-expected_count:]
+    return all(_act_step_ok(item) for item in tail)
+
+
+def _verify_blocked(verify_out) -> bool:
+    if not isinstance(verify_out, dict):
+        return False
+    vt = verify_out.get("visual_transition")
+    if isinstance(vt, dict) and str(vt.get("verdict") or "").strip().upper() == "VETO":
+        return True
+    candid = verify_out.get("candid_blocked")
+    if isinstance(candid, dict) and bool(candid.get("blocked")):
+        return True
+    return False
+
+
+def _bound_step_to_line(step) -> str:
+    """Render a bound macro step into an executable command line."""
+    if not isinstance(step, dict):
+        return ""
+    line = str(step.get("line") or "").strip()
+    if line:
+        return line
+    action = str(step.get("action") or "").strip().lower()
+    if not action:
+        return ""
+    target = step.get("target")
+    text = step.get("text")
+    if action == "type":
+        if target is not None and text is not None:
+            return f"type {str(target).strip()} {json.dumps(str(text))}"
+        if text is not None:
+            return f"type {json.dumps(str(text))}"
+    if action == "click" and target is not None:
+        return f"click {str(target).strip()}"
+    if action in ("click", "double", "move") and "x" in step and "y" in step:
+        return f"{action} {step['x']} {step['y']}"
+    if action in ("press", "hold", "release"):
+        keys = step.get("keys")
+        if keys is None:
+            keys = step.get("key")
+        if isinstance(keys, (list, tuple)):
+            key_text = "+".join(str(k) for k in keys)
+        else:
+            key_text = str(keys or "")
+        return f"{action} {key_text}".strip()
+    if action == "wait" and step.get("ms") is not None:
+        return f"wait {int(step['ms'])}"
+    if action in ("say", "done", "note", "point", "clipboard", "focus") and text is not None:
+        return f"{action} {json.dumps(str(text))}"
+    if target is not None:
+        return f"{action} {str(target).strip()}"
+    if text is not None:
+        return f"{action} {json.dumps(str(text))}"
+    return ""
+
+
 def _compact_json(value) -> str:
     """Whitespace-free JSON for text the model reads."""
     return json.dumps(value, separators=(",", ":"))
@@ -640,6 +738,62 @@ class Session:
 
     def record_voice_utterance(self, text: str, *, ok: bool = True) -> dict:
         return self.record_activity("voice", "utterance", text[:500], ok=ok)
+
+    def _echopath_store(self):
+        if self._echopath is None:
+            from pathlib import Path
+
+            from .echopath import EchoPathStore
+
+            self._echopath = EchoPathStore(Path(self.cfg.runs_dir) / "echopath_macros.json")
+        return self._echopath
+
+    def _maybe_record_echopath_batch(
+        self,
+        *,
+        lines: list[str],
+        results,
+        args: dict,
+        verify_out=None,
+    ) -> None:
+        """Learn clean verified multi-step act batches without affecting act."""
+        try:
+            if self.mode == "dry-run":
+                return
+            if bool(args.get("background", False)):
+                return
+            if bool(args.get("_skip_echopath_record", False)):
+                return
+            cleaned = [str(ln or "").strip() for ln in (lines or [])]
+            semantic_count = sum(1 for ln in cleaned if ln)
+            if semantic_count < 2:
+                return
+            if _verify_blocked(verify_out):
+                return
+            if not _act_batch_results_clean(results, len(cleaned)):
+                return
+            goal_tag = str(args.get("goal_tag") or args.get("goal") or "").strip()
+            process_name = str(
+                getattr(self._epoch_tracker, "foreground_exe", "")
+                or args.get("process_name")
+                or self.target_app
+                or ""
+            ).strip()
+            if not process_name and not goal_tag:
+                return
+            window_title = str(
+                getattr(self._epoch_tracker, "foreground_title", "")
+                or args.get("window_title")
+                or ""
+            ).strip()
+            self._echopath_store().record_verified_batch(
+                process_name=process_name,
+                window_title=window_title,
+                lines=cleaned,
+                goal_tag=goal_tag,
+            )
+        except Exception:
+            pass
 
     def _record_action(
         self,
@@ -3408,6 +3562,9 @@ class Session:
                 timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
                 steering = self.consume_steering()
                 if not return_frame and not verify_inline:
+                    self._maybe_record_echopath_batch(
+                        lines=lines, results=results, args=args
+                    )
                     if steering:
                         timings["total_ms"] = self._elapsed_ms(t_total)
                         return dict(results=results, steering=steering, timings=timings)
@@ -3468,6 +3625,12 @@ class Session:
                         )
                 if steering:
                     out["steering"] = steering
+                self._maybe_record_echopath_batch(
+                    lines=lines,
+                    results=results,
+                    args=args,
+                    verify_out=out.get("verify") if verify_inline else None,
+                )
                 timings["total_ms"] = self._elapsed_ms(t_total)
                 out["timings"] = timings
                 return out
@@ -3718,8 +3881,13 @@ class Session:
                     return {"jpeg": b64}
                 raise ValueError(f"unknown browser op {sub!r}")
             case "office":
+                from . import office_com
+
                 sub = str(args.get("subop") or "excel_inspect")
-                if self.mode == "dry-run" and sub in {"excel_write_range", "excel_format_table"}:
+                mutating_ops = getattr(office_com, "MUTATING_OFFICE_OPS", None)
+                if mutating_ops is None:
+                    mutating_ops = frozenset({"excel_write_range", "excel_format_table"})
+                if self.mode == "dry-run" and sub in mutating_ops:
                     return {
                         "ok": False,
                         "op": sub,
@@ -3733,12 +3901,9 @@ class Session:
                 }
                 return await asyncio.to_thread(self._office_com.execute, sub, **call_kwargs)
             case "macro":
-                from pathlib import Path
-                from .echopath import EchoPathStore, WorkflowMacro, bind_params
+                from .echopath import WorkflowMacro, bind_params, replay_macro
 
-                if self._echopath is None:
-                    self._echopath = EchoPathStore(Path(self.cfg.runs_dir) / "echopath_macros.json")
-                store = self._echopath
+                store = self._echopath_store()
                 sub = str(args.get("subop") or "list")
                 if sub == "list":
                     return {"ok": True, "macros": [m.to_dict() for m in store.list_macros()]}
@@ -3752,11 +3917,11 @@ class Session:
                     raw_macro = args.get("macro")
                     if not isinstance(raw_macro, dict) or not raw_macro.get("macro_id"):
                         return {"ok": False, "error": "macro dict with macro_id is required"}
-                    saved = store.save_macro(WorkflowMacro.from_dict(raw_macro))
+                    saved = store.upsert(WorkflowMacro.from_dict(raw_macro))
                     return {"ok": True, "macro": saved.to_dict()}
                 if sub == "replay":
                     macro_id = str(args.get("macro_id") or "")
-                    macro = store.get_macro(macro_id)
+                    macro = store.get(macro_id)
                     if macro is None:
                         return {"ok": False, "error": f"unknown macro_id {macro_id!r}"}
                     if macro.lifecycle == "quarantined":
@@ -3769,10 +3934,16 @@ class Session:
                     ]
                     if not lines:
                         return {"ok": False, "error": "macro has no executable line steps"}
-                    act_res = await self._call("act", lines=lines, verify_inline=True)
+                    act_res = await self._call(
+                        "act",
+                        lines=lines,
+                        verify_inline=True,
+                        _skip_echopath_record=True,
+                    )
+                    results = act_res.get("results") if isinstance(act_res, dict) else act_res
                     ok = not any(
                         "error" in str(r).lower() or "denied" in str(r).lower()
-                        for r in (act_res.get("results") if isinstance(act_res, dict) else act_res)
+                        for r in (results or [])
                     )
                     updated = store.record_outcome(macro_id, ok)
                     return {
@@ -3781,6 +3952,120 @@ class Session:
                         "lifecycle": updated.lifecycle,
                         "llm_calls": 0,
                         "result": act_res,
+                    }
+                if sub == "auto_replay":
+                    goal = str(args.get("goal") or args.get("name") or "").strip()
+                    params = dict(args.get("params") or {})
+                    process_name = str(
+                        args.get("process_name")
+                        or getattr(self._epoch_tracker, "foreground_exe", "")
+                        or self.target_app
+                        or ""
+                    ).strip()
+                    window_title = str(
+                        args.get("window_title")
+                        or getattr(self._epoch_tracker, "foreground_title", "")
+                        or ""
+                    ).strip()
+                    raw_elements = await self.ax_query() or []
+                    compact_elements = format_ui_tree_compact(raw_elements)
+                    available_ui_ids: set[str] = set()
+                    available_labels: set[str] = set()
+                    for element in [*raw_elements, *compact_elements]:
+                        if not isinstance(element, dict):
+                            continue
+                        for key in ("automation_id", "id"):
+                            value = str(element.get(key) or "").strip()
+                            if value:
+                                available_ui_ids.add(value)
+                        for key in ("title", "name", "label"):
+                            value = str(element.get(key) or "").strip()
+                            if value:
+                                available_labels.add(value)
+                    macro = store.find_verified_match(
+                        process_name=process_name,
+                        window_title=window_title,
+                        goal=goal,
+                        available_ui_ids=available_ui_ids,
+                        available_labels=available_labels,
+                    )
+                    if macro is None:
+                        return {
+                            "ok": True,
+                            "matched": False,
+                            "replayed": False,
+                            "reason": "no verified macro matched",
+                        }
+                    bound = bind_params(macro, params)
+                    lines = [_bound_step_to_line(step) for step in bound]
+                    if not lines or any(not line for line in lines):
+                        return {
+                            "ok": False,
+                            "matched": True,
+                            "replayed": False,
+                            "macro_id": macro.macro_id,
+                            "reason": "macro has no executable line steps",
+                        }
+                    act_args: dict = {
+                        "lines": lines,
+                        "_skip_echopath_record": True,
+                    }
+                    epoch = getattr(self._epoch_tracker, "epoch", None)
+                    if isinstance(epoch, int):
+                        act_args["base_epoch"] = epoch
+                    if args.get("verify_inline") is not None:
+                        act_args["verify_inline"] = bool(args.get("verify_inline"))
+                    act_res = await self.call("act", **act_args)
+                    raw_results = (
+                        act_res.get("results") if isinstance(act_res, dict) else act_res
+                    )
+                    aborted = isinstance(act_res, dict) and (
+                        bool(act_res.get("aborted")) or act_res.get("ok") is False
+                    )
+                    if isinstance(raw_results, (list, tuple)) and len(raw_results) >= len(lines):
+                        relevant_results = list(raw_results[-len(lines) :])
+                    elif isinstance(raw_results, (list, tuple)):
+                        relevant_results = list(raw_results)
+                    else:
+                        relevant_results = []
+                    step_results: list[dict] = []
+                    for index in range(len(lines)):
+                        if aborted:
+                            step_results.append(
+                                {
+                                    "ok": False,
+                                    "error": str(act_res.get("aborted") or "aborted"),
+                                }
+                            )
+                        elif index < len(relevant_results):
+                            item = relevant_results[index]
+                            if isinstance(item, dict):
+                                step_results.append(item)
+                            else:
+                                step_results.append({"ok": _act_step_ok(item)})
+                        else:
+                            step_results.append({"ok": False, "error": "missing step result"})
+                    cursor = {"index": 0}
+
+                    def _executor(_step: dict):
+                        index = cursor["index"]
+                        cursor["index"] += 1
+                        if index < len(step_results):
+                            return step_results[index]
+                        return {"ok": False, "error": "missing step result"}
+
+                    replay_out = replay_macro(macro, params, _executor)
+                    passed = bool(replay_out.get("ok")) and not aborted
+                    if isinstance(act_res, dict) and _verify_blocked(act_res.get("verify")):
+                        passed = False
+                    store.record_outcome(macro.macro_id, passed)
+                    return {
+                        "ok": True,
+                        "matched": True,
+                        "replayed": True,
+                        "macro_id": macro.macro_id,
+                        "passed": passed,
+                        "steps": int(replay_out.get("steps_executed", len(lines))),
                     }
                 raise ValueError(f"unknown macro op {sub!r}")
             case "plan":
