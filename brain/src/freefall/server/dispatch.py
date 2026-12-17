@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import math
 import sys
 import uuid
 from dataclasses import dataclass
@@ -44,12 +45,177 @@ def _center(el: dict) -> tuple[int, int] | None:
     return round(x + w / 2), round(y + h / 2)
 
 
-def _match_ui(elements: list[dict], needle: str, *, target_id: str | None = None) -> dict | None:
-    return _match_ui_detailed(elements, needle, target_id=target_id)[0]
+_UI_ROLE_PRIORITY: dict[str, int] = {
+    # Tier 3: Ribbon tabs, menu items, split dropdowns
+    "tabitem": 3,
+    "menuitem": 3,
+    "splitbutton": 3,
+    # Tier 2: Form inputs and navigation links
+    "combobox": 2,
+    "checkbox": 2,
+    "radiobutton": 2,
+    "edit": 2,
+    "hyperlink": 2,
+    # Tier 1: General clickable/selectable controls
+    "button": 1,
+    "listitem": 1,
+    "treeitem": 1,
+    "slider": 1,
+    # Tier 0: Passive/container roles (unknown/empty also default to 0)
+    "text": 0,
+    "group": 0,
+    "pane": 0,
+    "window": 0,
+    "document": 0,
+}
+_UI_TOP_BAND_RATIO = 0.35
+_UI_BOTTOM_BAND_RATIO = 0.85
+_UI_DEFAULT_REF_HEIGHT = 1080.0
+
+
+def _finite_float(val: object) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _frame_height(frame) -> int | None:
+    if frame is None:
+        return None
+    try:
+        height = int(frame.height)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return height if height > 0 else None
+
+
+def _normalize_ui_role(role: object) -> str:
+    raw = str(role or "").strip().lower()
+    if raw.startswith("ax"):
+        raw = raw[2:]
+    if raw.endswith("control"):
+        raw = raw[:-7]
+    return raw
+
+
+def _ui_role_score(el: dict) -> int:
+    return _UI_ROLE_PRIORITY.get(_normalize_ui_role(el.get("role")), 0)
+
+
+def _element_vertical_span(el: dict) -> tuple[float, float] | None:
+    """Return ``(center_y, bottom_y)`` from ``box`` ([x, y, w, h]) or flat ``y``/``h``."""
+    raw_box = el.get("box")
+    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+        y = _finite_float(raw_box[1])
+        h = _finite_float(raw_box[3])
+        if y is None or h is None:
+            return None
+        h = max(0.0, h)
+        return y + h / 2.0, y + h
+    y = _finite_float(el.get("y"))
+    if y is None:
+        return None
+    h = _finite_float(el.get("h"))
+    h = max(0.0, h) if h is not None else 0.0
+    return y + h / 2.0, y + h
+
+
+def _infer_reference_height(
+    elements: list[dict], *, frame_h: int | float | None = None
+) -> float:
+    explicit = _finite_float(frame_h)
+    if explicit is not None and explicit > 0:
+        return explicit
+    max_bottom = 0.0
+    for el in elements:
+        if not isinstance(el, dict):
+            continue
+        span = _element_vertical_span(el)
+        if span is not None and span[1] > max_bottom:
+            max_bottom = span[1]
+    return max_bottom if max_bottom > 0 else _UI_DEFAULT_REF_HEIGHT
+
+
+def _ui_region_score(el: dict, ref_h: float) -> int:
+    if ref_h <= 0:
+        return 0
+    span = _element_vertical_span(el)
+    if span is None:
+        return 0
+    center_y = span[0]
+    if center_y <= _UI_TOP_BAND_RATIO * ref_h:
+        return 1
+    if center_y >= _UI_BOTTOM_BAND_RATIO * ref_h:
+        return -1
+    return 0
+
+
+def _ui_title_match_rank(el: dict, needle: str | None) -> int:
+    if not needle:
+        return 0
+    title = str(el.get("title") or "").strip().lower()
+    if title == needle:
+        return 2
+    if needle in title:
+        return 1
+    return 0
+
+
+def _score_ui_candidate(
+    el: dict, *, ref_h: float, needle: str | None = None
+) -> tuple[int, int, int]:
+    return (
+        _ui_title_match_rank(el, needle),
+        _ui_role_score(el),
+        _ui_region_score(el, ref_h),
+    )
+
+
+def _disambiguate_ui_candidates(
+    candidates: list[dict],
+    *,
+    frame_h: int | float | None = None,
+    needle: str | None = None,
+) -> dict | None:
+    """Pick the unique highest-scoring UIA candidate, or ``None`` on a tie."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    ref_h = _infer_reference_height(candidates, frame_h=frame_h)
+    norm_needle = needle.strip().lower() if needle else None
+    scored = [
+        (_score_ui_candidate(el, ref_h=ref_h, needle=norm_needle), el)
+        for el in candidates
+    ]
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if scored[0][0] > scored[1][0]:
+        return scored[0][1]
+    return None
+
+
+def _match_ui(
+    elements: list[dict],
+    needle: str,
+    *,
+    target_id: str | None = None,
+    frame_h: int | None = None,
+) -> dict | None:
+    return _match_ui_detailed(
+        elements, needle, target_id=target_id, frame_h=frame_h
+    )[0]
 
 
 def _match_ui_detailed(
-    elements: list[dict], needle: str, *, target_id: str | None = None
+    elements: list[dict],
+    needle: str,
+    *,
+    target_id: str | None = None,
+    frame_h: int | None = None,
 ) -> tuple[dict | None, str | None, str]:
     needle = needle.strip().lower()
     if target_id is not None:
@@ -60,6 +226,7 @@ def _match_ui_detailed(
         return None, "not_found", f"no UIA element with id {target_id!r}"
     if not needle:
         return None, "not_found", "empty UIA needle"
+    ref_h = _infer_reference_height(elements, frame_h=frame_h)
     exact: list[dict] = []
     for el in elements:
         for field in ("title", "value", "description", "id"):
@@ -69,6 +236,9 @@ def _match_ui_detailed(
     if len(exact) == 1:
         return exact[0], None, ""
     if len(exact) > 1:
+        winner = _disambiguate_ui_candidates(exact, frame_h=ref_h, needle=needle)
+        if winner is not None:
+            return winner, None, ""
         return None, "ambiguous", f"{len(exact)} UIA elements match {needle!r}"
     partial: list[dict] = []
     for el in elements:
@@ -79,6 +249,9 @@ def _match_ui_detailed(
     if len(partial) == 1:
         return partial[0], None, ""
     if len(partial) > 1:
+        winner = _disambiguate_ui_candidates(partial, frame_h=ref_h, needle=needle)
+        if winner is not None:
+            return winner, None, ""
         return None, "ambiguous", f"{len(partial)} UIA elements contain {needle!r}"
     return None, "not_found", f"no UIA element matches {needle!r}"
 
@@ -255,7 +428,10 @@ async def _lookup_strategy(
         elements = await session.ax_query() or []
         target_id = target_value.value if target_value.kind == "ui_id" else None
         el, reason, detail = _match_ui_detailed(
-            elements, "" if target_id else target_value.value, target_id=target_id
+            elements,
+            "" if target_id else target_value.value,
+            target_id=target_id,
+            frame_h=_frame_height(frame),
         )
         if el is None:
             return SemanticLookup(None, reason or "not_found", detail)
@@ -346,7 +522,12 @@ async def _expect_matches(session, target_value, *, ocr: bool = True, visual: bo
         elements = await session.ax_query() or []
         if target_value.kind == "ui_id":
             return _match_ui(elements, "", target_id=target_value.value) is not None
-        return _match_ui(elements, needle) is not None
+        frame = None
+        try:
+            frame = session.ring.newest()
+        except Exception:
+            frame = None
+        return _match_ui(elements, needle, frame_h=_frame_height(frame)) is not None
     if target_value.kind == "text":
         if not ocr:
             return False  # an unchanged frame cannot read differently
