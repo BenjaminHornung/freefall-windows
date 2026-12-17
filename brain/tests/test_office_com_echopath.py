@@ -324,6 +324,116 @@ def test_echopath_replay_bounded_repair_and_lifecycle_governance(tmp_path: Path)
     ) == []
 
 
+def test_echopath_record_verified_batch_creates_candidate_and_promotes_on_second_pass(tmp_path: Path):
+    store_path = tmp_path / "macros.json"
+    store = EchoPathStore(store_path)
+    lines = [
+        'click ui:"Search"',
+        'type ui#SearchBox "ACME"',
+        'click ui#ApplyBtn',
+    ]
+
+    first = store.record_verified_batch(
+        process_name="EXCEL.EXE",
+        window_title="Invoices_2026.xlsx",
+        lines=lines,
+        goal_tag="Filter Invoices",
+        uia_selectors=["ui#SearchBox", "Apply"],
+    )
+    assert first is not None
+    assert first.lifecycle == "candidate"
+    assert first.success_count == 1
+    assert len(first.steps) == 3
+
+    second = store.record_verified_batch(
+        process_name="EXCEL.EXE",
+        window_title="Invoices_2026.xlsx",
+        lines=lines,
+        goal_tag="Filter Invoices",
+        uia_selectors=["ui#SearchBox", "Apply"],
+    )
+    assert second is not None
+    assert second.macro_id == first.macro_id
+    assert second.lifecycle == "verified"
+    assert second.success_count == 2
+
+    reloaded = EchoPathStore(store_path)
+    matched = reloaded.match(
+        "EXCEL.EXE",
+        "Invoices_2026.xlsx - Excel",
+        [
+            {"role": "Edit", "name": "Search", "automation_id": "SearchBox"},
+            {"role": "Button", "name": "Apply", "automation_id": "ApplyBtn"},
+        ],
+    )
+    assert len(matched) == 1
+    assert matched[0].lifecycle == "verified"
+
+
+def test_echopath_record_verified_batch_refuses_single_step_and_secrets(tmp_path: Path):
+    store_path = tmp_path / "macros.json"
+    store = EchoPathStore(store_path)
+
+    assert (
+        store.record_verified_batch(
+            process_name="notepad.exe",
+            window_title="Untitled - Notepad",
+            lines=['click ui:"File"'],
+        )
+        is None
+    )
+    assert (
+        store.record_verified_batch(
+            process_name="notepad.exe",
+            window_title="Untitled - Notepad",
+            lines=[
+                'click ui:"Editor"',
+                'type "sk-proj-secret1234567890"',
+            ],
+        )
+        is None
+    )
+    assert (
+        store.record_verified_batch(
+            process_name="notepad.exe",
+            window_title="Untitled - Notepad",
+            lines=[
+                'click ui:"Editor"',
+                "type Bearer abcdef123456",
+            ],
+        )
+        is None
+    )
+    assert (
+        store.record_verified_batch(
+            process_name="notepad.exe",
+            window_title="Untitled - Notepad",
+            lines=[
+                'click ui:"Editor"',
+                "type password=MySecretValue",
+            ],
+        )
+        is None
+    )
+    assert store.list_macros() == []
+    assert not store_path.exists()
+
+
+def test_echopath_record_verified_batch_refuses_raw_pixel_clicks(tmp_path: Path):
+    store = EchoPathStore(tmp_path / "macros.json")
+
+    res = store.record_verified_batch(
+        process_name="mspaint.exe",
+        window_title="Untitled - Paint",
+        lines=[
+            "click 123 456",
+            'press enter',
+        ],
+    )
+    assert res is None
+    assert store.list_macros() == []
+
+
 # ---------------------------------------------------------------------------
 # Trace exporter tests
 # ---------------------------------------------------------------------------
