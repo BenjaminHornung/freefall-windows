@@ -8,6 +8,7 @@ Start or stop the local split-GPU Freefall model stack on Windows:
 param(
     [ValidateSet("start", "stop", "status")]
     [string]$Action = "start",
+    [int]$DexterWsPort = 8770,
     [int]$DexterPort = 8771,
     [int]$VerifierPort = 8782,
     [int]$MicroPlannerPort = 8082
@@ -20,7 +21,7 @@ $PidFile = Join-Path $LogDir "local-models.pids.json"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 $LlamaVulkan = "C:\IFI_SourceCode\Utils\llama-cpp-vulkan\llama-server.exe"
-$DexterPython = Join-Path $RepoRoot "dexter-server\server\.venv\Scripts\python.exe"
+$DexterExe = Join-Path $RepoRoot "dexter-server\server\.venv\Scripts\dexter-server.exe"
 $D1Model = "C:\IFI_SourceCode\models\d1-2b\d1-2B-Q8_0.gguf"
 $D1Mmproj = "C:\IFI_SourceCode\models\d1-2b\mmproj-d1-2B-F16.gguf"
 $MpModel = "C:\IFI_SourceCode\models\microplanner-v4\microplanner-v4-sft-Q6_K.gguf"
@@ -53,7 +54,7 @@ if ($Action -eq "stop") {
 
 if ($Action -eq "status") {
     [PSCustomObject]@{
-        dexter_grounder_8771 = Test-HttpHealth "http://127.0.0.1:$DexterPort/health"
+        dexter_grounder_8771 = Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health"
         d1_verifier_8782     = Test-HttpHealth "http://127.0.0.1:$VerifierPort/health"
         microplanner_8082    = Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health"
     } | Format-List
@@ -102,16 +103,17 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
     Write-Host "Micro-Planner v4 already healthy on :$MicroPlannerPort"
 }
 
-if (-not (Test-HttpHealth "http://127.0.0.1:$DexterPort/health")) {
+if (-not (Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health")) {
     $dArgs = @(
-        "-m", "dexter_server",
+        "serve",
         "--host", "127.0.0.1",
-        "--port", "$DexterPort",
+        "--port", "$DexterWsPort",
+        "--http-port", "$DexterPort",
         "--lanes", "ground",
         "--ground-model", "deixis-0.8b",
         "--device", "cuda:0"
     )
-    $p = Start-Process -FilePath $DexterPython -ArgumentList $dArgs `
+    $p = Start-Process -FilePath $DexterExe -ArgumentList $dArgs `
         -WorkingDirectory (Join-Path $RepoRoot "dexter-server\server") -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $LogDir "dexter-server.out.log") `
         -RedirectStandardError (Join-Path $LogDir "dexter-server.err.log") -PassThru
@@ -129,7 +131,7 @@ $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Date) -lt $deadline) {
     $okV = Test-HttpHealth "http://127.0.0.1:$VerifierPort/health"
     $okM = Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health"
-    $okD = Test-HttpHealth "http://127.0.0.1:$DexterPort/health"
+    $okD = Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health"
     if ($okV -and $okM -and $okD) {
         Write-Host "ALL 3 LOCAL MODEL SERVERS HEALTHY!"
         Write-Host "  FREEFALL_GROUND_URL=http://127.0.0.1:$DexterPort"
