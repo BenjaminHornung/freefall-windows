@@ -1,12 +1,13 @@
 use crate::protocol::OcrLine;
 
+fn is_trim_punctuation(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(c, '“' | '”' | '‘' | '’' | '«' | '»' | '—' | '–' | '…')
+}
+
 fn ocr_tokens(text: &str) -> Vec<String> {
     text.split_whitespace()
-        .map(|token| {
-            token
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
+        .map(|token| token.trim_matches(is_trim_punctuation).to_lowercase())
         .filter(|token| !token.is_empty())
         .collect()
 }
@@ -18,23 +19,32 @@ fn ocr_tokens(text: &str) -> Vec<String> {
 /// `line.words` and the rect is the exact union box of the matched words.
 pub fn match_word_span(line: &OcrLine, needle: &str) -> Option<(usize, usize, [i32; 4])> {
     let needle_tokens = ocr_tokens(needle);
-    if needle_tokens.is_empty() || line.words.len() < needle_tokens.len() {
+    if needle_tokens.is_empty() {
         return None;
     }
-    let word_tokens: Vec<String> = line
-        .words
-        .iter()
-        .map(|word| ocr_tokens(&word.text).join(" "))
-        .collect();
-    for start in 0..=(line.words.len() - needle_tokens.len()) {
-        let end = start + needle_tokens.len();
-        let matches = word_tokens[start..end]
+    // Flatten each word into its normalized tokens while remembering the
+    // owning word index, so a single OcrWord containing several tokens still
+    // participates in contiguous phrase matching.
+    let mut flat: Vec<(usize, String)> = Vec::new();
+    for (word_index, word) in line.words.iter().enumerate() {
+        for token in ocr_tokens(&word.text) {
+            flat.push((word_index, token));
+        }
+    }
+    if flat.len() < needle_tokens.len() {
+        return None;
+    }
+    for start_token in 0..=(flat.len() - needle_tokens.len()) {
+        let window = &flat[start_token..start_token + needle_tokens.len()];
+        let matches = window
             .iter()
             .zip(&needle_tokens)
-            .all(|(word, needle)| word == needle);
+            .all(|((_, token), needle)| token == needle);
         if !matches {
             continue;
         }
+        let start = window.first()?.0;
+        let end = window.last()?.0 + 1;
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
@@ -307,5 +317,56 @@ mod tests {
         // Patch-local words must be translated just like the line box.
         assert_eq!(hits[0].rect, [500, 400, 160, 24]);
         assert_eq!(hits[0].center(), [580, 412]);
+    }
+
+    #[test]
+    fn ocr_word_matching_preserves_decomposed_accents_and_flattens_multi_token_words() {
+        use crate::protocol::OcrWord;
+
+        let line = OcrLine {
+            text: "Cafe\u{0301} menu Apply Changes".into(),
+            x: 0,
+            y: 0,
+            w: 130,
+            h: 20,
+            words: vec![
+                OcrWord {
+                    text: "«Cafe\u{0301}»".into(),
+                    x: 0,
+                    y: 0,
+                    w: 40,
+                    h: 20,
+                },
+                OcrWord {
+                    text: "Apply Changes".into(),
+                    x: 50,
+                    y: 0,
+                    w: 80,
+                    h: 20,
+                },
+            ],
+        };
+
+        // Decomposed accent (e + combining acute) must survive punctuation trimming.
+        assert_eq!(
+            match_word_span(&line, "cafe\u{0301}"),
+            Some((0, 1, [0, 0, 40, 20]))
+        );
+        // Whitespace inside a single OcrWord flattens into separate tokens.
+        assert_eq!(
+            match_word_span(&line, "apply"),
+            Some((1, 2, [50, 0, 80, 20]))
+        );
+        assert_eq!(
+            match_word_span(&line, "apply changes"),
+            Some((1, 2, [50, 0, 80, 20]))
+        );
+        // Phrase spanning the multi-token word still unions the exact words.
+        assert_eq!(
+            match_word_span(&line, "Cafe\u{0301} Apply"),
+            Some((0, 2, [0, 0, 130, 20]))
+        );
+        // Missing words do not match.
+        assert_eq!(match_word_span(&line, "Apply Menu"), None);
     }
 }

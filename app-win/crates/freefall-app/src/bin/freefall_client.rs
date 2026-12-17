@@ -330,6 +330,51 @@ fn env_flag_enabled(val: Option<&str>) -> bool {
 
 const DEFAULT_RECONNECT_BASE_MS: u64 = 500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS: u64 = 10_000;
+/// Reconnect backoff only resets after a session that stayed connected at
+/// least this long, so instant connect-then-drop flapping keeps backing off.
+const RECONNECT_STABLE_SESSION_SECS: u64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectErrorKind {
+    Transient,
+    Terminal,
+}
+
+/// Classifies a session/connect error as transient (safe to retry) or terminal
+/// (configuration, auth, policy or protocol failure that retrying cannot fix).
+fn classify_reconnect_error(err: &anyhow::Error) -> ReconnectErrorKind {
+    let message = format!("{err:#}").to_ascii_lowercase();
+    const TERMINAL_PATTERNS: &[&str] = &[
+        "invalid websocket url",
+        "websocket url without host",
+        "unsupported url scheme",
+        "unsupported scheme",
+        "scheme not supported",
+        "brain refused session",
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "auth failed",
+        "policy",
+        "protocol error",
+        "malformed",
+        "invalid message",
+        "invalid frame",
+        "failed to parse",
+    ];
+    if TERMINAL_PATTERNS
+        .iter()
+        .any(|pattern| message.contains(pattern))
+    {
+        ReconnectErrorKind::Terminal
+    } else {
+        ReconnectErrorKind::Transient
+    }
+}
+
+fn reconnect_should_reset_backoff(was_connected: bool, session_duration: Duration) -> bool {
+    was_connected && session_duration >= Duration::from_secs(RECONNECT_STABLE_SESSION_SECS)
+}
 
 /// Pure exponential-backoff state machine for automatic reconnect.
 ///
@@ -450,11 +495,18 @@ fn parse_connect_args(
             "--reconnect" => cfg.reconnect = true,
             "--reconnect-max-delay-ms" => {
                 i += 1;
-                if let Some(v) = args.get(i).and_then(|s| s.parse::<u64>().ok()) {
-                    if v > 0 {
-                        cfg.reconnect_max_delay_ms = v;
-                    }
+                let Some(raw) = args.get(i) else {
+                    bail!("--reconnect-max-delay-ms requires a positive integer value");
+                };
+                let Ok(value) = raw.parse::<u64>() else {
+                    bail!(
+                        "invalid --reconnect-max-delay-ms value {raw:?}: expected a positive integer"
+                    );
+                };
+                if value == 0 {
+                    bail!("--reconnect-max-delay-ms must be greater than 0");
                 }
+                cfg.reconnect_max_delay_ms = value;
             }
             "--target-app" => {
                 i += 1;
@@ -737,12 +789,14 @@ async fn run_connect_reconnecting(cli_cfg: &ConnectCliConfig) -> Result<()> {
 
     loop {
         if shutdown_requested() {
+            freefall_app::drive_dialog::close_active_dialog();
             eprintln!("shutdown requested; exiting");
             drop(overlay);
             return Ok(());
         }
 
         let connected = Arc::new(AtomicBool::new(false));
+        let session_started = Instant::now();
         let session = run_one_session(cli_cfg, overlay.take(), Arc::clone(&connected));
         tokio::pin!(session);
         let outcome = loop {
@@ -750,33 +804,46 @@ async fn run_connect_reconnecting(cli_cfg: &ConnectCliConfig) -> Result<()> {
                 out = &mut session => break Some(out),
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {
                     if shutdown_requested() {
+                        freefall_app::drive_dialog::close_active_dialog();
                         break None;
                     }
                 }
             }
         };
         let Some((overlay_back, session_res)) = outcome else {
-            // Ctrl+C while a session was active: do not reconnect. Dropping
-            // the in-flight session future closes its capture/UI resources.
+            // Ctrl+C while a session was active: close a modal pre-drive
+            // dialog if one is open, then do not reconnect. Dropping the
+            // in-flight session future closes its capture/UI resources.
             eprintln!("shutdown requested; exiting");
             return Ok(());
         };
         overlay = overlay_back;
 
         if shutdown_requested() {
+            freefall_app::drive_dialog::close_active_dialog();
             eprintln!("shutdown requested; exiting");
             drop(overlay);
             return Ok(());
         }
 
-        if connected.load(Ordering::SeqCst) {
-            backoff.reset();
-            failure_count = 0;
+        match session_res {
+            Ok(()) => eprintln!("brain connection closed"),
+            Err(err) => {
+                if classify_reconnect_error(&err) == ReconnectErrorKind::Terminal {
+                    eprintln!("terminal session error, not reconnecting: {err:#}");
+                    drop(overlay);
+                    return Err(err);
+                }
+                eprintln!("session error: {err:#}");
+            }
         }
 
-        match &session_res {
-            Ok(()) => eprintln!("brain connection closed"),
-            Err(err) => eprintln!("session error: {err:#}"),
+        if reconnect_should_reset_backoff(
+            connected.load(Ordering::SeqCst),
+            session_started.elapsed(),
+        ) {
+            backoff.reset();
+            failure_count = 0;
         }
 
         set_overlay_reconnecting(overlay.as_ref());
@@ -790,6 +857,7 @@ async fn run_connect_reconnecting(cli_cfg: &ConnectCliConfig) -> Result<()> {
         );
 
         if wait_before_reconnect(delay).await {
+            freefall_app::drive_dialog::close_active_dialog();
             eprintln!("shutdown requested during reconnect wait; exiting");
             drop(overlay);
             return Ok(());
@@ -825,10 +893,17 @@ fn main() -> Result<()> {
         Some("doctor") => run_doctor(&args[2..]),
         Some("workspace") => run_workspace(),
         Some("bench-capture") => run_bench_capture(&args[2..]),
-        Some("connect") => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?
-            .block_on(run_connect(&args[2..])),
+        Some("connect") => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let result = runtime.block_on(run_connect(&args[2..]));
+            if shutdown_requested() {
+                freefall_app::drive_dialog::close_active_dialog();
+            }
+            runtime.shutdown_timeout(Duration::from_millis(500));
+            result
+        }
         Some("-h") | Some("--help") | None => {
             print_help();
             Ok(())
@@ -940,6 +1015,95 @@ mod tests {
         assert_eq!(backoff.current_ms, 500);
         assert_eq!(backoff.register_failure(), Duration::from_millis(500));
         assert_eq!(backoff.register_failure(), Duration::from_millis(1_000));
+    }
+
+    #[test]
+    fn reconnect_error_classification_separates_terminal_from_transient_failures() {
+        for terminal in [
+            anyhow::anyhow!("invalid websocket url: relative URL without a base"),
+            anyhow::anyhow!("websocket url without host: ws:///v1/session"),
+            anyhow::anyhow!("failed connecting: URL scheme not supported"),
+            anyhow::anyhow!("brain refused session: {{\"code\":\"auth\"}}"),
+            anyhow::anyhow!("brain refused session: policy denied"),
+            anyhow::anyhow!("protocol error: unexpected envelope"),
+        ] {
+            assert_eq!(
+                classify_reconnect_error(&terminal),
+                ReconnectErrorKind::Terminal,
+                "{terminal:#}"
+            );
+        }
+        for transient in [
+            anyhow::anyhow!(
+                "failed connecting to Freefall Brain at 127.0.0.1:8765: Connection refused (os error 10061)"
+            ),
+            anyhow::anyhow!(
+                "failed connecting to Freefall Brain at 127.0.0.1:8765: connection timed out"
+            ),
+            anyhow::anyhow!("websocket error during handshake: Connection reset by peer"),
+            anyhow::anyhow!("brain closed stream before session.created"),
+            anyhow::anyhow!("session websocket closed"),
+        ] {
+            assert_eq!(
+                classify_reconnect_error(&transient),
+                ReconnectErrorKind::Transient,
+                "{transient:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_resets_only_after_a_stable_connected_session() {
+        assert_eq!(RECONNECT_STABLE_SESSION_SECS, 5);
+        assert!(!reconnect_should_reset_backoff(false, Duration::from_secs(60)));
+        assert!(!reconnect_should_reset_backoff(true, Duration::from_millis(10)));
+        assert!(!reconnect_should_reset_backoff(true, Duration::from_secs(4)));
+        assert!(reconnect_should_reset_backoff(true, Duration::from_secs(5)));
+
+        // Flapping connect-then-drop must keep growing the backoff.
+        let mut backoff =
+            ReconnectBackoff::new(DEFAULT_RECONNECT_BASE_MS, DEFAULT_RECONNECT_MAX_DELAY_MS);
+        let mut failure_count = 0u64;
+        for _ in 0..3 {
+            if reconnect_should_reset_backoff(true, Duration::from_millis(5)) {
+                backoff.reset();
+                failure_count = 0;
+            }
+            failure_count += 1;
+            let _ = backoff.register_failure();
+        }
+        assert_eq!(failure_count, 3);
+        assert_eq!(backoff.current_ms, 4_000);
+
+        // A session that stayed healthy for the stability window resets the state.
+        if reconnect_should_reset_backoff(
+            true,
+            Duration::from_secs(RECONNECT_STABLE_SESSION_SECS),
+        ) {
+            backoff.reset();
+            failure_count = 0;
+        }
+        assert_eq!(failure_count, 0);
+        assert_eq!(backoff.current_ms, DEFAULT_RECONNECT_BASE_MS);
+    }
+
+    #[test]
+    fn reconnect_max_delay_flag_rejects_missing_non_numeric_and_zero_values() {
+        let no_env = |_: &str| None;
+        for bad in [
+            vec!["--reconnect", "--reconnect-max-delay-ms"],
+            vec!["--reconnect", "--reconnect-max-delay-ms", "abc"],
+            vec!["--reconnect", "--reconnect-max-delay-ms", "0"],
+            vec!["--reconnect", "--reconnect-max-delay-ms", "-5"],
+            vec!["--reconnect", "--reconnect-max-delay-ms", ""],
+        ] {
+            let err = parse_connect_args(&to_args(&bad), no_env)
+                .expect_err("must reject invalid --reconnect-max-delay-ms");
+            assert!(
+                format!("{err:#}").contains("--reconnect-max-delay-ms"),
+                "unexpected error: {err:#}"
+            );
+        }
     }
 
     #[test]

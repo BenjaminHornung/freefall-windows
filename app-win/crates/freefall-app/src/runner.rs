@@ -59,15 +59,16 @@ pub const KNOWN_CREDENTIAL_KEYS: &[&str] = &[
 ];
 
 trait SessionHandleUiEvent {
-    async fn send_ui_event(&self, notice: &WinEventNotice) -> Result<()>;
+    /// Best-effort non-blocking push of a real-time WinEvent notice onto the
+    /// Brain UI event stream. Returns `Ok(false)` when the outbound queue is
+    /// full so a popup storm or stalled websocket can never block Escape and
+    /// interrupt handling.
+    fn try_send_ui_event(&self, notice: &WinEventNotice) -> Result<bool>;
 }
 
 impl SessionHandleUiEvent for SessionHandle {
-    /// Pushes a real-time WinEvent notice on the Brain UI event stream. Brain
-    /// consumes `window.event`/`ui.changed` envelopes and advances its
-    /// `UiEpochTracker` for structural kinds.
-    async fn send_ui_event(&self, notice: &WinEventNotice) -> Result<()> {
-        self.send_event(
+    fn try_send_ui_event(&self, notice: &WinEventNotice) -> Result<bool> {
+        self.try_send_event(
             "window.event",
             json!({
                 "kind": notice.kind,
@@ -75,7 +76,6 @@ impl SessionHandleUiEvent for SessionHandle {
                 "exe": notice.exe,
             }),
         )
-        .await
     }
 }
 
@@ -88,6 +88,8 @@ fn should_invalidate_uia_cache(kind: &str) -> bool {
             | "dialog_opened"
             | "dialog_closed"
             | "dialog_end"
+            | "menu_opened"
+            | "menu_closed"
             | "window_create"
             | "window_destroy"
             | "window_show"
@@ -2192,19 +2194,19 @@ pub async fn run_client_session_with_drive_options(
             new_gen = win_event_bus.wait_change(last_win_event_gen, Duration::from_secs(3600)) => {
                 if new_gen != last_win_event_gen {
                     last_win_event_gen = new_gen;
-                    let notices = win_event_bus.drain_pending();
+                    let (notices, structural_dirty) = win_event_bus.drain_pending_with_structural();
+                    let mut invalidate_uia = structural_dirty;
                     if shared_cap.activity.is_active() {
-                        let mut invalidate_uia = false;
                         for notice in notices {
-                            let _ = handle.send_ui_event(&notice).await;
+                            let _ = handle.try_send_ui_event(&notice);
                             invalidate_uia |= should_invalidate_uia_cache(&notice.kind);
-                        }
-                        if invalidate_uia {
-                            invalidate_uia_cache(&bg_act);
                         }
                         // Trigger an immediate frame capture on foreground/dialog/menu
                         // transitions instead of waiting for the next capture tick.
                         shared_cap.trigger_now();
+                    }
+                    if invalidate_uia {
+                        invalidate_uia_cache(&bg_act);
                     }
                 }
             }
@@ -2212,7 +2214,10 @@ pub async fn run_client_session_with_drive_options(
                 if shared_cap.activity.is_active() {
                     let win_ev = shared_cap.latest_event.lock().unwrap().take();
                     if let Some((kind, title, exe)) = win_ev {
-                        let _ = handle.send_window_event(&kind, &title, &exe).await;
+                        let _ = handle.try_send_event(
+                            "window.event",
+                            json!({ "kind": kind, "title": title, "exe": exe }),
+                        );
                     }
                     flush_latest_wire(&shared_cap, &handle, &ui_tx, &mut last_shot, &mut last_cap_ms).await;
                 }
@@ -2626,9 +2631,11 @@ pub async fn run_client_session_with_drive_options(
                                                         next_gen = win_event_bus.wait_change(ev_gen, step) => {
                                                             if next_gen != ev_gen {
                                                                 ev_gen = next_gen;
-                                                                let mut invalidate_uia = false;
-                                                                for notice in win_event_bus.drain_pending() {
-                                                                    let _ = handle.send_ui_event(&notice).await;
+                                                                let (notices, structural_dirty) =
+                                                                    win_event_bus.drain_pending_with_structural();
+                                                                let mut invalidate_uia = structural_dirty;
+                                                                for notice in notices {
+                                                                    let _ = handle.try_send_ui_event(&notice);
                                                                     invalidate_uia |= should_invalidate_uia_cache(&notice.kind);
                                                                 }
                                                                 if invalidate_uia {
@@ -2699,9 +2706,11 @@ pub async fn run_client_session_with_drive_options(
                                                         next_gen = win_event_bus.wait_change(ev_gen, step) => {
                                                             if next_gen != ev_gen {
                                                                 ev_gen = next_gen;
-                                                                let mut invalidate_uia = false;
-                                                                for notice in win_event_bus.drain_pending() {
-                                                                    let _ = handle.send_ui_event(&notice).await;
+                                                                let (notices, structural_dirty) =
+                                                                    win_event_bus.drain_pending_with_structural();
+                                                                let mut invalidate_uia = structural_dirty;
+                                                                for notice in notices {
+                                                                    let _ = handle.try_send_ui_event(&notice);
                                                                     invalidate_uia |= should_invalidate_uia_cache(&notice.kind);
                                                                 }
                                                                 if invalidate_uia {
@@ -3694,6 +3703,8 @@ mod tests {
             "dialog_opened",
             "dialog_closed",
             "dialog_end",
+            "menu_opened",
+            "menu_closed",
             "window_create",
             "window_destroy",
             "window_show",

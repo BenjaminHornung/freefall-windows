@@ -6,7 +6,7 @@
 //! notifies waiters the moment a top-level window changes foreground, opens a
 //! modal dialog, appears/disappears, or changes its title.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +26,9 @@ const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 
 /// Bounded pending queue so an event storm cannot grow memory without bound.
 const MAX_PENDING_NOTICES: usize = 32;
+/// Bounded HWND -> (title, exe) metadata cache used to classify destroy events
+/// whose HWND no longer reports a title or owning process.
+const MAX_WINDOW_METADATA: usize = 256;
 /// Identical notices inside this window are coalesced into one push.
 const NOTICE_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 
@@ -56,16 +59,18 @@ pub fn effective_windows_ttl(hook_active: bool) -> Duration {
 ///
 /// Kinds match Brain's `UiEpochTracker` structural event vocabulary
 /// (`window_focus`, `dialog_opened`, `dialog_closed`, `dialog_end`,
-/// `window_create`, `window_destroy`) so pushed events advance the UI epoch
-/// without translation. Menu popups reuse the dialog open/close kinds because
-/// they are transient top-level surfaces in the same structural sense.
+/// `menu_opened`, `menu_closed`, `window_create`, `window_destroy`,
+/// `window_show`, `window_hide`) so pushed events advance the UI epoch without
+/// translation. Menus keep their own open/close kinds: reusing the dialog kinds
+/// corrupted Brain's `modal_active` state.
 pub fn classify_win_event(event: u32, id_object: i32, id_child: i32) -> Option<&'static str> {
     const OBJID_WINDOW: i32 = 0;
 
     match event {
         EVENT_SYSTEM_FOREGROUND => Some("window_focus"),
-        EVENT_SYSTEM_MENUPOPUPSTART | EVENT_SYSTEM_DIALOGSTART => Some("dialog_opened"),
-        EVENT_SYSTEM_MENUPOPUPEND => Some("dialog_closed"),
+        EVENT_SYSTEM_MENUPOPUPSTART => Some("menu_opened"),
+        EVENT_SYSTEM_MENUPOPUPEND => Some("menu_closed"),
+        EVENT_SYSTEM_DIALOGSTART => Some("dialog_opened"),
         EVENT_SYSTEM_DIALOGEND => Some("dialog_end"),
         EVENT_OBJECT_CREATE if id_object == OBJID_WINDOW && id_child == 0 => Some("window_create"),
         EVENT_OBJECT_DESTROY if id_object == OBJID_WINDOW && id_child == 0 => Some("window_destroy"),
@@ -74,6 +79,24 @@ pub fn classify_win_event(event: u32, id_object: i32, id_child: i32) -> Option<&
         EVENT_OBJECT_NAMECHANGE if id_object == OBJID_WINDOW && id_child == 0 => Some("title"),
         _ => None,
     }
+}
+
+/// True for structural window/dialog/menu transitions that advance Brain's UI
+/// epoch and make cached UIA snapshots stale.
+pub fn is_structural_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "window_focus"
+            | "dialog_opened"
+            | "dialog_closed"
+            | "dialog_end"
+            | "menu_opened"
+            | "menu_closed"
+            | "window_create"
+            | "window_destroy"
+            | "window_show"
+            | "window_hide"
+    )
 }
 
 /// True for OLE helper-window destroy churn that must not wake waiters or
@@ -89,6 +112,15 @@ pub fn is_noisy_ole_window(kind: &str, title: &str) -> bool {
 struct BusState {
     pending: VecDeque<WinEventNotice>,
     last_accepted: Option<(WinEventNotice, Instant)>,
+    /// Last-known (title, exe) per HWND for live window events, so destroy
+    /// events can still be classified after the HWND stops reporting them.
+    window_meta: HashMap<isize, (String, String)>,
+    /// Insertion order for FIFO eviction of `window_meta` (stale entries are
+    /// skipped when they surface at the front).
+    window_meta_order: VecDeque<isize>,
+    /// Set whenever any structural notice is accepted; survives queue eviction
+    /// until `drain_pending_with_structural` consumes it.
+    structural_dirty: bool,
 }
 
 /// Shared signal bus fed by `SetWinEventHook` (and tests).
@@ -108,6 +140,9 @@ impl WinEventBus {
             state: Mutex::new(BusState {
                 pending: VecDeque::new(),
                 last_accepted: None,
+                window_meta: HashMap::new(),
+                window_meta_order: VecDeque::new(),
+                structural_dirty: false,
             }),
         })
     }
@@ -126,14 +161,53 @@ impl WinEventBus {
         self.push_at(notice, Instant::now())
     }
 
-    fn push_at(&self, notice: WinEventNotice, now: Instant) -> bool {
-        if is_noisy_ole_window(&notice.kind, &notice.title) {
-            return false;
-        }
+    fn push_at(&self, mut notice: WinEventNotice, now: Instant) -> bool {
         {
             let Ok(mut state) = self.state.lock() else {
                 return false;
             };
+            match notice.kind.as_str() {
+                "window_create" | "window_show" | "window_focus" | "title" => {
+                    if !notice.title.trim().is_empty() || !notice.exe.trim().is_empty() {
+                        if !state.window_meta.contains_key(&notice.hwnd) {
+                            state.window_meta_order.push_back(notice.hwnd);
+                        }
+                        state.window_meta.insert(
+                            notice.hwnd,
+                            (notice.title.clone(), notice.exe.clone()),
+                        );
+                        while state.window_meta.len() > MAX_WINDOW_METADATA {
+                            let Some(oldest) = state.window_meta_order.pop_front() else {
+                                break;
+                            };
+                            state.window_meta.remove(&oldest);
+                        }
+                    }
+                }
+                "window_destroy" => {
+                    if let Some((title, exe)) = state.window_meta.remove(&notice.hwnd) {
+                        if notice.title.trim().is_empty() && !title.trim().is_empty() {
+                            notice.title = title;
+                        }
+                        if notice.exe.trim().is_empty() && !exe.trim().is_empty() {
+                            notice.exe = exe;
+                        }
+                    }
+                    state
+                        .window_meta_order
+                        .retain(|&hwnd| hwnd != notice.hwnd);
+                }
+                _ => {}
+            }
+            if is_noisy_ole_window(&notice.kind, &notice.title) {
+                return false;
+            }
+            if notice.kind == "window_destroy"
+                && notice.title.trim().is_empty()
+                && notice.exe.trim().is_empty()
+            {
+                return false;
+            }
             if let Some((last, last_at)) = state.last_accepted.as_ref() {
                 if *last == notice
                     && now.saturating_duration_since(*last_at) < NOTICE_COALESCE_WINDOW
@@ -142,6 +216,9 @@ impl WinEventBus {
                 }
             }
             state.last_accepted = Some((notice.clone(), now));
+            if is_structural_kind(&notice.kind) {
+                state.structural_dirty = true;
+            }
             if state.pending.len() >= MAX_PENDING_NOTICES {
                 state.pending.pop_front();
             }
@@ -165,6 +242,20 @@ impl WinEventBus {
         self.state
             .lock()
             .map(|mut state| state.pending.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Atomically removes all pending notices and returns the latched
+    /// structural-dirty flag (cleared by this call). The latch remembers any
+    /// structural transition even when a burst evicted it from the bounded queue.
+    pub fn drain_pending_with_structural(&self) -> (Vec<WinEventNotice>, bool) {
+        self.state
+            .lock()
+            .map(|mut state| {
+                let notices = state.pending.drain(..).collect();
+                let structural_dirty = std::mem::take(&mut state.structural_dirty);
+                (notices, structural_dirty)
+            })
             .unwrap_or_default()
     }
 
@@ -502,12 +593,27 @@ mod tests {
     #[test]
     fn classify_maps_menu_and_focus_events_to_brain_epoch_kinds() {
         assert_eq!(classify_win_event(0x0003, 0, 0), Some("window_focus"));
-        assert_eq!(classify_win_event(0x0006, 0, 0), Some("dialog_opened"));
-        assert_eq!(classify_win_event(0x0007, 0, 0), Some("dialog_closed"));
+        assert_eq!(
+            classify_win_event(EVENT_SYSTEM_MENUPOPUPSTART, 0, 0),
+            Some("menu_opened")
+        );
+        assert_eq!(
+            classify_win_event(EVENT_SYSTEM_MENUPOPUPEND, 0, 0),
+            Some("menu_closed")
+        );
         assert_eq!(classify_win_event(0x0010, 0, 0), Some("dialog_opened"));
         assert_eq!(classify_win_event(0x0011, 0, 0), Some("dialog_end"));
         assert_eq!(classify_win_event(0x8002, 0, 0), Some("window_show"));
         assert_eq!(classify_win_event(0x800C, 0, 0), Some("title"));
+        // Menu kinds must never alias dialog kinds (Brain's modal_active state).
+        assert_ne!(
+            classify_win_event(EVENT_SYSTEM_MENUPOPUPSTART, 0, 0),
+            Some("dialog_opened")
+        );
+        assert_ne!(
+            classify_win_event(EVENT_SYSTEM_MENUPOPUPEND, 0, 0),
+            Some("dialog_closed")
+        );
         // Child object / non-window idObject must be ignored.
         assert_eq!(classify_win_event(0x8002, -4, 0), None);
         assert_eq!(classify_win_event(0x800C, 0, 1), None);
@@ -540,6 +646,114 @@ mod tests {
         assert!(!accepted);
         assert_eq!(bus.generation(), 0);
         assert!(bus.drain_pending().is_empty());
+    }
+
+    #[test]
+    fn destroy_notice_uses_hwnd_metadata_cache_for_ole_filtering_and_drops_untracked() {
+        let bus = WinEventBus::new();
+        // Live create populates the metadata cache.
+        assert!(bus.push(WinEventNotice {
+            kind: "window_create".into(),
+            hwnd: 7,
+            title: "OleMainThreadWndName".into(),
+            exe: "EXCEL.EXE".into(),
+        }));
+        // Destroy with empty title/exe resolves from cache -> OLE noise dropped.
+        assert!(!bus.push(WinEventNotice {
+            kind: "window_destroy".into(),
+            hwnd: 7,
+            title: String::new(),
+            exe: String::new(),
+        }));
+
+        // Untracked destroy with both title and exe empty is dropped.
+        assert!(!bus.push(WinEventNotice {
+            kind: "window_destroy".into(),
+            hwnd: 99,
+            title: String::new(),
+            exe: String::new(),
+        }));
+
+        // A normal tracked window destroy inherits its last-known metadata.
+        assert!(bus.push(WinEventNotice {
+            kind: "window_show".into(),
+            hwnd: 12,
+            title: "Zellen formatieren".into(),
+            exe: "EXCEL.EXE".into(),
+        }));
+        assert!(bus.push(WinEventNotice {
+            kind: "window_destroy".into(),
+            hwnd: 12,
+            title: String::new(),
+            exe: String::new(),
+        }));
+        let drained = bus.drain_pending();
+        let destroy = drained
+            .iter()
+            .find(|n| n.kind == "window_destroy")
+            .expect("tracked destroy accepted");
+        assert_eq!(destroy.title, "Zellen formatieren");
+        assert_eq!(destroy.exe, "EXCEL.EXE");
+
+        // Cache is bounded: early entries are evicted after 256 distinct HWNDs.
+        for i in 0..300isize {
+            assert!(bus.push(WinEventNotice {
+                kind: "title".into(),
+                hwnd: 1000 + i,
+                title: format!("Window {i}"),
+                exe: "app.exe".into(),
+            }));
+        }
+        assert!(!bus.push(WinEventNotice {
+            kind: "window_destroy".into(),
+            hwnd: 1000,
+            title: String::new(),
+            exe: String::new(),
+        }));
+        assert!(bus.push(WinEventNotice {
+            kind: "window_destroy".into(),
+            hwnd: 1299,
+            title: String::new(),
+            exe: String::new(),
+        }));
+    }
+
+    #[test]
+    fn structural_latch_survives_queue_overflow_burst_and_is_cleared_on_drain() {
+        let bus = WinEventBus::new();
+        // Non-structural notices alone must not set the latch.
+        assert!(bus.push(WinEventNotice {
+            kind: "title".into(),
+            hwnd: 1,
+            title: "Editor".into(),
+            exe: "app.exe".into(),
+        }));
+        let (notices, structural) = bus.drain_pending_with_structural();
+        assert_eq!(notices.len(), 1);
+        assert!(!structural);
+
+        // 40 structural events overflow the 32-entry queue; the latch must
+        // still report that a structural transition was evicted.
+        for i in 0..40isize {
+            assert!(bus.push(WinEventNotice {
+                kind: if i % 2 == 0 {
+                    "menu_opened".into()
+                } else {
+                    "window_focus".into()
+                },
+                hwnd: 100 + i,
+                title: format!("W{i}"),
+                exe: "app.exe".into(),
+            }));
+        }
+        let (notices, structural) = bus.drain_pending_with_structural();
+        assert_eq!(notices.len(), MAX_PENDING_NOTICES);
+        assert!(notices.iter().any(|n| n.hwnd == 139));
+        assert!(!notices.iter().any(|n| n.hwnd == 100));
+        assert!(structural, "structural latch must survive queue eviction");
+        let (notices, structural) = bus.drain_pending_with_structural();
+        assert!(notices.is_empty());
+        assert!(!structural, "latch must clear once drained");
     }
 
     #[test]
