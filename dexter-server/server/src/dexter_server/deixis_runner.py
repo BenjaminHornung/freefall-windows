@@ -56,6 +56,11 @@ from dexter_server.config import (
     GUI_OWL_MODEL,
 )
 from dexter_server.ground_runner import GroundRequest, GroundResult
+from dexter_server.pace_entropy import (
+    PACE_DECISION_CODES,
+    assess_pace,
+    pace_enabled,
+)
 
 log = logging.getLogger(__name__)
 
@@ -310,6 +315,8 @@ def build_deixis_payload(instruction: str, image_jpeg: bytes) -> dict[str, Any]:
         "model": DEIXIS_MODEL,
         "temperature": 0.0,
         "max_tokens": DEFAULT_MAX_TOKENS,
+        "logprobs": True,
+        "top_logprobs": 5,
         "messages": [
             {
                 "role": "user",
@@ -331,6 +338,8 @@ def build_gui_owl_payload(instruction: str, image_jpeg: bytes) -> dict[str, Any]
         "model": GUI_OWL_MODEL,
         "temperature": 0.0,
         "max_tokens": 48,
+        "logprobs": True,
+        "top_logprobs": 5,
         "messages": [
             {
                 "role": "user",
@@ -1033,6 +1042,30 @@ class DeixisRunner:
                 reply_text(reply), geometry, timings=timings, tokens=tokens
             )
         )
+        if result.found:
+            assessment = assess_pace(reply)
+            if assessment is not None:
+                pace_timings = dict(result.timings)
+                pace_timings["pace_entropy"] = assessment.entropy
+                pace_timings["pace_decision_code"] = PACE_DECISION_CODES[
+                    assessment.decision
+                ]
+                if assessment.decision == "refuse" and pace_enabled():
+                    return replace(
+                        result,
+                        found=False,
+                        x=None,
+                        y=None,
+                        norm=None,
+                        confidence=0.0,
+                        reason="pace_refused",
+                        timings=pace_timings,
+                    )
+                result = replace(
+                    result,
+                    confidence=assessment.confidence,
+                    timings=pace_timings,
+                )
         found, reason = filter_result_by_confidence(
             result.found,
             result.reason,
