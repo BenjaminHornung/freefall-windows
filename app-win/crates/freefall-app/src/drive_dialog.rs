@@ -587,10 +587,12 @@ mod platform {
         let _ = EndPaint(hwnd, &ps);
     }
 
-    unsafe fn finish_dialog(hwnd: HWND, state: &mut DialogWindowState, approved: bool) {
-        if state.decision.is_none() {
-            state.decision = Some(approved);
+    unsafe fn finish_dialog(hwnd: HWND, ptr: *mut DialogWindowState, approved: bool) {
+        if (*ptr).decision.is_none() {
+            (*ptr).decision = Some(approved);
         }
+        // ReleaseCapture / DestroyWindow synchronously re-enter dialog_wnd_proc
+        // (WM_CAPTURECHANGED / WM_DESTROY), so hold no `&mut` borrow across them.
         let _ = ReleaseCapture();
         let _ = DestroyWindow(hwnd);
     }
@@ -611,17 +613,16 @@ mod platform {
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state = &mut *ptr;
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
-                paint_dialog(hwnd, state);
+                paint_dialog(hwnd, &*ptr);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = unpack_point(lparam);
-                if !state.tracking_mouse {
+                if !(*ptr).tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -629,42 +630,46 @@ mod platform {
                         dwHoverTime: 0,
                     };
                     if TrackMouseEvent(&mut tme).is_ok() {
-                        state.tracking_mouse = true;
+                        (*ptr).tracking_mouse = true;
                     }
                 }
-                if state.interaction.on_mouse_move(&state.layout, x, y) {
+                if (*ptr).interaction.on_mouse_move(&(*ptr).layout, x, y) {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                state.tracking_mouse = false;
-                if state.interaction.on_mouse_leave() {
+                (*ptr).tracking_mouse = false;
+                if (*ptr).interaction.on_mouse_leave() {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = unpack_point(lparam);
+                let repaint = (*ptr).interaction.on_mouse_down(&(*ptr).layout, x, y);
                 SetCapture(hwnd);
-                if state.interaction.on_mouse_down(&state.layout, x, y) {
+                if repaint {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let (x, y) = unpack_point(lparam);
+                // Evaluate button release BEFORE ReleaseCapture(): Windows sends
+                // WM_CAPTURECHANGED synchronously inside ReleaseCapture(), which
+                // clears `pressed` and would otherwise swallow every click.
+                let (repaint, decision) = (*ptr).interaction.on_mouse_up(&(*ptr).layout, x, y);
                 let _ = ReleaseCapture();
-                let (repaint, decision) = state.interaction.on_mouse_up(&state.layout, x, y);
                 if let Some(approved) = decision {
-                    finish_dialog(hwnd, state, approved);
+                    finish_dialog(hwnd, ptr, approved);
                 } else if repaint {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                if state.interaction.on_capture_lost() {
+                if (*ptr).interaction.on_capture_lost() {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
@@ -672,7 +677,7 @@ mod platform {
             WM_SETCURSOR => {
                 let hit_code = (lparam.0 & 0xFFFF) as u32;
                 if hit_code == HTCLIENT {
-                    let cursor_id = if state.interaction.hovered.is_some() {
+                    let cursor_id = if (*ptr).interaction.hovered.is_some() {
                         IDC_HAND
                     } else {
                         IDC_ARROW
@@ -696,13 +701,13 @@ mod platform {
                     None
                 };
                 if let Some(approved) = key.and_then(DialogInteractionState::on_key_down) {
-                    finish_dialog(hwnd, state, approved);
+                    finish_dialog(hwnd, ptr, approved);
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
-                finish_dialog(hwnd, state, false);
+                finish_dialog(hwnd, ptr, false);
                 LRESULT(0)
             }
             WM_DESTROY => {
