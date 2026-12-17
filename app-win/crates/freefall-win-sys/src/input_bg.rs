@@ -253,6 +253,69 @@ pub fn wm_char_lparam(scan_code: u32) -> isize {
     (1usize | (((scan_code & 0xFF) as usize) << 16)) as isize
 }
 
+/// Returns `true` when `class_name` is a legacy Win32/Office dialog or popup
+/// class that exposes controls reliably via MSAA (`oleacc.dll`) rather than UIA.
+pub fn is_legacy_msaa_class(class_name: &str) -> bool {
+    class_name == "bosa_sdm_XL9"
+        || class_name == "MsoCommandBarPopup"
+        || class_name.starts_with("bosa_sdm_")
+}
+
+/// Returns `true` when `class_name` is a modern WinUI3/Chromium/UWP window class
+/// known to silently drop background `PostMessageW` mouse/key messages.
+pub fn is_background_postmessage_unreliable(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Microsoft.UI.Content.DesktopChildSiteBridge"
+            | "Chrome_WidgetWin_1"
+            | "Chrome_RenderWidgetHostHWND"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationFrameWindow"
+    )
+}
+
+/// Returns an explicit `background_unavailable` error message when `class_name`
+/// drops `PostMessageW` and UIA invoke is unsupported for `action`.
+pub fn background_unavailable_error(class_name: &str, action: &str) -> Option<String> {
+    if is_background_postmessage_unreliable(class_name) {
+        Some(format!(
+            "background_unavailable: window class {class_name:?} drops background PostMessageW for {action} when UIA invoke is unsupported; switch to Drive mode"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Maps an MSAA `ROLE_SYSTEM_*` numeric role ID to a Freefall `AxElement` role label.
+pub fn msaa_role_label(role_id: u32) -> String {
+    match role_id {
+        43 => "Button".into(),        // ROLE_SYSTEM_PUSHBUTTON
+        56 | 58 | 62 => "SplitButton".into(), // ROLE_SYSTEM_BUTTONDROPDOWN / BUTTONDROPDOWNGRID / SPLITBUTTON
+        44 => "CheckBox".into(),      // ROLE_SYSTEM_CHECKBUTTON
+        45 => "RadioButton".into(),   // ROLE_SYSTEM_RADIOBUTTON
+        42 => "Edit".into(),          // ROLE_SYSTEM_TEXT
+        12 | 57 => "MenuItem".into(), // ROLE_SYSTEM_MENUITEM / BUTTONMENU
+        34 => "ListItem".into(),      // ROLE_SYSTEM_LISTITEM
+        46 => "ComboBox".into(),      // ROLE_SYSTEM_COMBOBOX
+        30 => "Hyperlink".into(),     // ROLE_SYSTEM_LINK
+        51 => "Slider".into(),        // ROLE_SYSTEM_SLIDER
+        36 => "TreeItem".into(),      // ROLE_SYSTEM_OUTLINEITEM
+        37 => "TabItem".into(),       // ROLE_SYSTEM_PAGETAB
+        29 => "DataItem".into(),      // ROLE_SYSTEM_CELL
+        15 => "Document".into(),      // ROLE_SYSTEM_DOCUMENT
+        other => format!("MsaaRole({other})"),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn child_hwnd_priority(class_name: &str) -> u8 {
+    match class_name {
+        "Chrome_RenderWidgetHostHWND" => 0,
+        "Intermediate D3D Window" => 1,
+        _ => 2,
+    }
+}
+
 fn map_frame_to_window_px(
     sx: i32,
     sy: i32,
@@ -954,20 +1017,21 @@ impl WindowEventWatcher {
 #[cfg(windows)]
 mod win_uia {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
-    use windows::core::{BSTR, VARIANT};
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows::core::{Interface, IUnknown, BSTR, VARIANT};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
-        ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest,
-        IUIAutomationCondition, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-        IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
+        AccessibleChildren, AccessibleObjectFromWindow, CUIAutomation, ExpandCollapseState_Collapsed,
+        ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded, IAccessible,
+        IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+        IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
         ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
         ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Descendants,
@@ -985,13 +1049,29 @@ mod win_uia {
         UIA_ValuePatternId, UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW,
-        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, GW_OWNER, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        ChildWindowFromPointEx, EnumChildWindows, GetClassNameW, GetWindow, GetWindowRect,
+        IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, CWP_SKIPDISABLED,
+        CWP_SKIPINVISIBLE, GW_OWNER, OBJID_CLIENT, SMTO_ABORTIFHUNG, STATE_SYSTEM_CHECKED,
+        STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
+        STATE_SYSTEM_INDETERMINATE, STATE_SYSTEM_SELECTED, WM_CHAR, WM_GETOBJECT, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        WM_RBUTTONUP,
     };
 
+    const UIA_ROOT_OBJECT_ID: isize = -25;
+    const STATE_SYSTEM_UNAVAILABLE: u32 = 0x0000_0001;
+    const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
+    const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
+    const MAX_ELEMENTS: usize = 512;
+
+    #[derive(Clone)]
+    enum CachedTarget {
+        Uia(IUIAutomationElement),
+        Msaa { acc: IAccessible, child_id: i32 },
+    }
+
     struct CachedEl {
-        el: IUIAutomationElement,
+        target: CachedTarget,
         screen_rect: [i32; 4],
         control_type: i32,
         has_focus: bool,
@@ -1004,6 +1084,7 @@ mod win_uia {
         cached_target_rect: [i32; 4],
         elements: HashMap<String, CachedEl>,
         element_order: Vec<String>,
+        woken_hwnds: HashSet<isize>,
         cache_req: Option<IUIAutomationCacheRequest>,
         interactive_cond: Option<IUIAutomationCondition>,
     }
@@ -1025,6 +1106,7 @@ mod win_uia {
                 cached_target_rect: [0; 4],
                 elements: HashMap::new(),
                 element_order: Vec::new(),
+                woken_hwnds: HashSet::new(),
                 cache_req,
                 interactive_cond,
             }
@@ -1345,6 +1427,497 @@ mod win_uia {
         hwnd: isize,
     }
 
+    unsafe fn hwnd_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    unsafe fn send_wm_getobject(target: HWND) {
+        let _ = SendMessageTimeoutW(
+            target,
+            WM_GETOBJECT,
+            WPARAM(0),
+            LPARAM(OBJID_CLIENT.0 as isize),
+            SMTO_ABORTIFHUNG,
+            150,
+            None,
+        );
+        let _ = SendMessageTimeoutW(
+            target,
+            WM_GETOBJECT,
+            WPARAM(0),
+            LPARAM(UIA_ROOT_OBJECT_ID),
+            SMTO_ABORTIFHUNG,
+            150,
+            None,
+        );
+    }
+
+    unsafe fn wake_accessibility(state: &mut WorkerState, hwnd: HWND) {
+        let key = hwnd.0 as isize;
+        if key == 0 || state.woken_hwnds.contains(&key) {
+            return;
+        }
+        if state.woken_hwnds.len() >= 256 {
+            state
+                .woken_hwnds
+                .retain(|&h| IsWindow(HWND(h as *mut core::ffi::c_void)).as_bool());
+        }
+        state.woken_hwnds.insert(key);
+        send_wm_getobject(hwnd);
+
+        unsafe extern "system" fn enum_wake_proc(child: HWND, _lparam: LPARAM) -> BOOL {
+            if !child.0.is_null() && IsWindow(child).as_bool() {
+                send_wm_getobject(child);
+            }
+            BOOL(1)
+        }
+        let _ = EnumChildWindows(hwnd, Some(enum_wake_proc), LPARAM(0));
+    }
+
+    unsafe fn collect_prioritized_child_hwnds(parent: HWND) -> Vec<HWND> {
+        struct ChildCandidate {
+            hwnd: HWND,
+            priority: u8,
+            area: i64,
+        }
+
+        unsafe extern "system" fn enum_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+            if child.0.is_null() || !IsWindowVisible(child).as_bool() {
+                return BOOL(1);
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(child, &mut rc).is_err() {
+                return BOOL(1);
+            }
+            let w = (rc.right - rc.left) as i64;
+            let h = (rc.bottom - rc.top) as i64;
+            if w <= 0 || h <= 0 {
+                return BOOL(1);
+            }
+            let cls = hwnd_class_name(child);
+            let list = &mut *(lparam.0 as *mut Vec<ChildCandidate>);
+            list.push(ChildCandidate {
+                hwnd: child,
+                priority: super::child_hwnd_priority(&cls),
+                area: w * h,
+            });
+            BOOL(1)
+        }
+
+        let mut candidates: Vec<ChildCandidate> = Vec::new();
+        let _ = EnumChildWindows(
+            parent,
+            Some(enum_child_proc),
+            LPARAM((&mut candidates as *mut Vec<ChildCandidate>) as isize),
+        );
+        candidates.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| b.area.cmp(&a.area))
+        });
+
+        let mut seen = HashSet::with_capacity(candidates.len());
+        let mut out = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let raw = c.hwnd.0 as isize;
+            if seen.insert(raw) {
+                out.push(c.hwnd);
+            }
+        }
+        out
+    }
+
+    unsafe fn collect_uia_array_elements(
+        array: &IUIAutomationElementArray,
+        used_cache: bool,
+        rect: [i32; 4],
+        window_is_offscreen: bool,
+        state: &mut WorkerState,
+        elements: &mut Vec<AxElement>,
+        next_id: &mut usize,
+    ) {
+        let remaining = MAX_ELEMENTS.saturating_sub(elements.len());
+        if remaining == 0 {
+            return;
+        }
+        let total = array.Length().unwrap_or(0).max(0).min(remaining as i32);
+        for idx in 0..total {
+            let Ok(el) = array.GetElement(idx) else {
+                continue;
+            };
+            let is_offscreen = if used_cache {
+                el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false)
+            } else {
+                el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false)
+            };
+            if is_offscreen && !window_is_offscreen {
+                continue;
+            }
+            let rect_r = if used_cache {
+                el.CachedBoundingRectangle().unwrap_or_default()
+            } else {
+                el.CurrentBoundingRectangle().unwrap_or_default()
+            };
+            let w = (rect_r.right - rect_r.left).max(0);
+            let h = (rect_r.bottom - rect_r.top).max(0);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            if window_is_offscreen
+                && !super::is_rect_inside_window(rect, rect_r.left, rect_r.top, w, h)
+            {
+                continue;
+            }
+            let name = if used_cache {
+                el.CachedName().map(|b| b.to_string()).unwrap_or_default()
+            } else {
+                el.CurrentName().map(|b| b.to_string()).unwrap_or_default()
+            };
+            let ctype_id = if used_cache {
+                el.CachedControlType().map(|c| c.0).unwrap_or(0)
+            } else {
+                el.CurrentControlType().map(|c| c.0).unwrap_or(0)
+            };
+            let ctype = control_type_label(ctype_id);
+            let value = if used_cache {
+                el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .and_then(|vp| vp.CachedValue())
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let auto_id = if used_cache {
+                el.CachedAutomationId()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let enabled = if used_cache {
+                el.CachedIsEnabled().map(|b| b.as_bool()).ok()
+            } else {
+                el.CurrentIsEnabled().map(|b| b.as_bool()).ok()
+            };
+            let has_focus = if used_cache {
+                el.CachedHasKeyboardFocus()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if name.is_empty() && auto_id.is_empty() && value.is_empty() {
+                continue;
+            }
+
+            let mut value = value;
+            let mut patterns = Vec::new();
+            if used_cache {
+                if el
+                    .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .is_ok()
+                {
+                    patterns.push("invoke".into());
+                }
+                if el
+                    .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .is_ok()
+                {
+                    patterns.push("value".into());
+                }
+                if let Ok(tp) =
+                    el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
+                    patterns.push("toggle".into());
+                    if value.is_empty() {
+                        if let Ok(ts) = tp.CachedToggleState() {
+                            if ts == ToggleState_On {
+                                value = "checked".into();
+                            } else if ts == ToggleState_Off {
+                                value = "unchecked".into();
+                            } else if ts == ToggleState_Indeterminate {
+                                value = "indeterminate".into();
+                            }
+                        }
+                    }
+                }
+                if let Ok(sp) = el.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                ) {
+                    patterns.push("select".into());
+                    if value.is_empty() {
+                        if let Ok(sel) = sp.CachedIsSelected() {
+                            if sel.as_bool() {
+                                value = "selected".into();
+                            }
+                        }
+                    }
+                }
+                if let Ok(ep) = el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                ) {
+                    patterns.push("expand".into());
+                    if value.is_empty() {
+                        if let Ok(es) = ep.CachedExpandCollapseState() {
+                            if es == ExpandCollapseState_Expanded {
+                                value = "expanded".into();
+                            } else if es == ExpandCollapseState_Collapsed {
+                                value = "collapsed".into();
+                            } else if es == ExpandCollapseState_PartiallyExpanded {
+                                value = "partially_expanded".into();
+                            }
+                        }
+                    }
+                }
+                if el
+                    .GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                    .is_ok()
+                {
+                    patterns.push("scroll".into());
+                }
+            }
+
+            let id = format!("e{next_id}");
+            *next_id += 1;
+            state.elements.insert(
+                id.clone(),
+                CachedEl {
+                    target: CachedTarget::Uia(el),
+                    screen_rect: [rect_r.left, rect_r.top, w, h],
+                    control_type: ctype_id,
+                    has_focus,
+                },
+            );
+            state.element_order.push(id.clone());
+
+            elements.push(AxElement {
+                id,
+                role: ctype,
+                title: name,
+                description: auto_id,
+                value,
+                x: rect_r.left - rect[0],
+                y: rect_r.top - rect[1],
+                w,
+                h,
+                patterns,
+                enabled,
+            });
+        }
+    }
+
+    fn is_interactive_msaa_role(role_id: u32) -> bool {
+        matches!(
+            role_id,
+            43 | 56 | 58 | 62 | 57 | 44 | 45 | 42 | 12 | 34 | 46 | 30 | 51 | 36 | 37 | 29 | 15
+        )
+    }
+
+    unsafe fn walk_msaa_node(
+        acc: &IAccessible,
+        child_id: i32,
+        depth: u8,
+        rect: [i32; 4],
+        window_is_offscreen: bool,
+        state: &mut WorkerState,
+        elements: &mut Vec<AxElement>,
+        next_id: &mut usize,
+    ) {
+        if elements.len() >= MAX_ELEMENTS || depth > 8 {
+            return;
+        }
+        let child_var = VARIANT::from(child_id);
+        let state_flags = acc
+            .get_accState(&child_var)
+            .ok()
+            .and_then(|v| i32::try_from(&v).ok())
+            .map(|s| s as u32)
+            .unwrap_or(0);
+
+        if (state_flags & STATE_SYSTEM_INVISIBLE) != 0 {
+            return;
+        }
+        if (state_flags & STATE_SYSTEM_OFFSCREEN) != 0 && !window_is_offscreen {
+            return;
+        }
+
+        let role_id = acc
+            .get_accRole(&child_var)
+            .ok()
+            .and_then(|v| i32::try_from(&v).ok())
+            .map(|r| r as u32)
+            .unwrap_or(0);
+
+        let mut x = 0i32;
+        let mut y = 0i32;
+        let mut w = 0i32;
+        let mut h = 0i32;
+        if acc
+            .accLocation(&mut x, &mut y, &mut w, &mut h, &child_var)
+            .is_ok()
+            && w > 0
+            && h > 0
+            && (!window_is_offscreen || super::is_rect_inside_window(rect, x, y, w, h))
+            && is_interactive_msaa_role(role_id)
+        {
+            let name = acc
+                .get_accName(&child_var)
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let mut value = acc
+                .get_accValue(&child_var)
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let description = acc
+                .get_accDescription(&child_var)
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+
+            if !name.is_empty() || !value.is_empty() || !description.is_empty() {
+                if value.is_empty() {
+                    if (state_flags & STATE_SYSTEM_CHECKED) != 0 {
+                        value = "checked".into();
+                    } else if (state_flags & STATE_SYSTEM_INDETERMINATE) != 0 {
+                        value = "indeterminate".into();
+                    } else if (state_flags & STATE_SYSTEM_SELECTED) != 0 {
+                        value = "selected".into();
+                    } else if (state_flags & STATE_SYSTEM_EXPANDED) != 0 {
+                        value = "expanded".into();
+                    } else if (state_flags & STATE_SYSTEM_COLLAPSED) != 0 {
+                        value = "collapsed".into();
+                    }
+                }
+                let mut patterns = vec!["invoke".to_string()];
+                if matches!(role_id, 56 | 58 | 62) {
+                    patterns.push("expand".into());
+                } else if role_id == 42 {
+                    patterns.push("value".into());
+                } else if matches!(role_id, 44 | 45) {
+                    patterns.push("toggle".into());
+                }
+                let enabled = Some((state_flags & STATE_SYSTEM_UNAVAILABLE) == 0);
+                let has_focus = (state_flags & STATE_SYSTEM_FOCUSED) != 0;
+                let id = format!("e{next_id}");
+                *next_id += 1;
+
+                state.elements.insert(
+                    id.clone(),
+                    CachedEl {
+                        target: CachedTarget::Msaa {
+                            acc: acc.clone(),
+                            child_id,
+                        },
+                        screen_rect: [x, y, w, h],
+                        control_type: if role_id == 42 {
+                            UIA_EditControlTypeId.0
+                        } else {
+                            0
+                        },
+                        has_focus,
+                    },
+                );
+                state.element_order.push(id.clone());
+
+                elements.push(AxElement {
+                    id,
+                    role: super::msaa_role_label(role_id),
+                    title: name,
+                    description,
+                    value,
+                    x: x - rect[0],
+                    y: y - rect[1],
+                    w,
+                    h,
+                    patterns,
+                    enabled,
+                });
+            }
+        }
+
+        if child_id == 0 && elements.len() < MAX_ELEMENTS {
+            let count = acc.accChildCount().unwrap_or(0).max(0).min(256) as usize;
+            if count > 0 {
+                let mut children = vec![VARIANT::default(); count];
+                let mut obtained = 0i32;
+                if AccessibleChildren(acc, 0, &mut children, &mut obtained).is_ok() {
+                    let n = (obtained.max(0) as usize).min(children.len());
+                    for var in &children[..n] {
+                        if elements.len() >= MAX_ELEMENTS {
+                            break;
+                        }
+                        if let Ok(unk) = IUnknown::try_from(var) {
+                            if let Ok(child_acc) = unk.cast::<IAccessible>() {
+                                walk_msaa_node(
+                                    &child_acc,
+                                    0,
+                                    depth + 1,
+                                    rect,
+                                    window_is_offscreen,
+                                    state,
+                                    elements,
+                                    next_id,
+                                );
+                            }
+                        } else if let Ok(cid) = i32::try_from(var) {
+                            if cid > 0 {
+                                walk_msaa_node(
+                                    acc,
+                                    cid,
+                                    depth + 1,
+                                    rect,
+                                    window_is_offscreen,
+                                    state,
+                                    elements,
+                                    next_id,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn collect_msaa_elements(
+        hwnd: HWND,
+        rect: [i32; 4],
+        window_is_offscreen: bool,
+        state: &mut WorkerState,
+        elements: &mut Vec<AxElement>,
+        next_id: &mut usize,
+    ) {
+        let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        if AccessibleObjectFromWindow(
+            hwnd,
+            OBJID_CLIENT.0 as u32,
+            &IAccessible::IID,
+            &mut raw_ptr,
+        )
+        .is_err()
+            || raw_ptr.is_null()
+        {
+            return;
+        }
+        let root_acc = IAccessible::from_raw(raw_ptr);
+        walk_msaa_node(
+            &root_acc,
+            0,
+            0,
+            rect,
+            window_is_offscreen,
+            state,
+            elements,
+            next_id,
+        );
+    }
+
     unsafe fn run_uia_query(
         uia: &IUIAutomation,
         state: &mut WorkerState,
@@ -1360,6 +1933,8 @@ mod win_uia {
                 hwnd: 0,
             });
         };
+        wake_accessibility(state, hwnd);
+
         let cond = match state.interactive_cond.as_ref() {
             Some(c) => c.clone(),
             None => uia.CreateTrueCondition()?,
@@ -1377,6 +1952,7 @@ mod win_uia {
         if array.Length().unwrap_or(0) == 0 {
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
                 if !owner.0.is_null() && IsWindow(owner).as_bool() && owner != hwnd {
+                    wake_accessibility(state, owner);
                     if let Ok(owner_root) = uia.ElementFromHandle(owner) {
                         let owner_res = if let Some(req) = state.cache_req.as_ref() {
                             owner_root
@@ -1420,8 +1996,7 @@ mod win_uia {
                 }
             }
         }
-        let total = array.Length().unwrap_or(0).min(512);
-        let mut elements = Vec::with_capacity(total as usize);
+        let mut elements = Vec::with_capacity(64);
 
         let display_details = crate::displays::cached_display_details().unwrap_or_default();
         let display_rects: Vec<[i32; 4]> = display_details
@@ -1436,148 +2011,63 @@ mod win_uia {
         state.element_order.clear();
         let mut next_id = 1usize;
 
-        for idx in 0..total {
-            let Ok(el) = array.GetElement(idx) else {
-                continue;
-            };
-            let is_offscreen = if used_cache {
-                el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false)
-            } else {
-                el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false)
-            };
-            if is_offscreen && !window_is_offscreen {
-                continue;
-            }
-            let rect_r = if used_cache {
-                el.CachedBoundingRectangle().unwrap_or_default()
-            } else {
-                el.CurrentBoundingRectangle().unwrap_or_default()
-            };
-            let w = (rect_r.right - rect_r.left).max(0);
-            let h = (rect_r.bottom - rect_r.top).max(0);
-            if w == 0 || h == 0 {
-                continue;
-            }
-            if window_is_offscreen && !super::is_rect_inside_window(rect, rect_r.left, rect_r.top, w, h) {
-                continue;
-            }
-            let name = if used_cache {
-                el.CachedName().map(|b| b.to_string()).unwrap_or_default()
-            } else {
-                el.CurrentName().map(|b| b.to_string()).unwrap_or_default()
-            };
-            let ctype_id = if used_cache {
-                el.CachedControlType().map(|c| c.0).unwrap_or(0)
-            } else {
-                el.CurrentControlType().map(|c| c.0).unwrap_or(0)
-            };
-            let ctype = control_type_label(ctype_id);
-            let value = if used_cache {
-                el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|vp| vp.CachedValue())
-                    .map(|b| b.to_string())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let auto_id = if used_cache {
-                el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let enabled = if used_cache {
-                el.CachedIsEnabled().map(|b| b.as_bool()).ok()
-            } else {
-                el.CurrentIsEnabled().map(|b| b.as_bool()).ok()
-            };
-            let has_focus = if used_cache {
-                el.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false)
-            } else {
-                false
-            };
+        collect_uia_array_elements(
+            &array,
+            used_cache,
+            rect,
+            window_is_offscreen,
+            state,
+            &mut elements,
+            &mut next_id,
+        );
 
-            if name.is_empty() && auto_id.is_empty() && value.is_empty() {
-                continue;
-            }
-
-            let mut value = value;
-            let mut patterns = Vec::new();
-            if used_cache {
-                if el.GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok() {
-                    patterns.push("invoke".into());
+        // Chromium 138+ orphaned fragment root bug in background mode: when
+        // top-down ElementFromHandle(hwnd) yields 0 interactive elements, walk
+        // prioritized visible child HWNDs (Chrome_RenderWidgetHostHWND,
+        // Intermediate D3D Window, etc.).
+        if elements.is_empty() {
+            for child in collect_prioritized_child_hwnds(hwnd) {
+                if elements.len() >= MAX_ELEMENTS {
+                    break;
                 }
-                if el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok() {
-                    patterns.push("value".into());
-                }
-                if let Ok(tp) = el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
-                    patterns.push("toggle".into());
-                    if value.is_empty() {
-                        if let Ok(ts) = tp.CachedToggleState() {
-                            if ts == ToggleState_On {
-                                value = "checked".into();
-                            } else if ts == ToggleState_Off {
-                                value = "unchecked".into();
-                            } else if ts == ToggleState_Indeterminate {
-                                value = "indeterminate".into();
-                            }
-                        }
-                    }
-                }
-                if let Ok(sp) = el.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
-                    patterns.push("select".into());
-                    if value.is_empty() {
-                        if let Ok(sel) = sp.CachedIsSelected() {
-                            if sel.as_bool() {
-                                value = "selected".into();
-                            }
-                        }
-                    }
-                }
-                if let Ok(ep) = el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
-                    patterns.push("expand".into());
-                    if value.is_empty() {
-                        if let Ok(es) = ep.CachedExpandCollapseState() {
-                            if es == ExpandCollapseState_Expanded {
-                                value = "expanded".into();
-                            } else if es == ExpandCollapseState_Collapsed {
-                                value = "collapsed".into();
-                            } else if es == ExpandCollapseState_PartiallyExpanded {
-                                value = "partially_expanded".into();
-                            }
-                        }
-                    }
-                }
-                if el.GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).is_ok() {
-                    patterns.push("scroll".into());
+                let Ok(child_root) = uia.ElementFromHandle(child) else {
+                    continue;
+                };
+                let child_res = if let Some(req) = state.cache_req.as_ref() {
+                    child_root
+                        .FindAllBuildCache(TreeScope_Descendants, &cond, req)
+                        .map(|a| (a, true))
+                } else {
+                    child_root
+                        .FindAll(TreeScope_Descendants, &cond)
+                        .map(|a| (a, false))
+                };
+                if let Ok((child_arr, child_cached)) = child_res {
+                    collect_uia_array_elements(
+                        &child_arr,
+                        child_cached,
+                        rect,
+                        window_is_offscreen,
+                        state,
+                        &mut elements,
+                        &mut next_id,
+                    );
                 }
             }
+        }
 
-            let id = format!("e{next_id}");
-            next_id += 1;
-            state.elements.insert(
-                id.clone(),
-                CachedEl {
-                    el,
-                    screen_rect: [rect_r.left, rect_r.top, w, h],
-                    control_type: ctype_id,
-                    has_focus,
-                },
+        // Legacy Win32 / Office dialogs (bosa_sdm_XL9, MsoCommandBarPopup) or
+        // empty UIA trees fall back to MSAA (oleacc.dll) IAccessible traversal.
+        let hwnd_cls = hwnd_class_name(hwnd);
+        if elements.is_empty() || super::is_legacy_msaa_class(&hwnd_cls) {
+            collect_msaa_elements(
+                hwnd,
+                rect,
+                window_is_offscreen,
+                state,
+                &mut elements,
+                &mut next_id,
             );
-            state.element_order.push(id.clone());
-
-            elements.push(AxElement {
-                id,
-                role: ctype,
-                title: name,
-                description: auto_id,
-                value,
-                x: rect_r.left - rect[0],
-                y: rect_r.top - rect[1],
-                w,
-                h,
-                patterns,
-                enabled,
-            });
         }
 
         Ok(UiaQueryResult {
@@ -1599,21 +2089,37 @@ mod win_uia {
         let Some(cached) = state.elements.get(id) else {
             return Err(anyhow!("unknown cached UIA element {id:?}; refresh freefall_ui(op='tree')"));
         };
-        let el = cached.el.clone();
+        let target = cached.target.clone();
         let rect = cached.screen_rect;
-        state.last_target_element = Some(el.clone());
-
-        if try_invoke_element(&el, action, value).is_ok() {
-            return Ok(());
+        match &target {
+            CachedTarget::Uia(el) => {
+                state.last_target_element = Some(el.clone());
+                if try_invoke_element(el, action, value).is_ok() {
+                    return Ok(());
+                }
+            }
+            CachedTarget::Msaa { acc, child_id } => {
+                if acc.accDoDefaultAction(&VARIANT::from(*child_id)).is_ok() {
+                    return Ok(());
+                }
+            }
         }
         // Fallback to window messages targeted at cached HWND + element center
         if state.cached_target_hwnd != 0 {
             let hwnd = HWND(state.cached_target_hwnd as *mut core::ffi::c_void);
             if IsWindow(hwnd).as_bool() {
+                let cls = hwnd_class_name(hwnd);
+                if let Some(err) = super::background_unavailable_error(&cls, action) {
+                    anyhow::bail!("{err}");
+                }
                 let cx = rect[0] + rect[2] / 2;
                 let cy = rect[1] + rect[3] / 2;
                 if action == "set_value" || action == "type" {
                     let (target_child, _) = resolve_deepest_child(hwnd, POINT { x: cx, y: cy });
+                    let child_cls = hwnd_class_name(target_child);
+                    if let Some(err) = super::background_unavailable_error(&child_cls, action) {
+                        anyhow::bail!("{err}");
+                    }
                     for unit in value.unwrap_or("").encode_utf16() {
                         let _ = PostMessageW(target_child, WM_CHAR, WPARAM(unit as usize), LPARAM(0));
                     }
@@ -1674,29 +2180,54 @@ mod win_uia {
                         );
                         if let Some(id) = best_id {
                             if let Some(c) = state.elements.get(&id) {
-                                let el = c.el.clone();
-                                state.last_target_element = Some(el.clone());
-                                if try_invoke_element(&el, "invoke", None).is_ok() {
-                                    return Ok(());
+                                match &c.target {
+                                    CachedTarget::Uia(el) => {
+                                        let el = el.clone();
+                                        state.last_target_element = Some(el.clone());
+                                        if try_invoke_element(&el, "invoke", None).is_ok() {
+                                            return Ok(());
+                                        }
+                                    }
+                                    CachedTarget::Msaa { acc, child_id } => {
+                                        if acc.accDoDefaultAction(&VARIANT::from(*child_id)).is_ok() {
+                                            return Ok(());
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                let cls = hwnd_class_name(hwnd);
+                if let Some(err) = super::background_unavailable_error(&cls, "click") {
+                    anyhow::bail!("{err}");
+                }
                 post_click_child(hwnd, px, py, *button, *count);
             }
             ParsedCommand::Double { x, y } => {
                 let (px, py) = map_screen_px(*x, *y);
+                let cls = hwnd_class_name(hwnd);
+                if let Some(err) = super::background_unavailable_error(&cls, "double_click") {
+                    anyhow::bail!("{err}");
+                }
                 post_click_child(hwnd, px, py, MouseButton::Left, 2);
             }
             ParsedCommand::Move { x, y } => {
                 let (px, py) = map_screen_px(*x, *y);
+                let cls = hwnd_class_name(hwnd);
+                if let Some(err) = super::background_unavailable_error(&cls, "move") {
+                    anyhow::bail!("{err}");
+                }
                 let (child, pt) = resolve_deepest_child(hwnd, POINT { x: px, y: py });
                 let lp = LPARAM((((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)) as isize);
                 let _ = PostMessageW(child, WM_MOUSEMOVE, WPARAM(0), lp);
             }
             ParsedCommand::Scroll { x, y, dy, .. } => {
                 let (px, py) = map_screen_px(*x, *y);
+                let cls = hwnd_class_name(hwnd);
+                if let Some(err) = super::background_unavailable_error(&cls, "scroll") {
+                    anyhow::bail!("{err}");
+                }
                 let (child, pt) = resolve_deepest_child(hwnd, POINT { x: px, y: py });
                 let lp = LPARAM((((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)) as isize);
                 let delta = (((-*dy) * 120) as i16 as u16 as usize) << 16;
@@ -1735,18 +2266,28 @@ mod win_uia {
                             });
                     }
                     if let Some(c) = chosen {
-                        if let Ok(vp) = c.el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                            if vp.SetValue(&BSTR::from(text)).is_ok() {
-                                state.last_target_element = Some(c.el.clone());
-                                return Ok(());
+                        if let CachedTarget::Uia(el) = &c.target {
+                            if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                                if vp.SetValue(&BSTR::from(text)).is_ok() {
+                                    state.last_target_element = Some(el.clone());
+                                    return Ok(());
+                                }
                             }
                         }
                     }
                 }
                 // 3. Fallback: send ordered WM_CHAR with repeat=1 and scan code to deepest child.
+                let cls = hwnd_class_name(hwnd);
+                if let Some(err) = super::background_unavailable_error(&cls, "type") {
+                    anyhow::bail!("{err}");
+                }
                 let cx = rect[0] + rect[2] / 2;
                 let cy = rect[1] + rect[3] / 2;
                 let (child, _) = resolve_deepest_child(hwnd, POINT { x: cx, y: cy });
+                let child_cls = hwnd_class_name(child);
+                if let Some(err) = super::background_unavailable_error(&child_cls, "type") {
+                    anyhow::bail!("{err}");
+                }
                 use windows::Win32::UI::Input::KeyboardAndMouse::{
                     MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC,
                 };
@@ -1775,6 +2316,10 @@ mod win_uia {
             ParsedCommand::Press { keys } => {
                 if let Some(err_msg) = super::background_modifier_combo_error(keys) {
                     anyhow::bail!("{err_msg}");
+                }
+                let cls = hwnd_class_name(hwnd);
+                if let Some(err) = super::background_unavailable_error(&cls, "press") {
+                    anyhow::bail!("{err}");
                 }
                 let cx = rect[0] + rect[2] / 2;
                 let cy = rect[1] + rect[3] / 2;
@@ -2514,5 +3059,40 @@ mod tests {
         // WM_CHAR lParam sets repeat count 1 and scan code in bits 16..23.
         assert_eq!(wm_char_lparam(0x1E), 0x001E_0001);
         assert_eq!(wm_char_lparam(0), 1);
+    }
+
+    #[test]
+    fn legacy_msaa_and_unreliable_background_classes_are_classified_cleanly() {
+        assert!(is_legacy_msaa_class("bosa_sdm_XL9"));
+        assert!(is_legacy_msaa_class("MsoCommandBarPopup"));
+        assert!(!is_legacy_msaa_class("Chrome_WidgetWin_1"));
+        assert!(!is_legacy_msaa_class("Notepad"));
+
+        assert!(is_background_postmessage_unreliable(
+            "Microsoft.UI.Content.DesktopChildSiteBridge"
+        ));
+        assert!(is_background_postmessage_unreliable("Chrome_WidgetWin_1"));
+        assert!(!is_background_postmessage_unreliable("bosa_sdm_XL9"));
+        assert!(!is_background_postmessage_unreliable("Edit"));
+
+        let err = background_unavailable_error("Chrome_WidgetWin_1", "click")
+            .expect("Chrome_WidgetWin_1 must return background_unavailable");
+        assert!(err.starts_with("background_unavailable:"));
+        assert_eq!(background_unavailable_error("Notepad", "click"), None);
+    }
+
+    #[test]
+    fn msaa_roles_and_child_hwnd_priority_map_cleanly() {
+        assert_eq!(msaa_role_label(43), "Button");
+        assert_eq!(msaa_role_label(56), "SplitButton");
+        assert_eq!(msaa_role_label(58), "SplitButton");
+        assert_eq!(msaa_role_label(62), "SplitButton");
+        assert_eq!(msaa_role_label(44), "CheckBox");
+        assert_eq!(msaa_role_label(42), "Edit");
+        assert_eq!(msaa_role_label(12), "MenuItem");
+        assert_eq!(msaa_role_label(999), "MsaaRole(999)");
+
+        assert!(child_hwnd_priority("Chrome_RenderWidgetHostHWND") < child_hwnd_priority("Intermediate D3D Window"));
+        assert!(child_hwnd_priority("Intermediate D3D Window") < child_hwnd_priority("Button"));
     }
 }
