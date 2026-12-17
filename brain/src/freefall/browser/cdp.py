@@ -524,6 +524,26 @@ class CdpBrowser:
             await asyncio.sleep(_NAVIGATION_RETRY_DELAY_S)
             return await operation()
 
+    @staticmethod
+    def _ax_node_zero_area(node: dict[str, Any]) -> bool:
+        for key in ("bounds", "rect", "box", "boundingBox"):
+            geom = node.get(key)
+            if isinstance(geom, dict):
+                w = geom.get("width", geom.get("w"))
+                h = geom.get("height", geom.get("h"))
+                try:
+                    if w is not None and h is not None and (float(w) <= 0 or float(h) <= 0):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(geom, (list, tuple)) and len(geom) >= 4:
+                try:
+                    if float(geom[2]) <= 0 or float(geom[3]) <= 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False
+
     async def navigate(
         self, url: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> dict:
@@ -546,12 +566,6 @@ class CdpBrowser:
         limit = max(1, int(max_nodes if max_nodes is not None else max_elements))
         tid = await self._ensure_domain("Accessibility", tab_id=tab_id, cdp_url=cdp_url)
         await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
-        dom_available = False
-        try:
-            await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
-            dom_available = True
-        except Exception:
-            dom_available = False
         tid, tree = await self._rpc(
             "Accessibility.getFullAXTree", tab_id=tid, cdp_url=cdp_url
         )
@@ -571,7 +585,7 @@ class CdpBrowser:
         self._refs = {k: v for k, v in self._refs.items() if v[0] != tid}
         idx = 1
         for node in tree.get("nodes", []):
-            if node.get("ignored") or _ax_node_hidden(node):
+            if node.get("ignored") or _ax_node_hidden(node) or self._ax_node_zero_area(node):
                 continue
             role = ((node.get("role") or {}).get("value") or "").lower()
             name = str((node.get("name") or {}).get("value") or "").strip()
@@ -583,18 +597,6 @@ class CdpBrowser:
                 continue
             if not name and not value and role not in ("textbox", "searchbox", "combobox"):
                 continue
-            if dom_available:
-                try:
-                    _, box = await self._rpc(
-                        "DOM.getBoxModel",
-                        {"backendNodeId": int(backend_id)},
-                        tab_id=tid,
-                        cdp_url=cdp_url,
-                    )
-                    if not _box_model_has_area(box):
-                        continue
-                except Exception:
-                    pass  # geometry unavailable (for example on Lightpanda): keep node
             name = _trim_snapshot_text(name)
             value = _trim_snapshot_text(value)
             ref = f"@e{idx}"

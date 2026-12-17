@@ -192,6 +192,7 @@ def test_snapshot_trims_hidden_zero_size_and_long_text():
             "role": {"value": "button"},
             "name": {"value": "Zero Box"},
             "backendDOMNodeId": 2,
+            "bounds": {"x": 0, "y": 0, "width": 0, "height": 0},
         },
         {
             "role": {"value": "button"},
