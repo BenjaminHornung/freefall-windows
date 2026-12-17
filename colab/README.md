@@ -52,3 +52,40 @@ Download `grounder-Q8_0.gguf` (or `grounder-Q6_K.gguf`) and `mmproj-F16.gguf` fr
 ```text
 C:\IFI_SourceCode\models\
 ```
+
+---
+
+# Freefall Universal Micro-Planner (Notebook #2)
+
+Text-only, app-agnostic, multilingual action-batch planner & cloud-escalation router (`Completion-Only LoRA-SFT` -> `Execution-Verified DPO` -> `GGUF` + `GBNF`).
+
+## When to Use Notebook #2
+
+Use `colab/freefall_microplanner_sft_dpo.ipynb` when training or updating the local text-only micro-planner that converts `[Compressed A11y Tree + Active Window + ui_epoch + Task Goal]` into either a grounded Freefall DSL batch (`{"action": "batch", "lines": [...], "confidence": ...}`) or a cloud handoff (`{"action": "escalate_cloud", "reason": "..."}`) across **all languages** and **all desktop apps**.
+
+- **Runtime:** Google Colab **L4** or **A100** (`bf16` required; T4 is refused).
+- **Estimated L4 Credit Cost:** ~5–12 Colab compute units (~30–45 min run, ~$0.50–$1.50; calls `runtime.unassign()` automatically on completion).
+- **Supported `BASE_MODEL` options:**
+  - `LiquidAI/LFM3-1.7B` (recommended for Intel Arc Pro 140T Vulkan1, exports `Q6_K` ~1.67 GB)
+  - `Qwen/Qwen3.5-0.8B` (ultra-compact text-only option, exports `Q8_0` ~1.00 GB)
+
+## Deploy & Launch on Intel Arc Vulkan1 (`llama-server --grammar-file`)
+
+Download `microplanner-Q6_K.gguf` (or `microplanner-Q8_0.gguf`) from `MyDrive/freefall/FreefallModels/microplanner/<model>/` into:
+
+```text
+C:\IFI_SourceCode\models\microplanner\
+```
+
+Launch `llama-server` on Intel Arc Pro 140T (Vulkan1) with strict GBNF grammar enforcement:
+
+```powershell
+llama-server.exe `
+  -m C:\IFI_SourceCode\models\microplanner\microplanner-Q6_K.gguf `
+  --grammar-file brain\src\freefall\server\batch_grammar.gbnf `
+  --device Vulkan1 `
+  -ngl 99 `
+  -c 2048 `
+  --host 127.0.0.1 `
+  --port 8082
+```
