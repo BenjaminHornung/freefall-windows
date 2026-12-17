@@ -59,6 +59,41 @@ def test_dim_chrome_filters_subthreshold_jitter_and_dims_unchanged_chrome():
         assert corner_px[0] < 40
 
 
+def test_dim_chrome_crop_first_dims_unchanged_inside_crop_and_keeps_changed_bright():
+    base = Image.new("RGB", (640, 360), (200, 200, 200))
+    after = base.copy()
+    ImageDraw.Draw(after).rectangle([260, 140, 340, 200], fill=(240, 240, 240))
+
+    crop_bytes, stats = build_dimmed_transition_crop(
+        _encode(base),
+        _encode(after),
+        jitter_threshold=18,
+        dim_factor=0.2,
+        out_size=384,
+    )
+    assert stats["changed_box"] is not None
+    assert 0.0 < stats["changed_ratio"] < 0.1
+    crop_left, crop_top, crop_right, crop_bottom = stats["crop_box"]
+
+    with Image.open(io.BytesIO(crop_bytes)) as out_im:
+        assert max(out_im.size) <= 384
+        scale_x = out_im.width / (crop_right - crop_left)
+        scale_y = out_im.height / (crop_bottom - crop_top)
+
+        def sample(cx: int, cy: int) -> tuple[int, int, int]:
+            ox = min(out_im.width - 1, max(0, int((cx - crop_left) * scale_x)))
+            oy = min(out_im.height - 1, max(0, int((cy - crop_top) * scale_y)))
+            return out_im.getpixel((ox, oy))
+
+        # Point inside the crop ROI but outside the changed box -> dimmed (~40).
+        assert crop_left <= 215 < crop_right and crop_top <= 85 < crop_bottom
+        unchanged_inside_crop = sample(215, 85)
+        assert unchanged_inside_crop[0] < 90
+        # Point inside the changed box -> preserved at full brightness (~240).
+        changed_center = sample(300, 170)
+        assert changed_center[0] > 180
+
+
 def test_dim_chrome_1080p_latency_under_50ms():
     before = Image.new("RGB", (1920, 1080), (40, 45, 55))
     after = before.copy()

@@ -496,6 +496,103 @@ def test_verify_assertion_compound_rechecks_only_uncertain_claim_on_zoom():
     asyncio.run(_run())
 
 
+_ASSERTION_RESULT_KEYS = {
+    "ok",
+    "prob",
+    "threshold",
+    "claims",
+    "failed",
+    "zoom_checked",
+    "zoom_prob",
+    "zoom_ms",
+    "ms",
+    "available",
+}
+
+
+def test_verify_assertions_corrupt_jpeg_returns_unavailable_with_consistent_schema():
+    async def _run():
+        calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"answers": {"c0": {"noul": 0.9}}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            corrupt = b"not-a-valid-jpeg"
+
+            res = await verifier.verify_assertions(corrupt, ["orange table visible"])
+            assert res["available"] is False
+            assert res["ok"] is False
+            assert res["ms"] >= 0.0
+            assert set(res) == _ASSERTION_RESULT_KEYS
+
+            empty = await verifier.verify_assertions(corrupt, [])
+            assert empty["available"] is False
+            assert set(empty) == _ASSERTION_RESULT_KEYS
+
+            single = await verifier.verify_assertion(corrupt, "orange table visible")
+            assert single["available"] is False
+            assert single["ok"] is False
+            assert set(single) >= {
+                "ok",
+                "prob",
+                "threshold",
+                "ms",
+                "available",
+                "zoom_checked",
+                "zoom_prob",
+                "zoom_ms",
+            }
+        assert calls == []
+
+    asyncio.run(_run())
+
+
+def test_verify_assertions_failed_zoom_claim_keeps_zoom_prob_none():
+    async def _run():
+        payloads: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            payloads.append(body)
+            if len(payloads) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "c0": {"type": "noul", "noul": 0.94},
+                            "c1": {"type": "noul", "noul": 0.48},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"answers": {"c1": {"type": "noul", "noul": 0.58}}},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            res = await verifier.verify_assertions(
+                _jpeg_bytes(size=(640, 480)),
+                ["Orange header visible", "Filter arrows visible"],
+            )
+        assert len(payloads) == 2
+        assert set(payloads[1]["questions"]) == {"c1"}
+        assert res["ok"] is False
+        assert res["zoom_checked"] is True
+        assert res["zoom_prob"] is None
+        zoomed = res["claims"][1]
+        assert zoomed["zoom_checked"] is True
+        assert zoomed["full_prob"] == pytest.approx(0.48)
+        assert zoomed["zoom_prob"] == pytest.approx(0.58)
+        assert zoomed["prob"] == pytest.approx(0.58)
+        assert res["failed"][0]["assertion"] == "Filter arrows visible"
+
+    asyncio.run(_run())
+
+
 def test_build_roi_zoom_crop_shifts_into_bounds_and_returns_valid_jpeg():
     im = Image.new("RGB", (1000, 800), (10, 10, 10))
     from PIL import ImageDraw

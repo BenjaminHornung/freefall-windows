@@ -169,16 +169,16 @@ class D1VisualVerifier:
         if not jpeg or not questions:
             return {}, 0.0
         started = time.perf_counter()
-        uri = _frame_to_data_uri(jpeg, max_edge=self.max_edge)
-        payload = {
-            "state": state or "Inspect the current Windows desktop screenshot.",
-            "files": [uri],
-            "questions": {
-                key: {"type": "noul", "instructions": text}
-                for key, text in questions.items()
-            },
-        }
         try:
+            uri = _frame_to_data_uri(jpeg, max_edge=self.max_edge)
+            payload = {
+                "state": state or "Inspect the current Windows desktop screenshot.",
+                "files": [uri],
+                "questions": {
+                    key: {"type": "noul", "instructions": text}
+                    for key, text in questions.items()
+                },
+            }
             resp = await self._http().post(
                 f"{self.url}/v1/systemone",
                 json=payload,
@@ -219,9 +219,20 @@ class D1VisualVerifier:
         zoomed ROI re-check; clear positives and clear negatives never do.
         """
         claims = [str(item or "").strip() for item in assertions if str(item or "").strip()]
-        if not claims:
-            return {"ok": False, "prob": 0.0, "ms": 0.0, "available": False}
         cutoff = self.threshold if threshold is None else float(threshold)
+        if not claims:
+            return {
+                "ok": False,
+                "prob": 0.0,
+                "threshold": cutoff,
+                "claims": [],
+                "failed": [],
+                "zoom_checked": False,
+                "zoom_prob": None,
+                "zoom_ms": 0.0,
+                "ms": 0.0,
+                "available": False,
+            }
         questions = {
             f"c{idx}": f"Does the screenshot clearly show or satisfy: {claim}?"
             for idx, claim in enumerate(claims)
@@ -232,7 +243,18 @@ class D1VisualVerifier:
             questions=questions,
         )
         if not probs or any(f"c{idx}" not in probs for idx in range(len(claims))):
-            return {"ok": False, "prob": None, "ms": elapsed_ms, "available": False}
+            return {
+                "ok": False,
+                "prob": None,
+                "threshold": cutoff,
+                "claims": [],
+                "failed": [],
+                "zoom_checked": False,
+                "zoom_prob": None,
+                "zoom_ms": 0.0,
+                "ms": elapsed_ms,
+                "available": False,
+            }
 
         low, high = roi_zoom_band
         low = float(low)
@@ -281,13 +303,18 @@ class D1VisualVerifier:
                 claim_zoom_prob = zoom_probs.get(f"c{idx}")
                 if claim_zoom_prob is not None:
                     prob = max(full_prob, claim_zoom_prob)
-                    passed_zoom_probs.append(claim_zoom_prob)
             min_prob = min(min_prob, prob)
             passed = prob >= cutoff
             entry: dict[str, Any] = {"assertion": claim, "prob": prob, "ok": passed}
             if idx in uncertain_set:
                 entry["zoom_checked"] = True
+                entry["full_prob"] = full_prob
                 entry["zoom_prob"] = claim_zoom_prob
+                # Only claims that actually passed may contribute to the summary
+                # `zoom_prob`; a failed zoom re-check must not surface as
+                # evidence for the ensemble verdict.
+                if passed and claim_zoom_prob is not None:
+                    passed_zoom_probs.append(claim_zoom_prob)
             results.append(entry)
             if not passed:
                 failed.append(entry)
@@ -321,7 +348,16 @@ class D1VisualVerifier:
         """
         claims = split_visual_assertions(assertion)
         if not claims:
-            return {"ok": False, "prob": 0.0, "ms": 0.0, "available": False}
+            return {
+                "ok": False,
+                "prob": 0.0,
+                "threshold": self.threshold if threshold is None else float(threshold),
+                "ms": 0.0,
+                "available": False,
+                "zoom_checked": False,
+                "zoom_prob": None,
+                "zoom_ms": 0.0,
+            }
         if len(claims) > 1:
             return await self.verify_assertions(
                 jpeg,
@@ -341,7 +377,16 @@ class D1VisualVerifier:
             },
         )
         if "match" not in probs:
-            return {"ok": False, "prob": None, "ms": elapsed_ms, "available": False}
+            return {
+                "ok": False,
+                "prob": None,
+                "threshold": cutoff,
+                "ms": elapsed_ms,
+                "available": False,
+                "zoom_checked": False,
+                "zoom_prob": None,
+                "zoom_ms": 0.0,
+            }
         prob = probs["match"]
 
         low, high = roi_zoom_band
