@@ -227,6 +227,7 @@ fn run_bench_capture(args: &[String]) -> Result<()> {
             y: 200,
             w: 90,
             h: 22,
+            words: Vec::new(),
         }],
     );
     let _ = std::hint::black_box(idx.find("apply"));

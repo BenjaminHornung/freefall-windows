@@ -138,12 +138,23 @@ pub struct AxActResultData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OcrWord {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OcrLine {
     pub text: String,
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<OcrWord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -749,6 +760,50 @@ mod tests {
         assert_eq!(encoded["aborted"], json!(true));
         let decoded: CommandResultItem = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, item);
+    }
+
+    #[test]
+    fn ocr_line_serializes_words_and_stays_backward_compatible() {
+        let legacy_json = json!({
+            "text": "Datei Start",
+            "x": 10,
+            "y": 20,
+            "w": 80,
+            "h": 22
+        });
+        let legacy: OcrLine = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert!(legacy.words.is_empty());
+        // Empty words must be omitted so legacy peers see the exact old shape.
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_json);
+
+        let line = OcrLine {
+            text: "I Seitenlayout".to_string(),
+            x: 0,
+            y: 10,
+            w: 200,
+            h: 20,
+            words: vec![
+                OcrWord {
+                    text: "I".to_string(),
+                    x: 0,
+                    y: 10,
+                    w: 4,
+                    h: 20,
+                },
+                OcrWord {
+                    text: "Seitenlayout".to_string(),
+                    x: 20,
+                    y: 10,
+                    w: 180,
+                    h: 20,
+                },
+            ],
+        };
+        let encoded = serde_json::to_value(&line).unwrap();
+        assert_eq!(encoded["words"][0]["text"], json!("I"));
+        assert_eq!(encoded["words"][1]["w"], json!(180));
+        let decoded: OcrLine = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, line);
     }
 
     #[test]
