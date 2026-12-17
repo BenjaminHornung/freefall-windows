@@ -138,10 +138,26 @@ class SafetyGate:
         self._task_approved: bool = False
         self._task_label: str = ""
         self.held: set[str] = set()
+        self.clipboard_known_safe: bool = False
 
     def reset_task_approval(self, task_label: str = "") -> None:
         self._task_approved = False
         self._task_label = task_label.strip()
+
+    def mark_clipboard_written(self, text: str) -> bool:
+        """Record a session-initiated clipboard write; dangerous shell text clears trust."""
+        if DENY_TEXT.search(text):
+            self.clipboard_known_safe = False
+            return False
+        self.clipboard_known_safe = True
+        return True
+
+    @staticmethod
+    def _normalized_press_keys(cmd: Command) -> set[str]:
+        return {
+            k.removeprefix("right") if k.startswith("right") and k != "right" else k
+            for k in cmd.args["keys"]
+        }
 
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb in {"type", "clipboard"} and DENY_TEXT.search(cmd.args["text"]):
@@ -149,15 +165,14 @@ class SafetyGate:
         if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
             return Verdict("confirm", "persistent input or drag")
         if cmd.verb == "press":
-            keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k
-                    for k in cmd.args["keys"]}
+            keys = self._normalized_press_keys(cmd)
             raw = _raw_key_tokens(cmd)
             win_mod = bool(raw & {"win", "super", "windows"}) and "cmd" in keys
             if win_mod and "l" in keys:
                 return Verdict("deny", "locks the Windows screen")
             if win_mod and "r" in keys:
                 return Verdict("confirm", "opens the Windows Run dialog")
-            if {"cmd", "v"} <= keys or {"control", "v"} <= keys:
+            if ({"cmd", "v"} <= keys or {"control", "v"} <= keys) and not self.clipboard_known_safe:
                 return Verdict("confirm", "clipboard contents are unknown")
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"irreversible key combo {'+'.join(cmd.args['keys'])}")
@@ -240,6 +255,15 @@ class SafetyGate:
 
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
         # Assessments run concurrently. Only here do we know what ran before this line.
+        if (
+            cmd.verb == "press"
+            and v.action == "confirm"
+            and v.reason == "clipboard contents are unknown"
+            and self.clipboard_known_safe
+        ):
+            keys = self._normalized_press_keys(cmd)
+            if {"cmd", "v"} <= keys or {"control", "v"} <= keys:
+                v = Verdict("allow", "clipboard set by session")
         if v.action == "allow" and (cmd.verb == "hold" or (
             self.held and cmd.verb in CHECK_VERBS | {"move", "scroll"}
         )):
@@ -273,7 +297,18 @@ class SafetyGate:
                 else:
                     v.action, v.reason = "deny", (v.reason + " (not confirmed)").strip()
         if v.action != "deny":
-            if cmd.verb == "hold":
+            if cmd.verb == "clipboard":
+                self.mark_clipboard_written(str(cmd.args.get("text") or ""))
+            elif cmd.verb == "press":
+                keys = self._normalized_press_keys(cmd)
+                if (
+                    {"cmd", "c"} <= keys
+                    or {"control", "c"} <= keys
+                    or {"cmd", "x"} <= keys
+                    or {"control", "x"} <= keys
+                ):
+                    self.clipboard_known_safe = False
+            elif cmd.verb == "hold":
                 self.held.add(cmd.args["key"])
             elif cmd.verb == "release":
                 if cmd.args["key"] == "all":

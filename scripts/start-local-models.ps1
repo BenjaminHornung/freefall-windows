@@ -70,6 +70,8 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$VerifierPort/health")) {
         "--device", "Vulkan1",
         "-ngl", "99",
         "--ctx-size", "4096",
+        "-b", "2048",
+        "-ub", "2048",
         "--host", "127.0.0.1",
         "--port", "$VerifierPort",
         "--no-webui"

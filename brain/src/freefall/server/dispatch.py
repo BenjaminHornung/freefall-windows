@@ -509,6 +509,7 @@ class WireGate(SafetyGate):
         self.held = session.held
         self._task_approved = bool(getattr(session, "_task_approved", False))
         self._task_label = str(getattr(session, "_task_label", "") or "")
+        self.clipboard_known_safe = bool(getattr(session, "_clipboard_known_safe", False))
 
     async def ask(self, cmd, verdict):
         s = self.s
@@ -539,6 +540,9 @@ class WireGate(SafetyGate):
         self.approval_mode = getattr(self.s, "approval_mode", self.approval_mode)
         self._task_approved = bool(getattr(self.s, "_task_approved", self._task_approved))
         self._task_label = str(getattr(self.s, "_task_label", self._task_label) or "")
+        self.clipboard_known_safe = bool(
+            getattr(self.s, "_clipboard_known_safe", self.clipboard_known_safe)
+        )
         v = await self.recheck_skipped(cmd, v)
         v = self.ordered_verdict(cmd, v)
         s = self.s
@@ -552,6 +556,7 @@ class WireGate(SafetyGate):
         res = await super().finalize(cmd, v)
         if self._task_approved:
             self.s._task_approved = True
+        self.s._clipboard_known_safe = self.clipboard_known_safe
         return res
 
 

@@ -477,6 +477,7 @@ class Session:
         self.stopped = set()
         self.state = {}
         self.held = set()
+        self._clipboard_known_safe = False
         self.status = "Listening"
         self.fresh_after = None
         self._voice_fresh_after = None
@@ -3506,6 +3507,13 @@ class Session:
                 return await self._local_workspace_op(sub, **args)
             case "clipboard":
                 sub = str(args.get("subop") or "read")
+                if sub == "write":
+                    from ..safety.gate import DENY_TEXT
+
+                    raw_text = str(args.get("text") or "")
+                    if DENY_TEXT.search(raw_text):
+                        self._clipboard_known_safe = False
+                        return {"ok": False, "error": "dangerous shell text"}
                 if "clipboard.op" in self.capabilities and not self.local:
                     key = "clip_" + uuid.uuid4().hex
                     reply = await self.request(
@@ -3516,8 +3524,12 @@ class Session:
                         op=sub,
                         text=args.get("text"),
                     )
-                    return reply or {"ok": False, "error": "clipboard.op timed out"}
-                return await self._local_clipboard_op(sub, text=args.get("text"))
+                    res = reply or {"ok": False, "error": "clipboard.op timed out"}
+                else:
+                    res = await self._local_clipboard_op(sub, text=args.get("text"))
+                if sub == "write":
+                    self._clipboard_known_safe = bool(isinstance(res, dict) and res.get("ok"))
+                return res
             case "browser":
                 cdp = self._get_cdp(args.get("cdp_url"))
                 sub = str(args.get("subop") or "snapshot")
