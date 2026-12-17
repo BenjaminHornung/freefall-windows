@@ -269,8 +269,11 @@ impl ConnectCliConfig {
     }
 }
 
-fn should_hide_os_cursor(drive_active: bool, overlay_active: bool) -> bool {
-    drive_active && overlay_active
+fn should_hide_os_cursor(_drive_active: bool, _overlay_active: bool) -> bool {
+    // Disabled: global SetSystemCursor is unsafe under Windows Job Objects where
+    // a hard job kill terminates both freefall-client and its watchdog child at once,
+    // leaving the user without a visible mouse pointer.
+    false
 }
 
 fn parse_connect_args(
@@ -617,43 +620,18 @@ mod tests {
     }
 
     #[test]
-    fn os_cursor_hiding_requires_active_drive_and_enabled_overlay() {
+    fn os_cursor_hiding_stays_disabled_for_job_object_crash_safety() {
         let no_env = |_: &str| None;
 
-        // Dry-run and background never enable overlay -> never hide OS cursor.
-        let dry = parse_connect_args(&to_args(&[]), no_env).unwrap();
-        assert!(!should_hide_os_cursor(true, dry.overlay_enabled()));
-
-        let bg = parse_connect_args(
-            &to_args(&["--mode", "background", "--drive-consent"]),
-            no_env,
-        )
-        .unwrap();
-        assert!(!should_hide_os_cursor(true, bg.overlay_enabled()));
-
-        // Drive with --no-overlay must NEVER hide the real OS cursor.
-        let no_ov = parse_connect_args(
-            &to_args(&["--mode", "drive", "--drive-consent", "--no-overlay"]),
-            no_env,
-        )
-        .unwrap();
-        assert!(!should_hide_os_cursor(true, no_ov.overlay_enabled()));
-
-        // Drive with overlay active hides only while drive_active is true, and restores immediately on pause/wait/interrupt/disconnect.
-        let drive = parse_connect_args(
-            &to_args(&["--mode", "drive", "--drive-consent"]),
-            no_env,
-        )
-        .unwrap();
-        let mut visual = DriveVisualState::new(drive.drive_prompt_enabled());
-        assert!(!should_hide_os_cursor(visual.on_connected(), drive.overlay_enabled()));
-        assert!(should_hide_os_cursor(visual.on_label("Acting"), drive.overlay_enabled()));
-        assert!(!should_hide_os_cursor(visual.on_label("Paused"), drive.overlay_enabled()));
-        assert!(should_hide_os_cursor(visual.on_pointer_activity(), drive.overlay_enabled()));
-        assert!(!should_hide_os_cursor(visual.on_label("Waiting for you"), drive.overlay_enabled()));
-        assert!(should_hide_os_cursor(visual.on_pointer_activity(), drive.overlay_enabled()));
-        assert!(!should_hide_os_cursor(visual.on_log("Interrupt: user-input"), drive.overlay_enabled()));
-        assert!(should_hide_os_cursor(visual.on_pointer_activity(), drive.overlay_enabled()));
-        assert!(!should_hide_os_cursor(visual.on_disconnected(), drive.overlay_enabled()));
+        for args in [
+            vec![],
+            vec!["--mode", "background", "--drive-consent"],
+            vec!["--mode", "drive", "--drive-consent", "--no-overlay"],
+            vec!["--mode", "drive", "--drive-consent"],
+        ] {
+            let cfg = parse_connect_args(&to_args(&args), no_env).unwrap();
+            assert!(!should_hide_os_cursor(true, cfg.overlay_enabled()));
+            assert!(!should_hide_os_cursor(false, cfg.overlay_enabled()));
+        }
     }
 }

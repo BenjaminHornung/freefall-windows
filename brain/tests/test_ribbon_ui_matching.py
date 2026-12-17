@@ -192,3 +192,34 @@ def test_partial_match_disambiguates_and_keeps_tied_roles_ambiguous():
     )
     assert el_tie is None
     assert reason_tie == "ambiguous"
+
+
+def test_close_and_destructive_titles_never_auto_disambiguate():
+    # Main window close button at top-right (y=12) vs side-pane close button (y=460):
+    # top-band bonus must NEVER silently pick the main window Close button.
+    main_close = {"id": "win_close", "role": "Button", "title": "Schließen", "x": 1880, "y": 12, "w": 36, "h": 28}
+    pane_close = {"id": "pane_close", "role": "Button", "title": "Schließen", "x": 1870, "y": 460, "w": 24, "h": 24}
+
+    el, reason, _ = _match_ui_detailed([main_close, pane_close], "Schließen", frame_h=1080)
+    assert el is None
+    assert reason == "ambiguous"
+
+
+def test_ocr_match_center_targets_substring_offset_on_multi_tab_ribbon_line():
+    from freefall.server.dispatch import _ocr_match_center
+
+    ribbon_line = {
+        "text": "Datei Start Einfügen Zeichnen Seitenlayout",
+        "x": 20,
+        "y": 44,
+        "w": 272,
+        "h": 24,
+    }
+    pt_layout = _ocr_match_center(ribbon_line, "Seitenlayout")
+    pt_start = _ocr_match_center(ribbon_line, "Start")
+    assert pt_layout is not None and pt_start is not None
+    # "Seitenlayout" sits at the right end (~85% across), NOT line center (156 = Zeichnen).
+    assert pt_layout[0] >= 240 and pt_layout[1] == 56
+    # "Start" sits near the left (~20% across), NOT line center.
+    assert 55 <= pt_start[0] <= 95 and pt_start[1] == 56
+

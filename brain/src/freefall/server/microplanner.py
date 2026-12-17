@@ -25,7 +25,7 @@ from ..point.dexter import is_loopback
 
 log = logging.getLogger(__name__)
 
-DEFAULT_TIMEOUT_S = 3.0
+DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_MIN_CONFIDENCE = 0.75
 DEFAULT_MAX_TOKENS = 160
 

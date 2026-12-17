@@ -2044,7 +2044,7 @@ class Session:
         self,
         *,
         fresh: bool = False,
-        max_elements: int = 80,
+        max_elements: int = 45,
     ) -> dict:
         """Capture live `(ui_epoch, active_window, a11y_tree)` formatted for Micro-Planner v4."""
         ui_epoch = int(self._epoch_tracker.epoch)
@@ -3794,7 +3794,7 @@ class Session:
                         raise ValueError("min_confidence must be between 0.0 and 1.0")
                     req_min_conf = parsed_conf
                 raw_max_elements = args.get("max_elements")
-                max_elements = 80
+                max_elements = 45
                 if raw_max_elements is not None:
                     if isinstance(raw_max_elements, bool) or not isinstance(raw_max_elements, int):
                         raise ValueError("max_elements must be a positive integer")

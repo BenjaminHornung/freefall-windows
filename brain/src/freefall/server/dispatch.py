@@ -175,6 +175,27 @@ def _score_ui_candidate(
     )
 
 
+_NEVER_DISAMBIGUATE_TITLES: frozenset[str] = frozenset({
+    "close",
+    "schließen",
+    "schliessen",
+    "minimize",
+    "minimieren",
+    "maximize",
+    "maximieren",
+    "restore",
+    "wiederherstellen",
+    "delete",
+    "löschen",
+    "loeschen",
+    "remove",
+    "entfernen",
+    "exit",
+    "beenden",
+    "quit",
+})
+
+
 def _disambiguate_ui_candidates(
     candidates: list[dict],
     *,
@@ -186,8 +207,10 @@ def _disambiguate_ui_candidates(
         return None
     if len(candidates) == 1:
         return candidates[0]
-    ref_h = _infer_reference_height(candidates, frame_h=frame_h)
     norm_needle = needle.strip().lower() if needle else None
+    if norm_needle in _NEVER_DISAMBIGUATE_TITLES:
+        return None
+    ref_h = _infer_reference_height(candidates, frame_h=frame_h)
     scored = [
         (_score_ui_candidate(el, ref_h=ref_h, needle=norm_needle), el)
         for el in candidates
@@ -388,6 +411,23 @@ async def _locate_via_dexter_lookup(session, label: str) -> SemanticLookup:
     return SemanticLookup(None, failure.reason_code, failure.detail, failure.hint)
 
 
+def _ocr_match_center(line: dict, needle: str) -> tuple[int, int] | None:
+    """Resolve the click center of ``needle`` within a potentially multi-word OCR line."""
+    try:
+        x, y = float(line.get("x", 0)), float(line.get("y", 0))
+        w, h = float(line.get("w", 0)), float(line.get("h", 0))
+    except (TypeError, ValueError):
+        return None
+    text = str(line.get("text") or "")
+    low = needle.strip().lower()
+    if low and len(text) > len(low) and w > 0:
+        idx = text.lower().find(low)
+        if idx >= 0:
+            mid_frac = (idx + len(low) / 2.0) / float(len(text))
+            return round(x + w * mid_frac), round(y + h / 2.0)
+    return round(x + w / 2.0), round(y + h / 2.0)
+
+
 async def _ocr_center_lookup(session, needle: str) -> SemanticLookup:
     res = await session.ocr_query(query=needle)
     low = needle.strip().lower()
@@ -400,7 +440,7 @@ async def _ocr_center_lookup(session, needle: str) -> SemanticLookup:
         return SemanticLookup(None, "not_found", f"no OCR text contains {needle!r}")
     if len(matches) > 1:
         return SemanticLookup(None, "ambiguous", f"{len(matches)} OCR lines contain {needle!r}")
-    point = _center(matches[0])
+    point = _ocr_match_center(matches[0], needle)
     if point is None:
         return SemanticLookup(None, "ambiguous", f"OCR line for {needle!r} has no usable center")
     return SemanticLookup(point)
