@@ -67,6 +67,16 @@ log = logging.getLogger(__name__)
 MODEL_LABEL = "deixis-0.8b-q4_k_m"
 GUI_OWL_MODEL_LABEL = "gui-owl-1.5-2b-q4_k_m"
 GGUF_QUANTIZE = "q4_k_m"
+_SUPPORTED_GGUF_QUANTS = ("q8_0", "q6_k", "q5_k_m", "q4_k_m", "f16")
+
+
+def _quant_from_gguf_path(path: Path) -> str:
+    """Return the GGUF quantization suffix from ``path`` or ``GGUF_QUANTIZE``."""
+    name = path.name.lower()
+    for quant in _SUPPORTED_GGUF_QUANTS:
+        if quant in name:
+            return quant
+    return GGUF_QUANTIZE
 HOST = "127.0.0.1"
 HEALTH_PATH = "/health"
 CHAT_PATH = "/v1/chat/completions"
@@ -450,6 +460,7 @@ def parse_deixis_output(
     *,
     timings: dict[str, float] | None = None,
     tokens: int = 0,
+    model_label: str = MODEL_LABEL,
 ) -> GroundResult:
     """Reads the one JSON object Deixis answers with and maps it to pixels.
 
@@ -459,7 +470,7 @@ def parse_deixis_output(
     predictable: they pass anything a clean parse produced and refuse refusals.
     """
     fields: dict[str, Any] = {
-        "model": MODEL_LABEL,
+        "model": model_label,
         "timings": dict(timings or {}),
         "tokens": int(tokens),
     }
@@ -839,8 +850,15 @@ class DeixisRunner:
         self.paths = paths
         normalized = str(model_name or DEIXIS_MODEL).strip().lower()
         self.model_name = GUI_OWL_MODEL if normalized in GUI_OWL_ALIASES else DEIXIS_MODEL
+        self.quantize = (
+            GGUF_QUANTIZE
+            if self.model_name == GUI_OWL_MODEL
+            else _quant_from_gguf_path(self.paths.model)
+        )
         self.model_label = (
-            GUI_OWL_MODEL_LABEL if self.model_name == GUI_OWL_MODEL else MODEL_LABEL
+            GUI_OWL_MODEL_LABEL
+            if self.model_name == GUI_OWL_MODEL
+            else f"deixis-0.8b-{self.quantize}"
         )
         self.device = str(device)
         self.llama_device = (
@@ -878,23 +896,29 @@ class DeixisRunner:
                 f"llama-server lane serves {', '.join((*DEIXIS_ALIASES, *GUI_OWL_ALIASES))} only"
             )
         canonical = GUI_OWL_MODEL if normalized in GUI_OWL_ALIASES else DEIXIS_MODEL
+        resolved_paths = paths if paths is not None else DeixisPaths.resolve(canonical)
+        quant = (
+            GGUF_QUANTIZE
+            if canonical == GUI_OWL_MODEL
+            else _quant_from_gguf_path(resolved_paths.model)
+        )
         log.info(
             "loading %s from llama-server (gguf=%s, cuda_graphs=%s)",
             model,
-            GGUF_QUANTIZE,
+            quant,
             cuda_graphs,
         )
         asked = str(quantize or "none").strip().lower()
-        if asked not in ("none", GGUF_QUANTIZE):
+        if asked not in ("none", quant):
             log.warning(
                 "%s always serves the %s GGUF, so --ground-quantize %s has no "
                 "effect on this lane",
                 canonical,
-                GGUF_QUANTIZE,
+                quant,
                 asked,
             )
         runner = cls(
-            paths=paths if paths is not None else DeixisPaths.resolve(canonical),
+            paths=resolved_paths,
             model_name=canonical,
             device=device,
             image_min_tokens=default_image_min_tokens(),
@@ -920,7 +944,10 @@ class DeixisRunner:
         A property rather than the static method of the PyTorch runner: this
         lane has exactly one GGUF, so there is nothing to look up per request.
         """
-        return PEAK_ESTIMATES_MB[(self.model_name, GGUF_QUANTIZE)]
+        return PEAK_ESTIMATES_MB.get(
+            (self.model_name, self.quantize),
+            PEAK_ESTIMATES_MB[(self.model_name, GGUF_QUANTIZE)],
+        )
 
     def command(self, port: int) -> list[str]:
         """The one launch line, so the lane is reproducible from a shell."""
@@ -1068,7 +1095,11 @@ class DeixisRunner:
             )
             if self.model_name == GUI_OWL_MODEL
             else parse_deixis_output(
-                reply_text(reply), geometry, timings=timings, tokens=tokens
+                reply_text(reply),
+                geometry,
+                timings=timings,
+                tokens=tokens,
+                model_label=self.model_label,
             )
         )
         if result.found:
