@@ -99,9 +99,9 @@ class CompressionResult:
             box = el.get("box", [0, 0, 0, 0])
             parts = [f"[{eid}]", str(role)]
             if title:
-                parts.append(repr(str(title)))
+                parts.append(repr(_safe_str(title)))
             if value:
-                parts.append(f"val={str(value)!r}")
+                parts.append(f"val={_value_signature(value)!r}")
             flags = [k for k in _STATE_TRUE_KEYS if el.get(k) is True]
             if el.get("enabled") is False:
                 flags.append("disabled")
@@ -112,26 +112,93 @@ class CompressionResult:
         return "\n".join(lines)
 
 
+def _safe_str(value: Any) -> str:
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
+def _value_signature(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return _safe_str(value)
+
+
+def _str_field(value: Any) -> str:
+    if not value:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    return _safe_str(value).strip()
+
+
+def _norm_role(value: Any) -> str:
+    if not value:
+        return ""
+    if isinstance(value, str):
+        return value.strip().lower()
+    return _safe_str(value).strip().lower()
+
+
+def _safe_id(value: Any) -> Any | None:
+    """Return a hashable, non-NaN ID value or None for malformed/unhashable input."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _json_len(payload: Any) -> int:
+    """Return compact JSON length; use the C encoder fast path when possible."""
+    try:
+        return len(json.dumps(payload, separators=(",", ":")))
+    except TypeError:
+        try:
+            return len(json.dumps(payload, separators=(",", ":"), default=str))
+        except Exception:
+            return 0
+    except Exception:
+        return 0
+
+
 def _to_int(val: Any) -> int | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool):
         return None
-    if not math.isfinite(val):
-        return None
-    return round(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        return round(val)
+    return None
 
 
 def _extract_box(el: dict[str, Any]) -> tuple[int, int, int, int] | None:
     """Extract (x, y, w, h) from either ``box`` list or flat ``x, y, w, h`` keys."""
     raw_box = el.get("box")
     if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
-        coords = tuple(_to_int(v) for v in raw_box)
-        if any(c is None for c in coords):
+        x = _to_int(raw_box[0])
+        y = _to_int(raw_box[1])
+        w = _to_int(raw_box[2])
+        h = _to_int(raw_box[3])
+        if x is None or y is None or w is None or h is None:
             return None
-        return coords  # type: ignore[return-value]
-    coords = tuple(_to_int(el.get(k)) for k in ("x", "y", "w", "h"))
-    if any(c is None for c in coords):
+        return (x, y, w, h)
+    x = _to_int(el.get("x"))
+    y = _to_int(el.get("y"))
+    w = _to_int(el.get("w"))
+    h = _to_int(el.get("h"))
+    if x is None or y is None or w is None or h is None:
         return None
-    return coords  # type: ignore[return-value]
+    return (x, y, w, h)
 
 
 def _is_ghost_node(
@@ -183,16 +250,27 @@ def _isolate_modal(
     for win in windows or ():
         if not isinstance(win, dict):
             continue
-        title = str(win.get("title") or "").strip()
+        title = _str_field(win.get("title"))
         if _is_modal_window(win):
             for key in ("id", "hwnd"):
-                if win.get(key) is not None:
-                    modal_win_ids.add(win[key])
+                safe = _safe_id(win.get(key))
+                if safe is not None:
+                    modal_win_ids.add(safe)
             rect = win.get("rect")
             if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                rbox = tuple(_to_int(v) for v in rect)
-                if all(c is not None for c in rbox) and rbox[2] > 0 and rbox[3] > 0:  # type: ignore[operator]
-                    modal_boxes.append(rbox)  # type: ignore[arg-type]
+                rx = _to_int(rect[0])
+                ry = _to_int(rect[1])
+                rw = _to_int(rect[2])
+                rh = _to_int(rect[3])
+                if (
+                    rx is not None
+                    and ry is not None
+                    and rw is not None
+                    and rh is not None
+                    and rw > 0
+                    and rh > 0
+                ):
+                    modal_boxes.append((rx, ry, rw, rh))
             if title:
                 modal_titles.append(title)
         elif title:
@@ -200,17 +278,18 @@ def _isolate_modal(
 
     modal_elem_ids: set[Any] = set()
     for el, box in staged:
-        role_l = str(el.get("role") or "").strip().lower()
+        role_l = _norm_role(el.get("role"))
         if (
             role_l in MODAL_ROLES
             or el.get("modal") is True
             or el.get("is_modal") is True
         ):
-            if el.get("id") is not None:
-                modal_elem_ids.add(el["id"])
+            el_id = _safe_id(el.get("id"))
+            if el_id is not None:
+                modal_elem_ids.add(el_id)
             if role_l in MODAL_ROLES:
                 modal_boxes.append(box)
-                t = str(el.get("title") or "").strip()
+                t = _str_field(el.get("title"))
                 if t:
                     modal_titles.append(t)
 
@@ -220,19 +299,19 @@ def _isolate_modal(
     modal_items: list[tuple[dict[str, Any], tuple[int, int, int, int]]] = []
     bg_count = 0
     for el, box in staged:
-        role_l = str(el.get("role") or "").strip().lower()
-        wid = el.get("window_id", el.get("hwnd"))
-        pid = el.get("parent_id")
-        cx = box[0] + box[2] / 2.0
-        cy = box[1] + box[3] / 2.0
+        role_l = _norm_role(el.get("role"))
+        wid = _safe_id(el.get("window_id", el.get("hwnd")))
+        pid = _safe_id(el.get("parent_id"))
         if el.get("modal") is True or el.get("is_modal") is True or role_l in MODAL_ROLES:
             in_modal = True
         elif wid is not None and modal_win_ids:
             in_modal = wid in modal_win_ids
         else:
-            in_modal = (pid is not None and pid in modal_elem_ids) or any(
-                _point_in_box(cx, cy, mbox) for mbox in modal_boxes
-            )
+            in_modal = pid is not None and pid in modal_elem_ids
+            if not in_modal and modal_boxes:
+                cx = box[0] + box[2] / 2.0
+                cy = box[1] + box[3] / 2.0
+                in_modal = any(_point_in_box(cx, cy, mbox) for mbox in modal_boxes)
         if in_modal:
             modal_items.append((el, box))
         else:
@@ -256,13 +335,13 @@ def _compact_element(
     fallback_idx: int,
 ) -> dict[str, Any]:
     """Strip redundant/empty attributes and emit a compact element dict."""
-    role = str(el.get("role") or "").strip()
+    role = _str_field(el.get("role"))
     out: dict[str, Any] = {
         "id": el.get("id") or f"e{fallback_idx}",
         "role": role,
         "box": [box[0], box[1], box[2], box[3]],
     }
-    title = str(el.get("title") or "").strip()
+    title = _str_field(el.get("title"))
     if title:
         out["title"] = title
     value = el.get("value")
@@ -289,16 +368,15 @@ def _priority_score(el: dict[str, Any]) -> int:
     if el.get("checked") is True or el.get("selected") is True or el.get("expanded") is True:
         score += 50
 
-    role_l = str(el.get("role") or "").strip().lower()
+    role = el.get("role")
+    role_l = role.lower() if isinstance(role, str) else _norm_role(role)
     named = bool(el.get("title") or el.get("value"))
     has_patterns = bool(el.get("patterns"))
 
-    if role_l in INTERACTIVE_ROLES and named:
-        score += 30
+    if role_l in INTERACTIVE_ROLES:
+        score += 30 if named else 10
     elif has_patterns and named:
         score += 15
-    elif role_l in INTERACTIVE_ROLES:
-        score += 10
     elif role_l in MODAL_ROLES:
         score += 5
     elif role_l in TEXT_ROLES:
@@ -351,13 +429,17 @@ def compress_a11y_tree(
     """
     raw_list = [e for e in (elements or []) if isinstance(e, dict)]
     raw_count = len(raw_list)
+    fw = _to_int(frame_w)
+    fh = _to_int(frame_h)
+    if fw is None or fh is None or fw <= 0 or fh <= 0:
+        fw = fh = None
 
     # Stage 0: Ghost-Node Filter
     live_nodes: list[tuple[dict[str, Any], tuple[int, int, int, int]]] = []
     ghost_dropped = 0
     for el in raw_list:
         box = _extract_box(el)
-        if _is_ghost_node(el, box, frame_w, frame_h):
+        if _is_ghost_node(el, box, fw, fh):
             ghost_dropped += 1
         else:
             assert box is not None
@@ -372,14 +454,12 @@ def compress_a11y_tree(
     whitelisted: list[dict[str, Any]] = []
     role_filtered = 0
     for idx, (el, box) in enumerate(scoped_nodes, start=1):
-        role_l = str(el.get("role") or "").strip().lower()
+        role_l = _norm_role(el.get("role"))
         if role_l not in ALLOWED_ROLES:
             role_filtered += 1
             continue
         if role_l in TEXT_ROLES:
-            has_text = bool(
-                str(el.get("value") or "").strip() or str(el.get("title") or "").strip()
-            )
+            has_text = bool(_str_field(el.get("value")) or _str_field(el.get("title")))
             if not has_text:
                 role_filtered += 1
                 continue
@@ -392,8 +472,8 @@ def compress_a11y_tree(
     for item in whitelisted:
         sig = (
             item["role"].lower(),
-            str(item.get("title") or ""),
-            str(item.get("value") or ""),
+            item.get("title") or "",
+            _value_signature(item.get("value")),
             tuple(item["box"]),
         )
         if sig == prev_sig:
@@ -415,17 +495,11 @@ def compress_a11y_tree(
         kept = [deduped_list[i] for i in chosen_indices]
 
     # Stage 3: Semantic Structuring & Telemetry
-    raw_chars = (
-        len(json.dumps(raw_list, separators=(",", ":"), default=str)) if raw_list else 0
-    )
+    raw_chars = _json_len(raw_list) if raw_list else 0
     out_payload: dict[str, Any] = {"elements": kept}
     if context_header:
         out_payload["context_header"] = context_header
-    compressed_chars = (
-        len(json.dumps(out_payload, separators=(",", ":"), default=str))
-        if raw_list
-        else 0
-    )
+    compressed_chars = _json_len(out_payload) if raw_list else 0
     if raw_chars > 0:
         savings = max(0.0, min(100.0, (1.0 - compressed_chars / raw_chars) * 100.0))
         savings_pct = round(savings, 1)

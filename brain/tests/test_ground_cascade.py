@@ -15,6 +15,7 @@ from freefall.point.ground_cascade import (
     GroundCascade,
     GroundProbe,
     compute_shift_crop,
+    crop_image_bytes,
     crop_to_full,
     full_to_crop,
 )
@@ -326,3 +327,167 @@ def test_ground_pointer_preserves_pace_refused(monkeypatch: pytest.MonkeyPatch):
     assert res.status == "error"
     assert res.detail == "pace_refused"
     assert dispatched == []
+
+
+def test_ground_probe_from_raw_rejects_malformed_fields():
+    bad_payloads = [
+        {"found": True, "x": float("nan"), "y": 10, "confidence": 0.9},
+        {"found": True, "x": 10, "y": float("inf"), "confidence": 0.9},
+        {"found": True, "x": True, "y": 10, "confidence": 0.9},
+        {"found": True, "x": 10, "y": 10, "confidence": float("nan")},
+        {"found": True, "x": 10, "y": 10, "confidence": "0.9"},
+        {"found": "true", "x": 10, "y": 10, "confidence": 0.9},
+        "not-a-dict",
+    ]
+    for raw in bad_payloads:
+        probe = GroundProbe.from_raw(raw)  # type: ignore[arg-type]
+        assert probe.found is False
+        assert (probe.x, probe.y) == (None, None)
+
+    meta = GroundProbe.from_raw({
+        "found": True,
+        "x": 10,
+        "y": 20,
+        "confidence": 0.9,
+        "timings": {"pace_decision_code": float("nan"), "pace_entropy": float("inf")},
+    })
+    assert meta.found is True
+    assert meta.pace_decision is None
+    assert meta.pace_entropy is None
+
+
+def test_cascade_rejects_out_of_bounds_and_non_finite_primary_coords():
+    invalid_points = [
+        (float("nan"), 10),
+        (10, float("inf")),
+        (-1, 10),
+        (1000, 10),
+        (10, 800),
+    ]
+    for x, y in invalid_points:
+        def primary(instr: str, img: bytes, *, _x=x, _y=y) -> dict:
+            return {
+                "found": True,
+                "x": _x,
+                "y": _y,
+                "confidence": 0.99,
+                "timings": {"pace_decision_code": 0.0},
+            }
+
+        cascade = GroundCascade(primary)
+        res = asyncio.run(
+            cascade.ground("click X", _jpeg_bytes(), width=1000, height=800)
+        )
+        assert res.found is False
+        assert res.stage == "refused"
+        assert res.reason == "invalid_coordinates"
+
+
+def test_cascade_handles_corrupt_jpeg_as_structured_refusal():
+    calls = 0
+
+    def primary(instr: str, img: bytes) -> dict:
+        nonlocal calls
+        calls += 1
+        return {"found": True, "x": 10, "y": 10, "confidence": 0.9}
+
+    cascade = GroundCascade(primary)
+    for bad in (b"", b"not-a-jpeg"):
+        res = asyncio.run(cascade.ground("click OK", bad))
+        assert res.found is False
+        assert res.stage == "refused"
+        assert res.reason == "invalid_image"
+        assert res.probes == 0
+    assert calls == 0
+
+
+def test_cascade_corrupt_jpeg_during_crop_returns_invalid_image():
+    def primary(instr: str, img: bytes) -> GroundProbe:
+        return GroundProbe(
+            found=True, x=500, y=400, confidence=0.5, pace_decision="zoom"
+        )
+
+    cascade = GroundCascade(primary)
+    res = asyncio.run(
+        cascade.ground("click Apply", b"not-a-jpeg", width=1000, height=800)
+    )
+    assert res.found is False
+    assert res.stage == "refused"
+    assert res.reason == "invalid_image"
+
+
+def test_cascade_crop_failure_falls_back_to_full_frame():
+    calls: list[tuple[int, int]] = []
+
+    def primary(instr: str, img: bytes) -> GroundProbe:
+        with Image.open(BytesIO(img)) as im:
+            calls.append(im.size)
+        confidence = 0.5 if len(calls) == 1 else 0.9
+        return GroundProbe(
+            found=True,
+            x=500,
+            y=400,
+            confidence=confidence,
+            pace_decision="zoom" if len(calls) == 1 else None,
+            model="deixis-0.8b",
+        )
+
+    cascade = GroundCascade(primary)
+    # Box [250, 200, 500, 400] has no overlap with the 100x100 frame, forcing
+    # the crop path to fail while the full JPEG remains decodable.
+    res = asyncio.run(
+        cascade.ground("click Apply", _jpeg_bytes(100, 100), width=1000, height=800)
+    )
+    assert res.found is True
+    assert (res.x, res.y) == (500, 400)
+    assert res.stage == "stage1_zoom"
+    assert res.probes == 2
+    assert calls == [(100, 100), (100, 100)]
+
+
+def test_cascade_rejects_bad_frame_dimensions():
+    calls = 0
+
+    def primary(instr: str, img: bytes) -> GroundProbe:
+        nonlocal calls
+        calls += 1
+        return GroundProbe(found=True, x=10, y=10, confidence=0.9)
+
+    cascade = GroundCascade(primary)
+    res = asyncio.run(
+        cascade.ground("click OK", _jpeg_bytes(), width=0, height=800)
+    )
+    assert res.found is False
+    assert res.reason == "invalid_frame"
+    assert res.probes == 0
+    assert calls == 0
+
+
+def test_cascade_cancelled_error_propagates():
+    async def primary(instr: str, img: bytes) -> GroundProbe:
+        raise asyncio.CancelledError()
+
+    cascade = GroundCascade(primary)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(cascade.ground("click OK", _jpeg_bytes()))
+
+
+def test_crop_image_bytes_skips_convert_for_rgb_and_rejects_bad_boxes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def fail_convert(self, mode=None, *args, **kwargs):
+        raise AssertionError("RGB crop must not call convert()")
+
+    monkeypatch.setattr(Image.Image, "convert", fail_convert)
+    out = crop_image_bytes(_jpeg_bytes(), [10, 10, 100, 100])
+    with Image.open(BytesIO(out)) as im:
+        assert im.size == (100, 100)
+
+    with pytest.raises(ValueError):
+        crop_image_bytes(_jpeg_bytes(), [10, 10, 0, 100])
+    with pytest.raises(ValueError):
+        crop_image_bytes(_jpeg_bytes(), [float("nan"), 10, 10, 10])
+    with pytest.raises(ValueError):
+        compute_shift_crop(1000, 800, float("nan"), 400)
+    with pytest.raises(ValueError):
+        compute_shift_crop(1000, 800, 500, 400, crop_frac=float("nan"))
