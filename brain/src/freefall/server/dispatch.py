@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import math
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from io import BytesIO
@@ -21,6 +22,9 @@ from ..trace import current_trace
 
 SEMANTIC_VERIFY_TIMEOUT_S = 0.5
 SEMANTIC_MAX_CLICK_ATTEMPTS = 3
+MIDBATCH_UI_WAIT_S = 0.65
+MIDBATCH_UI_POLL_S = 0.08
+MIDBATCH_UI_RECENT_ACTION_S = 1.0
 
 
 def target(cmd, frame):
@@ -515,39 +519,185 @@ def _semantic_strategies(target_value: Target) -> list[str]:
     return []
 
 
+async def _query_uia_elements(session, *, fresh: bool = False) -> list[dict]:
+    if fresh:
+        try:
+            elements = await session.ax_query(fresh=True)
+        except TypeError:
+            # Minimal test doubles may still define ax_query() without kwargs.
+            elements = await session.ax_query()
+    else:
+        elements = await session.ax_query()
+    return elements or []
+
+
+def _uia_lookup_from_elements(
+    target_value: Target, elements: list[dict], frame
+) -> SemanticLookup:
+    target_id = target_value.value if target_value.kind == "ui_id" else None
+    el, reason, detail = _match_ui_detailed(
+        elements,
+        "" if target_id else target_value.value,
+        target_id=target_id,
+        frame_h=_frame_height(frame),
+    )
+    if el is None:
+        return SemanticLookup(None, reason or "not_found", detail)
+    point = _center(el)
+    if point is None:
+        return SemanticLookup(None, "ambiguous", "UIA element has no usable center")
+    if not _within_frame(point, frame):
+        return SemanticLookup(
+            None,
+            "offscreen",
+            f"UIA element at {point[0]},{point[1]} is outside the {frame.width}x{frame.height} frame",
+        )
+    already_selected = (
+        bool(el.get("selected"))
+        or str(el.get("value") or "").strip().lower() == "selected"
+        or "selected" in str(el.get("state") or "").strip().lower()
+    )
+    return SemanticLookup(
+        point,
+        ui_snapshot=_ui_snapshot_of(elements),
+        already_selected=already_selected,
+    )
+
+
+def _session_now(session) -> float:
+    clock = getattr(session, "clock", None)
+    now = getattr(clock, "now", None)
+    if callable(now):
+        try:
+            return float(now())
+        except Exception:
+            pass
+    return time.monotonic()
+
+
+def _recent_mutating_activity(session, cmd) -> bool:
+    if getattr(cmd, "index", 0) > 0:
+        return True
+    acted = getattr(session, "acted", None)
+    if not acted:
+        return False
+    now_fn = getattr(getattr(session, "clock", None), "now", None)
+    if not callable(now_fn):
+        return False
+    try:
+        now = float(now_fn())
+    except Exception:
+        return False
+    for entry in acted:
+        if not isinstance(entry, (tuple, list)) or not entry:
+            continue
+        try:
+            t = float(entry[0])
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= now - t <= MIDBATCH_UI_RECENT_ACTION_S:
+            return True
+    return False
+
+
+async def _wait_midbatch_signal(
+    session, ev_seq: int, frame_seq: int | None, timeout: float
+) -> tuple[int, int | None]:
+    """Wait for a pushed UI event, a changed frame, or the next poll slice."""
+    ring = getattr(session, "ring", None)
+    wait_ev = getattr(session, "wait_ui_event", None)
+    tasks: dict[str, asyncio.Task] = {}
+    if callable(wait_ev):
+        tasks["event"] = asyncio.create_task(wait_ev(ev_seq, timeout))
+    wait_for = getattr(ring, "wait_for", None) if ring is not None else None
+    if callable(wait_for) and frame_seq is not None:
+        tasks["frame"] = asyncio.create_task(
+            wait_for(
+                lambda f, prior=frame_seq: f.seq > prior
+                and bool(getattr(f, "changed", False)),
+                timeout,
+            )
+        )
+    if not tasks:
+        await asyncio.sleep(timeout)
+        return ev_seq, frame_seq
+    try:
+        done, _pending = await asyncio.wait(
+            set(tasks.values()), return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        for task in tasks.values():
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+    event_task = tasks.get("event")
+    if event_task is not None and event_task in done and not event_task.cancelled():
+        try:
+            new_seq = event_task.result()
+        except Exception:
+            new_seq = ev_seq
+        if isinstance(new_seq, int) and new_seq != ev_seq:
+            ev_seq = new_seq
+    frame_task = tasks.get("frame")
+    if frame_task is not None and frame_task in done and not frame_task.cancelled():
+        try:
+            got = frame_task.result()
+        except Exception:
+            got = None
+        if got is not None and ring is not None:
+            ring_seq = getattr(ring, "seq", None)
+            if isinstance(ring_seq, int):
+                frame_seq = max(frame_seq or 0, ring_seq)
+            else:
+                frame_seq = getattr(got, "seq", frame_seq)
+    return ev_seq, frame_seq
+
+
+async def _lookup_uia_with_midbatch_wait(
+    session,
+    target_value: Target,
+    frame,
+    cmd=None,
+    *,
+    allow_wait: bool = True,
+) -> SemanticLookup:
+    """Resolve UIA, briefly waiting for a just-opened menu/dialog to populate.
+
+    Only a not-found result after a recent mutating step waits; ambiguity,
+    cold first steps, dry-run and scripted sessions keep the fast path.
+    """
+    ev_seq = getattr(session, "_ui_event_seq", 0)
+    ring = getattr(session, "ring", None)
+    frame_seq = getattr(ring, "seq", None) if ring is not None else None
+    lookup = await _lookup_strategy(session, target_value, "uia", frame)
+    if lookup.point is not None or not allow_wait:
+        return lookup
+    if getattr(session, "mode", None) == "dry-run":
+        return lookup
+    if (lookup.reason_code or "not_found") != "not_found":
+        return lookup
+    if not _recent_mutating_activity(session, cmd):
+        return lookup
+    deadline = _session_now(session) + MIDBATCH_UI_WAIT_S
+    while True:
+        remaining = deadline - _session_now(session)
+        if remaining <= 0:
+            return lookup
+        ev_seq, frame_seq = await _wait_midbatch_signal(
+            session, ev_seq, frame_seq, min(MIDBATCH_UI_POLL_S, remaining)
+        )
+        elements = await _query_uia_elements(session, fresh=True)
+        lookup = _uia_lookup_from_elements(target_value, elements, frame)
+        if lookup.point is not None or (lookup.reason_code or "not_found") != "not_found":
+            return lookup
+
+
 async def _lookup_strategy(
     session, target_value: Target, strategy: str, frame
 ) -> SemanticLookup:
     if strategy == "uia":
-        elements = await session.ax_query() or []
-        target_id = target_value.value if target_value.kind == "ui_id" else None
-        el, reason, detail = _match_ui_detailed(
-            elements,
-            "" if target_id else target_value.value,
-            target_id=target_id,
-            frame_h=_frame_height(frame),
-        )
-        if el is None:
-            return SemanticLookup(None, reason or "not_found", detail)
-        point = _center(el)
-        if point is None:
-            return SemanticLookup(None, "ambiguous", "UIA element has no usable center")
-        if not _within_frame(point, frame):
-            return SemanticLookup(
-                None,
-                "offscreen",
-                f"UIA element at {point[0]},{point[1]} is outside the {frame.width}x{frame.height} frame",
-            )
-        already_selected = (
-            bool(el.get("selected"))
-            or str(el.get("value") or "").strip().lower() == "selected"
-            or "selected" in str(el.get("state") or "").strip().lower()
-        )
-        return SemanticLookup(
-            point,
-            ui_snapshot=_ui_snapshot_of(elements),
-            already_selected=already_selected,
-        )
+        elements = await _query_uia_elements(session)
+        return _uia_lookup_from_elements(target_value, elements, frame)
     if strategy == "ocr":
         lookup = await _ocr_center_lookup(session, target_value.value)
         if lookup.point is not None and not _within_frame(lookup.point, frame):
@@ -936,7 +1086,12 @@ class WireSink(Executor):
             if self.killswitch.stopped:
                 break
             step_frame = s.ring.newest() or frame
-            lookup = await _lookup_strategy(s, target_value, strategy, step_frame)
+            if strategy == "uia":
+                lookup = await _lookup_uia_with_midbatch_wait(
+                    s, target_value, step_frame, cmd, allow_wait=not self.scripted
+                )
+            else:
+                lookup = await _lookup_strategy(s, target_value, strategy, step_frame)
             if lookup.point is None:
                 failure = lookup.failure(strategy)
                 failures.append((strategy, failure))
@@ -1053,6 +1208,8 @@ class WireSink(Executor):
                     "detail": detail,
                 }
             )
+            if local and s.mode != "dry-run" and cmd.verb in MUTATING:
+                s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
             if cmd.verb == "type":
                 text = (
                     str(cmd.args.get("text", ""))
@@ -1274,7 +1431,10 @@ class WireSink(Executor):
                 return self._failure_result(cmd, failure)
             if cmd.verb in ("click", "type") and "target" in cmd.args:
                 return await self._execute_semantic(cmd, frame, local=True)
-            return await super().execute(cmd, frame)
+            res = await super().execute(cmd, frame)
+            if s.mode != "dry-run" and not res.error and cmd.verb in MUTATING:
+                s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+            return res
         s.validate_mode(s.mode)
         if cmd.verb in ("click", "type") and "target" in cmd.args:
             return await self._execute_semantic(cmd, frame, local=False)
@@ -1390,8 +1550,8 @@ class SessionBrain(Brain):
             trace.add_ms("frame_age_ms", max(0.0, (now - frame.t) * 1000.0))
         normalized_lines = [normalize_batch_line(line) for line in lines]
         commands = [
-            parse_line(line, width=frame.width, height=frame.height)
-            for line in normalized_lines
+            parse_line(line, width=frame.width, height=frame.height, index=idx)
+            for idx, line in enumerate(normalized_lines)
         ]
         for idx, (c, line) in enumerate(zip(commands, normalized_lines), 1):
             if "\n" in line or "\r" in line:
