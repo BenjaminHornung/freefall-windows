@@ -1250,17 +1250,19 @@ mod platform {
         shutdown: AtomicBool,
         hud_hwnd: AtomicIsize,
         paused: AtomicBool,
+        border_only: bool,
         refresh_count: std::sync::atomic::AtomicU64,
     }
 
     impl OverlayShared {
-        fn new(paused: bool) -> Self {
+        fn new(paused: bool, border_only: bool) -> Self {
             Self {
                 origin: Instant::now(),
                 animator: Mutex::new(OverlayAnimator::new()),
                 shutdown: AtomicBool::new(false),
                 hud_hwnd: AtomicIsize::new(0),
                 paused: AtomicBool::new(paused),
+                border_only,
                 refresh_count: std::sync::atomic::AtomicU64::new(0),
             }
         }
@@ -1327,6 +1329,9 @@ mod platform {
 
     impl OverlayThreadUi {
         fn refresh(&mut self) -> Result<()> {
+            if self.shared.border_only {
+                return Ok(());
+            }
             if self.shared.paused.load(Ordering::Acquire) {
                 if self.timer_active {
                     unsafe {
@@ -1522,6 +1527,9 @@ mod platform {
         }
 
         fn start_demo(&mut self) {
+            if self.shared.border_only {
+                return;
+            }
             let now = self.shared.now_ms();
             let work = primary_work_area();
             let width = (work[2] - work[0]).max(320);
@@ -2348,20 +2356,25 @@ mod platform {
         register_overlay_class(hinstance)?;
 
         let hud_hwnd = create_overlay_window(hinstance, w!("Freefall Overlay HUD"))?;
-        let effect_hwnd = match create_overlay_window(hinstance, w!("Freefall Overlay Cursor")) {
-            Ok(hwnd) => hwnd,
-            Err(err) => {
-                let _ = DestroyWindow(hud_hwnd);
-                return Err(err);
-            }
-        };
-        let ink_hwnd = match create_overlay_window(hinstance, w!("Freefall Overlay Ink")) {
-            Ok(hwnd) => hwnd,
-            Err(err) => {
-                let _ = DestroyWindow(effect_hwnd);
-                let _ = DestroyWindow(hud_hwnd);
-                return Err(err);
-            }
+        let (effect_hwnd, ink_hwnd) = if shared.border_only {
+            (HWND::default(), HWND::default())
+        } else {
+            let effect_hwnd = match create_overlay_window(hinstance, w!("Freefall Overlay Cursor")) {
+                Ok(hwnd) => hwnd,
+                Err(err) => {
+                    let _ = DestroyWindow(hud_hwnd);
+                    return Err(err);
+                }
+            };
+            let ink_hwnd = match create_overlay_window(hinstance, w!("Freefall Overlay Ink")) {
+                Ok(hwnd) => hwnd,
+                Err(err) => {
+                    let _ = DestroyWindow(effect_hwnd);
+                    let _ = DestroyWindow(hud_hwnd);
+                    return Err(err);
+                }
+            };
+            (effect_hwnd, ink_hwnd)
         };
 
         Ok(OverlayThreadUi {
@@ -2470,8 +2483,10 @@ mod platform {
                 return;
             }
         };
-        if let Err(err) = ui.refresh() {
-            tracing::warn!("initial freefall overlay render failed: {err:#}");
+        if !shared.border_only {
+            if let Err(err) = ui.refresh() {
+                tracing::warn!("initial freefall overlay render failed: {err:#}");
+            }
         }
         let hud_raw = ui.hud_hwnd.0 as isize;
         shared.hud_hwnd.store(hud_raw, Ordering::SeqCst);
@@ -2509,19 +2524,30 @@ mod platform {
 
     impl OverlayManager {
         pub fn new(enabled: bool) -> Result<Self> {
-            Self::with_paused(enabled, false)
+            Self::with_options(enabled, false, false)
         }
 
         pub fn with_paused(enabled: bool, paused: bool) -> Result<Self> {
+            Self::with_options(enabled, paused, false)
+        }
+
+        /// Creates an overlay host that renders only the Canopy-Orange Drive edge
+        /// border on demand, leaving the HUD buddy pill, ghost cursor and ink layers
+        /// completely hidden with zero animation timer overhead.
+        pub fn new_border_only(enabled: bool) -> Result<Self> {
+            Self::with_options(enabled, false, true)
+        }
+
+        fn with_options(enabled: bool, paused: bool, border_only: bool) -> Result<Self> {
             if !enabled {
                 return Ok(Self {
-                    shared: Arc::new(OverlayShared::new(paused)),
+                    shared: Arc::new(OverlayShared::new(paused, border_only)),
                     thread: Mutex::new(None),
                     enabled: false,
                 });
             }
 
-            let shared = Arc::new(OverlayShared::new(paused));
+            let shared = Arc::new(OverlayShared::new(paused, border_only));
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let thread_shared = Arc::clone(&shared);
             let handle = thread::Builder::new()
@@ -2545,6 +2571,10 @@ mod platform {
             }
         }
 
+        pub fn is_border_only(&self) -> bool {
+            self.shared.border_only
+        }
+
         fn post(&self, message: u32) {
             if !self.enabled || self.shared.shutdown.load(Ordering::SeqCst) {
                 return;
@@ -2564,7 +2594,7 @@ mod platform {
         }
 
         fn mutate(&self, f: impl FnOnce(&mut OverlayAnimator, u64)) {
-            if !self.enabled || self.shared.shutdown.load(Ordering::SeqCst) {
+            if !self.enabled || self.shared.border_only || self.shared.shutdown.load(Ordering::SeqCst) {
                 return;
             }
             let now = self.shared.now_ms();
@@ -2799,6 +2829,23 @@ mod platform {
                 );
             }
         }
+
+        #[test]
+        fn border_only_overlay_never_renders_hud_pill_and_toggles_drive_border_cleanly() {
+            let manager =
+                OverlayManager::new_border_only(true).expect("create border-only overlay manager");
+            assert!(manager.is_border_only());
+            manager.set_status("Acting", OverlayBuddyState::Acting);
+            manager.set_drive_border(true);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert_eq!(
+                manager.render_count(),
+                0,
+                "border-only overlay must not render the HUD buddy pill or start animation ticks"
+            );
+            manager.set_drive_border(false);
+            manager.shutdown();
+        }
     }
 }
 
@@ -2820,24 +2867,38 @@ mod platform {
     /// in memory so callers and CI exercise the same API on Linux.
     pub struct OverlayManager {
         enabled: bool,
+        border_only: bool,
         clock: Instant,
         state: Mutex<StubState>,
     }
 
     impl OverlayManager {
         pub fn new(enabled: bool) -> Result<Self> {
-            Self::with_paused(enabled, false)
+            Self::with_options(enabled, false, false)
         }
 
-        pub fn with_paused(enabled: bool, _paused: bool) -> Result<Self> {
+        pub fn with_paused(enabled: bool, paused: bool) -> Result<Self> {
+            Self::with_options(enabled, paused, false)
+        }
+
+        pub fn new_border_only(enabled: bool) -> Result<Self> {
+            Self::with_options(enabled, false, true)
+        }
+
+        fn with_options(enabled: bool, _paused: bool, border_only: bool) -> Result<Self> {
             Ok(Self {
                 enabled,
+                border_only,
                 clock: Instant::now(),
                 state: Mutex::new(StubState {
                     animator: OverlayAnimator::new(),
                     shutdown: false,
                 }),
             })
+        }
+
+        pub fn is_border_only(&self) -> bool {
+            self.border_only
         }
 
         fn now_ms(&self) -> u64 {
