@@ -1,0 +1,57 @@
+# Freefall Micro-Planner GBNF Grammar for llama.cpp (--grammar-file)
+# Constrains local micro-planner output to either:
+#   1. {"action": "batch", "lines": ["<freefall-dsl-line>", ...], "confidence": 0.0..1.0}
+#   2. {"action": "escalate_cloud", "reason": "..."}
+
+root ::= ws (batch-obj | escalate-obj) ws
+
+batch-obj ::= "{" ws "\"action\"" ws ":" ws "\"batch\"" ws "," ws "\"lines\"" ws ":" ws "[" ws dsl-line-string (ws "," ws dsl-line-string)* ws "]" ws "," ws "\"confidence\"" ws ":" ws confidence-num ws "}"
+
+escalate-obj ::= "{" ws "\"action\"" ws ":" ws "\"escalate_cloud\"" ws "," ws "\"reason\"" ws ":" ws json-string ws "}"
+
+confidence-num ::= "0" ("." [0-9]+)? | "1" (".0" [0]*)?
+
+dsl-line-string ::= "\"" dsl-command "\""
+
+dsl-command ::= click-cmd | type-cmd | key-cmd | scroll-cmd | wait-cmd | focus-cmd | clipboard-cmd | expect-cmd | move-cmd | drag-cmd | point-cmd
+
+click-cmd ::= ("click" | "double_click" | "double" | "right_click") " " (dsl-target | coord-pair (" " ("left" | "right" | "middle"))?)
+
+type-cmd ::= "type " (dsl-target " ")? dsl-quoted
+
+key-cmd ::= ("press" | "key" | "hold" | "release") " " key-combo
+key-combo ::= key-name ("+" key-name)*
+key-name ::= [a-zA-Z0-9_]+
+
+scroll-cmd ::= "scroll " (coord-pair " " signed-int " " signed-int | ("up" | "down" | "left" | "right") (" " int-num)?)
+
+wait-cmd ::= "wait " int-num | "wait_settle" (" " int-num (" " int-num)?)?
+
+focus-cmd ::= "focus " dsl-quoted
+
+clipboard-cmd ::= "clipboard " dsl-quoted
+
+expect-cmd ::= "expect " expect-target (" " int-num)?
+
+move-cmd ::= "move " coord-pair
+
+drag-cmd ::= "drag " coord-pair " " coord-pair
+
+point-cmd ::= "point " dsl-quoted
+
+dsl-target ::= ("ui:" | "ocr:" | "text:" | "pt:") dsl-quoted | "ui#" [a-zA-Z0-9_-]+
+
+expect-target ::= ("ui:" | "ocr:" | "text:" | "window:" | "visual:") dsl-quoted | "ui#" [a-zA-Z0-9_-]+
+
+coord-pair ::= int-num " " int-num
+int-num ::= [0-9]+
+signed-int ::= "-"? [0-9]+
+
+dsl-quoted ::= "\\\"" dsl-str-char* "\\\""
+dsl-str-char ::= [^"\\] | "\\\\" (["\\/bfnrt] | "u" hex hex hex hex)
+
+json-string ::= "\"" json-char* "\""
+json-char ::= [^"\\] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+
+ws ::= [ \t\n\r]*
