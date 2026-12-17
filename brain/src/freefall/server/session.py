@@ -1759,7 +1759,17 @@ class Session:
         if "ax.query" in self.capabilities:
             state["ui"] = format_ui_tree_compact(await self.ax_query() or [])
         try:
-            state["windows"] = await self.window_list()
+            raw_wins = await self.window_list()
+            if isinstance(raw_wins, list):
+                state["windows"] = [
+                    w for w in raw_wins
+                    if not (
+                        isinstance(w, dict)
+                        and str(w.get("title") or "").strip().lower() == "freefall drive border"
+                    )
+                ]
+            else:
+                state["windows"] = raw_wins
         except Exception:
             state["windows"] = None
         if self._cdp is not None:
@@ -2792,10 +2802,14 @@ class Session:
                     if compact and should_compress:
                         from .a11y_compressor import compress_a11y_tree
 
+                        # UIA element boxes are in physical virtual-desktop coordinates
+                        # (which may exceed the downscaled JPEG size or be negative on
+                        # secondary monitors), so omit frame_w/frame_h here and rely on
+                        # Stage 0 offscreen/zero-area ghost filtering.
                         compressed = compress_a11y_tree(
                             compact,
-                            frame_w=f.width,
-                            frame_h=f.height,
+                            frame_w=None,
+                            frame_h=None,
                             windows=windows,
                             max_elements=80,
                         )

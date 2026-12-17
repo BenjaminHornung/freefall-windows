@@ -125,7 +125,12 @@ class HeadlessManager:
             if not raw:
                 return False
             resp = json.loads(raw)
-            return isinstance(resp, dict) and "value" in resp
+            if not isinstance(resp, dict) or "value" not in resp:
+                return False
+            val = resp.get("value")
+            if isinstance(val, dict) and val.get("offline"):
+                return False
+            return True
         except (OSError, ValueError, TimeoutError):
             return False
         finally:
@@ -138,6 +143,8 @@ class HeadlessManager:
         while True:
             if await self._probe_control(check_observe=check_observe):
                 return True
+            if self._brain_proc is not None and hasattr(self._brain_proc, "poll") and self._brain_proc.poll() is not None:
+                return False
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.05)
