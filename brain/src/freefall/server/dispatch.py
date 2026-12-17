@@ -906,10 +906,14 @@ class WireSink(Executor):
                 source=cmd.raw,
             )
             before_ui = lookup.ui_snapshot if strategy == "uia" else None
+            # UIA resolves live coordinates from the current accessibility tree rather than
+            # pre-lookup frame pixels; refresh send_frame so a settle/animation frame arriving
+            # during ax_query does not trigger a false mid-batch stale_target abort.
+            send_frame = (s.ring.newest() or step_frame) if strategy == "uia" else step_frame
             if local:
-                res = await Executor.execute(self, click_cmd, step_frame)
+                res = await Executor.execute(self, click_cmd, send_frame)
             else:
-                res = await self._send_remote(click_cmd, step_frame)
+                res = await self._send_remote(click_cmd, send_frame)
             if res.error:
                 if res.error == "stale_target":
                     failure = action_failure("occluded", "stale_target")
@@ -959,7 +963,7 @@ class WireSink(Executor):
             if s.mode != "dry-run" and not self.scripted:
                 verdict = await verify_click(
                     s.ring,
-                    step_frame,
+                    send_frame,
                     x,
                     y,
                     before_ui=before_ui,

@@ -266,3 +266,55 @@ def test_lookup_strategy_marks_already_selected_uia_tabitem():
     assert unselected_lookup.already_selected is False
 
 
+def test_verify_click_accepts_large_dropdown_changed_rect_and_rejects_tiny_blink():
+    import asyncio
+    from io import BytesIO
+    from PIL import Image
+    from freefall.act.verify import verify_click
+    from freefall.capture.ring import FrameRing
+    from freefall.types import Frame
+
+    def _solid_jpeg(color=(40, 80, 140)) -> bytes:
+        buf = BytesIO()
+        Image.new("RGB", (320, 240), color).save(buf, "JPEG", quality=85)
+        return buf.getvalue()
+
+    base_jpg = _solid_jpeg()
+
+    # Case 1: Click on (38, 108) ("Designs") opens a large 240x300 dropdown below it;
+    # pixels right at (38, 108) stay unchanged, but changed_rect covers the dropdown.
+    ring_dropdown = FrameRing(4)
+    before = Frame(jpeg=base_jpg, width=320, height=240, t=1.0, changed=True)
+    ring_dropdown.push(before, seq=1)
+    after_dropdown = Frame(
+        jpeg=base_jpg,
+        width=320,
+        height=240,
+        t=1.1,
+        changed=True,
+        meta={"changed_rect": [25, 160, 240, 300]},
+    )
+    ring_dropdown.push(after_dropdown, seq=2)
+    res_ok = asyncio.run(verify_click(ring_dropdown, before, 38, 108, timeout_s=0.05))
+    assert res_ok.verified is True
+    assert res_ok.method == "frame_region"
+
+    # Case 2: Tiny 12x20 caret blink (< 2500 px^2) must NOT pass as verified.
+    ring_blink = FrameRing(4)
+    before2 = Frame(jpeg=base_jpg, width=320, height=240, t=1.0, changed=True)
+    ring_blink.push(before2, seq=1)
+    after_blink = Frame(
+        jpeg=base_jpg,
+        width=320,
+        height=240,
+        t=1.1,
+        changed=True,
+        meta={"changed_rect": [120, 140, 12, 20]},
+    )
+    ring_blink.push(after_blink, seq=2)
+    res_occ = asyncio.run(verify_click(ring_blink, before2, 38, 108, timeout_s=0.05))
+    assert res_occ.verified is False
+    assert res_occ.reason_code == "occluded"
+
+
+

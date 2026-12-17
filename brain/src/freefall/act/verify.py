@@ -16,6 +16,26 @@ logger = logging.getLogger(__name__)
 
 LOW_RISK_VERBS = frozenset({"scroll", "hover", "move", "focus"})
 CLICK_VERBS = frozenset({"click", "double", "drag"})
+# Minimum changed_rect area (px^2) that counts as a real off-target UI transition
+# (e.g. a ribbon tab switch or dropdown menu opening below the clicked button),
+# well above tiny cursor blinks or status-bar ticks.
+FRAME_REGION_MIN_AREA_PX = 2500
+
+
+def _substantial_changed_rect(frame) -> tuple[int, int] | None:
+    meta = getattr(frame, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    changed = meta.get("changed_rect")
+    if not isinstance(changed, (list, tuple)) or len(changed) != 4:
+        return None
+    try:
+        cw, ch = int(changed[2]), int(changed[3])
+    except (TypeError, ValueError):
+        return None
+    if cw > 0 and ch > 0 and cw * ch >= FRAME_REGION_MIN_AREA_PX:
+        return cw, ch
+    return None
 
 
 @dataclass
@@ -149,6 +169,16 @@ async def verify_click(
             after_ui = await safe_ui_snapshot(ui_snapshot_fn, fresh=True)
             if after_ui is not None and after_ui != before_ui:
                 return VerifyResult(True, "ui", after=after, mad=mad)
+        region = _substantial_changed_rect(after)
+        if region is not None:
+            cw, ch = region
+            return VerifyResult(
+                True,
+                "frame_region",
+                detail=f"changed_rect={cw}x{ch}",
+                after=after,
+                mad=mad,
+            )
         return VerifyResult(
             False,
             None,
