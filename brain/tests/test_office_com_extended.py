@@ -41,6 +41,15 @@ class _FakeRange:
         self._formula = ""
 
     @property
+    def Value(self):
+        return self.sheet.values.get(self.Address)
+
+    @Value.setter
+    def Value(self, data) -> None:
+        self.sheet.write_calls.append((self.Address, data))
+        self.sheet.values[self.Address] = data
+
+    @property
     def Formula(self) -> str:
         return self.sheet.formulas.get(self.Address, "")
 
@@ -212,6 +221,37 @@ def test_excel_list_sheets_reports_used_range_and_active_flag():
     ]
 
 
+def test_excel_write_range_blocks_formula_injection_but_keeps_normal_values():
+    excel = _FakeExcelApp()
+    adapter = OfficeComAdapter(com_factory=lambda _prog_id: excel)
+
+    dangerous_values = [
+        '=WEBSERVICE("http://evil.example/x")',
+        "=cmd|'/C calc'!A0",
+        '=HYPERLINK("http://evil.example","click")',
+        " =CALL(\"kernel32\",\"WinExec\",\"JJJ\",\"calc\",0)",
+        "+cmd|'/C calc'!A0",
+        "-WEBSERVICE(\"http://evil.example/x\")",
+        "@SUM|'/C calc'!A0",
+    ]
+    for payload in dangerous_values:
+        res = adapter.execute("excel_write_range", start_cell="A1", rows=[[payload]])
+        assert res["ok"] is False, payload
+        assert res["code"] == "formula_blocked", payload
+    assert excel.sales.write_calls == []
+
+    safe_rows = [
+        ["Label", -42.5, "+49 123"],
+        ["@user", "=SUM(A1:A5)", "  =1+2"],
+    ]
+    allowed = adapter.execute("excel_write_range", start_cell="A1", rows=safe_rows)
+    assert allowed["ok"] is True
+    assert len(excel.sales.write_calls) == 1
+    written = excel.sales.values["A1:C2"]
+    assert written[0] == ("Label", -42.5, "+49 123")
+    assert written[1] == ("@user", "=SUM(A1:A5)", "  =1+2")
+
+
 def test_excel_auto_fit_bounded_and_never_saves():
     excel = _FakeExcelApp()
     adapter = OfficeComAdapter(com_factory=lambda _prog_id: excel)
@@ -236,6 +276,49 @@ def test_excel_auto_fit_bounded_and_never_saves():
     assert missing_sheet["ok"] is False
     assert missing_sheet["code"] == "sheet_not_found"
     assert excel.summary.autofit_calls == ["A1:C3"]
+
+
+def test_excel_auto_fit_and_add_formula_respect_sheet_prefix():
+    excel = _FakeExcelApp()
+    adapter = OfficeComAdapter(com_factory=lambda _prog_id: excel)
+
+    prefixed = adapter.execute("excel_auto_fit", cell_range="Summary!A1:B2")
+    assert prefixed["ok"] is True
+    assert prefixed["sheet"] == "Summary"
+    assert excel.summary.autofit_calls == ["A1:B2"]
+    assert excel.sales.autofit_calls == []
+
+    quoted = adapter.execute("excel_auto_fit", cell_range="'Summary'!B2:C3", sheet="summary")
+    assert quoted["ok"] is True
+    assert quoted["sheet"] == "Summary"
+    assert excel.summary.autofit_calls == ["A1:B2", "B2:C3"]
+
+    with pytest.raises(ValueError, match="conflicting sheet"):
+        adapter.excel_auto_fit("Summary!A1:B2", sheet="Sales")
+    assert adapter.execute(
+        "excel_auto_fit", cell_range="Summary!A1:B2", sheet="Sales"
+    )["ok"] is False
+
+    formula = adapter.execute(
+        "excel_add_formula", cell_ref="Summary!B2", formula="=A1+1"
+    )
+    assert formula["ok"] is True
+    assert formula["sheet"] == "Summary"
+    assert formula["cell"] == "B2"
+    assert excel.summary.formulas["B2"] == "=A1+1"
+    assert excel.sales.formulas == {}
+
+    column = adapter.execute(
+        "excel_add_formula", cell_ref="'Summary'!C2:C4", formula="=B2*2"
+    )
+    assert column["ok"] is True
+    assert column["sheet"] == "Summary"
+    assert column["cell"] == "C2:C4"
+    assert excel.summary.formulas["C2:C4"] == "=B2*2"
+
+    with pytest.raises(ValueError, match="conflicting sheet"):
+        adapter.excel_add_formula("Summary!B2", "=A1+1", sheet="Sales")
+    assert excel.sales.formulas == {}
 
 
 def test_excel_add_formula_writes_safe_formulas_and_blocks_injection():
@@ -310,6 +393,8 @@ def test_excel_apply_theme_rejects_unsafe_and_accepts_local_thmx(tmp_path: Path,
     unsafe = [
         r"\\evil\share\theme.thmx",
         "//evil/share/theme.thmx",
+        "/\\evil\\share\\theme.thmx",
+        "\\/evil\\share\\theme.thmx",
         "https://evil.example/theme.thmx",
         "http://evil.example/theme.thmx",
         str(tmp_path / "theme.txt"),

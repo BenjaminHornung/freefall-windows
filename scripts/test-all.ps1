@@ -82,15 +82,19 @@ if ($runDexter) {
 
 if ($runRust) {
     Invoke-Suite -Name "Rust" -Body {
+        $managedCargoHome = "C:\IFI_SourceCode\Utils\Rust\cargo-home"
+        $managedRustupHome = "C:\IFI_SourceCode\Utils\Rust\rustup-home"
         $previousCargoHome = $env:CARGO_HOME
         $previousRustupHome = $env:RUSTUP_HOME
-        $env:CARGO_HOME = "C:\IFI_SourceCode\Utils\Rust\cargo-home"
-        $env:RUSTUP_HOME = "C:\IFI_SourceCode\Utils\Rust\rustup-home"
-        $managedCargo = Join-Path $env:CARGO_HOME "bin\cargo.exe"
+        $overrideCargoHome = Test-Path $managedCargoHome
+        $overrideRustupHome = Test-Path $managedRustupHome
+        if ($overrideCargoHome) { $env:CARGO_HOME = $managedCargoHome }
+        if ($overrideRustupHome) { $env:RUSTUP_HOME = $managedRustupHome }
+        $managedCargo = Join-Path $managedCargoHome "bin\cargo.exe"
         if (Test-Path $managedCargo) {
             $cargoExe = $managedCargo
         } else {
-            $toolchainCargo = Join-Path $env:RUSTUP_HOME "toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe"
+            $toolchainCargo = Join-Path $managedRustupHome "toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe"
             if (Test-Path $toolchainCargo) {
                 $cargoExe = $toolchainCargo
             } else {
@@ -104,15 +108,19 @@ if ($runRust) {
             & $cargoExe test --workspace --quiet
         } finally {
             Pop-Location
-            if ($null -eq $previousCargoHome) {
-                Remove-Item Env:CARGO_HOME -ErrorAction SilentlyContinue
-            } else {
-                $env:CARGO_HOME = $previousCargoHome
+            if ($overrideCargoHome) {
+                if ($null -eq $previousCargoHome) {
+                    Remove-Item Env:CARGO_HOME -ErrorAction SilentlyContinue
+                } else {
+                    $env:CARGO_HOME = $previousCargoHome
+                }
             }
-            if ($null -eq $previousRustupHome) {
-                Remove-Item Env:RUSTUP_HOME -ErrorAction SilentlyContinue
-            } else {
-                $env:RUSTUP_HOME = $previousRustupHome
+            if ($overrideRustupHome) {
+                if ($null -eq $previousRustupHome) {
+                    Remove-Item Env:RUSTUP_HOME -ErrorAction SilentlyContinue
+                } else {
+                    $env:RUSTUP_HOME = $previousRustupHome
+                }
             }
         }
     }

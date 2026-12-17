@@ -13,6 +13,7 @@ from websockets.exceptions import ConnectionClosed
 
 from dexter_server import server as cli
 from dexter_server.config import GROUND_ROUTE, HEALTH_ROUTE
+from dexter_server.gpu_slot import VramBudget
 from dexter_server.deixis_runner import DeixisPaths, DeixisRunner
 from tests.support import CHECKPOINT
 
@@ -228,6 +229,98 @@ def test_dexter_and_ground_lanes_still_load_both_runners(monkeypatch):
     assert captured["http"]["health"]["lanes"] == ["dexter", "ground"]
     assert captured["http"]["ground"]["found"] is True
     assert len(ground.requests) == 1
+
+
+def test_holo_fallback_after_deixis_failure_applies_vram_cap_first(monkeypatch):
+    events: list[str] = []
+    ground = FakeGroundRunner()
+    monkeypatch.setattr(cli, "resolve_ground_model", lambda requested: cli.DEIXIS_MODEL)
+    monkeypatch.setattr(
+        cli, "resolve_vram_budget", lambda *args, **kwargs: VramBudget(4096, 8192.0)
+    )
+    monkeypatch.setattr(cli, "validate_lane_budget", lambda *args, **kwargs: 0)
+
+    def fake_cap(device, cap_mb, total_mb):
+        events.append(f"cap:{device}:{cap_mb}:{total_mb}")
+        return 0.5
+
+    monkeypatch.setattr(cli, "apply_vram_cap", fake_cap)
+
+    def fake_load(model, device, quantize, graphs):
+        events.append(f"load:{model}")
+        if model == cli.DEIXIS_MODEL:
+            raise cli.GroundUnavailableError("deixis failed")
+        return ground
+
+    monkeypatch.setattr(cli, "load_ground_runner", fake_load)
+    captured = capture_serve(monkeypatch)
+
+    result = invoke_serve(
+        "--lanes",
+        "ground",
+        "--ground-model",
+        "auto",
+        "--http-port",
+        str(free_port()),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert events == [
+        f"load:{cli.DEIXIS_MODEL}",
+        "cap:cpu:4096:8192.0",
+        f"load:{cli.HOLO_MODEL}",
+    ]
+    assert captured["ground"] is ground
+
+
+def test_build_http_app_failure_closes_loaded_ground_runner(monkeypatch):
+    closed: list[str] = []
+
+    class ClosableGround(FakeGroundRunner):
+        def close(self) -> None:
+            closed.append("close")
+
+    ground = ClosableGround()
+    monkeypatch.setattr(
+        cli, "load_ground_runner", lambda model, device, quantize, graphs: ground
+    )
+
+    def explode(**kwargs):
+        raise cli.GroundUnavailableError("ground request module missing")
+
+    monkeypatch.setattr(cli, "build_http_app", explode)
+
+    result = invoke_serve(
+        "--lanes",
+        "ground",
+        "--ground-model",
+        "holo-0.8b",
+        "--http-port",
+        str(free_port()),
+    )
+
+    assert result.exit_code != 0
+    assert "ground request module missing" in result.output
+    assert closed == ["close"]
+
+
+def test_ground_only_rejects_disabled_http_port(monkeypatch):
+    loads: list[tuple] = []
+    monkeypatch.setattr(
+        cli,
+        "load_ground_runner",
+        lambda *args: loads.append(args) or FakeGroundRunner(),
+    )
+    captured = capture_serve(monkeypatch)
+
+    result = invoke_serve(
+        "--lanes", "ground", "--ground-model", "holo-0.8b", "--http-port", "0"
+    )
+
+    assert result.exit_code != 0
+    assert "http-port" in result.output
+    assert loads == []
+    assert captured == {}
 
 
 def test_ground_only_ws_request_is_refused_cleanly():

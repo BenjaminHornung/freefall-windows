@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 ALLOWLIST_OPS: frozenset[str] = frozenset(
@@ -126,6 +126,7 @@ _RANGE_RE = re.compile(
     r"(\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6})"
     r"(?::(\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}))?$"
 )
+_SHEET_PREFIX_RE = re.compile(r"^(?:'([^']+)'|([A-Za-z0-9_.\- ]+))!(.+)$")
 _STYLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
 
 
@@ -172,6 +173,32 @@ def _parse_range(cell_range: str) -> tuple[tuple[int, int], tuple[int, int]]:
 def _range_cell_count(cell_range: str) -> int:
     (r1, c1), (r2, c2) = _parse_range(cell_range)
     return (r2 - r1 + 1) * (c2 - c1 + 1)
+
+
+def _split_sheet_prefix(cell_range: str) -> tuple[str | None, str]:
+    """Split an optional ``Sheet!`` or ``'Sheet name'!`` prefix from a range."""
+    raw = str(cell_range or "").strip()
+    match = _SHEET_PREFIX_RE.match(raw)
+    if not match:
+        return None, raw
+    sheet = match.group(1) if match.group(1) is not None else match.group(2)
+    return str(sheet).strip(), match.group(3)
+
+
+def _resolve_range_sheet(
+    explicit_sheet: str | None,
+    range_sheet: str | None,
+) -> str | None:
+    explicit = str(explicit_sheet).strip() if explicit_sheet is not None else ""
+    prefixed = str(range_sheet).strip() if range_sheet is not None else ""
+    if explicit and prefixed:
+        if explicit.casefold() != prefixed.casefold():
+            raise ValueError(
+                f"conflicting sheet arguments: sheet={explicit!r} does not match "
+                f"range prefix {prefixed!r}"
+            )
+        return prefixed
+    return explicit or prefixed or None
 
 
 def _json_scalar(value: Any) -> Any:
@@ -323,6 +350,27 @@ def _validate_formula(formula: Any) -> tuple[str | None, dict[str, Any] | None]:
     return text, None
 
 
+def _validate_write_cell(value: Any) -> dict[str, Any] | None:
+    """Reject string cell values that Excel would interpret as injection."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith("="):
+        _, err = _validate_formula(text)
+        return err
+    if text[0] in ("+", "-", "@"):
+        match = DANGEROUS_FORMULA_RE.search(text)
+        if match or "|" in text:
+            matched = match.group(0) if match else "|"
+            return _error(
+                "formula_blocked",
+                f"Cell value blocked by injection guard (matched {matched!r})",
+            )
+    return None
+
+
 def _office_themes_dir() -> Path:
     appdata = os.environ.get("APPDATA")
     base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
@@ -337,7 +385,13 @@ def _resolve_theme_path(theme_path_or_name: Any) -> tuple[Path | None, dict[str,
         return None, _error("invalid_theme", "theme must not be empty")
     if "\x00" in raw:
         return None, _error("invalid_theme", "theme contains NUL byte")
-    if raw.startswith(("\\\\", "//")) or "://" in raw:
+    normalized = raw.replace("/", "\\")
+    windows_path = PureWindowsPath(normalized)
+    if (
+        "://" in raw
+        or normalized.startswith("\\")
+        or windows_path.drive.startswith("\\\\")
+    ):
         return None, _error(
             "invalid_theme",
             f"Remote/UNC theme paths are not allowed: {theme_path_or_name!r}",
@@ -533,6 +587,13 @@ class OfficeComAdapter:
                 op=op,
             )
 
+        for row in parsed_rows:
+            for cell in row:
+                cell_err = _validate_write_cell(cell)
+                if cell_err is not None:
+                    cell_err["op"] = op
+                    return cell_err
+
         # Pad short rows so Excel receives a rectangular 2D tuple.
         rect_rows = tuple(
             tuple(r + [None] * (num_cols - len(r))) for r in parsed_rows
@@ -669,8 +730,9 @@ class OfficeComAdapter:
     def excel_auto_fit(self, cell_range: str, sheet: str | None = None) -> dict[str, Any]:
         """Auto-fit columns for a bounded A1 range (max ``MAX_CELLS`` cells)."""
         op = "excel_auto_fit"
+        range_sheet, a1_range = _split_sheet_prefix(cell_range)
         try:
-            count = _range_cell_count(cell_range)
+            count = _range_cell_count(a1_range)
         except ValueError as exc:
             return _error("invalid_range", str(exc), op=op)
         if count > MAX_CELLS:
@@ -679,16 +741,16 @@ class OfficeComAdapter:
                 f"Range {cell_range!r} has {count} cells (max {MAX_CELLS})",
                 op=op,
             )
+        effective_sheet = _resolve_range_sheet(sheet, range_sheet)
 
         app, err = self._get_app(_EXCEL_PROG_ID, op)
         if err is not None:
             return err
         wb = getattr(app, "ActiveWorkbook", None)
-        ws, err = _resolve_worksheet(app, wb, sheet, op)
+        ws, err = _resolve_worksheet(app, wb, effective_sheet, op)
         if err is not None:
             return err
 
-        a1_range = str(cell_range or "").strip().split("!", 1)[-1]
         rng = ws.Range(a1_range)
         columns = getattr(rng, "Columns", None)
         if columns is None or not callable(getattr(columns, "AutoFit", None)):
@@ -712,8 +774,9 @@ class OfficeComAdapter:
     ) -> dict[str, Any]:
         """Write a formula to a single cell or bounded single-column range."""
         op = "excel_add_formula"
+        range_sheet, a1_range = _split_sheet_prefix(cell_ref)
         try:
-            (r1, c1), (r2, c2) = _parse_range(cell_ref)
+            (r1, c1), (r2, c2) = _parse_range(a1_range)
         except ValueError as exc:
             return _error("invalid_cell", str(exc), op=op)
 
@@ -730,6 +793,7 @@ class OfficeComAdapter:
                 f"Formula range {cell_ref!r} has {count} cells (max {MAX_FORMULA_CELLS})",
                 op=op,
             )
+        effective_sheet = _resolve_range_sheet(sheet, range_sheet)
 
         formula_text, err = _validate_formula(formula)
         if err is not None:
@@ -741,7 +805,7 @@ class OfficeComAdapter:
         if err is not None:
             return err
         wb = getattr(app, "ActiveWorkbook", None)
-        ws, err = _resolve_worksheet(app, wb, sheet, op)
+        ws, err = _resolve_worksheet(app, wb, effective_sheet, op)
         if err is not None:
             return err
 

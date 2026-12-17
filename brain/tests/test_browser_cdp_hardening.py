@@ -69,6 +69,19 @@ def test_validate_cdp_url_enforces_loopback_for_cleartext():
         CdpBrowser("http://192.168.1.10:9222")
 
 
+def test_validate_cdp_url_rejects_whitespace_control_and_userinfo():
+    for bad in (
+        "http://127.0.0.1:9222/devtools/page/bad path",
+        "http://127.0.0.1:9222/\x00",
+        "http://127.0.0.1:9222/\x1f/page",
+        "http://user@127.0.0.1:9222",
+        "http://user:pass@localhost:9222",
+        "ws://token@127.0.0.1:9222/devtools/page/tab_1",
+    ):
+        with pytest.raises(ValueError):
+            validate_cdp_url(bad)
+
+
 class _TransportBrowser(CdpBrowser):
     """CdpBrowser whose CDP transport is replaced by a deterministic handler."""
 
@@ -96,59 +109,68 @@ def _capture_sleeps(monkeypatch):
     return sleeps
 
 
-def test_eval_retries_once_after_transient_navigation_error(monkeypatch):
+def test_mutating_operations_do_not_retry_after_transient_navigation_error(monkeypatch):
     sleeps = _capture_sleeps(monkeypatch)
-    attempts = {"Runtime.evaluate": 0}
+    counts = {"eval": 0, "scroll": 0, "focus": 0}
 
     def handler(method, params, call_index):
         if method == "Runtime.evaluate":
-            attempts[method] += 1
-            if attempts[method] == 1:
-                raise RuntimeError(
-                    "{'code': -32000, 'message': 'Execution context was destroyed.'}"
-                )
-            return {"result": {"value": "ok"}}
-        return {}
-
-    async def run():
-        browser = _TransportBrowser(handler)
-        try:
-            assert await browser.eval("1 + 1") == "ok"
-            assert attempts["Runtime.evaluate"] == 2
-            assert sleeps == [0.15]
-        finally:
-            await browser.close()
-
-    asyncio.run(run())
-
-
-def test_click_and_fill_retry_once_after_transient_navigation_error(monkeypatch):
-    sleeps = _capture_sleeps(monkeypatch)
-    seen = {"scroll_failed": False, "focus_failed": False}
-
-    def handler(method, params, call_index):
-        if method == "DOM.scrollIntoViewIfNeeded" and not seen["scroll_failed"]:
-            seen["scroll_failed"] = True
+            counts["eval"] += 1
+            raise RuntimeError(
+                "{'code': -32000, 'message': 'Execution context was destroyed.'}"
+            )
+        if method == "DOM.scrollIntoViewIfNeeded":
+            counts["scroll"] += 1
             raise RuntimeError("Inspected target navigated or closed")
-        if method == "DOM.focus" and not seen["focus_failed"]:
-            seen["focus_failed"] = True
+        if method == "DOM.focus":
+            counts["focus"] += 1
             raise RuntimeError("Cannot find context with specified id")
         if method == "DOM.getBoxModel":
             return {"model": {"content": [0, 0, 10, 0, 10, 10, 0, 10]}}
-        if method == "DOM.resolveNode":
-            return {"object": {"objectId": "obj_1"}}
         return {}
 
     async def run():
         browser = _TransportBrowser(handler)
         browser._refs["@e1"] = ("tab_1", 101)
         try:
-            clicked = await browser.click("@e1")
-            assert clicked["ok"] is True
-            assert clicked["x"] == 5.0 and clicked["y"] == 5.0
-            filled = await browser.fill("@e1", "hello")
-            assert filled == {"ok": True, "ref": "@e1", "chars": 5}
-            assert sleeps == [0.15, 0.15]
+            with pytest.raises(RuntimeError, match="Execution context was destroyed"):
+                await browser.eval("1 + 1")
+            with pytest.raises(RuntimeError, match="Inspected target navigated"):
+                await browser.click("@e1")
+            with pytest.raises(RuntimeError, match="Cannot find context"):
+                await browser.fill("@e1", "hello")
+            assert counts == {"eval": 1, "scroll": 1, "focus": 1}
+            assert sleeps == []
+        finally:
+            await browser.close()
+
+    asyncio.run(run())
+
+
+def test_snapshot_meta_retries_once_after_transient_navigation_error(monkeypatch):
+    sleeps = _capture_sleeps(monkeypatch)
+    attempts = {"Runtime.evaluate": 0}
+
+    def handler(method, params, call_index):
+        if method == "Accessibility.getFullAXTree":
+            return {"nodes": []}
+        if method == "Runtime.evaluate":
+            attempts["Runtime.evaluate"] += 1
+            if attempts["Runtime.evaluate"] == 1:
+                raise RuntimeError(
+                    "{'code': -32000, 'message': 'Execution context was destroyed.'}"
+                )
+            return {"result": {"value": {"url": "https://demo.local/", "title": "Demo"}}}
+        return {}
+
+    async def run():
+        browser = _TransportBrowser(handler)
+        try:
+            snap = await browser.snapshot()
+            assert snap["url"] == "https://demo.local/"
+            assert snap["title"] == "Demo"
+            assert attempts["Runtime.evaluate"] == 2
+            assert sleeps == [0.15]
         finally:
             await browser.close()
 
@@ -160,6 +182,8 @@ def test_permanent_transient_error_fails_cleanly_after_one_retry(monkeypatch):
     evaluations = {"count": 0}
 
     def handler(method, params, call_index):
+        if method == "Accessibility.getFullAXTree":
+            return {"nodes": []}
         if method == "Runtime.evaluate":
             evaluations["count"] += 1
             raise RuntimeError("Execution context was destroyed.")
@@ -169,7 +193,7 @@ def test_permanent_transient_error_fails_cleanly_after_one_retry(monkeypatch):
         browser = _TransportBrowser(handler)
         try:
             with pytest.raises(RuntimeError, match="Execution context was destroyed"):
-                await browser.eval("2 + 2")
+                await browser.snapshot()
             assert evaluations["count"] == 2
             assert sleeps == [0.15]
         finally:
@@ -269,6 +293,8 @@ def test_snapshot_caps_default_element_count():
             assert refs[0]["ref"] == "@e1"
             assert refs[-1]["ref"] == "@e80"
             assert all(len(r["name"]) <= 120 for r in refs)
+            methods = [method for method, _ in browser.calls]
+            assert not any(method.startswith("DOM.") for method in methods)
         finally:
             await browser.close()
 

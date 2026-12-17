@@ -119,7 +119,13 @@ def validate_cdp_url(url: str) -> str:
     raw = str(url or "").strip().rstrip("/")
     if not raw:
         raise ValueError("CDP endpoint URL must not be empty")
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        raise ValueError(
+            f"CDP endpoint URL must not contain whitespace or control characters: {url!r}"
+        )
     parts = urlsplit(raw)
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise ValueError(f"CDP endpoint URL must not contain userinfo: {url!r}")
     scheme = parts.scheme.lower()
     if scheme not in _ALLOWED_CDP_SCHEMES:
         raise ValueError(
@@ -155,6 +161,7 @@ def _trim_snapshot_text(text: str, limit: int = _MAX_SNAPSHOT_TEXT_CHARS) -> str
 
 
 def _ax_node_hidden(node: dict) -> bool:
+    """True when an accessibility node is hidden or reports zero area."""
     for prop in node.get("properties") or []:
         if not isinstance(prop, dict):
             continue
@@ -162,16 +169,25 @@ def _ax_node_hidden(node: dict) -> bool:
             value = (prop.get("value") or {}).get("value")
             if value:
                 return True
-    for key in ("bounds", "rect", "box"):
+    for key in ("bounds", "rect", "box", "boundingBox"):
         geom = node.get(key)
         if isinstance(geom, dict):
-            for dim in ("width", "height"):
-                if dim in geom:
-                    try:
-                        if float(geom.get(dim) or 0) <= 0:
-                            return True
-                    except (TypeError, ValueError):
-                        pass
+            width = geom.get("width", geom.get("w"))
+            height = geom.get("height", geom.get("h"))
+            for dim in (width, height):
+                if dim is None:
+                    continue
+                try:
+                    if float(dim) <= 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        elif isinstance(geom, (list, tuple)) and len(geom) >= 4:
+            try:
+                if float(geom[2]) <= 0 or float(geom[3]) <= 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
     for dim in ("width", "height"):
         if dim in node:
             try:
@@ -180,18 +196,6 @@ def _ax_node_hidden(node: dict) -> bool:
             except (TypeError, ValueError):
                 pass
     return False
-
-
-def _box_model_has_area(box: dict) -> bool:
-    quad = (box.get("model") or {}).get("content") or []
-    if len(quad) < 8:
-        return True  # unknown geometry: keep the node
-    try:
-        xs = [float(value) for value in quad[0::2][:4]]
-        ys = [float(value) for value in quad[1::2][:4]]
-    except (TypeError, ValueError):
-        return True
-    return (max(xs) - min(xs)) > 0 and (max(ys) - min(ys)) > 0
 
 
 def _http_json_sync(url: str, timeout: float = 2.5) -> Any:
@@ -515,7 +519,11 @@ class CdpBrowser:
                 raise
 
     async def _with_nav_retry(self, operation):
-        """Retry a context-sensitive CDP operation once after a navigation reset."""
+        """Retry a read-only CDP operation once after a navigation reset.
+
+        Mutating operations (click, fill, eval) are never wrapped: a retry after
+        a transient error could double-submit or re-run a side effect.
+        """
         try:
             return await operation()
         except Exception as exc:
@@ -523,26 +531,6 @@ class CdpBrowser:
                 raise
             await asyncio.sleep(_NAVIGATION_RETRY_DELAY_S)
             return await operation()
-
-    @staticmethod
-    def _ax_node_zero_area(node: dict[str, Any]) -> bool:
-        for key in ("bounds", "rect", "box", "boundingBox"):
-            geom = node.get(key)
-            if isinstance(geom, dict):
-                w = geom.get("width", geom.get("w"))
-                h = geom.get("height", geom.get("h"))
-                try:
-                    if w is not None and h is not None and (float(w) <= 0 or float(h) <= 0):
-                        return True
-                except (TypeError, ValueError):
-                    pass
-            elif isinstance(geom, (list, tuple)) and len(geom) >= 4:
-                try:
-                    if float(geom[2]) <= 0 or float(geom[3]) <= 0:
-                        return True
-                except (TypeError, ValueError):
-                    pass
-        return False
 
     async def navigate(
         self, url: str, *, tab_id: str | None = None, cdp_url: str | None = None
@@ -585,7 +573,7 @@ class CdpBrowser:
         self._refs = {k: v for k, v in self._refs.items() if v[0] != tid}
         idx = 1
         for node in tree.get("nodes", []):
-            if node.get("ignored") or _ax_node_hidden(node) or self._ax_node_zero_area(node):
+            if node.get("ignored") or _ax_node_hidden(node):
                 continue
             role = ((node.get("role") or {}).get("value") or "").lower()
             name = str((node.get("name") or {}).get("value") or "").strip()
@@ -667,7 +655,7 @@ class CdpBrowser:
             )
             return {"ok": True, "ref": ref, "method": "dom_click"}
 
-        return await self._with_nav_retry(_once)
+        return await _once()
 
     async def fill(
         self, ref: str, text: str, *, tab_id: str | None = None, cdp_url: str | None = None
@@ -701,7 +689,7 @@ class CdpBrowser:
             await self._rpc("Input.insertText", {"text": text}, tab_id=tid, cdp_url=cdp_url)
             return {"ok": True, "ref": ref, "chars": len(text)}
 
-        return await self._with_nav_retry(_once)
+        return await _once()
 
     async def press(
         self, key: str, *, tab_id: str | None = None, cdp_url: str | None = None
@@ -728,7 +716,7 @@ class CdpBrowser:
             )
             return (res.get("result") or {}).get("value")
 
-        return await self._with_nav_retry(_once)
+        return await _once()
 
     async def screenshot(
         self, *, tab_id: str | None = None, cdp_url: str | None = None, quality: int = 75

@@ -713,6 +713,11 @@ def serve(
     key = read_key()
     served = parse_lanes(lanes)
     ground_only = DEXTER_LANE not in served
+    if ground_only and http_port <= 0:
+        raise click.ClickException(
+            f"a {GROUND_LANE}-only server has no {WEBSOCKET_ROUTE} endpoint; "
+            "set --http-port above 0 to serve the ground lane over HTTP"
+        )
     graphs = resolve_cuda_graphs(device, use_cuda_graphs)
     auto_ground = str(ground_model).strip().lower() == AUTO_GROUND_MODEL
     resolved_ground = (
@@ -798,6 +803,9 @@ def serve(
                             GROUND_LANE, HOLO_MODEL, ground_quantize, budget.cap_mb
                         )
                     ground_model = HOLO_MODEL
+                    # A ground-only Deixis start skipped the PyTorch cap; the
+                    # HOLO fallback runs in-process and must be pinned first.
+                    apply_vram_cap(device, budget.cap_mb, budget.total_mb)
                     ground = load_ground_runner(
                         ground_model, device, ground_quantize, graphs
                     )
@@ -825,7 +833,12 @@ def serve(
                 ground_model=ground_model,
             )
         except GroundUnavailableError as error:
+            # serve_until_stopped never took ownership; stop the child here.
+            close_ground_runner(ground)
             raise click.ClickException(str(error)) from error
+        except BaseException:
+            close_ground_runner(ground)
+            raise
     asyncio.run(
         serve_until_stopped(
             runner,
