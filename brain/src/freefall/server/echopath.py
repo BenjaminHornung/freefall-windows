@@ -90,10 +90,9 @@ def _selector_matches(required: Mapping[str, Any], element: Mapping[str, Any]) -
     return bool(req_role or req_name or req_aid)
 
 
-def _preconditions_match(
+def _title_preconditions_match(
     preconditions: Mapping[str, Any],
     window_title: str,
-    ui_elements: Sequence[Mapping[str, Any]],
 ) -> bool:
     title = str(window_title or "")
 
@@ -104,8 +103,22 @@ def _preconditions_match(
 
     regex = preconditions.get("window_title_regex")
     if regex:
-        if re.search(str(regex), title) is None:
+        try:
+            if re.search(str(regex), title) is None:
+                return False
+        except re.error:
             return False
+
+    return True
+
+
+def _preconditions_match(
+    preconditions: Mapping[str, Any],
+    window_title: str,
+    ui_elements: Sequence[Mapping[str, Any]],
+) -> bool:
+    if not _title_preconditions_match(preconditions, window_title):
+        return False
 
     required_selectors = preconditions.get("required_selectors") or []
     for req in required_selectors:
@@ -115,6 +128,64 @@ def _preconditions_match(
             return False
 
     return True
+
+
+def _selector_sets_compatible(
+    preconditions: Mapping[str, Any],
+    available_ui_ids: set[str] | None,
+    available_labels: set[str] | None,
+) -> bool:
+    """Fail-closed selector validation against live UIA ids/labels when supplied."""
+    required = preconditions.get("required_selectors") or []
+    if not required:
+        return True
+    if available_ui_ids is None and available_labels is None:
+        return True
+
+    ids = (
+        {str(value).strip() for value in available_ui_ids if str(value).strip()}
+        if available_ui_ids is not None
+        else None
+    )
+    labels = (
+        {str(value).strip() for value in available_labels if str(value).strip()}
+        if available_labels is not None
+        else None
+    )
+
+    for req in required:
+        if not isinstance(req, Mapping):
+            return False
+        aid = str(req.get("automation_id") or "").strip()
+        name = str(req.get("name") or "").strip()
+        if not (aid or name):
+            # Role-only selectors cannot be verified through ids/labels alone.
+            return False
+        if aid:
+            if ids is None or aid not in ids:
+                return False
+        if name:
+            if labels is None or name not in labels:
+                return False
+    return True
+
+
+def _goal_matches(macro: "WorkflowMacro", goal: str) -> bool:
+    query = str(goal or "").strip().lower()
+    if not query:
+        return True
+    haystack = f"{macro.name} {macro.macro_id}".lower()
+    if query in haystack:
+        return True
+    query_slug = re.sub(r"[^a-z0-9]+", "_", query).strip("_")
+    haystack_slug = re.sub(r"[^a-z0-9]+", "_", haystack).strip("_")
+    if query_slug and query_slug in haystack_slug:
+        return True
+    query_tokens = set(re.findall(r"[a-z0-9]+", query))
+    if not query_tokens:
+        return True
+    haystack_tokens = set(re.findall(r"[a-z0-9]+", haystack))
+    return query_tokens.issubset(haystack_tokens)
 
 
 def _substitute_value(
@@ -284,6 +355,43 @@ class EchoPathStore:
             key=lambda m: (lifecycle_rank.get(m.lifecycle, 9), -m.success_count, m.macro_id)
         )
         return matches
+
+    def find_verified_match(
+        self,
+        *,
+        process_name: str,
+        window_title: str = "",
+        goal: str = "",
+        available_ui_ids: set[str] | None = None,
+        available_labels: set[str] | None = None,
+    ) -> WorkflowMacro | None:
+        """Return the best verified macro matching process, title, goal and live UIA.
+
+        Only macros with lifecycle ``verified`` are eligible. Candidate and
+        quarantined macros never match. When live UI ids/labels are supplied,
+        required selectors must be present (fail closed otherwise).
+        """
+        proc = str(process_name or "").strip().lower()
+        matches: list[WorkflowMacro] = []
+        for macro in self._macros.values():
+            if macro.lifecycle != "verified":
+                continue
+            if macro.process_name and macro.process_name.strip().lower() != proc:
+                continue
+            if not _title_preconditions_match(macro.preconditions, window_title):
+                continue
+            if not _selector_sets_compatible(
+                macro.preconditions, available_ui_ids, available_labels
+            ):
+                continue
+            if not _goal_matches(macro, goal):
+                continue
+            matches.append(copy.deepcopy(macro))
+
+        if not matches:
+            return None
+        matches.sort(key=lambda m: (-m.success_count, m.macro_id))
+        return matches[0]
 
     def bind_params(
         self,
