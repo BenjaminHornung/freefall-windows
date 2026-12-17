@@ -106,7 +106,13 @@ def test_office_com_allowlist_refuses_unknown_and_unsafe_ops():
             "excel_read_range",
             "excel_write_range",
             "excel_format_table",
+            "excel_list_sheets",
+            "excel_auto_fit",
+            "excel_add_formula",
+            "excel_apply_theme",
             "word_inspect",
+            "word_read_paragraphs",
+            "word_insert_text",
         }
     )
     for bad_op in ("excel_save_as", "run_vba", "execute_macro", "unknown_op"):

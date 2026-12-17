@@ -14,8 +14,10 @@ Safety invariants:
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 ALLOWLIST_OPS: frozenset[str] = frozenset(
@@ -24,15 +26,97 @@ ALLOWLIST_OPS: frozenset[str] = frozenset(
         "excel_read_range",
         "excel_write_range",
         "excel_format_table",
+        "excel_list_sheets",
+        "excel_auto_fit",
+        "excel_add_formula",
+        "excel_apply_theme",
         "word_inspect",
+        "word_read_paragraphs",
+        "word_insert_text",
+    }
+)
+
+# Operations that change the open Office document/workbook state (never save).
+MUTATING_OFFICE_OPS: frozenset[str] = frozenset(
+    {
+        "excel_write_range",
+        "excel_format_table",
+        "excel_auto_fit",
+        "excel_add_formula",
+        "excel_apply_theme",
+        "word_insert_text",
     }
 )
 
 MAX_CELLS = 5000
+MAX_FORMULA_CELLS = 500
+MAX_FORMULA_CHARS = 8192
+MAX_WORD_PARAGRAPHS = 200
+DEFAULT_WORD_PARAGRAPHS = 50
+MAX_WORD_PARAGRAPH_CHARS = 32000
+MAX_WORD_INSERT_CHARS = 16000
 DEFAULT_WORD_PREVIEW_CHARS = 2000
 
 _EXCEL_PROG_ID = "Excel.Application"
 _WORD_PROG_ID = "Word.Application"
+
+# Strict Formula Injection Guard. Denies:
+# - dangerous Excel/Excel-4/COM/DDE functions (WEBSERVICE, HYPERLINK, CALL, ...)
+# - DDE pipe syntax (``|``)
+# - external workbook references (``[`` / ``]``), URLs, and UNC/backslash paths
+DANGEROUS_FORMULA_RE = re.compile(
+    r"(?:"
+    r"\b(?:WEBSERVICE|FILTERXML|HYPERLINK|CALL|EXEC|RTD)\s*\("
+    r"|\bREGISTER(?:\.ID)?\s*\("
+    r"|\bSQL\.REQUEST\s*\("
+    r"|(?:^|=)\s*cmd\s*\|"
+    r"|\|"
+    r"|[\[\]]"
+    r"|https?://"
+    r"|\\"
+    r")",
+    re.IGNORECASE,
+)
+
+# Built-in Office theme display names -> theme file names in the host theme dir.
+_BUILTIN_THEME_FILENAMES: dict[str, str] = {
+    "office": "Office Theme.thmx",
+    "office theme": "Office Theme.thmx",
+    "office 2007": "Office 2007.thmx",
+    "badge": "Badge.thmx",
+    "banded": "Banded.thmx",
+    "basis": "Basis.thmx",
+    "berlin": "Berlin.thmx",
+    "calisto": "Calisto.thmx",
+    "celestial": "Celestial.thmx",
+    "circuit": "Circuit.thmx",
+    "damask": "Damask.thmx",
+    "depth": "Depth.thmx",
+    "droplet": "Droplet.thmx",
+    "facet": "Facet.thmx",
+    "frame": "Frame.thmx",
+    "gallery": "Gallery.thmx",
+    "headline": "Headline.thmx",
+    "horizon": "Horizon.thmx",
+    "ion": "Ion.thmx",
+    "ion boardroom": "Ion Boardroom.thmx",
+    "latitude": "Latitude.thmx",
+    "main event": "Main Event.thmx",
+    "mesh": "Mesh.thmx",
+    "metro": "Metro.thmx",
+    "organic": "Organic.thmx",
+    "plaza": "Plaza.thmx",
+    "redwood": "Redwood.thmx",
+    "retrospect": "Retrospect.thmx",
+    "savon": "Savon.thmx",
+    "shimmer": "Shimmer.thmx",
+    "slice": "Slice.thmx",
+    "trek": "Trek.thmx",
+    "vapor trail": "Vapor Trail.thmx",
+    "vivid": "Vivid.thmx",
+    "waveform": "Waveform.thmx",
+    "wisp": "Wisp.thmx",
+}
 
 # A1 single cell: optional $, 1-3 letters, optional $, 1-7 digits.
 _CELL_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})$")
@@ -134,6 +218,155 @@ def _error(code: str, message: str, *, op: str | None = None, **extra: Any) -> d
         payload["op"] = op
     payload.update(extra)
     return payload
+
+
+def _iter_collection(collection: Any) -> list[Any]:
+    if collection is None:
+        return []
+    try:
+        return list(collection)
+    except TypeError:
+        count = int(getattr(collection, "Count", 0) or 0)
+        item = getattr(collection, "Item", None)
+        if callable(item):
+            return [item(i) for i in range(1, count + 1)]
+        return []
+
+
+def _resolve_worksheet(
+    app: Any,
+    wb: Any,
+    sheet: str | None,
+    op: str,
+) -> tuple[Any | None, dict[str, Any] | None]:
+    if sheet is not None and str(sheet).strip():
+        sheet_name = str(sheet).strip()
+        worksheets = getattr(wb, "Worksheets", None) if wb is not None else None
+        if worksheets is None:
+            return None, _error(
+                "sheet_not_found",
+                f"Worksheet {sheet_name!r} not found (no Worksheets collection)",
+                op=op,
+            )
+        try:
+            ws = worksheets(sheet_name)
+        except Exception as exc:
+            return None, _error(
+                "sheet_not_found",
+                f"Worksheet {sheet_name!r} not found: {exc}",
+                op=op,
+            )
+        if ws is None:
+            return None, _error("sheet_not_found", f"Worksheet {sheet_name!r} not found", op=op)
+        return ws, None
+
+    ws = (getattr(wb, "ActiveSheet", None) if wb is not None else None) or getattr(
+        app, "ActiveSheet", None
+    )
+    if ws is None:
+        return None, _error("no_active_sheet", "No active Excel worksheet", op=op)
+    return ws, None
+
+
+def _worksheet_used_dims(ws: Any) -> tuple[int, int]:
+    used = getattr(ws, "UsedRange", None)
+    if used is None:
+        return 0, 0
+    rows = getattr(getattr(used, "Rows", None), "Count", None)
+    cols = getattr(getattr(used, "Columns", None), "Count", None)
+    try:
+        if rows is not None and cols is not None:
+            return max(0, int(rows)), max(0, int(cols))
+    except (TypeError, ValueError):
+        pass
+    address = str(getattr(used, "Address", "") or "")
+    if address:
+        try:
+            (r1, c1), (r2, c2) = _parse_range(address)
+            return r2 - r1 + 1, c2 - c1 + 1
+        except ValueError:
+            pass
+    return 0, 0
+
+
+def _iter_paragraphs(paragraphs: Any, count: int) -> list[Any]:
+    if paragraphs is None:
+        return []
+    try:
+        return list(paragraphs)
+    except TypeError:
+        item = getattr(paragraphs, "Item", None)
+        if callable(item):
+            return [item(i) for i in range(1, count + 1)]
+        return []
+
+
+def _validate_formula(formula: Any) -> tuple[str | None, dict[str, Any] | None]:
+    if not isinstance(formula, str):
+        return None, _error("invalid_formula", "formula must be a string")
+    text = formula.strip()
+    if not text or not text.startswith("="):
+        return None, _error("invalid_formula", "formula must start with '='")
+    if len(text) > MAX_FORMULA_CHARS:
+        return None, _error(
+            "formula_too_long",
+            f"Formula length {len(text)} exceeds max {MAX_FORMULA_CHARS}",
+        )
+    if "\x00" in text:
+        return None, _error("invalid_formula", "formula contains NUL byte")
+    match = DANGEROUS_FORMULA_RE.search(text)
+    if match:
+        return None, _error(
+            "formula_blocked",
+            f"Formula blocked by injection guard (matched {match.group(0)!r})",
+        )
+    return text, None
+
+
+def _office_themes_dir() -> Path:
+    appdata = os.environ.get("APPDATA")
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return base / "Microsoft" / "Templates" / "Document Themes"
+
+
+def _resolve_theme_path(theme_path_or_name: Any) -> tuple[Path | None, dict[str, Any] | None]:
+    if not isinstance(theme_path_or_name, str):
+        return None, _error("invalid_theme", "theme must be a string")
+    raw = theme_path_or_name.strip()
+    if not raw:
+        return None, _error("invalid_theme", "theme must not be empty")
+    if "\x00" in raw:
+        return None, _error("invalid_theme", "theme contains NUL byte")
+    if raw.startswith(("\\\\", "//")) or "://" in raw:
+        return None, _error(
+            "invalid_theme",
+            f"Remote/UNC theme paths are not allowed: {theme_path_or_name!r}",
+        )
+
+    builtin = _BUILTIN_THEME_FILENAMES.get(raw.casefold())
+    if builtin is not None:
+        path = _office_themes_dir() / builtin
+        if not path.is_file():
+            return None, _error(
+                "theme_not_found",
+                f"Built-in Office theme file is not available on this host: {path}",
+            )
+        return path, None
+
+    if any(part == ".." for part in Path(raw).parts):
+        return None, _error("invalid_theme", "theme path traversal is not allowed")
+    path = Path(raw)
+    if path.suffix.casefold() != ".thmx":
+        return None, _error(
+            "invalid_theme",
+            f"Theme file must have a .thmx extension: {theme_path_or_name!r}",
+        )
+    if not path.is_file():
+        return None, _error(
+            "theme_not_found",
+            f"Theme file not found on host: {path}",
+        )
+    return path, None
 
 
 class OfficeComAdapter:
@@ -386,6 +619,179 @@ class OfficeComAdapter:
             "autofilter": bool(getattr(list_obj, "ShowAutoFilter", True)),
         }
 
+    def excel_list_sheets(self) -> dict[str, Any]:
+        """Read-only list of workbook worksheets with used-range dimensions."""
+        op = "excel_list_sheets"
+        app, err = self._get_app(_EXCEL_PROG_ID, op)
+        if err is not None:
+            return err
+
+        wb = getattr(app, "ActiveWorkbook", None)
+        if wb is None:
+            return _error("no_active_workbook", "No active Excel workbook", op=op)
+
+        collection = getattr(wb, "Worksheets", None)
+        if collection is None:
+            collection = getattr(wb, "Sheets", None)
+        if collection is None:
+            return _error("no_active_sheet", "No worksheets collection", op=op)
+
+        active_ws = getattr(wb, "ActiveSheet", None) or getattr(app, "ActiveSheet", None)
+        active_name = str(getattr(active_ws, "Name", "") or "") if active_ws is not None else ""
+
+        sheets: list[dict[str, Any]] = []
+        for fallback_index, ws in enumerate(_iter_collection(collection), start=1):
+            name = str(getattr(ws, "Name", "") or "")
+            try:
+                index = int(getattr(ws, "Index", fallback_index))
+            except (TypeError, ValueError):
+                index = fallback_index
+            used_rows, used_cols = _worksheet_used_dims(ws)
+            active = ws is active_ws or (bool(active_name) and name == active_name)
+            sheets.append(
+                {
+                    "name": name,
+                    "index": index,
+                    "used_rows": used_rows,
+                    "used_cols": used_cols,
+                    "active": bool(active),
+                }
+            )
+
+        return {
+            "ok": True,
+            "op": op,
+            "workbook": str(getattr(wb, "Name", "")),
+            "sheet_count": len(sheets),
+            "sheets": sheets,
+        }
+
+    def excel_auto_fit(self, cell_range: str, sheet: str | None = None) -> dict[str, Any]:
+        """Auto-fit columns for a bounded A1 range (max ``MAX_CELLS`` cells)."""
+        op = "excel_auto_fit"
+        try:
+            count = _range_cell_count(cell_range)
+        except ValueError as exc:
+            return _error("invalid_range", str(exc), op=op)
+        if count > MAX_CELLS:
+            return _error(
+                "range_too_large",
+                f"Range {cell_range!r} has {count} cells (max {MAX_CELLS})",
+                op=op,
+            )
+
+        app, err = self._get_app(_EXCEL_PROG_ID, op)
+        if err is not None:
+            return err
+        wb = getattr(app, "ActiveWorkbook", None)
+        ws, err = _resolve_worksheet(app, wb, sheet, op)
+        if err is not None:
+            return err
+
+        a1_range = str(cell_range or "").strip().split("!", 1)[-1]
+        rng = ws.Range(a1_range)
+        columns = getattr(rng, "Columns", None)
+        if columns is None or not callable(getattr(columns, "AutoFit", None)):
+            return _error("com_error", "Range.Columns.AutoFit is unavailable", op=op)
+        columns.AutoFit()
+
+        return {
+            "ok": True,
+            "op": op,
+            "sheet": str(getattr(ws, "Name", "")),
+            "range": str(getattr(rng, "Address", a1_range)),
+            "cells": count,
+            "saved": False,
+        }
+
+    def excel_add_formula(
+        self,
+        cell_ref: str,
+        formula: str,
+        sheet: str | None = None,
+    ) -> dict[str, Any]:
+        """Write a formula to a single cell or bounded single-column range."""
+        op = "excel_add_formula"
+        try:
+            (r1, c1), (r2, c2) = _parse_range(cell_ref)
+        except ValueError as exc:
+            return _error("invalid_cell", str(exc), op=op)
+
+        if c1 != c2:
+            return _error(
+                "invalid_range",
+                f"Formula range must be a single cell or single column: {cell_ref!r}",
+                op=op,
+            )
+        count = (r2 - r1 + 1) * (c2 - c1 + 1)
+        if count > MAX_FORMULA_CELLS:
+            return _error(
+                "range_too_large",
+                f"Formula range {cell_ref!r} has {count} cells (max {MAX_FORMULA_CELLS})",
+                op=op,
+            )
+
+        formula_text, err = _validate_formula(formula)
+        if err is not None:
+            err["op"] = op
+            return err
+        assert formula_text is not None
+
+        app, err = self._get_app(_EXCEL_PROG_ID, op)
+        if err is not None:
+            return err
+        wb = getattr(app, "ActiveWorkbook", None)
+        ws, err = _resolve_worksheet(app, wb, sheet, op)
+        if err is not None:
+            return err
+
+        if r1 == r2 and c1 == c2:
+            target_range = f"{_index_to_col(c1)}{r1}"
+        else:
+            target_range = f"{_index_to_col(c1)}{r1}:{_index_to_col(c2)}{r2}"
+        rng = ws.Range(target_range)
+        rng.Formula = formula_text
+
+        return {
+            "ok": True,
+            "op": op,
+            "sheet": str(getattr(ws, "Name", "")),
+            "cell": target_range,
+            "range": str(getattr(rng, "Address", target_range)),
+            "formula": formula_text,
+            "cells_written": count,
+            "saved": False,
+        }
+
+    def excel_apply_theme(self, theme_path_or_name: str) -> dict[str, Any]:
+        """Apply an allowlisted built-in or local ``.thmx`` theme (never saves)."""
+        op = "excel_apply_theme"
+        theme_path, err = _resolve_theme_path(theme_path_or_name)
+        if err is not None:
+            err["op"] = op
+            return err
+        assert theme_path is not None
+
+        app, err = self._get_app(_EXCEL_PROG_ID, op)
+        if err is not None:
+            return err
+        wb = getattr(app, "ActiveWorkbook", None)
+        if wb is None:
+            return _error("no_active_workbook", "No active Excel workbook", op=op)
+        apply_theme = getattr(wb, "ApplyTheme", None)
+        if not callable(apply_theme):
+            return _error("com_error", "Workbook.ApplyTheme is unavailable", op=op)
+        apply_theme(str(theme_path))
+
+        return {
+            "ok": True,
+            "op": op,
+            "workbook": str(getattr(wb, "Name", "")),
+            "theme": str(theme_path),
+            "theme_name": theme_path.name,
+            "saved": False,
+        }
+
     def word_inspect(self, max_chars: int = DEFAULT_WORD_PREVIEW_CHARS) -> dict[str, Any]:
         """Read active Word document title, paragraph count, and first ``max_chars`` chars."""
         op = "word_inspect"
@@ -417,4 +823,107 @@ class OfficeComAdapter:
             "paragraph_count": paragraph_count,
             "char_count": len(full_text),
             "preview": full_text[:max_chars],
+        }
+
+    def word_read_paragraphs(
+        self, max_paragraphs: int = DEFAULT_WORD_PARAGRAPHS
+    ) -> dict[str, Any]:
+        """Read non-empty Word paragraphs, bounded by count and total chars."""
+        op = "word_read_paragraphs"
+        try:
+            limit = int(max_paragraphs)
+        except (TypeError, ValueError):
+            return _error("invalid_args", "max_paragraphs must be an integer", op=op)
+        if limit < 0:
+            return _error("invalid_args", "max_paragraphs must be >= 0", op=op)
+        limit = min(limit, MAX_WORD_PARAGRAPHS)
+
+        app, err = self._get_app(_WORD_PROG_ID, op)
+        if err is not None:
+            return err
+        doc = getattr(app, "ActiveDocument", None)
+        if doc is None:
+            return _error("no_active_document", "No active Word document", op=op)
+
+        paragraphs = getattr(doc, "Paragraphs", None)
+        paragraph_count = int(getattr(paragraphs, "Count", 0) or 0) if paragraphs is not None else 0
+        collected: list[str] = []
+        total_chars = 0
+        truncated = False
+
+        for paragraph in _iter_paragraphs(paragraphs, paragraph_count):
+            if len(collected) >= limit:
+                break
+            range_obj = getattr(paragraph, "Range", None)
+            text = str(getattr(range_obj, "Text", "") or "").strip()
+            if not text:
+                continue
+            separator = 1 if collected else 0
+            remaining = MAX_WORD_PARAGRAPH_CHARS - total_chars - separator
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(text) > remaining:
+                text = text[:remaining]
+                truncated = True
+            collected.append(text)
+            total_chars += separator + len(text)
+            if truncated:
+                break
+
+        return {
+            "ok": True,
+            "op": op,
+            "title": str(getattr(doc, "Name", "")),
+            "paragraph_count": paragraph_count,
+            "returned_count": len(collected),
+            "paragraphs": collected,
+            "char_count": total_chars,
+            "truncated": truncated,
+        }
+
+    def word_insert_text(self, text: str, at: str = "end") -> dict[str, Any]:
+        """Insert plain text at the end or selection of the active Word document."""
+        op = "word_insert_text"
+        if not isinstance(text, str):
+            return _error("invalid_text", "text must be a string", op=op)
+        if len(text) > MAX_WORD_INSERT_CHARS:
+            return _error(
+                "text_too_long",
+                f"Inserted text length {len(text)} exceeds max {MAX_WORD_INSERT_CHARS}",
+                op=op,
+            )
+        if "\x00" in text:
+            return _error("invalid_text", "text contains NUL byte", op=op)
+        position = str(at or "").strip().lower()
+        if position not in {"end", "selection"}:
+            return _error("invalid_args", "at must be 'end' or 'selection'", op=op)
+
+        app, err = self._get_app(_WORD_PROG_ID, op)
+        if err is not None:
+            return err
+        doc = getattr(app, "ActiveDocument", None)
+        if doc is None:
+            return _error("no_active_document", "No active Word document", op=op)
+
+        if position == "end":
+            content = getattr(doc, "Content", None)
+            insert_after = getattr(content, "InsertAfter", None)
+            if not callable(insert_after):
+                return _error("com_error", "Document Content.InsertAfter is unavailable", op=op)
+            insert_after(text)
+        else:
+            selection = getattr(app, "Selection", None)
+            type_text = getattr(selection, "TypeText", None)
+            if not callable(type_text):
+                return _error("com_error", "Application Selection.TypeText is unavailable", op=op)
+            type_text(text)
+
+        return {
+            "ok": True,
+            "op": op,
+            "title": str(getattr(doc, "Name", "")),
+            "at": position,
+            "chars_inserted": len(text),
+            "saved": False,
         }
