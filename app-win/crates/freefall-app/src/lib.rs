@@ -1,3 +1,4 @@
+pub mod cursor_hide;
 pub mod drive_dialog;
 pub mod hotkey;
 pub mod mic;
