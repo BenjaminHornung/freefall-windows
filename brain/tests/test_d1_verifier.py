@@ -293,3 +293,88 @@ def test_verify_assertion_compound_runs_single_forward_pass_and_reports_failed_c
             assert res["failed"][0]["assertion"] == "Filter arrows visible"
 
     asyncio.run(_run())
+
+
+def _frame_with_box(
+    bg: tuple[int, int, int] = (30, 30, 30),
+    box_color: tuple[int, int, int] | None = None,
+    size: tuple[int, int] = (400, 300),
+) -> bytes:
+    im = Image.new("RGB", size, bg)
+    if box_color is not None:
+        from PIL import ImageDraw
+
+        ImageDraw.Draw(im).rectangle([120, 90, 240, 170], fill=box_color)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def test_verify_transition_pass_veto_abstain_and_offline():
+    async def _run():
+        before = _frame_with_box()
+        after = _frame_with_box(box_color=(240, 200, 40))
+        seen_payloads: list[dict] = []
+
+        scenario = {"mode": "pass"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            mode = scenario["mode"]
+            if mode == "pass":
+                probs = {"PASS": 0.91, "VETO": 0.05, "ABSTAIN": 0.04}
+            elif mode == "veto":
+                probs = {"PASS": 0.06, "VETO": 0.89, "ABSTAIN": 0.05}
+            elif mode == "ambiguous":
+                probs = {"PASS": 0.48, "VETO": 0.40, "ABSTAIN": 0.12}
+            else:
+                probs = {"PASS": 0.20, "VETO": 0.10, "ABSTAIN": 0.70}
+            return httpx.Response(200, json={"answers": {"transition": {"probabilities": probs}}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+
+            res_pass = await verifier.verify_transition(
+                before,
+                after,
+                "Yellow dialog appeared",
+                uia_diff_lines=["+ Dialog: Confirm", "~ Button: OK"],
+            )
+            assert res_pass["available"] is True
+            assert res_pass["verdict"] == "PASS"
+            assert res_pass["changed_ratio"] > 0.0
+            assert res_pass["ms"] >= 0.0
+            assert res_pass["probs"]["PASS"] == pytest.approx(0.91)
+
+            scenario["mode"] = "veto"
+            res_veto = await verifier.verify_transition(before, after, "Yellow dialog appeared")
+            assert res_veto["verdict"] == "VETO"
+
+            scenario["mode"] = "ambiguous"
+            res_ambig = await verifier.verify_transition(
+                before,
+                after,
+                "Yellow dialog appeared",
+                abstain_margin=0.15,
+            )
+            assert res_ambig["verdict"] == "ABSTAIN"
+
+            scenario["mode"] = "abstain_top"
+            res_abstain = await verifier.verify_transition(before, after, "Yellow dialog appeared")
+            assert res_abstain["verdict"] == "ABSTAIN"
+
+        q = seen_payloads[0]["questions"]["transition"]
+        assert q["type"] == "choice"
+        assert q["options"] == ["PASS", "VETO", "ABSTAIN"]
+
+        def failing(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(failing)) as client:
+            offline = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            res_off = await offline.verify_transition(before, after, "Yellow dialog appeared")
+            assert res_off["available"] is False
+            assert res_off["verdict"] == "ABSTAIN"
+
+    asyncio.run(_run())

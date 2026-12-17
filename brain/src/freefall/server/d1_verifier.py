@@ -23,6 +23,7 @@ from PIL import Image
 
 from ..capture.gate import downscale, encode_jpeg
 from ..point.dexter import is_loopback
+from .dim_chrome import build_dimmed_transition_crop
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +76,46 @@ def _extract_noul_prob(item: Any) -> float | None:
     if isinstance(val, bool):
         return 1.0 if val else 0.0
     return None
+
+
+_TRANSITION_OPTIONS = ("PASS", "VETO", "ABSTAIN")
+
+
+def _extract_choice_probs(item: Any, options: tuple[str, ...] = _TRANSITION_OPTIONS) -> dict[str, float]:
+    if not isinstance(item, dict):
+        return {}
+    canonical = {opt.upper(): opt for opt in options}
+    for container_key in ("probabilities", "probs", "scores", "distribution"):
+        nested = item.get(container_key)
+        if isinstance(nested, dict):
+            item = nested
+            break
+
+    probs: dict[str, float] = {}
+    for k, v in item.items():
+        canon = canonical.get(str(k).strip().upper())
+        if canon is not None and isinstance(v, (int, float)) and not isinstance(v, bool):
+            probs[canon] = round(float(v), 4)
+    if probs:
+        for opt in options:
+            probs.setdefault(opt, 0.0)
+        return probs
+
+    raw_choice = item.get("choice") if "choice" in item else item.get("value")
+    if isinstance(raw_choice, str):
+        chosen = canonical.get(raw_choice.strip().upper())
+        if chosen is not None:
+            conf: float | None = None
+            for k in ("confidence", "probability", "prob", "score"):
+                v = item.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    conf = max(0.0, min(1.0, float(v)))
+                    break
+            if conf is None:
+                conf = 1.0
+            rem = max(0.0, 1.0 - conf) / max(1, len(options) - 1)
+            return {opt: round(conf if opt == chosen else rem, 4) for opt in options}
+    return {}
 
 
 class D1VisualVerifier:
@@ -263,6 +304,113 @@ class D1VisualVerifier:
             "loading": load_p >= self.threshold,
             "loading_prob": load_p,
             "ms": elapsed_ms,
+        }
+
+    async def verify_transition(
+        self,
+        before_jpeg: bytes,
+        after_jpeg: bytes,
+        expected_change: str,
+        *,
+        uia_diff_lines: list[str] | None = None,
+        abstain_margin: float = 0.15,
+    ) -> dict[str, Any]:
+        """Verify a UI transition via a Dim-the-Chrome crop and 3-token choice (PASS/VETO/ABSTAIN)."""
+        goal = str(expected_change or "").strip()
+        if not goal or not before_jpeg or not after_jpeg:
+            return {
+                "verdict": "ABSTAIN",
+                "available": False,
+                "probs": {},
+                "ms": 0.0,
+                "changed_ratio": 0.0,
+                "changed_box": None,
+            }
+
+        started = time.perf_counter()
+        crop_jpeg, dim_stats = build_dimmed_transition_crop(
+            before_jpeg,
+            after_jpeg,
+            uia_diff_lines=uia_diff_lines,
+        )
+        uri = _frame_to_data_uri(crop_jpeg, max_edge=self.max_edge)
+        payload = {
+            "state": f"Verify UI transition: {goal}",
+            "files": [uri],
+            "questions": {
+                "transition": {
+                    "type": "choice",
+                    "options": list(_TRANSITION_OPTIONS),
+                    "instructions": (
+                        f"Expected UI change: {goal}. "
+                        "Unchanged background is dimmed; changed regions are bright. "
+                        "Choose PASS if the expected change clearly occurred, "
+                        "VETO if it clearly failed or an unexpected blocking state appeared, "
+                        "or ABSTAIN if evidence is ambiguous."
+                    ),
+                }
+            },
+        }
+        try:
+            resp = await self._http().post(
+                f"{self.url}/v1/systemone",
+                json=payload,
+                timeout=self.timeout_s,
+            )
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            if resp.status_code != 200:
+                log.debug("d1 transition verifier answered HTTP %s", resp.status_code)
+                return {
+                    "verdict": "ABSTAIN",
+                    "available": False,
+                    "probs": {},
+                    "ms": elapsed_ms,
+                    "changed_ratio": dim_stats["changed_ratio"],
+                    "changed_box": dim_stats["changed_box"],
+                }
+            body = resp.json()
+        except Exception as exc:
+            log.debug("d1 transition verifier request failed: %s", type(exc).__name__)
+            return {
+                "verdict": "ABSTAIN",
+                "available": False,
+                "probs": {},
+                "ms": round((time.perf_counter() - started) * 1000.0, 1),
+                "changed_ratio": dim_stats["changed_ratio"],
+                "changed_box": dim_stats["changed_box"],
+            }
+
+        root = body.get("answers") if isinstance(body, dict) and isinstance(body.get("answers"), dict) else body
+        probs = _extract_choice_probs(root.get("transition") if isinstance(root, dict) else None)
+        if not probs:
+            return {
+                "verdict": "ABSTAIN",
+                "available": False,
+                "probs": {},
+                "ms": elapsed_ms,
+                "changed_ratio": dim_stats["changed_ratio"],
+                "changed_box": dim_stats["changed_box"],
+            }
+
+        ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
+        top1_opt, top1_prob = ranked[0]
+        top2_prob = ranked[1][1] if len(ranked) > 1 else 0.0
+        margin = round(top1_prob - top2_prob, 4)
+
+        if top1_opt == "ABSTAIN" or top1_prob < self.threshold or margin < float(abstain_margin):
+            verdict = "ABSTAIN"
+        else:
+            verdict = top1_opt
+
+        return {
+            "verdict": verdict,
+            "available": True,
+            "probs": probs,
+            "confidence": round(top1_prob, 4),
+            "margin": margin,
+            "ms": elapsed_ms,
+            "changed_ratio": dim_stats["changed_ratio"],
+            "changed_box": dim_stats["changed_box"],
         }
 
 
