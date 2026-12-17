@@ -123,6 +123,8 @@ def _mutating_owner(op: str, args: dict) -> str | None:
         return "mcp"
     if op == "workspace" and sub != "status":
         return "mcp"
+    if op == "macro" and sub in ("replay", "auto_replay"):
+        return "mcp"
     return None
 
 
@@ -177,7 +179,7 @@ _DIRTY_STEP_TOKENS = (
 def _act_step_ok(item) -> bool:
     """Return True only for an explicitly clean act step result."""
     if isinstance(item, dict):
-        if item.get("ok") is False:
+        if item.get("ok") is not True:
             return False
         if item.get("aborted"):
             return False
@@ -190,9 +192,14 @@ def _act_step_ok(item) -> bool:
         outcome = str(item.get("status") or item.get("verdict") or "").strip().lower()
         if outcome and any(token in outcome for token in _DIRTY_STEP_TOKENS):
             return False
-        return bool(item.get("ok", True))
-    text = str(item or "").lower()
-    return not any(token in text for token in _DIRTY_STEP_TOKENS)
+        return True
+    text = str(item or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if any(token in low for token in _DIRTY_STEP_TOKENS):
+        return False
+    return "(ok" in low
 
 
 def _act_batch_results_clean(results, expected_count: int) -> bool:
@@ -216,6 +223,69 @@ def _verify_blocked(verify_out) -> bool:
     if isinstance(candid, dict) and bool(candid.get("blocked")):
         return True
     return False
+
+
+_UI_ID_REF_RE = re.compile(r"\bui#([A-Za-z0-9_.\-]+)")
+_UI_NAME_REF_RE = re.compile(r'\bui:"((?:[^"\\]|\\.)*)"')
+
+
+def _selectors_for_lines(elements, lines) -> list[dict[str, str]]:
+    """Capture pre-action selector dicts for UIA targets referenced by act lines."""
+    target_refs: list[tuple[str, str]] = []
+    for line in lines or []:
+        text = str(line or "")
+        for match in _UI_ID_REF_RE.finditer(text):
+            target_refs.append(("automation_id", match.group(1).strip()))
+        for match in _UI_NAME_REF_RE.finditer(text):
+            target_refs.append(("name", match.group(1).strip()))
+    if not target_refs or not elements:
+        return []
+    selectors: list[dict[str, str]] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for kind, value in target_refs:
+        if not value:
+            continue
+        matched = None
+        for element in elements:
+            if not isinstance(element, dict):
+                continue
+            if kind == "automation_id":
+                if str(element.get("automation_id") or "").strip() == value:
+                    matched = element
+                    break
+            else:
+                name = str(
+                    element.get("name")
+                    or element.get("title")
+                    or element.get("label")
+                    or ""
+                ).strip()
+                if name == value:
+                    matched = element
+                    break
+        if matched is None:
+            continue
+        selector: dict[str, str] = {}
+        for key in ("role",):
+            raw = str(matched.get(key) or "").strip()
+            if raw:
+                selector[key] = raw
+        name = str(
+            matched.get("name") or matched.get("title") or matched.get("label") or ""
+        ).strip()
+        if name:
+            selector["name"] = name
+        aid = str(matched.get("automation_id") or "").strip()
+        if aid:
+            selector["automation_id"] = aid
+        if not selector:
+            continue
+        key_tuple = tuple(sorted(selector.items()))
+        if key_tuple in seen:
+            continue
+        seen.add(key_tuple)
+        selectors.append(selector)
+    return selectors
 
 
 def _bound_step_to_line(step) -> str:
@@ -677,6 +747,7 @@ class Session:
         self.media_seq = 0
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
+        self.ax_elements: list[dict] = []  # cached elements from the last ax.result
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self._last_ui_snapshot: list[dict] | None = None
         self._last_observed_jpeg: bytes | None = None
@@ -755,6 +826,10 @@ class Session:
         results,
         args: dict,
         verify_out=None,
+        pre_process_name: str = "",
+        pre_window_title: str = "",
+        uia_selectors: list | None = None,
+        post_process_name: str = "",
     ) -> None:
         """Learn clean verified multi-step act batches without affecting act."""
         try:
@@ -772,28 +847,24 @@ class Session:
                 return
             if not _act_batch_results_clean(results, len(cleaned)):
                 return
-            goal_tag = str(args.get("goal_tag") or args.get("goal") or "").strip()
-            process_name = str(
-                getattr(self._epoch_tracker, "foreground_exe", "")
-                or args.get("process_name")
-                or self.target_app
-                or ""
-            ).strip()
-            if not process_name and not goal_tag:
+            process_name = str(pre_process_name or "").strip()
+            if not process_name:
+                # Fail closed: no reliable foreground attribution means no recording.
                 return
-            window_title = str(
-                getattr(self._epoch_tracker, "foreground_title", "")
-                or args.get("window_title")
-                or ""
-            ).strip()
+            post_proc = str(post_process_name or "").strip()
+            if post_proc and post_proc.lower() != process_name.lower():
+                return
+            goal_tag = str(args.get("goal_tag") or args.get("goal") or "").strip()
+            window_title = str(pre_window_title or "").strip()
             self._echopath_store().record_verified_batch(
                 process_name=process_name,
                 window_title=window_title,
                 lines=cleaned,
                 goal_tag=goal_tag,
+                uia_selectors=list(uia_selectors or []),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("echopath auto-record skipped: %s", exc, exc_info=True)
 
     def _record_action(
         self,
@@ -1778,7 +1849,26 @@ class Session:
         self.ax_frame = reply.get("frame")
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
-        return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        elements = [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        self.ax_elements = elements
+        return elements
+
+    def _cached_ax_elements(self) -> list[dict]:
+        """Return the most recent cached UIA elements without issuing a query."""
+        cached = getattr(self, "ax_elements", None)
+        if isinstance(cached, list) and cached:
+            return list(cached)
+        entry = getattr(self, "_prefetch", {}).get("ax")
+        if entry is not None and entry[0] == self.ring.seq:
+            task = entry[1]
+            if task.done() and not task.cancelled():
+                try:
+                    result = task.result()
+                except Exception:
+                    result = None
+                if isinstance(result, list) and result:
+                    return [e for e in result if isinstance(e, dict)]
+        return []
 
     async def ax_query(self, fresh: bool = False):
         """Actionable elements of the session's target app (only that app when
@@ -3533,6 +3623,24 @@ class Session:
                         "lines": len(lines),
                     }
 
+                learn_batch = (
+                    self.mode != "dry-run"
+                    and not bool(args.get("_skip_echopath_record", False))
+                    and sum(1 for ln in lines if str(ln or "").strip()) >= 2
+                )
+                pre_process_name = ""
+                pre_window_title = ""
+                pre_uia_selectors: list[dict[str, str]] = []
+                if learn_batch:
+                    pre_process_name = str(
+                        getattr(self._epoch_tracker, "foreground_exe", "") or ""
+                    ).strip()
+                    pre_window_title = str(
+                        getattr(self._epoch_tracker, "foreground_title", "") or ""
+                    ).strip()
+                    pre_elements = self._cached_ax_elements()
+                    pre_uia_selectors = _selectors_for_lines(pre_elements, lines)
+
                 verify_timings: dict[str, float] = {}
                 before_frame_obj = self.ring.newest() if (return_frame or verify_inline) else None
                 before_jpeg = before_frame_obj.jpeg if before_frame_obj is not None else None
@@ -3561,9 +3669,18 @@ class Session:
 
                 timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
                 steering = self.consume_steering()
+                post_process_name = str(
+                    getattr(self._epoch_tracker, "foreground_exe", "") or ""
+                ).strip()
                 if not return_frame and not verify_inline:
                     self._maybe_record_echopath_batch(
-                        lines=lines, results=results, args=args
+                        lines=lines,
+                        results=results,
+                        args=args,
+                        pre_process_name=pre_process_name,
+                        pre_window_title=pre_window_title,
+                        uia_selectors=pre_uia_selectors,
+                        post_process_name=post_process_name,
                     )
                     if steering:
                         timings["total_ms"] = self._elapsed_ms(t_total)
@@ -3630,6 +3747,10 @@ class Session:
                     results=results,
                     args=args,
                     verify_out=out.get("verify") if verify_inline else None,
+                    pre_process_name=pre_process_name,
+                    pre_window_title=pre_window_title,
+                    uia_selectors=pre_uia_selectors,
+                    post_process_name=post_process_name,
                 )
                 timings["total_ms"] = self._elapsed_ms(t_total)
                 out["timings"] = timings
@@ -3934,6 +4055,17 @@ class Session:
                     ]
                     if not lines:
                         return {"ok": False, "error": "macro has no executable line steps"}
+                    if self.mode == "dry-run":
+                        return {
+                            "ok": True,
+                            "dry_run": True,
+                            "simulated": True,
+                            "macro_id": macro_id,
+                            "lifecycle": macro.lifecycle,
+                            "passed": False,
+                            "steps": len(lines),
+                            "llm_calls": 0,
+                        }
                     act_res = await self._call(
                         "act",
                         lines=lines,
@@ -3971,9 +4103,11 @@ class Session:
                     compact_elements = format_ui_tree_compact(raw_elements)
                     available_ui_ids: set[str] = set()
                     available_labels: set[str] = set()
+                    available_elements: list[dict] = []
                     for element in [*raw_elements, *compact_elements]:
                         if not isinstance(element, dict):
                             continue
+                        available_elements.append(element)
                         for key in ("automation_id", "id"):
                             value = str(element.get(key) or "").strip()
                             if value:
@@ -3988,6 +4122,7 @@ class Session:
                         goal=goal,
                         available_ui_ids=available_ui_ids,
                         available_labels=available_labels,
+                        available_elements=available_elements,
                     )
                     if macro is None:
                         return {
@@ -4006,12 +4141,25 @@ class Session:
                             "macro_id": macro.macro_id,
                             "reason": "macro has no executable line steps",
                         }
+                    if self.mode == "dry-run":
+                        return {
+                            "ok": True,
+                            "dry_run": True,
+                            "simulated": True,
+                            "matched": True,
+                            "replayed": False,
+                            "macro_id": macro.macro_id,
+                            "passed": False,
+                            "steps": len(lines),
+                        }
                     act_args: dict = {
                         "lines": lines,
                         "_skip_echopath_record": True,
                     }
-                    epoch = getattr(self._epoch_tracker, "epoch", None)
-                    if isinstance(epoch, int):
+                    epoch = args.get("ui_epoch")
+                    if isinstance(epoch, bool) or not isinstance(epoch, int):
+                        epoch = getattr(self._epoch_tracker, "epoch", None)
+                    if isinstance(epoch, int) and not isinstance(epoch, bool):
                         act_args["base_epoch"] = epoch
                     if args.get("verify_inline") is not None:
                         act_args["verify_inline"] = bool(args.get("verify_inline"))
@@ -4040,7 +4188,10 @@ class Session:
                         elif index < len(relevant_results):
                             item = relevant_results[index]
                             if isinstance(item, dict):
-                                step_results.append(item)
+                                if _act_step_ok(item):
+                                    step_results.append(item)
+                                else:
+                                    step_results.append({**item, "ok": False})
                             else:
                                 step_results.append({"ok": _act_step_ok(item)})
                         else:

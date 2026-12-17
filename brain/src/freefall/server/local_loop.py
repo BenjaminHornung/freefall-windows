@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
@@ -21,6 +22,8 @@ from .candid_control import ActionStateTracker, LocalLstcState
 MIN_LOOP_STEPS = 1
 MAX_LOOP_STEPS = 10
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class LoopUiSnapshot:
@@ -30,6 +33,7 @@ class LoopUiSnapshot:
     active_window: str
     a11y_tree: str
     a11y_digest: str
+    process_name: str = ""
 
     def state_tuple(self) -> tuple[str, str, str]:
         """Return `(window_title, a11y_digest, ui_epoch)` for CANDID `ActionStateTracker`."""
@@ -52,11 +56,13 @@ def _coerce_snapshot(raw: Any) -> LoopUiSnapshot:
         active_window = str(raw.get("active_window") or "").strip()
         a11y_tree = str(raw.get("a11y_tree") or "")
         digest = str(raw.get("a11y_digest") or "").strip() or _digest_a11y_tree(a11y_tree)
+        process_name = str(raw.get("process_name") or raw.get("exe") or "").strip()
         return LoopUiSnapshot(
             ui_epoch=ui_epoch,
             active_window=active_window,
             a11y_tree=a11y_tree,
             a11y_digest=digest,
+            process_name=process_name,
         )
     raise TypeError(f"unsupported micro-planner snapshot type: {type(raw).__name__}")
 
@@ -306,11 +312,13 @@ async def _default_read_state(session: Any, *, fresh: bool, max_elements: int) -
         max_elements=max_elements,
     )
     a11y_text = _format_microplanner_a11y_tree(compressed)
+    process_name = str(getattr(epoch_tracker, "foreground_exe", "") or "").strip()
     return LoopUiSnapshot(
         ui_epoch=ui_epoch,
         active_window=active_window,
         a11y_tree=a11y_text,
         a11y_digest=_digest_a11y_tree(a11y_text),
+        process_name=process_name,
     )
 
 
@@ -349,18 +357,32 @@ async def _invoke_auto_replay(
     active_window: str,
     a11y_tree: str,
     ui_epoch: int,
+    process_name: str = "",
+    window_title: str = "",
+    verify_inline: bool = True,
 ) -> Any:
     """Run the EchoPath fast-path callback or fall back to `session.call("macro", ...)`."""
     if auto_replay_fn is None:
         if session is None or not callable(getattr(session, "call", None)):
             return None
-        return await session.call("macro", subop="auto_replay", goal=goal)
+        return await session.call(
+            "macro",
+            subop="auto_replay",
+            goal=goal,
+            process_name=process_name,
+            window_title=window_title,
+            ui_epoch=ui_epoch,
+            verify_inline=verify_inline,
+        )
 
     kwargs: dict[str, Any] = {
         "goal": goal,
         "active_window": active_window,
         "a11y_tree": a11y_tree,
         "ui_epoch": ui_epoch,
+        "process_name": process_name,
+        "window_title": window_title,
+        "verify_inline": verify_inline,
     }
     try:
         sig = inspect.signature(auto_replay_fn)
@@ -427,6 +449,7 @@ async def run_local_microplanner_loop(
     verify_ms_total = 0.0
     prompt_chars_total = 0
     plan_calls = 0
+    echopath_error: str | None = None
 
     def _finish(
         *,
@@ -477,6 +500,8 @@ async def run_local_microplanner_loop(
             payload["candid_blocked"] = candid_blocked
         if macro_id:
             payload["macro_id"] = macro_id
+        if echopath_error:
+            payload["echopath_error"] = echopath_error
         return payload
 
     if not cleaned_goal:
@@ -511,6 +536,7 @@ async def run_local_microplanner_loop(
             base_epoch=ui_epoch,
             verify_inline=verify_inline,
             return_frame=False,
+            goal_tag=cleaned_goal,
         )
 
     async def _check_done_visual(assertion: str) -> dict[str, Any]:
@@ -548,11 +574,19 @@ async def run_local_microplanner_loop(
     if use_echopath and has_echo_callback:
         try:
             replay_snap = await _get_snapshot()
-        except Exception:
+        except Exception as exc:
+            logger.warning("echopath fast-path snapshot failed", exc_info=True)
+            echopath_error = f"snapshot:{type(exc).__name__}"
             replay_snap = None
         if replay_snap is not None:
             last_ui_epoch = replay_snap.ui_epoch
             last_active_window = replay_snap.active_window
+            replay_process = str(getattr(replay_snap, "process_name", "") or "").strip()
+            if not replay_process:
+                replay_process = str(
+                    getattr(getattr(session, "_epoch_tracker", None), "foreground_exe", "")
+                    or ""
+                ).strip()
             try:
                 replay_res = await _invoke_auto_replay(
                     auto_replay_fn,
@@ -561,27 +595,74 @@ async def run_local_microplanner_loop(
                     active_window=replay_snap.active_window,
                     a11y_tree=replay_snap.a11y_tree,
                     ui_epoch=replay_snap.ui_epoch,
+                    process_name=replay_process,
+                    window_title=replay_snap.active_window,
+                    verify_inline=verify_inline,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("echopath fast-path auto_replay failed", exc_info=True)
+                echopath_error = (
+                    f"auto_replay:{type(exc).__name__}:{str(exc)[:160]}"
+                )
                 replay_res = None
             if (
                 isinstance(replay_res, dict)
                 and replay_res.get("matched") is True
                 and replay_res.get("passed") is True
+                and replay_res.get("dry_run") is not True
             ):
+                raw_steps = replay_res.get("steps_executed", replay_res.get("steps", 0))
+                try:
+                    replay_steps = max(0, int(raw_steps or 0))
+                except (TypeError, ValueError):
+                    replay_steps = 0
+                macro_id = str(replay_res.get("macro_id") or "") or None
+                replay_entry: dict[str, Any] = {
+                    "step": 1,
+                    "ui_epoch": replay_snap.ui_epoch,
+                    "active_window": replay_snap.active_window,
+                    "action": "macro",
+                    "via": "echopath",
+                    "executed": replay_steps > 0,
+                    "steps": replay_steps,
+                    "macro_id": macro_id,
+                    "results": [],
+                }
+                if cleaned_done_visual is not None:
+                    t_verify = time.perf_counter()
+                    vis_res = await _check_done_visual(cleaned_done_visual)
+                    verify_ms = round((time.perf_counter() - t_verify) * 1000.0, 1)
+                    verify_ms_total += verify_ms
+                    replay_entry["verify_ms"] = verify_ms
+                    replay_entry["done_check"] = vis_res
+                    if not _visual_check_passed(vis_res):
+                        return _finish(
+                            ok=True,
+                            status="escalated",
+                            action="escalate_cloud",
+                            reason="done_visual_unverified",
+                            steps=[replay_entry],
+                            steps_executed=replay_steps,
+                            done_verified=False,
+                            ui_epoch=replay_snap.ui_epoch,
+                            active_window=replay_snap.active_window,
+                            available=True,
+                            via="echopath",
+                            macro_id=macro_id,
+                        )
                 return _finish(
                     ok=True,
                     status="done",
                     action="done",
                     reason="",
-                    steps=[],
-                    steps_executed=0,
+                    steps=[replay_entry],
+                    steps_executed=replay_steps,
                     done_verified=True,
                     ui_epoch=replay_snap.ui_epoch,
                     active_window=replay_snap.active_window,
                     available=True,
                     via="echopath",
-                    macro_id=str(replay_res.get("macro_id") or "") or None,
+                    macro_id=macro_id,
                 )
             if isinstance(replay_res, dict) and replay_res.get("replayed") is True:
                 cached_snap = None

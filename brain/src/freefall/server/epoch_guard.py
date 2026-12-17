@@ -26,6 +26,11 @@ STRUCTURAL_EVENTS: frozenset[str] = frozenset(
         "dialog_closed",
         "dialog_end",
         "window_destroy",
+        "window_opened",
+        "window_show",
+        "window_hide",
+        "menu_opened",
+        "menu_closed",
         "ui_changed",
     }
 )
@@ -33,6 +38,7 @@ STRUCTURAL_EVENTS: frozenset[str] = frozenset(
 _INTRA_WINDOW_EVENTS: frozenset[str] = frozenset({"ui_changed"})
 _MODAL_OPEN_EVENTS: frozenset[str] = frozenset({"dialog_opened"})
 _MODAL_CLOSE_EVENTS: frozenset[str] = frozenset({"dialog_closed", "dialog_end"})
+_MENU_EVENTS: frozenset[str] = frozenset({"menu_opened", "menu_closed"})
 _NOISY_OLE_TITLES: frozenset[str] = frozenset({"olemainthreadwndname", "olechannelwnd"})
 
 
@@ -144,7 +150,12 @@ class UiEpochTracker:
 
         self._epoch += 1
 
-        if kind == "window_focus":
+        if kind in _MENU_EVENTS:
+            # Menus advance the epoch for batch freshness but never represent a
+            # modal dialog opening/closing; menu_closed inside a modal dialog
+            # must not clear the active modal state.
+            pass
+        elif kind == "window_focus":
             if title:
                 self.foreground_title = title
             if exe:

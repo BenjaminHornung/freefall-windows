@@ -576,8 +576,6 @@ def _session_now(session) -> float:
 
 
 def _recent_mutating_activity(session, cmd) -> bool:
-    if getattr(cmd, "index", 0) > 0:
-        return True
     acted = getattr(session, "acted", None)
     if not acted:
         return False
