@@ -1,4 +1,7 @@
 use std::net::TcpStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -12,8 +15,9 @@ use freefall_app::{
     run_client_session_with_drive_options, DriveVisualState, SessionDriveOptions, SessionRunConfig,
     UiBridgeEvent, UiCommand,
 };
-use freefall_core::frame_gate::FrameGate;
 use freefall_core::activity::ActivityGate;
+use freefall_core::frame_gate::FrameGate;
+use freefall_core::mapping::VirtualDesktopBounds;
 use freefall_core::traits::{Capturer, PixelFormat};
 use freefall_win_sys::capture::{
     bgra_to_rgba_in_place, downscale_4ch_max_edge, encode_jpeg_into, encode_jpeg_rgba, WinCapturer,
@@ -28,27 +32,106 @@ fn print_help() {
     println!(
         "freefall-client — Windows headless client for Freefall Brain\n\n\
          USAGE:\n\
-         \tfreefall-client doctor\n\
+         \tfreefall-client doctor [--json]\n\
          \tfreefall-client workspace\n\
          \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72] [--width W --height H] [--max-edge M]\n\
-         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT]\n\n\
+         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT] [--reconnect] [--reconnect-max-delay-ms 10000]\n\n\
          ENV (connect):\n\
          \tFREEFALL_NO_OVERLAY=1       Disable Drive HUD, Canopy-Orange border and Drop cursor overlay\n\
-         \tFREEFALL_NO_DRIVE_PROMPT=1  Skip pre-Drive confirmation dialog (for CI/benchmarks)"
+         \tFREEFALL_NO_DRIVE_PROMPT=1  Skip pre-Drive confirmation dialog (for CI/benchmarks)\n\
+         \tFREEFALL_RECONNECT=1        Reconnect automatically after transient Brain disconnects"
     );
 }
 
-fn run_doctor() -> Result<()> {
+const DOCTOR_PROBE_TIMEOUT_MS: u64 = 150;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LocalServiceStatus {
+    brain_8765: bool,
+    grounder_8771: bool,
+    verifier_8782: bool,
+    microplanner_8082: bool,
+}
+
+fn probe_local_tcp(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(DOCTOR_PROBE_TIMEOUT_MS)).is_ok()
+}
+
+fn probe_local_services() -> LocalServiceStatus {
+    LocalServiceStatus {
+        brain_8765: probe_local_tcp(8765),
+        grounder_8771: probe_local_tcp(8771),
+        verifier_8782: probe_local_tcp(8782),
+        microplanner_8082: probe_local_tcp(8082),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_doctor_json(
+    dpi_v2_enabled: bool,
+    virtual_desktop: &VirtualDesktopBounds,
+    displays: &[freefall_core::protocol::DisplayInfo],
+    visible_windows: usize,
+    brain_binary: &Path,
+    services: &LocalServiceStatus,
+    credentials: &[(&str, bool)],
+) -> serde_json::Value {
+    let mut credential_map = serde_json::Map::new();
+    for (name, present) in credentials {
+        credential_map.insert((*name).to_string(), json!(*present));
+    }
+    json!({
+        "dpi_v2_enabled": dpi_v2_enabled,
+        "virtual_desktop": {
+            "left": virtual_desktop.left,
+            "top": virtual_desktop.top,
+            "width": virtual_desktop.width,
+            "height": virtual_desktop.height,
+        },
+        "displays": displays,
+        "visible_windows": visible_windows,
+        "brain_binary": brain_binary.display().to_string(),
+        "services": {
+            "brain_8765": services.brain_8765,
+            "grounder_8771": services.grounder_8771,
+            "verifier_8782": services.verifier_8782,
+            "microplanner_8082": services.microplanner_8082,
+        },
+        "credentials": credential_map,
+    })
+}
+
+fn run_doctor(args: &[String]) -> Result<()> {
+    let mut json_output = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            other => bail!("unknown flag {other} for doctor"),
+        }
+    }
+
     let dpi_ok = ensure_per_monitor_dpi_aware();
     let displays = enumerate_displays()?;
     let desktop = virtual_desktop_bounds();
     let windows = list_visible_windows()?;
     let brain_bin = find_freefall_brain_executable();
-    let brain_reachable = TcpStream::connect_timeout(
-        &"127.0.0.1:8765".parse().unwrap(),
-        Duration::from_millis(250),
-    )
-    .is_ok();
+    let services = probe_local_services();
+    let credentials = read_all_credential_statuses();
+
+    if json_output {
+        let payload = build_doctor_json(
+            dpi_ok,
+            &desktop,
+            &displays,
+            windows.len(),
+            &brain_bin,
+            &services,
+            &credentials,
+        );
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
 
     println!("freefall-client doctor");
     println!("  per-monitor DPI v2: {}", if dpi_ok { "enabled" } else { "stub/non-win" });
@@ -67,11 +150,11 @@ fn run_doctor() -> Result<()> {
     println!("  brain binary:       {}", brain_bin.display());
     println!(
         "  brain 127.0.0.1:8765: {}",
-        if brain_reachable { "reachable" } else { "not running" }
+        if services.brain_8765 { "reachable" } else { "not running" }
     );
     println!("  credentials (names only, never secrets):");
-    for (name, present) in read_all_credential_statuses() {
-        println!("    - {:<22} {}", name, if present { "set" } else { "missing" });
+    for (name, present) in &credentials {
+        println!("    - {:<22} {}", name, if *present { "set" } else { "missing" });
     }
     Ok(())
 }
@@ -245,6 +328,48 @@ fn env_flag_enabled(val: Option<&str>) -> bool {
     )
 }
 
+const DEFAULT_RECONNECT_BASE_MS: u64 = 500;
+const DEFAULT_RECONNECT_MAX_DELAY_MS: u64 = 10_000;
+
+/// Pure exponential-backoff state machine for automatic reconnect.
+///
+/// The first consecutive failure waits `base_ms`; each later failure doubles
+/// the delay until it is capped at `max_ms`. A healthy connection (successful
+/// handshake) calls [`reset`](Self::reset) so the next failure starts at
+/// `base_ms` again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReconnectBackoff {
+    base_ms: u64,
+    max_ms: u64,
+    current_ms: u64,
+}
+
+impl ReconnectBackoff {
+    fn new(base_ms: u64, max_ms: u64) -> Self {
+        let base_ms = base_ms.max(1);
+        Self {
+            base_ms,
+            max_ms: max_ms.max(base_ms),
+            current_ms: base_ms,
+        }
+    }
+
+    /// Records one consecutive failure and returns the delay to wait before
+    /// the next attempt. The delay doubles for the following failure.
+    fn register_failure(&mut self) -> Duration {
+        let delay_ms = self.current_ms;
+        self.current_ms = self
+            .current_ms
+            .saturating_mul(2)
+            .min(self.max_ms);
+        Duration::from_millis(delay_ms)
+    }
+
+    fn reset(&mut self) {
+        self.current_ms = self.base_ms;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ConnectCliConfig {
     url: String,
@@ -258,6 +383,8 @@ struct ConnectCliConfig {
     initial_text: Option<String>,
     no_overlay: bool,
     no_drive_prompt: bool,
+    reconnect: bool,
+    reconnect_max_delay_ms: u64,
 }
 
 impl ConnectCliConfig {
@@ -297,6 +424,8 @@ fn parse_connect_args(
         initial_text: None,
         no_overlay: env_flag_enabled(env_lookup("FREEFALL_NO_OVERLAY").as_deref()),
         no_drive_prompt: env_flag_enabled(env_lookup("FREEFALL_NO_DRIVE_PROMPT").as_deref()),
+        reconnect: env_flag_enabled(env_lookup("FREEFALL_RECONNECT").as_deref()),
+        reconnect_max_delay_ms: DEFAULT_RECONNECT_MAX_DELAY_MS,
     };
 
     let mut i = 0;
@@ -318,6 +447,15 @@ fn parse_connect_args(
             "--no-overlay" => cfg.no_overlay = true,
             "--no-drive-prompt" => cfg.no_drive_prompt = true,
             "--keep-awake" => cfg.keep_awake = true,
+            "--reconnect" => cfg.reconnect = true,
+            "--reconnect-max-delay-ms" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<u64>().ok()) {
+                    if v > 0 {
+                        cfg.reconnect_max_delay_ms = v;
+                    }
+                }
+            }
             "--target-app" => {
                 i += 1;
                 cfg.target_app = args.get(i).cloned();
@@ -344,9 +482,60 @@ fn parse_connect_args(
     Ok(cfg)
 }
 
-async fn run_connect(args: &[String]) -> Result<()> {
-    let cli_cfg = parse_connect_args(args, |key| std::env::var(key).ok())?;
-    let overlay = if cli_cfg.overlay_enabled() {
+static CTRL_C_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn shutdown_requested() -> bool {
+    CTRL_C_REQUESTED.load(Ordering::SeqCst)
+}
+
+#[cfg(windows)]
+fn install_ctrl_c_handler() {
+    use std::sync::Once;
+    static INSTALL: Once = Once::new();
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0) and CTRL_BREAK_EVENT (1).
+        if matches!(ctrl_type, 0 | 1) {
+            CTRL_C_REQUESTED.store(true, Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+
+    INSTALL.call_once(|| unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    });
+}
+
+#[cfg(not(windows))]
+fn install_ctrl_c_handler() {}
+
+async fn wait_before_reconnect(delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if shutdown_requested() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+    }
+}
+
+fn create_drive_overlay(cli_cfg: &ConnectCliConfig) -> Option<OverlayManager> {
+    if cli_cfg.overlay_enabled() {
         match OverlayManager::new(true) {
             Ok(ov) => Some(ov),
             Err(err) => {
@@ -356,31 +545,34 @@ async fn run_connect(args: &[String]) -> Result<()> {
         }
     } else {
         None
-    };
+    }
+}
 
-    let drive_consent = cli_cfg.drive_consent;
-    let prompt_before_drive = cli_cfg.drive_prompt_enabled();
-    let drive_opts = SessionDriveOptions {
-        prompt_before_drive,
-        ..SessionDriveOptions::default()
-    };
-    let cfg = SessionRunConfig {
-        url: cli_cfg.url,
-        mode: cli_cfg.mode,
+fn session_run_config(cli_cfg: &ConnectCliConfig) -> SessionRunConfig {
+    SessionRunConfig {
+        url: cli_cfg.url.clone(),
+        mode: cli_cfg.mode.clone(),
         drive_consent: cli_cfg.drive_consent,
-        approval_mode: cli_cfg.approval_mode,
-        target_app: cli_cfg.target_app,
+        approval_mode: cli_cfg.approval_mode.clone(),
+        target_app: cli_cfg.target_app.clone(),
         keep_awake: cli_cfg.keep_awake,
         fps: cli_cfg.fps,
         max_edge: cli_cfg.max_edge,
-        initial_text: cli_cfg.initial_text,
-        activity: std::sync::Arc::new(ActivityGate::new()),
-    };
+        initial_text: cli_cfg.initial_text.clone(),
+        activity: Arc::new(ActivityGate::new()),
+    }
+}
 
-    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-
-    let logger = tokio::spawn(async move {
+fn spawn_ui_logger(
+    cli_cfg: &ConnectCliConfig,
+    overlay: Option<OverlayManager>,
+    mut ui_rx: mpsc::UnboundedReceiver<UiBridgeEvent>,
+    cmd_tx: mpsc::UnboundedSender<UiCommand>,
+    connected: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<Option<OverlayManager>> {
+    let drive_consent = cli_cfg.drive_consent;
+    let prompt_before_drive = cli_cfg.drive_prompt_enabled();
+    tokio::spawn(async move {
         let mut drive_visual = DriveVisualState::new(prompt_before_drive);
         let mut cursor_hider = OsCursorHider::new();
         let mut last_drive_active = false;
@@ -401,6 +593,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
         while let Some(ev) = ui_rx.recv().await {
             match ev {
                 UiBridgeEvent::Connected { session_id, provider } => {
+                    connected.store(true, Ordering::SeqCst);
                     if let Some(ov) = overlay.as_ref() {
                         ov.set_status("Listening", OverlayBuddyState::Listening);
                     }
@@ -497,12 +690,120 @@ async fn run_connect(args: &[String]) -> Result<()> {
             ov.set_drive_cursor_pinned(false);
         }
         drop(cursor_hider);
-        drop(overlay);
-    });
+        overlay
+    })
+}
 
+async fn run_one_session(
+    cli_cfg: &ConnectCliConfig,
+    overlay: Option<OverlayManager>,
+    connected: Arc<AtomicBool>,
+) -> (Option<OverlayManager>, Result<()>) {
+    let drive_opts = SessionDriveOptions {
+        prompt_before_drive: cli_cfg.drive_prompt_enabled(),
+        ..SessionDriveOptions::default()
+    };
+    let cfg = session_run_config(cli_cfg);
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let logger = spawn_ui_logger(cli_cfg, overlay, ui_rx, cmd_tx, connected);
     let session_res = run_client_session_with_drive_options(cfg, drive_opts, ui_tx, cmd_rx).await;
-    let _ = logger.await;
+    let overlay = logger.await.unwrap_or(None);
+    (overlay, session_res)
+}
+
+async fn run_connect_once(cli_cfg: &ConnectCliConfig) -> Result<()> {
+    let overlay = create_drive_overlay(cli_cfg);
+    let connected = Arc::new(AtomicBool::new(false));
+    let (overlay, session_res) = run_one_session(cli_cfg, overlay, connected).await;
+    drop(overlay);
     session_res
+}
+
+fn set_overlay_reconnecting(overlay: Option<&OverlayManager>) {
+    if let Some(ov) = overlay {
+        ov.set_drive_border(false);
+        ov.set_drive_cursor_pinned(false);
+        ov.set_status("Reconnecting", OverlayBuddyState::Idle);
+    }
+}
+
+async fn run_connect_reconnecting(cli_cfg: &ConnectCliConfig) -> Result<()> {
+    install_ctrl_c_handler();
+    let mut overlay = create_drive_overlay(cli_cfg);
+    let mut backoff =
+        ReconnectBackoff::new(DEFAULT_RECONNECT_BASE_MS, cli_cfg.reconnect_max_delay_ms);
+    let mut failure_count: u64 = 0;
+
+    loop {
+        if shutdown_requested() {
+            eprintln!("shutdown requested; exiting");
+            drop(overlay);
+            return Ok(());
+        }
+
+        let connected = Arc::new(AtomicBool::new(false));
+        let session = run_one_session(cli_cfg, overlay.take(), Arc::clone(&connected));
+        tokio::pin!(session);
+        let outcome = loop {
+            tokio::select! {
+                out = &mut session => break Some(out),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if shutdown_requested() {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some((overlay_back, session_res)) = outcome else {
+            // Ctrl+C while a session was active: do not reconnect. Dropping
+            // the in-flight session future closes its capture/UI resources.
+            eprintln!("shutdown requested; exiting");
+            return Ok(());
+        };
+        overlay = overlay_back;
+
+        if shutdown_requested() {
+            eprintln!("shutdown requested; exiting");
+            drop(overlay);
+            return Ok(());
+        }
+
+        if connected.load(Ordering::SeqCst) {
+            backoff.reset();
+            failure_count = 0;
+        }
+
+        match &session_res {
+            Ok(()) => eprintln!("brain connection closed"),
+            Err(err) => eprintln!("session error: {err:#}"),
+        }
+
+        set_overlay_reconnecting(overlay.as_ref());
+        failure_count += 1;
+        let delay = backoff.register_failure();
+        eprintln!(
+            "reconnecting in {} ms (attempt {}, max {} ms)",
+            delay.as_millis(),
+            failure_count,
+            backoff.max_ms
+        );
+
+        if wait_before_reconnect(delay).await {
+            eprintln!("shutdown requested during reconnect wait; exiting");
+            drop(overlay);
+            return Ok(());
+        }
+    }
+}
+
+async fn run_connect(args: &[String]) -> Result<()> {
+    let cli_cfg = parse_connect_args(args, |key| std::env::var(key).ok())?;
+    if cli_cfg.reconnect {
+        run_connect_reconnecting(&cli_cfg).await
+    } else {
+        run_connect_once(&cli_cfg).await
+    }
 }
 
 fn run_restore_cursor_watchdog(args: &[String]) -> Result<()> {
@@ -521,7 +822,7 @@ fn main() -> Result<()> {
         .init();
 
     match args.get(1).map(String::as_str) {
-        Some("doctor") => run_doctor(),
+        Some("doctor") => run_doctor(&args[2..]),
         Some("workspace") => run_workspace(),
         Some("bench-capture") => run_bench_capture(&args[2..]),
         Some("connect") => tokio::runtime::Builder::new_multi_thread()
@@ -618,6 +919,149 @@ mod tests {
         .unwrap();
         assert!(env_zero.overlay_enabled());
         assert!(env_zero.drive_prompt_enabled());
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_caps_and_resets_after_healthy_session() {
+        let mut backoff = ReconnectBackoff::new(500, 10_000);
+        assert_eq!(backoff.current_ms, 500);
+
+        assert_eq!(backoff.register_failure(), Duration::from_millis(500));
+        assert_eq!(backoff.register_failure(), Duration::from_millis(1_000));
+        assert_eq!(backoff.register_failure(), Duration::from_millis(2_000));
+        assert_eq!(backoff.register_failure(), Duration::from_millis(4_000));
+        assert_eq!(backoff.register_failure(), Duration::from_millis(8_000));
+        assert_eq!(backoff.register_failure(), Duration::from_millis(10_000));
+        assert_eq!(backoff.register_failure(), Duration::from_millis(10_000));
+        assert_eq!(backoff.current_ms, 10_000);
+
+        // A successful handshake / clean session resets the backoff to base.
+        backoff.reset();
+        assert_eq!(backoff.current_ms, 500);
+        assert_eq!(backoff.register_failure(), Duration::from_millis(500));
+        assert_eq!(backoff.register_failure(), Duration::from_millis(1_000));
+    }
+
+    #[test]
+    fn parse_connect_args_reads_reconnect_flag_env_and_max_delay() {
+        let no_env = |_: &str| None;
+
+        let defaults = parse_connect_args(&to_args(&[]), no_env).unwrap();
+        assert!(!defaults.reconnect);
+        assert_eq!(defaults.reconnect_max_delay_ms, 10_000);
+
+        let flag = parse_connect_args(&to_args(&["--reconnect"]), no_env).unwrap();
+        assert!(flag.reconnect);
+        assert_eq!(flag.reconnect_max_delay_ms, 10_000);
+
+        let env_on = parse_connect_args(&to_args(&[]), |k| match k {
+            "FREEFALL_RECONNECT" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_on.reconnect);
+
+        let env_off = parse_connect_args(&to_args(&[]), |k| match k {
+            "FREEFALL_RECONNECT" => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_off.reconnect);
+
+        let custom_max = parse_connect_args(
+            &to_args(&["--reconnect", "--reconnect-max-delay-ms", "2500"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(custom_max.reconnect);
+        assert_eq!(custom_max.reconnect_max_delay_ms, 2500);
+    }
+
+    #[test]
+    fn build_doctor_json_has_expected_schema_and_no_secret_values() {
+        let desktop = VirtualDesktopBounds {
+            left: -1920,
+            top: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let displays = vec![freefall_core::protocol::DisplayInfo {
+            id: 1,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 1.0,
+            origin: [0.0, 0.0],
+        }];
+        let services = LocalServiceStatus {
+            brain_8765: true,
+            grounder_8771: false,
+            verifier_8782: true,
+            microplanner_8082: false,
+        };
+        let credentials = [
+            ("OPENROUTER_API_KEY", true),
+            ("DEEPSEEK_API_KEY", false),
+        ];
+        let payload = build_doctor_json(
+            true,
+            &desktop,
+            &displays,
+            7,
+            Path::new("C:\\Freefall\\freefall.exe"),
+            &services,
+            &credentials,
+        );
+
+        assert_eq!(payload["dpi_v2_enabled"], json!(true));
+        assert_eq!(payload["virtual_desktop"]["width"], json!(3840));
+        assert_eq!(payload["displays"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["visible_windows"], json!(7));
+        assert_eq!(
+            payload["brain_binary"],
+            json!("C:\\Freefall\\freefall.exe")
+        );
+
+        let service_keys: Vec<&str> = payload["services"]
+            .as_object()
+            .expect("services object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_services = [
+            "brain_8765",
+            "grounder_8771",
+            "verifier_8782",
+            "microplanner_8082",
+        ];
+        for key in expected_services {
+            assert!(
+                payload["services"].get(key).is_some(),
+                "missing service key {key}"
+            );
+            assert!(
+                payload["services"][key].is_boolean(),
+                "service {key} must be a boolean"
+            );
+        }
+        assert_eq!(service_keys.len(), expected_services.len());
+        assert_eq!(payload["services"]["brain_8765"], json!(true));
+        assert_eq!(payload["services"]["grounder_8771"], json!(false));
+        assert_eq!(payload["services"]["verifier_8782"], json!(true));
+        assert_eq!(payload["services"]["microplanner_8082"], json!(false));
+
+        let creds = payload["credentials"]
+            .as_object()
+            .expect("credentials object");
+        assert_eq!(creds.len(), credentials.len());
+        for (name, present) in credentials {
+            let value = creds.get(name).expect("credential name present");
+            assert!(value.is_boolean(), "credential {name} must be boolean-only");
+            assert_eq!(value, &json!(present));
+        }
+        assert!(
+            creds.values().all(serde_json::Value::is_boolean),
+            "credentials must never contain secret values"
+        );
     }
 
     #[test]
