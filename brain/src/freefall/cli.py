@@ -984,9 +984,13 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: auto, ground[:http://...], dexter or dexter:ws://host:port/ws")
     serve.add_argument("--keep-awake", action="store_true", help="keep display/system awake during active tasks (Windows)")
+    serve.add_argument("--headless", action="store_true", help="run in headless mode (skip mic/STT warmup)")
     serve.set_defaults(func=cmd_serve)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
+    mcp.add_argument("--headless", action="store_true", help="auto-start headless Brain hub and client without GUI")
+    mcp.add_argument("--headless-mode", choices=["dry-run", "background", "drive"], default=None,
+                     help="default mode for headless client (default: background)")
     mcp.set_defaults(func=cmd_mcp)
     ledger = sub.add_parser("ledger", help="read recent voice/activity ledger entries")
     ledger.add_argument("--since", type=int, default=0)
@@ -1033,7 +1037,11 @@ def serve_notes(cfg: Config) -> list[str]:
 def cmd_serve(args):
     from .server import serve
 
+    if getattr(args, "headless", False):
+        os.environ["FREEFALL_HEADLESS"] = "1"
     cfg = _config_from_args(args)
+    if getattr(args, "headless", False):
+        cfg.stt = "none"
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
     for note in serve_notes(cfg):
@@ -1064,7 +1072,7 @@ def cmd_serve(args):
 
 def cmd_mcp(args):
     from .mcp import run
-    run(args.http)
+    run(args.http, headless=args.headless, headless_mode=args.headless_mode)
 
 
 async def _query_ledger(since: int = 0, limit: int = 50) -> dict:
