@@ -260,3 +260,36 @@ def test_inline_verify_skips_visual_guard_on_stale_frame():
                 await sess_on.close()
 
     asyncio.run(_run())
+
+
+def test_verify_assertion_compound_runs_single_forward_pass_and_reports_failed_claim():
+    async def _run():
+        requests_seen: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            requests_seen.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.91},
+                        "c1": {"type": "noul", "noul": 0.28},
+                    }
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8783", client=client)
+            res = await verifier.verify_assertion(
+                _jpeg_bytes(),
+                "Orange header visible && Filter arrows visible",
+            )
+            assert len(requests_seen) == 1
+            assert set(requests_seen[0]["questions"]) == {"c0", "c1"}
+            assert res["ok"] is False
+            assert res["prob"] == 0.28
+            assert len(res["failed"]) == 1
+            assert res["failed"][0]["assertion"] == "Filter arrows visible"
+
+    asyncio.run(_run())

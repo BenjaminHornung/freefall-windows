@@ -141,9 +141,55 @@ fn resolve_foreground_hwnd() -> Option<isize> {
 }
 
 #[cfg(windows)]
+fn resolve_active_popup_hwnd(base: windows::Win32::Foundation::HWND) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowThreadProcessId,
+        IsWindow, IsWindowVisible, GA_ROOT, GW_OWNER,
+    };
+
+    unsafe {
+        if base.0.is_null() || !IsWindow(base).as_bool() {
+            return base;
+        }
+        let popup = GetLastActivePopup(base);
+        if !popup.0.is_null()
+            && popup != base
+            && IsWindow(popup).as_bool()
+            && IsWindowVisible(popup).as_bool()
+        {
+            return popup;
+        }
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let fg_root = GetAncestor(fg, GA_ROOT);
+            let candidate = if fg_root.0.is_null() { fg } else { fg_root };
+            if candidate != base
+                && IsWindow(candidate).as_bool()
+                && IsWindowVisible(candidate).as_bool()
+            {
+                let owned_by_base = GetWindow(candidate, GW_OWNER)
+                    .map(|owner| owner == base)
+                    .unwrap_or(false);
+                if owned_by_base {
+                    return candidate;
+                }
+                let mut base_pid = 0u32;
+                let mut cand_pid = 0u32;
+                GetWindowThreadProcessId(base, Some(&mut base_pid));
+                GetWindowThreadProcessId(candidate, Some(&mut cand_pid));
+                if base_pid != 0 && cand_pid == base_pid {
+                    return candidate;
+                }
+            }
+        }
+        base
+    }
+}
+
+#[cfg(windows)]
 fn current_hwnd_for_cache(cache: &UiaCacheState, target_app: &Option<String>) -> Option<isize> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
 
     if is_foreground_target(target_app.as_deref()) {
         return resolve_foreground_hwnd();
@@ -155,8 +201,11 @@ fn current_hwnd_for_cache(cache: &UiaCacheState, target_app: &Option<String>) ->
         .max_by_key(|(_, entry)| entry.seq)
         .map(|(key, _)| key.hwnd)?;
     let window = HWND(hwnd as *mut core::ffi::c_void);
-    if !window.0.is_null() && unsafe { IsWindow(window).as_bool() } {
-        Some(hwnd)
+    if !window.0.is_null()
+        && unsafe { IsWindow(window).as_bool() && IsWindowVisible(window).as_bool() }
+    {
+        let active = resolve_active_popup_hwnd(window);
+        Some(active.0 as isize)
     } else {
         None
     }
@@ -936,9 +985,9 @@ mod win_uia {
         UIA_ValuePatternId, UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, GetWindow, GetWindowRect, IsWindow, PostMessageW, CWP_SKIPDISABLED,
-        CWP_SKIPINVISIBLE, GW_OWNER, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        ChildWindowFromPointEx, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW,
+        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, GW_OWNER, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     struct CachedEl {
@@ -1004,18 +1053,33 @@ mod win_uia {
                     return None;
                 };
                 let key = target.trim().to_ascii_lowercase();
+                let mut base_hwnd: Option<HWND> = None;
                 if let Some((cached_key, cached_hwnd)) = &self.last_hwnd {
-                    if *cached_key == key && IsWindow(*cached_hwnd).as_bool() {
-                        if let Some(rc) = window_rect(*cached_hwnd) {
-                            return Some((*cached_hwnd, rc));
+                    if *cached_key == key
+                        && IsWindow(*cached_hwnd).as_bool()
+                        && IsWindowVisible(*cached_hwnd).as_bool()
+                    {
+                        base_hwnd = Some(*cached_hwnd);
+                    }
+                }
+                if base_hwnd.is_none() {
+                    if let Ok(wins) = list_visible_windows() {
+                        if let Some(w) = match_target_window(&wins, target) {
+                            let hwnd = HWND(w.id as usize as *mut core::ffi::c_void);
+                            self.last_hwnd = Some((key, hwnd));
+                            base_hwnd = Some(hwnd);
                         }
                     }
                 }
-                if let Ok(wins) = list_visible_windows() {
-                    if let Some(w) = match_target_window(&wins, target) {
-                        let hwnd = HWND(w.id as usize as *mut core::ffi::c_void);
-                        self.last_hwnd = Some((key, hwnd));
-                        return Some((hwnd, w.rect));
+                if let Some(base) = base_hwnd {
+                    let active = super::resolve_active_popup_hwnd(base);
+                    if active != base {
+                        if let Some(rc) = window_rect(active) {
+                            return Some((active, rc));
+                        }
+                    }
+                    if let Some(rc) = window_rect(base) {
+                        return Some((base, rc));
                     }
                 }
                 return None;
@@ -1308,8 +1372,9 @@ mod win_uia {
         };
         // Office ribbon popups / flyouts (e.g. Excel Table Styles gallery) can
         // take focus while exposing 0 interactive UIA children on the popup HWND
-        // itself. Fall back to walking the owning top-level window when empty.
-        if array.Length().unwrap_or(0) == 0 && super::is_foreground_target(target_app) {
+        // itself. Fall back to walking the owning top-level window when empty,
+        // whether target_app is foreground or pinned to an exe.
+        if array.Length().unwrap_or(0) == 0 {
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
                 if !owner.0.is_null() && IsWindow(owner).as_bool() && owner != hwnd {
                     if let Ok(owner_root) = uia.ElementFromHandle(owner) {

@@ -808,10 +808,12 @@ class Session:
                 get_decider(cfg.decider, cfg)
             except Exception as exc:
                 failures.append(("decider warmup", exc))
-            try:
-                get_provider(cfg.provider, cfg)
-            except Exception as exc:
-                failures.append(("provider warmup", exc))
+            provider_vendor = str(cfg.provider or "").split(":", 1)[0].strip().lower()
+            if provider_vendor and provider_vendor != "mcp":
+                try:
+                    get_provider(cfg.provider, cfg)
+                except Exception as exc:
+                    failures.append(("provider warmup", exc))
 
         try:
             await asyncio.wait_for(
@@ -2902,13 +2904,17 @@ class Session:
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
 
                 if background:
-                    from ..commands import Command, parse_line
+                    from ..commands import Command, normalize_batch_line, parse_line
 
                     frame = self.ring.newest()
                     if not frame or not lines:
                         raise ValueError("need a frame and at least one command")
-                    parsed = [parse_line(line, width=frame.width, height=frame.height) for line in lines]
-                    for idx, (c, line) in enumerate(zip(parsed, lines), 1):
+                    normalized_lines = [normalize_batch_line(line) for line in lines]
+                    parsed = [
+                        parse_line(line, width=frame.width, height=frame.height)
+                        for line in normalized_lines
+                    ]
+                    for idx, (c, line) in enumerate(zip(parsed, normalized_lines), 1):
                         if "\n" in line or "\r" in line:
                             raise ValueError(f"invalid command batch: line {idx} contains newline ({line!r})")
                         if not isinstance(c, Command):
@@ -3100,16 +3106,33 @@ class Session:
                 if sub == "tree":
                     t_ax = self.clock.now()
                     elements = await self.ax_query(fresh=bool(args.get("fresh", False)))
+                    compact_elements = format_ui_tree_compact(elements or [])
+                    total_elements = len(compact_elements)
+                    query = str(args.get("query") or "").strip().lower()
+                    if query:
+                        compact_elements = [
+                            el
+                            for el in compact_elements
+                            if query
+                            in " ".join(
+                                str(el.get(k) or "")
+                                for k in ("title", "role", "value", "id", "automation_id")
+                            ).lower()
+                        ]
                     timings = {
                         "ax_ms": self._elapsed_ms(t_ax),
                         "total_ms": self._elapsed_ms(t_total),
                     }
-                    return dict(
-                        elements=format_ui_tree_compact(elements or []),
+                    out = dict(
+                        elements=compact_elements,
                         windows=self.ax_windows,
                         frame=self.ax_frame,
                         timings=timings,
                     )
+                    if query:
+                        out["total_elements"] = total_elements
+                        out["query"] = str(args.get("query") or "").strip()
+                    return out
                 if sub == "act":
                     el_id = args.get("id")
                     if not el_id:
@@ -3173,6 +3196,10 @@ class Session:
                     if reply and reply.get("ok"):
                         if sub == "set_target":
                             self.target_app = reply.get("data", {}).get("target_app")
+                        elif sub == "launch":
+                            pinned = (reply.get("data") or {}).get("target_app")
+                            if pinned:
+                                self.target_app = pinned
                         elif sub == "set_display":
                             did = reply.get("data", {}).get("display_id")
                             if did is not None:

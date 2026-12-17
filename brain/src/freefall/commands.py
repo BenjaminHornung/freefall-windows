@@ -113,6 +113,30 @@ _NUM = r"-?\d+(?:\.\d+)?"
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 
 
+def normalize_batch_line(line: str) -> str:
+    """Escape embedded newlines inside a single quoted `clipboard "..."` batch line."""
+    if not isinstance(line, str) or ("\n" not in line and "\r" not in line):
+        return line
+    stripped = line.strip()
+    if stripped.lower().startswith("clipboard "):
+        rest = stripped[len("clipboard ") :].strip()
+        if len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]:
+            quote = rest[0]
+            inner = rest[1:-1]
+            # Reject embedded unescaped quotes so a second command cannot hide across lines.
+            escaped = False
+            for ch in inner:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    return line
+            safe_inner = inner.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
+            return f"clipboard {quote}{safe_inner}{quote}"
+    return line
+
+
 def _unquote(text: str) -> str:
     s = text.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":

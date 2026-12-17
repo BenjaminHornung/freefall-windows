@@ -424,6 +424,21 @@ fn workspace_op_triggers_capture(op: &str) -> bool {
     )
 }
 
+/// Keep PrintWindow single-HWND capture for background/off-screen modes only.
+/// In live Drive mode, desktop DXGI capture must stay active so owned modal
+/// dialogs, Office Ribbon galleries, dropdowns, tooltips and KeyTips remain
+/// visible in screenshots, OCR and local click verification.
+fn capture_target_for_mode(mode: &str, target_app: Option<&str>) -> Option<String> {
+    if mode == "drive" {
+        None
+    } else {
+        target_app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+}
+
 fn format_workspace_op_summary(op: &str, result: &Result<serde_json::Value>) -> String {
     match result {
         Ok(value) => {
@@ -1554,7 +1569,7 @@ pub async fn run_client_session(
         ctrl: (
             Mutex::new(CaptureControl {
                 display_id: active_display.id,
-                target_app: config.target_app.clone(),
+                target_app: capture_target_for_mode(&config.mode, config.target_app.as_deref()),
                 working: false,
                 trigger: false,
                 stop: false,
@@ -2630,18 +2645,47 @@ pub async fn run_client_session(
                                             .collect();
                                         match launch_app(&exe_str, &launch_args, false) {
                                             Ok(pid) => {
+                                                let exe_for_wait = exe_str.clone();
                                                 let settled = tokio::task::spawn_blocking(move || {
                                                     wait_and_normalize_launched_window(
                                                         pid,
-                                                        &exe_str,
+                                                        &exe_for_wait,
                                                         &before_ids,
                                                         work,
-                                                        Duration::from_millis(1800),
+                                                        Duration::from_millis(2500),
                                                     )
                                                 })
                                                 .await
                                                 .ok()
                                                 .flatten();
+                                                let pinned_target = if config.mode == "drive" {
+                                                    let candidate = settled
+                                                        .as_ref()
+                                                        .map(|w| w.exe.trim().to_string())
+                                                        .filter(|s| !s.is_empty())
+                                                        .or_else(|| {
+                                                            std::path::Path::new(&exe_str)
+                                                                .file_name()
+                                                                .and_then(|s| s.to_str())
+                                                                .map(|s| s.trim().to_string())
+                                                                .filter(|s| !s.is_empty())
+                                                        });
+                                                    if let Some(ref next) = candidate {
+                                                        config.target_app = Some(next.clone());
+                                                        shared_cap.set_target_app(
+                                                            capture_target_for_mode(
+                                                                &config.mode,
+                                                                config.target_app.as_deref(),
+                                                            ),
+                                                        );
+                                                        if let Ok(bg) = bg_act.lock() {
+                                                            bg.invalidate_cache();
+                                                        }
+                                                    }
+                                                    candidate
+                                                } else {
+                                                    None
+                                                };
                                                 if let Some(w) = settled {
                                                     Ok(json!({
                                                         "pid": pid,
@@ -2650,9 +2694,13 @@ pub async fn run_client_session(
                                                         "title": w.title,
                                                         "rect": w.rect,
                                                         "focused": true,
+                                                        "target_app": pinned_target,
                                                     }))
                                                 } else {
-                                                    Ok(json!({ "pid": pid }))
+                                                    Ok(json!({
+                                                        "pid": pid,
+                                                        "target_app": pinned_target,
+                                                    }))
                                                 }
                                             }
                                             Err(err) => Err(err),
@@ -2735,7 +2783,13 @@ pub async fn run_client_session(
                                         .filter(|s| !s.is_empty())
                                         .map(ToString::to_string);
                                     config.target_app = next.clone();
-                                    shared_cap.set_target_app(next.clone());
+                                    shared_cap.set_target_app(capture_target_for_mode(
+                                        &config.mode,
+                                        next.as_deref(),
+                                    ));
+                                    if let Ok(bg) = bg_act.lock() {
+                                        bg.invalidate_cache();
+                                    }
                                     Ok(json!({ "target_app": next }))
                                 }
                                 "set_display" => {
@@ -3810,6 +3864,20 @@ mod settle_sampling_tests {
         assert!((el.y - 71).abs() <= 1, "expected ~71, got {}", el.y);
         assert!((el.w - 32).abs() <= 1, "expected ~32, got {}", el.w);
         assert!((el.h - 26).abs() <= 1, "expected ~26, got {}", el.h);
+    }
+
+    #[test]
+    fn capture_target_for_mode_keeps_dxgi_in_drive_and_window_in_background() {
+        assert_eq!(capture_target_for_mode("drive", Some("excel.exe")), None);
+        assert_eq!(
+            capture_target_for_mode("background", Some(" excel.exe ")),
+            Some("excel.exe".to_string())
+        );
+        assert_eq!(capture_target_for_mode("background", Some("   ")), None);
+        assert_eq!(
+            capture_target_for_mode("dry-run", Some("notepad.exe")),
+            Some("notepad.exe".to_string())
+        );
     }
 }
 

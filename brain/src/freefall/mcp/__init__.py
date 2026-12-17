@@ -22,6 +22,50 @@ from ..server.lease import BusyVoiceError
 Mode = Literal["dry-run", "background", "drive"]
 
 
+def _compact_act_line(line: str) -> str:
+    """Shorten oversized clipboard echoes in confirmed command lines."""
+    if not isinstance(line, str):
+        return str(line)
+    if line.startswith('clipboard "') and len(line) > 72:
+        suffix = ""
+        end_quote = line.rfind('"')
+        if end_quote > 10:
+            suffix = line[end_quote + 1 :]
+        preview = line[11:43].replace("\n", "\\n").replace("\t", "\\t")
+        return f'clipboard "{preview}..." ({len(line)} chars){suffix}'
+    return line
+
+
+def _compact_act_results(results):
+    """Collapse consecutive plain `(ok)` batch lines while preserving errors and notes."""
+    if not isinstance(results, list) or not results:
+        return results
+    shortened = [_compact_act_line(item) for item in results]
+    if len(shortened) == 1:
+        return shortened
+    out: list[str] = []
+    plain_ok_run = 0
+    for item in shortened:
+        is_plain_ok = (
+            isinstance(item, str)
+            and item.endswith(" (ok)")
+            and "[" not in item
+            and "error" not in item.lower()
+            and "denied" not in item.lower()
+            and not item.startswith("expect visual:")
+        )
+        if is_plain_ok:
+            plain_ok_run += 1
+            continue
+        if plain_ok_run > 0:
+            out.append(f"ok ({plain_ok_run} steps)")
+            plain_ok_run = 0
+        out.append(item)
+    if plain_ok_run > 0:
+        out.append(f"ok ({plain_ok_run} steps)")
+    return out
+
+
 def _tool_json(value) -> str:
     """Compact UTF-8 JSON for host-model tool results."""
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
@@ -266,11 +310,14 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         annotate_ui: bool = False,
         verify_inline: bool = False,
         background: bool = False,
+        compact: bool = True,
     ):
         """Run a multi-step command batch in one turn to minimize LLM roundtrips and vision quota.
-        Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 120 1500, expect window:"Word" 5000, expect visual:"Orange table is visible" 4000, point "Click Save".
+        Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 120 1500, expect window:"Word" 5000, expect visual:"Orange header && filter arrows visible" 4000, point "Click Save".
         Semantic clicks (click ui:"..." / click text:"...") self-heal locally via UIA -> OCR -> local Deixis-0.8B (~150 ms, 0 cloud tokens), so prefer them over guessing pixel coordinates.
+        Compound visual assertions separated by `&&` are verified in one single local d1-2B forward pass (0 cloud vision tokens).
         Keep wait_settle quiet_ms small (100-250 ms). Avoid follow-up freefall_observe calls: pass return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
+        By default compact=True summarizes consecutive plain `(ok)` lines into `ok (N steps)` while keeping errors, strategies and steering intact.
         If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""
         t0 = time.perf_counter()
         res = await bridge.call(
@@ -282,6 +329,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             verify_inline=verify_inline,
             background=background,
         )
+        if compact and not background:
+            if isinstance(res, list):
+                res = _compact_act_results(res)
+            elif isinstance(res, dict) and isinstance(res.get("results"), list):
+                res = {**res, "results": _compact_act_results(res["results"])}
         want_frame = (
             bool(return_frame)
             if isinstance(return_frame, bool)

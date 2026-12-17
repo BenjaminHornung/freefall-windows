@@ -55,6 +55,15 @@ def _frame_to_data_uri(jpeg: bytes, max_edge: int = DEFAULT_MAX_EDGE) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii")
 
 
+def split_visual_assertions(assertion: str) -> list[str]:
+    """Split a compound visual assertion on `&&` into individual claims."""
+    raw = str(assertion or "").strip()
+    if not raw:
+        return []
+    parts = [part.strip() for part in raw.split("&&")]
+    return [part for part in parts if part]
+
+
 def _extract_noul_prob(item: Any) -> float | None:
     if not isinstance(item, dict):
         return None
@@ -153,6 +162,50 @@ class D1VisualVerifier:
                 probs[key] = round(p, 4)
         return probs, elapsed_ms
 
+    async def verify_assertions(
+        self,
+        jpeg: bytes,
+        assertions: list[str],
+        *,
+        threshold: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate multiple visual assertions in a single d1-2B forward pass."""
+        claims = [str(item or "").strip() for item in assertions if str(item or "").strip()]
+        if not claims:
+            return {"ok": False, "prob": 0.0, "ms": 0.0, "available": False}
+        cutoff = self.threshold if threshold is None else float(threshold)
+        questions = {
+            f"c{idx}": f"Does the screenshot clearly show or satisfy: {claim}?"
+            for idx, claim in enumerate(claims)
+        }
+        probs, elapsed_ms = await self.ask(
+            jpeg,
+            state="Verify visual assertions on Windows desktop: " + "; ".join(claims),
+            questions=questions,
+        )
+        if not probs or any(f"c{idx}" not in probs for idx in range(len(claims))):
+            return {"ok": False, "prob": None, "ms": elapsed_ms, "available": False}
+        results = []
+        failed = []
+        min_prob = 1.0
+        for idx, claim in enumerate(claims):
+            prob = probs[f"c{idx}"]
+            min_prob = min(min_prob, prob)
+            passed = prob >= cutoff
+            entry = {"assertion": claim, "prob": prob, "ok": passed}
+            results.append(entry)
+            if not passed:
+                failed.append(entry)
+        return {
+            "ok": not failed,
+            "prob": round(min_prob, 4),
+            "threshold": cutoff,
+            "ms": elapsed_ms,
+            "available": True,
+            "claims": results,
+            "failed": failed,
+        }
+
     async def verify_assertion(
         self,
         jpeg: bytes,
@@ -160,10 +213,16 @@ class D1VisualVerifier:
         *,
         threshold: float | None = None,
     ) -> dict[str, Any]:
-        """Evaluate `expect visual:"<assertion>"` locally in ~350 ms (0 cloud tokens)."""
-        text = str(assertion or "").strip()
-        if not text:
+        """Evaluate `expect visual:"<assertion>"` locally in ~350 ms (0 cloud tokens).
+
+        Compound assertions separated by `&&` are evaluated in one single forward pass.
+        """
+        claims = split_visual_assertions(assertion)
+        if not claims:
             return {"ok": False, "prob": 0.0, "ms": 0.0, "available": False}
+        if len(claims) > 1:
+            return await self.verify_assertions(jpeg, claims, threshold=threshold)
+        text = claims[0]
         cutoff = self.threshold if threshold is None else float(threshold)
         probs, elapsed_ms = await self.ask(
             jpeg,

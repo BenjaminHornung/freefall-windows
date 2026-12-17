@@ -669,3 +669,67 @@ def test_observe_ignores_ole_helper_window_destroy_noise():
             await sess.close()
 
     asyncio.run(_run())
+
+
+def test_compact_act_results_collapses_plain_ok_and_preserves_notes():
+    from freefall.mcp import _compact_act_results
+
+    assert _compact_act_results(["wait 10 (ok)"]) == ["wait 10 (ok)"]
+    huge_clip = 'clipboard "' + ("1\t2\t3\n" * 30) + '" (ok)'
+    collapsed = _compact_act_results(
+        [
+            'focus "Excel" (ok)',
+            huge_clip,
+            "press ctrl+v (ok)",
+            'click ui:"Office" (ok) [strategy=uia]',
+            "press enter (ok)",
+            'expect visual:"orange" (ok)',
+        ]
+    )
+    assert collapsed == [
+        "ok (3 steps)",
+        'click ui:"Office" (ok) [strategy=uia]',
+        "ok (1 steps)",
+        'expect visual:"orange" (ok)',
+    ]
+    single_clip = _compact_act_results([huge_clip])
+    assert len(single_clip[0]) < 90 and "chars)" in single_clip[0]
+
+
+def test_mcp_external_provider_skips_warmup_error_and_ui_tree_query_filters():
+    async def _run():
+        sess = Session(Config(provider="mcp:external", decider="local"))
+        try:
+            await sess._warm_brain_modules()
+            assert not any("provider warmup" in err for err in sess.warmup_errors)
+
+            async def fake_ax_query(fresh=False):
+                return [
+                    {"id": "e1", "role": "CheckBox", "title": "Tabelle hat Ueberschriften", "value": "checked", "box": [1, 2, 3, 4]},
+                    {"id": "e2", "role": "Button", "title": "Abbrechen", "box": [5, 6, 7, 8]},
+                ]
+
+            sess.ax_query = fake_ax_query
+            filtered = await sess._call("ui", subop="tree", query="Ueberschriften")
+            assert len(filtered["elements"]) == 1
+            assert filtered["elements"][0]["title"] == "Tabelle hat Ueberschriften"
+            assert filtered["total_elements"] == 2
+        finally:
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_normalize_batch_line_allows_multiline_clipboard_and_blocks_smuggling():
+    from freefall.commands import normalize_batch_line, parse_line
+
+    raw = 'clipboard "Test 1\tTest 2\n10\t20"'
+    norm = normalize_batch_line(raw)
+    assert "\n" not in norm
+    cmd = parse_line(norm)
+    assert cmd.verb == "clipboard"
+    assert cmd.args["text"] == "Test 1\tTest 2\n10\t20"
+
+    smuggled = 'clipboard "ok"\nclick 1 1"'
+    assert "\n" in normalize_batch_line(smuggled)
+    assert "\n" in normalize_batch_line("click 1 1\nclick 2 2")

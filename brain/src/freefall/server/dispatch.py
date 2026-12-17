@@ -14,7 +14,7 @@ from ..act.executor import Executor, ExecResult
 from ..act.verify import verify_click
 from ..brain.loop import Brain
 from ..clock import ActionTiming
-from ..commands import MUTATING, POINTER, Command, Target, parse_line
+from ..commands import MUTATING, POINTER, Command, Target, normalize_batch_line, parse_line
 from ..safety.gate import SafetyGate
 from ..trace import current_trace
 
@@ -370,37 +370,53 @@ async def _expect_matches(session, target_value, *, ocr: bool = True, visual: bo
     if target_value.kind == "visual":
         if not visual:
             return False  # an unchanged frame evaluates identically
-        ok, _error = await _visual_expect_match(session, target_value.value)
+        ok, _error, _detail = await _visual_expect_match(session, target_value.value)
         return ok
     return False
 
 
-async def _visual_expect_match(session, assertion: str) -> tuple[bool, str | None]:
-    """Evaluate a visual assertion; return (matched, setup_error)."""
+async def _visual_expect_match(session, assertion: str) -> tuple[bool, str | None, str | None]:
+    """Evaluate a visual assertion; return (matched, setup_error, detail)."""
     verify_fn = getattr(session, "verify_visual_assertion", None)
     if not callable(verify_fn):
-        return False, "visual verifier is not configured"
+        return False, "visual verifier is not configured", None
     res = await verify_fn(assertion)
     if not isinstance(res, dict):
-        return False, "visual verifier returned an invalid result"
+        return False, "visual verifier returned an invalid result", None
     if res.get("ok") is True:
-        return True, None
+        return True, None, None
     if res.get("available") is False:
         reason = str(res.get("reason") or "")
         if reason == "verifier_not_configured":
-            return False, "visual verifier is not configured"
+            return False, "visual verifier is not configured", None
         if reason == "no_frame":
-            return False, "no captured frame is available for the visual verifier"
-        return False, "visual verifier is unavailable (request failed)"
-    return False, None
+            return False, "no captured frame is available for the visual verifier", None
+        return False, "visual verifier is unavailable (request failed)", None
+    failed_claims = res.get("failed")
+    if isinstance(failed_claims, list) and failed_claims:
+        parts = [
+            f"{item.get('assertion')!r} (prob={item.get('prob')})"
+            for item in failed_claims
+            if isinstance(item, dict)
+        ]
+        if parts:
+            return False, None, "failed visual claims: " + ", ".join(parts)
+    prob = res.get("prob")
+    threshold = res.get("threshold")
+    if prob is not None and threshold is not None:
+        return False, None, f"visual assertion prob={prob} < threshold={threshold}"
+    return False, None, None
 
 
-async def _wait_expect_outcome(session, cmd: Command) -> tuple[bool, str | None]:
+async def _wait_expect_outcome_detailed(
+    session, cmd: Command
+) -> tuple[bool, str | None, str | None]:
     target_value = cmd.args.get("target")
     timeout_ms = int(cmd.args.get("timeout_ms") or 0) or 2000
     deadline = session.clock.now() + timeout_ms / 1000.0
     seen = None
     ev_seq = getattr(session, "_ui_event_seq", 0)
+    last_detail: str | None = None
     while True:
         frame = session.ring.newest()
         seq = frame.seq if frame is not None else None
@@ -410,9 +426,11 @@ async def _wait_expect_outcome(session, cmd: Command) -> tuple[bool, str | None]
         frame_fresh = seq is None or seq != seen
         if isinstance(target_value, Target) and target_value.kind == "visual":
             if frame_fresh:
-                matched, error = await _visual_expect_match(session, target_value.value)
+                matched, error, detail = await _visual_expect_match(session, target_value.value)
+                if detail:
+                    last_detail = detail
                 if error:
-                    return False, error
+                    return False, error, last_detail
             else:
                 matched = False
         else:
@@ -420,11 +438,11 @@ async def _wait_expect_outcome(session, cmd: Command) -> tuple[bool, str | None]
                 session, target_value, ocr=frame_fresh, visual=frame_fresh
             )
         if matched:
-            return True, None
+            return True, None, None
         seen = seq
         remaining = deadline - session.clock.now()
         if remaining <= 0:
-            return False, None
+            return False, None, last_detail
         wait_ev = getattr(session, "wait_ui_event", None)
         if callable(wait_ev):
             ev_seq = await wait_ev(ev_seq, min(0.06, remaining))
@@ -432,8 +450,13 @@ async def _wait_expect_outcome(session, cmd: Command) -> tuple[bool, str | None]
             await asyncio.sleep(min(0.06, remaining))
 
 
+async def _wait_expect_outcome(session, cmd: Command) -> tuple[bool, str | None]:
+    ok, error, _detail = await _wait_expect_outcome_detailed(session, cmd)
+    return ok, error
+
+
 async def _wait_expect(session, cmd: Command) -> bool:
-    ok, _error = await _wait_expect_outcome(session, cmd)
+    ok, _error, _detail = await _wait_expect_outcome_detailed(session, cmd)
     return ok
 
 
@@ -883,7 +906,7 @@ class WireSink(Executor):
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
             return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb == "expect":
-            ok, visual_error = await _wait_expect_outcome(s, cmd)
+            ok, visual_error, visual_detail = await _wait_expect_outcome_detailed(s, cmd)
             if ok:
                 return ExecResult(cmd, posted_t=s.clock.now())
             if visual_error:
@@ -896,9 +919,10 @@ class WireSink(Executor):
                     ),
                 )
                 return self._failure_result(cmd, failure)
-            failure = action_failure(
-                "timeout", f"expect timed out waiting for {cmd.args.get('target')}"
-            )
+            timeout_msg = f"expect timed out waiting for {cmd.args.get('target')}"
+            if visual_detail:
+                timeout_msg = f"{timeout_msg} ({visual_detail})"
+            failure = action_failure("timeout", timeout_msg)
             return self._failure_result(cmd, failure)
         if s.local:
             if cmd.verb == "wait_change":
@@ -1067,10 +1091,12 @@ class SessionBrain(Brain):
             now = self.clock.now()
             trace.note(frame_seq=frame.seq, frame_t=round(frame.t, 3))
             trace.add_ms("frame_age_ms", max(0.0, (now - frame.t) * 1000.0))
+        normalized_lines = [normalize_batch_line(line) for line in lines]
         commands = [
-            parse_line(line, width=frame.width, height=frame.height) for line in lines
+            parse_line(line, width=frame.width, height=frame.height)
+            for line in normalized_lines
         ]
-        for idx, (c, line) in enumerate(zip(commands, lines), 1):
+        for idx, (c, line) in enumerate(zip(commands, normalized_lines), 1):
             if "\n" in line or "\r" in line:
                 raise ValueError(f"invalid command batch: line {idx} contains newline ({line!r})")
             if not isinstance(c, Command):
