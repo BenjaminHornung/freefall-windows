@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import io
 import time
+from functools import lru_cache
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from ..capture.gate import encode_jpeg
 
@@ -28,11 +29,30 @@ _HEADER_PAD_Y = 4
 _HEADER_PAD_X = 6
 
 
+@lru_cache(maxsize=16)
+def _mask_lut(thresh: int) -> tuple[int, ...]:
+    """Binary threshold LUT for an 8-bit mode `L` mask."""
+    return tuple(255 if v > thresh else 0 for v in range(256))
+
+
+@lru_cache(maxsize=32)
+def _dim_rgb_lut(factor: float) -> tuple[int, ...]:
+    """768-entry RGB LUT that scales every channel by `factor` (Pillow C LUT)."""
+    return tuple(int(v * factor) for _ in range(3) for v in range(256))
+
+
 def _load_rgb(jpeg: bytes, label: str) -> Image.Image:
     if not jpeg:
         raise ValueError(f"{label} jpeg bytes must not be empty")
-    with Image.open(io.BytesIO(jpeg)) as im:
-        return im.convert("RGB")
+    im = Image.open(io.BytesIO(jpeg))
+    if im.mode != "RGB":
+        try:
+            return im.convert("RGB")
+        finally:
+            im.close()
+    # Avoid Pillow's full-frame copy in `.convert("RGB")` for already-RGB JPEGs.
+    im.load()
+    return im
 
 
 def _fit_into_box(width: int, height: int, max_w: int, max_h: int) -> tuple[int, int]:
@@ -115,16 +135,20 @@ def build_dimmed_transition_crop(
     diff_rgb = ImageChops.difference(before_rgb, after_rgb)
     r_ch, g_ch, b_ch = diff_rgb.split()
     max_diff = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
-    mask = max_diff.point(lambda v: 255 if v > thresh else 0, mode="L")
+    mask = max_diff.point(_mask_lut(thresh), mode="L")
 
     changed_box = mask.getbbox()
-    changed_ratio = float(ImageStat.Stat(mask).mean[0]) / 255.0
+    total_pixels = after_rgb.width * after_rgb.height
+    changed_ratio = (mask.histogram()[255] / total_pixels) if total_pixels else 0.0
 
-    dimmed_bg = after_rgb.point(lambda v: int(v * factor))
-    highlighted = Image.composite(after_rgb, dimmed_bg, mask)
-
+    # Crop around the changed region BEFORE dimming/compositing: bookkeeping the
+    # mask over the full 1080p frame is cheap, dimming 2M+ pixels only to discard
+    # ~95% of them is not.
     crop_box = _padded_crop_box(changed_box, after_rgb.width, after_rgb.height, target_size)
-    cropped = highlighted.crop(crop_box)
+    after_crop = after_rgb.crop(crop_box)
+    mask_crop = mask.crop(crop_box)
+    dimmed_bg = after_crop.point(_dim_rgb_lut(factor))
+    cropped = Image.composite(after_crop, dimmed_bg, mask_crop)
 
     header_lines = [ln for ln in (str(x or "").strip() for x in (uia_diff_lines or [])) if ln][:2]
     header_h = (_HEADER_PAD_Y * 2 + _HEADER_LINE_H * len(header_lines)) if header_lines else 0
@@ -198,8 +222,12 @@ def build_roi_zoom_crop(
     ribbons and forms get roughly 2x effective pixel density.
     """
     rgb = _load_rgb(jpeg_bytes, "frame")
+    if rgb.width <= 0 or rgb.height <= 0:
+        raise ValueError("frame dimensions must be positive")
     crop_box = _roi_zoom_crop_box(roi_box, rgb.width, rgb.height, zoom_fraction)
     cropped = rgb.crop(crop_box)
+    if cropped.width <= 0 or cropped.height <= 0:
+        raise ValueError("empty ROI zoom crop")
 
     max_edge = max(64, int(out_max_edge))
     longest = max(cropped.width, cropped.height)
