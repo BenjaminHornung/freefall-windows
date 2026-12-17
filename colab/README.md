@@ -33,7 +33,7 @@ This generates `train.jsonl`, `val.jsonl`, `manifest.json`, `images/`, and `harv
 Upload `harvested_traces.zip` to:
 `MyDrive/freefall/harvested_traces.zip`
 
-*(If omitted, the notebook automatically loads verified direct-Parquet public mixes: `showlab/ShowUI-desktop` + `agentsea/wave-ui` with 20% automatic hard-negative synthesis and `HongxinLi/ScreenSpot_v2` holdout dedup.)*
+*(If omitted, Notebook #1 v2 automatically loads verified 2025/2026 direct-Parquet desktop/browser mixes: `cua-lite/ScaleCUA` (`desktop.grounding.point`, `desktop.grounding.bbox`, `browser.grounding.point`) + `mlfoundations-cua-dev/agentnet-clicks` with exact Holo-3.1/Deixis native prompting, aspect-preserving resize, 15% hard-negative synthesis, `HongxinLi/ScreenSpot_v2` dedup/eval, and multi-alpha WiSE-FT winner selection. Notebook #2 v2 loads 2026 desktop action trajectories from `cua-lite/OpenCUA` and `cua-lite/ScaleCUA` `desktop.use`.)*
 
 ## 3. Run in Google Colab (L4 or A100)
 

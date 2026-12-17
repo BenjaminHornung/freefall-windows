@@ -238,15 +238,19 @@ def test_colab_notebook_valid_nbformat4_and_ast_parse() -> None:
 
     full_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
     for marker in (
-        "showlab/ShowUI-desktop",
-        "agentsea/wave-ui",
+        "cua-lite/ScaleCUA",
+        "mlfoundations-cua-dev/agentnet-clicks",
         "HongxinLi/ScreenSpot_v2",
+        "VisualLocalizerOutput",
+        "resize_aspect_preserving",
         "assert len(train_records) >= 200",
         "synthesize_hard_negatives",
+        "mm_token_type_ids",
+        "--no-mtp",
         "run_streamed",
         "-DGGML_CUDA=OFF",
         "llama-quantize",
         "llama-mtmd-cli",
         "runtime.unassign()",
     ):
-        assert marker in full_text, f"Missing hardened marker in Notebook 1: {marker}"
+        assert marker in full_text, f"Missing hardened v2 marker in Notebook 1: {marker}"
