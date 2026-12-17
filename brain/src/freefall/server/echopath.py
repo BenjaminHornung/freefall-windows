@@ -10,6 +10,7 @@ consecutive failures).
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -19,12 +20,22 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from freefall.server.trace_export import redact_secrets
+
 LifecycleState = Literal["candidate", "verified", "quarantined"]
 
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_RAW_COORD_ACTION_RE = re.compile(
+    r"^(?:click|left_click|right_click|double_click|middle_click|move|hover|drag)\s+\d+(?:\s+\d+)+\b",
+    re.IGNORECASE,
+)
+_EXTRA_SECRET_RE = re.compile(
+    r"(?i)(?:\bBearer\s+|\bsk-[A-Za-z0-9_\-]{6,}|\bpassword\s*=)"
+)
 
 PROMOTE_AFTER_SUCCESSES = 2
 QUARANTINE_AFTER_CONSECUTIVE_FAILURES = 2
+MAX_MACROS = 200
 
 
 @dataclass
@@ -304,6 +315,102 @@ class EchoPathStore:
                 macro.lifecycle = "quarantined"
         self._save()
         return copy.deepcopy(macro)
+
+    def _evict_if_full(self) -> None:
+        """Keep the store bounded to ``MAX_MACROS`` entries."""
+        while len(self._macros) >= MAX_MACROS:
+            victim_id = min(
+                self._macros,
+                key=lambda mid: (
+                    0
+                    if self._macros[mid].lifecycle == "quarantined"
+                    else (1 if self._macros[mid].lifecycle == "candidate" else 2),
+                    self._macros[mid].success_count,
+                ),
+            )
+            del self._macros[victim_id]
+
+    @staticmethod
+    def _contains_secret(line: str) -> bool:
+        return redact_secrets(line) != line or bool(_EXTRA_SECRET_RE.search(line))
+
+    @staticmethod
+    def _is_raw_coord_step(line: str) -> bool:
+        return bool(_RAW_COORD_ACTION_RE.match(line))
+
+    @staticmethod
+    def _parse_selector_tag(raw: str) -> dict[str, str] | None:
+        sel = str(raw or "").strip()
+        if not sel:
+            return None
+        if sel.startswith("ui#"):
+            return {"automation_id": sel[3:].strip()}
+        return {"name": sel}
+
+    def record_verified_batch(
+        self,
+        *,
+        process_name: str,
+        window_title: str,
+        lines: list[str],
+        goal_tag: str = "",
+        uia_selectors: list[str] | None = None,
+        allow_raw_coords: bool = False,
+    ) -> WorkflowMacro | None:
+        """Auto-record a clean multi-step batch and promote after 2 clean passes."""
+        cleaned = [str(ln or "").strip() for ln in (lines or []) if str(ln or "").strip()]
+        if len(cleaned) < 2:
+            return None
+
+        for line in cleaned:
+            if self._contains_secret(line):
+                return None
+            if not allow_raw_coords and self._is_raw_coord_step(line):
+                return None
+
+        proc = str(process_name or "").strip()
+        proc_norm = proc.lower()
+        proc_slug = re.sub(r"[^a-z0-9]+", "_", proc_norm).strip("_") or "app"
+        tag = str(goal_tag or "").strip()
+        if tag:
+            key_source = tag.lower()
+            slug = re.sub(r"[^a-z0-9]+", "_", key_source).strip("_")[:40] or "goal"
+        else:
+            key_source = "\n".join(re.sub(r"\s+", " ", ln).lower() for ln in cleaned)
+            slug = "batch"
+
+        digest = hashlib.sha256(f"{proc_norm}|{key_source}".encode("utf-8")).hexdigest()[:10]
+        macro_id = f"auto_{proc_slug}_{slug}_{digest}"
+
+        if macro_id in self._macros:
+            return self.record_outcome(macro_id, True)
+
+        self._evict_if_full()
+
+        preconditions: dict[str, Any] = {}
+        title = str(window_title or "").strip()
+        if title:
+            preconditions["window_title_substring"] = title
+        parsed_selectors = [
+            s for s in (self._parse_selector_tag(raw) for raw in (uia_selectors or [])) if s
+        ]
+        if parsed_selectors:
+            preconditions["required_selectors"] = parsed_selectors
+
+        steps = [
+            {"action": line.split(None, 1)[0].lower(), "line": line}
+            for line in cleaned
+        ]
+        macro = WorkflowMacro(
+            macro_id=macro_id,
+            name=tag or f"{proc or 'Desktop'} ({len(cleaned)} steps)",
+            process_name=proc,
+            preconditions=preconditions,
+            steps=steps,
+            lifecycle="candidate",
+        )
+        self.upsert(macro)
+        return self.record_outcome(macro.macro_id, True)
 
 
 def replay_macro(
