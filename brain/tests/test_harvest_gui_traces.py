@@ -254,3 +254,24 @@ def test_colab_notebook_valid_nbformat4_and_ast_parse() -> None:
         "runtime.unassign()",
     ):
         assert marker in full_text, f"Missing hardened v2 marker in Notebook 1: {marker}"
+
+    # Also validate the 5-minute TruthRL-GRPO Resume notebook (resumes from Drive checkpoint-1430)
+    grpo_nb_path = Path(__file__).resolve().parents[2] / "colab" / "freefall_grounder_v2_grpo_resume.ipynb"
+    assert grpo_nb_path.exists(), f"Missing GRPO resume notebook: {grpo_nb_path}"
+    grpo_nb = json.loads(grpo_nb_path.read_text(encoding="utf-8"))
+    assert grpo_nb["nbformat"] == 4
+    for idx, cell in enumerate(c for c in grpo_nb["cells"] if c.get("cell_type") == "code"):
+        ast.parse("".join(cell.get("source", [])), filename=f"{grpo_nb_path.name}:cell_{idx}")
+    grpo_text = "\n".join("".join(c.get("source", [])) for c in grpo_nb["cells"])
+    for marker in (
+        "checkpoint-1430",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+        "use_kernels=False",
+        "guided_injects",
+        "BEFORE_GRPO_SFT1430",
+        "AFTER_GRPO",
+        "--no-mtp",
+        "errors=\"replace\"",
+        "runtime.unassign()",
+    ):
+        assert marker in grpo_text, f"Missing marker in GRPO resume notebook: {marker}"
