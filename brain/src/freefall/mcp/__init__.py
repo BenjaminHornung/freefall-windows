@@ -1,6 +1,7 @@
 """Freefall MCP tools. The app is the only live input backend."""
 
 import asyncio
+import atexit
 import hmac
 import json
 import os
@@ -18,6 +19,7 @@ from ..config import load_config
 from ..server import Session, socket_path
 from ..server.ipc import open_control_connection
 from ..server.lease import BusyVoiceError
+from .headless import HeadlessManager, is_headless_env, resolve_headless_mode
 
 Mode = Literal["dry-run", "background", "drive"]
 
@@ -570,9 +572,24 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     return m
 
 
-def run(http):
+def run(http=None, *, headless: bool = False, headless_mode: str | None = None):
+    manager: HeadlessManager | None = None
+    if headless or is_headless_env():
+        manager = HeadlessManager(
+            port=int(os.getenv("FREEFALL_PORT", "8765")),
+            mode=resolve_headless_mode(headless_mode),
+        )
+        atexit.register(manager.close)
+
     if not http:
-        return build().run()
+        if manager is not None:
+            asyncio.run(manager.ensure_ready())
+        try:
+            return build().run()
+        finally:
+            if manager is not None:
+                manager.close()
+
     host, port = http.rsplit(":", 1)
     if host != "127.0.0.1":
         raise ValueError("MCP HTTP requires 127.0.0.1")
@@ -581,8 +598,16 @@ def run(http):
         # A shared local brain must survive individual stateless HTTP requests.
         bridge = Bridge()
         try:
+            if manager is not None:
+                await manager.ensure_ready()
             await build(bridge, host, int(port), http=True).run_streamable_http_async()
         finally:
             await bridge.close()
+            if manager is not None:
+                await manager.aclose()
 
-    asyncio.run(serve_http())
+    try:
+        asyncio.run(serve_http())
+    finally:
+        if manager is not None:
+            manager.close()
