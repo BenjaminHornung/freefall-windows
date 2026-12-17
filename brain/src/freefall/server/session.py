@@ -1820,6 +1820,133 @@ class Session:
                     verify["timings_ms"]["visual_guard_ms"] = float(guard["ms"])
         return verify
 
+    def _lstc_summary(self) -> dict | None:
+        """Return a compact LocalLSTC summary only when active entries exist."""
+        lstc = getattr(self, "_lstc", None)
+        if lstc is None:
+            return None
+        if not (
+            lstc.active_subgoal
+            or lstc.verified_facts
+            or lstc.failed_paths
+            or lstc.app_skill_card
+            or lstc.last_transition
+        ):
+            return None
+        out: dict = {}
+        if lstc.active_subgoal:
+            out["active_subgoal"] = lstc.active_subgoal
+        if lstc.verified_facts:
+            out["verified_facts"] = list(lstc.verified_facts)
+        if lstc.failed_paths:
+            out["failed_paths"] = list(lstc.failed_paths)
+        if lstc.last_transition:
+            out["last_transition"] = dict(lstc.last_transition)
+        return out or None
+
+    def _update_lstc_from_verify(self, action_summary: str, verify_out: dict) -> None:
+        """Update bounded LocalLSTC control state from an inline-verified action outcome."""
+        lstc = getattr(self, "_lstc", None)
+        if lstc is None:
+            return
+        vt = verify_out.get("visual_transition")
+        vt_verdict = str(vt.get("verdict") or "").upper() if isinstance(vt, dict) else ""
+        candid_blocked = bool((verify_out.get("candid_blocked") or {}).get("blocked"))
+        changed = bool(verify_out.get("changed"))
+        if vt_verdict == "VETO" or candid_blocked:
+            reason = "CANDID stagnation" if candid_blocked else "VETO"
+            lstc.add_failed_path(f"{reason}: {action_summary}")
+            lstc.set_last_transition(
+                {"action": action_summary[:80], "verdict": vt_verdict or "BLOCKED", "blocked": True}
+            )
+        elif vt_verdict == "PASS" or changed:
+            lstc.add_verified_fact(action_summary)
+            lstc.set_last_transition(
+                {"action": action_summary[:80], "verdict": vt_verdict or "CHANGED", "changed": True}
+            )
+
+    async def _finalize_inline_verify(
+        self,
+        verify_out: dict,
+        *,
+        lines: list[str],
+        before_jpeg: bytes | None,
+        before_state: dict | None,
+        timings: dict[str, float],
+    ) -> None:
+        """Run optional local d1 transition check, CANDID stagnation tracking, and LocalLSTC update."""
+        action_summary = " | ".join(str(x).strip() for x in lines[:3])
+        verifier = self.verifier()
+        after_frame = self.ring.newest()
+        if (
+            verifier is not None
+            and not getattr(verifier, "offline", False)
+            and before_jpeg
+            and after_frame is not None
+            and after_frame.jpeg
+        ):
+            ui_diff = verify_out.get("ui_diff") or {}
+            uia_diff_lines = [
+                *(f"+ {x}" for x in (ui_diff.get("added") or [])[:10]),
+                *(f"~ {x}" for x in (ui_diff.get("changed") or [])[:10]),
+                *(f"- {x}" for x in (ui_diff.get("removed") or [])[:10]),
+            ]
+            t_vt = self.clock.now()
+            vt: dict | None = None
+            try:
+                timeout_s = min(float(getattr(verifier, "timeout_s", 2.5) or 2.5), 3.0)
+                vt = await asyncio.wait_for(
+                    verifier.verify_transition(
+                        before_jpeg,
+                        after_frame.jpeg,
+                        expected_change=action_summary,
+                        uia_diff_lines=uia_diff_lines or None,
+                    ),
+                    timeout=timeout_s,
+                )
+            except Exception:
+                vt = None
+            if isinstance(vt, dict) and vt.get("available", True) and vt.get("verdict"):
+                vt_ms = vt.get("ms")
+                if not isinstance(vt_ms, (int, float)):
+                    vt_ms = self._elapsed_ms(t_vt)
+                verify_out["visual_transition"] = {
+                    "verdict": vt.get("verdict"),
+                    "confidence": vt.get("confidence"),
+                    "changed_ratio": vt.get("changed_ratio"),
+                    "ms": float(vt_ms),
+                }
+                timings["visual_transition_ms"] = float(vt_ms)
+
+        if before_state is not None:
+            import hashlib
+
+            def _state_sig(st: dict | None, fallback_seq: int | None = None) -> tuple[str, str, str]:
+                if not isinstance(st, dict):
+                    return ("", "", str(fallback_seq or ""))
+                wins = st.get("windows") or []
+                win_title = str(wins[0].get("title") or "") if wins and isinstance(wins[0], dict) else ""
+                ui_hash = hashlib.sha256(_compact_json(st.get("ui") or []).encode("utf-8")).hexdigest()[:12]
+                return (win_title, ui_hash, str(st.get("frame_seq") or fallback_seq or ""))
+
+            after_seq = after_frame.seq if after_frame is not None else None
+            after_ui_changed = bool(verify_out.get("changed"))
+            before_sig = _state_sig(before_state)
+            after_sig = (
+                (before_sig[0], before_sig[1] + ":changed", str(after_seq or ""))
+                if after_ui_changed or (before_state.get("frame_seq") != after_seq)
+                else before_sig
+            )
+            candid_res = self._candid.record_transition(
+                action_summary,
+                before_state=before_sig,
+                after_state=after_sig,
+            )
+            if candid_res.get("blocked"):
+                verify_out["candid_blocked"] = candid_res
+
+        self._update_lstc_from_verify(action_summary, verify_out)
+
     def verifier(self):
         """Return the optional local LiquidAI d1-2B visual verifier if configured."""
         if self._verifier_init:
@@ -2550,6 +2677,9 @@ class Session:
                     if self._startup_line is not None and not self._startup_sent:
                         out["startup"] = self._startup_line
                         self._startup_sent = True
+                    lstc_summary = self._lstc_summary()
+                    if lstc_summary is not None:
+                        out["lstc_summary"] = lstc_summary
                     return _compact_value(out)
 
                 if view_mode == "diff":
@@ -2652,6 +2782,7 @@ class Session:
                     timings["window_ms"] = self._elapsed_ms(t_win)
                     compact = [_compact_value(el) for el in format_ui_tree_compact(raw_elements)]
                     a11y_ctx_header = None
+                    a11y_compression_stats = None
                     want_compress = args.get("compress_a11y")
                     should_compress = (
                         bool(want_compress)
@@ -2668,6 +2799,12 @@ class Session:
                             windows=windows,
                             max_elements=80,
                         )
+                        a11y_compression_stats = {
+                            "raw_count": compressed.stats.raw_count,
+                            "kept_count": compressed.stats.kept_count,
+                            "ghost_dropped": compressed.stats.ghost_dropped,
+                            "modal_isolated": compressed.stats.modal_isolated,
+                        }
                         if compressed.elements:
                             compact = compressed.elements
                             a11y_ctx_header = compressed.context_header
@@ -2732,6 +2869,8 @@ class Session:
                         out["focus"] = focus
                     if a11y_ctx_header:
                         out["modal_context"] = a11y_ctx_header
+                    if a11y_compression_stats is not None:
+                        out["a11y_compression"] = a11y_compression_stats
                     if include_ui_tree:
                         out["ui_tree"] = compact
                     sparse = not raw_elements and not ocr_lines
@@ -2989,6 +3128,8 @@ class Session:
                         bg_verify_timings: dict[str, float] = {}
                         try:
                             await self.label("Acting")
+                            bg_before_frame = self.ring.newest() if verify_inline else None
+                            bg_before_jpeg = bg_before_frame.jpeg if bg_before_frame is not None else None
                             bg_before = (
                                 await self._inline_verify_state(bg_verify_timings, "before")
                                 if verify_inline
@@ -3014,6 +3155,13 @@ class Session:
                                 bg_out["verify"] = await self._inline_verify_round(
                                     bg_before, bg_verify_timings
                                 )
+                                await self._finalize_inline_verify(
+                                    bg_out["verify"],
+                                    lines=lines,
+                                    before_jpeg=bg_before_jpeg,
+                                    before_state=bg_before,
+                                    timings=bg_timings,
+                                )
                                 bg_timings["verify_ms"] = self._elapsed_ms(t_verify)
                                 guard_ms = float(
                                     (bg_out["verify"].get("timings_ms") or {}).get(
@@ -3021,9 +3169,10 @@ class Session:
                                     )
                                     or 0.0
                                 )
+                                vt_ms = float(bg_timings.get("visual_transition_ms") or 0.0)
                                 bg_trace.add_ms(
                                     "inline_verify_ms",
-                                    max(0.0, bg_timings["verify_ms"] - guard_ms),
+                                    max(0.0, bg_timings["verify_ms"] - guard_ms - vt_ms),
                                 )
                             bg_steering = self.consume_steering()
                             if bg_steering:
@@ -3070,7 +3219,7 @@ class Session:
                     }
 
                 verify_timings: dict[str, float] = {}
-                before_frame_obj = self.ring.newest() if return_frame else None
+                before_frame_obj = self.ring.newest() if (return_frame or verify_inline) else None
                 before_jpeg = before_frame_obj.jpeg if before_frame_obj is not None else None
                 before_seq = before_frame_obj.seq if before_frame_obj is not None else None
                 before_state = (
@@ -3136,34 +3285,13 @@ class Session:
                     t_verify = self.clock.now()
                     verify_timings["settle_ms"] = timings["wait_ms"]
                     out["verify"] = await self._inline_verify_round(before_state, verify_timings)
-                    if before_state is not None:
-                        import hashlib
-
-                        def _state_sig(st: dict | None, fallback_seq: int | None = None) -> tuple[str, str, str]:
-                            if not isinstance(st, dict):
-                                return ("", "", str(fallback_seq or ""))
-                            wins = st.get("windows") or []
-                            win_title = str(wins[0].get("title") or "") if wins and isinstance(wins[0], dict) else ""
-                            ui_hash = hashlib.sha256(_compact_json(st.get("ui") or []).encode("utf-8")).hexdigest()[:12]
-                            return (win_title, ui_hash, str(st.get("frame_seq") or fallback_seq or ""))
-
-                        after_frame = self.ring.newest()
-                        after_seq = after_frame.seq if after_frame is not None else None
-                        after_ui_changed = bool(out["verify"].get("ui_diff")) or bool(out["verify"].get("window_diff"))
-                        before_sig = _state_sig(before_state)
-                        after_sig = (
-                            (before_sig[0], before_sig[1] + ":changed", str(after_seq or ""))
-                            if after_ui_changed or (before_state.get("frame_seq") != after_seq)
-                            else before_sig
-                        )
-                        action_sig = " | ".join(str(x).strip() for x in lines[:3])
-                        candid_res = self._candid.record_transition(
-                            action_sig,
-                            before_state=before_sig,
-                            after_state=after_sig,
-                        )
-                        if candid_res.get("blocked"):
-                            out["verify"]["candid_blocked"] = candid_res
+                    await self._finalize_inline_verify(
+                        out["verify"],
+                        lines=lines,
+                        before_jpeg=before_jpeg,
+                        before_state=before_state,
+                        timings=timings,
+                    )
                     timings["verify_ms"] = self._elapsed_ms(t_verify)
                     if trace is not None:
                         guard_ms = float(
@@ -3172,9 +3300,10 @@ class Session:
                             )
                             or 0.0
                         )
+                        vt_ms = float(timings.get("visual_transition_ms") or 0.0)
                         trace.add_ms(
                             "inline_verify_ms",
-                            max(0.0, timings["verify_ms"] - guard_ms),
+                            max(0.0, timings["verify_ms"] - guard_ms - vt_ms),
                         )
                 if steering:
                     out["steering"] = steering
