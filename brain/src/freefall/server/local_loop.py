@@ -1,0 +1,832 @@
+"""Local Micro-Planner Fast-Loop (Intel Arc Micro-Planner v4 + Holo v2 + d1-2B + CANDID + LocalLSTC).
+
+Runs multi-step Windows desktop sub-tasks completely locally at ~1-2 s/step with zero
+cloud LLM roundtrips until a local visual completion assertion passes, `max_steps`
+completes, or a fail-closed guard (`escalate_cloud`, CANDID stagnation, safety deny,
+or user pause/interrupt) hands control back to the cloud orchestrator.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import math
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from .candid_control import ActionStateTracker, LocalLstcState
+
+MIN_LOOP_STEPS = 1
+MAX_LOOP_STEPS = 10
+
+
+@dataclass(frozen=True)
+class LoopUiSnapshot:
+    """Compact live UI snapshot consumed by one local micro-planner iteration."""
+
+    ui_epoch: int
+    active_window: str
+    a11y_tree: str
+    a11y_digest: str
+
+    def state_tuple(self) -> tuple[str, str, str]:
+        """Return `(window_title, a11y_digest, ui_epoch)` for CANDID `ActionStateTracker`."""
+        return (self.active_window, self.a11y_digest, str(self.ui_epoch))
+
+
+def _digest_a11y_tree(a11y_tree: str) -> str:
+    return hashlib.sha256(str(a11y_tree or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _batch_signature(lines: list[str]) -> str:
+    return " ; ".join(" ".join(str(line or "").strip().split()) for line in lines if str(line or "").strip())
+
+
+def _coerce_snapshot(raw: Any) -> LoopUiSnapshot:
+    if isinstance(raw, LoopUiSnapshot):
+        return raw
+    if isinstance(raw, dict):
+        ui_epoch = int(raw.get("ui_epoch", 0) or 0)
+        active_window = str(raw.get("active_window") or "").strip()
+        a11y_tree = str(raw.get("a11y_tree") or "")
+        digest = str(raw.get("a11y_digest") or "").strip() or _digest_a11y_tree(a11y_tree)
+        return LoopUiSnapshot(
+            ui_epoch=ui_epoch,
+            active_window=active_window,
+            a11y_tree=a11y_tree,
+            a11y_digest=digest,
+        )
+    raise TypeError(f"unsupported micro-planner snapshot type: {type(raw).__name__}")
+
+
+def _validate_max_steps(max_steps: int) -> int:
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int):
+        raise ValueError("max_steps must be an integer between 1 and 10")
+    return max(MIN_LOOP_STEPS, min(MAX_LOOP_STEPS, max_steps))
+
+
+def _validate_stagnation_limit(stagnation_limit: int) -> int:
+    if isinstance(stagnation_limit, bool) or not isinstance(stagnation_limit, int) or stagnation_limit < 1:
+        raise ValueError("stagnation_limit must be an integer >= 1")
+    return stagnation_limit
+
+
+def _validate_min_confidence(min_confidence: float | None) -> float | None:
+    if min_confidence is None:
+        return None
+    if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)):
+        raise ValueError("min_confidence must be a number between 0.0 and 1.0")
+    parsed = float(min_confidence)
+    if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
+        raise ValueError("min_confidence must be between 0.0 and 1.0")
+    return parsed
+
+
+def _build_step_goal(
+    goal: str,
+    *,
+    step: int,
+    max_steps: int,
+    lstc: LocalLstcState,
+) -> str:
+    """Build a step-aware task goal with a cache-stable `LocalLstcState` tail block."""
+    if step <= 1 and not lstc.verified_facts and not lstc.failed_paths and lstc.last_transition is None:
+        return goal
+
+    notes: list[str] = [f"Step {step}/{max_steps}."]
+    if lstc.verified_facts:
+        recent_done = "; ".join(lstc.verified_facts[-4:])
+        notes.append(f"Completed: {recent_done}. Do not repeat completed actions; execute the NEXT step.")
+    if lstc.failed_paths:
+        recent_failed = "; ".join(lstc.failed_paths[-2:])
+        notes.append(f"Avoid failed paths: {recent_failed}.")
+    return f"{goal}\n{' '.join(notes)}\n{lstc.to_prompt_block()}"
+
+
+def _is_session_paused(session: Any, is_paused_fn: Callable[[], bool] | None) -> bool:
+    if is_paused_fn is not None:
+        return bool(is_paused_fn())
+    if session is None:
+        return False
+    status = str(getattr(session, "status", "") or "").strip().lower()
+    if status == "paused":
+        return True
+    state = getattr(session, "state", None)
+    if isinstance(state, dict) and str(state.get("label") or "").strip().lower() == "paused":
+        return True
+    return False
+
+
+def _extract_result_lines(act_res: Any) -> list[str]:
+    if isinstance(act_res, list):
+        return [str(item) for item in act_res]
+    if isinstance(act_res, dict) and isinstance(act_res.get("results"), list):
+        return [str(item) for item in act_res["results"]]
+    return []
+
+
+def _line_is_denied(line: str) -> bool:
+    low = str(line or "").strip().lower()
+    return (
+        low.startswith("denied")
+        or "(denied" in low
+        or "denied:" in low
+        or "safety_denied" in low
+    )
+
+
+def _line_is_interrupted(line: str) -> bool:
+    low = str(line or "").strip().lower()
+    return (
+        "(interrupted" in low
+        or "interrupted:" in low
+        or low == "interrupted"
+        or "(paused" in low
+        or "paused:" in low
+        or low == "paused"
+    )
+
+
+def _inspect_act_result(act_res: Any, *, session_paused: bool) -> dict[str, Any]:
+    """Classify an `act` response for pause/interrupt, safety deny, epoch abort, and CANDID block."""
+    lines = _extract_result_lines(act_res)
+    steering: list[Any] = []
+    if isinstance(act_res, dict) and isinstance(act_res.get("steering"), list):
+        steering = list(act_res["steering"])
+
+    if session_paused:
+        return {"halt_status": "aborted", "reason": "paused", "results": lines, "steering": steering}
+
+    if isinstance(act_res, dict):
+        label_low = str(act_res.get("label") or "").strip().lower()
+        status_low = str(act_res.get("status") or "").strip().lower()
+        aborted_raw = str(act_res.get("aborted") or "").strip()
+        aborted_low = aborted_raw.lower()
+        if (
+            act_res.get("interrupted") is True
+            or act_res.get("paused") is True
+            or label_low == "paused"
+            or status_low in ("paused", "interrupted")
+            or aborted_low in ("paused", "interrupted")
+        ):
+            reason = "paused" if (label_low == "paused" or act_res.get("paused") is True or status_low == "paused" or aborted_low == "paused") else "interrupted"
+            return {"halt_status": "aborted", "reason": reason, "results": lines, "steering": steering}
+
+        if aborted_raw:
+            return {
+                "halt_status": "escalated",
+                "reason": f"act_aborted:{aborted_raw}",
+                "results": lines,
+                "steering": steering,
+            }
+
+        verdict_low = str(act_res.get("verdict") or "").strip().lower()
+        error_text = str(act_res.get("error") or "").strip()
+        if act_res.get("denied") is True or verdict_low == "deny" or _line_is_denied(error_text):
+            reason = f"safety_denied:{error_text}" if error_text else "safety_denied"
+            return {"halt_status": "escalated", "reason": reason, "results": lines, "steering": steering}
+
+    for line in lines:
+        if _line_is_interrupted(line):
+            reason = "paused" if "paused" in line.lower() else "interrupted"
+            return {"halt_status": "aborted", "reason": reason, "results": lines, "steering": steering}
+        if _line_is_denied(line):
+            return {
+                "halt_status": "escalated",
+                "reason": f"safety_denied:{line[:160]}",
+                "results": lines,
+                "steering": steering,
+            }
+
+    candid_blocked = None
+    visual_veto = False
+    if isinstance(act_res, dict) and isinstance(act_res.get("verify"), dict):
+        verify_info = act_res["verify"]
+        cb = verify_info.get("candid_blocked")
+        if isinstance(cb, dict) and cb.get("blocked"):
+            candid_blocked = dict(cb)
+        vt = verify_info.get("visual_transition")
+        if isinstance(vt, dict) and str(vt.get("verdict") or "").strip().upper() == "VETO":
+            visual_veto = True
+
+    return {
+        "halt_status": None,
+        "reason": "",
+        "results": lines,
+        "steering": steering,
+        "candid_blocked": candid_blocked,
+        "visual_veto": visual_veto,
+    }
+
+
+def _visual_check_passed(res: Any) -> bool:
+    if isinstance(res, bool):
+        return res
+    if isinstance(res, dict):
+        if bool(res.get("ok")):
+            return True
+        if str(res.get("verdict") or "").strip().upper() == "PASS":
+            return True
+    return False
+
+
+async def _default_read_state(session: Any, *, fresh: bool, max_elements: int) -> LoopUiSnapshot:
+    if hasattr(session, "_read_microplanner_state"):
+        raw = await session._read_microplanner_state(fresh=fresh, max_elements=max_elements)
+        return _coerce_snapshot(raw)
+
+    from .a11y_compressor import compress_a11y_tree
+    from .session import _format_microplanner_a11y_tree
+
+    epoch_tracker = getattr(session, "_epoch_tracker", None)
+    ui_epoch = int(getattr(epoch_tracker, "epoch", 0) or 0)
+    try:
+        tree_res = await session.call("ui", subop="tree", fresh=fresh)
+    except Exception:
+        tree_res = {"elements": [], "windows": []}
+    raw_elements = (
+        tree_res.get("elements")
+        if isinstance(tree_res, dict) and isinstance(tree_res.get("elements"), list)
+        else []
+    )
+    tree_windows = (
+        tree_res.get("windows")
+        if isinstance(tree_res, dict) and isinstance(tree_res.get("windows"), list)
+        else []
+    )
+    active_window = str(getattr(epoch_tracker, "foreground_title", "") or "").strip()
+    if not active_window and tree_windows:
+        focused = next(
+            (w for w in tree_windows if isinstance(w, dict) and w.get("focused") and str(w.get("title") or "").strip()),
+            None,
+        )
+        first = next(
+            (w for w in tree_windows if isinstance(w, dict) and str(w.get("title") or "").strip()),
+            None,
+        )
+        picked = focused or first
+        if picked is not None:
+            active_window = str(picked.get("title") or "").strip()
+    if not active_window:
+        state = getattr(session, "state", None) or {}
+        active_window = str(
+            state.get("active_window")
+            or state.get("window")
+            or getattr(session, "target_app", None)
+            or ""
+        ).strip()
+
+    compressed = compress_a11y_tree(
+        raw_elements,
+        frame_w=None,
+        frame_h=None,
+        windows=tree_windows or None,
+        max_elements=max_elements,
+    )
+    a11y_text = _format_microplanner_a11y_tree(compressed)
+    return LoopUiSnapshot(
+        ui_epoch=ui_epoch,
+        active_window=active_window,
+        a11y_tree=a11y_text,
+        a11y_digest=_digest_a11y_tree(a11y_text),
+    )
+
+
+async def _call_planner(
+    planner_fn: Callable[..., Awaitable[Any]],
+    *,
+    active_window: str,
+    ui_epoch: int,
+    a11y_tree: str,
+    task_goal: str,
+    min_confidence: float | None,
+) -> Any:
+    plan_kwargs: dict[str, Any] = {
+        "active_window": active_window,
+        "ui_epoch": ui_epoch,
+        "a11y_tree": a11y_tree,
+        "task_goal": task_goal,
+    }
+    if min_confidence is not None:
+        try:
+            sig = inspect.signature(planner_fn)
+            if "min_confidence" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                plan_kwargs["min_confidence"] = min_confidence
+        except (TypeError, ValueError):
+            pass
+    return await planner_fn(**plan_kwargs)
+
+
+async def _default_verify_visual(session: Any, assertion: str) -> dict[str, Any]:
+    if hasattr(session, "verify_visual_assertion"):
+        res = await session.verify_visual_assertion(assertion)
+        return res if isinstance(res, dict) else {"ok": bool(res)}
+    verifier = session.verifier() if hasattr(session, "verifier") else None
+    if verifier is None:
+        return {"ok": False, "available": False, "reason": "verifier_not_configured"}
+    ring = getattr(session, "ring", None)
+    frame = ring.newest() if ring is not None and hasattr(ring, "newest") else None
+    if frame is None or not getattr(frame, "jpeg", None):
+        return {"ok": False, "available": False, "reason": "no_frame"}
+    return await verifier.verify_assertion(frame.jpeg, assertion)
+
+
+async def run_local_microplanner_loop(
+    session: Any,
+    goal: str,
+    *,
+    max_steps: int = 5,
+    done_visual: str | None = None,
+    min_confidence: float | None = None,
+    verify_inline: bool = True,
+    stagnation_limit: int = 2,
+    fresh_tree: bool = True,
+    max_elements: int = 80,
+    read_state: Callable[..., Awaitable[Any]] | None = None,
+    plan_fn: Callable[..., Awaitable[Any]] | None = None,
+    act_fn: Callable[..., Awaitable[Any]] | None = None,
+    verify_visual_fn: Callable[[str], Awaitable[Any]] | None = None,
+    is_paused_fn: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Execute a multi-step local micro-planner loop with CANDID and LocalLSTC guards."""
+    t_start = time.perf_counter()
+
+    def _total_ms() -> float:
+        return round((time.perf_counter() - t_start) * 1000.0, 1)
+
+    cleaned_goal = str(goal or "").strip()
+    clamped_max_steps = _validate_max_steps(max_steps)
+    validated_stagnation = _validate_stagnation_limit(stagnation_limit)
+    req_min_conf = _validate_min_confidence(min_confidence)
+    cleaned_done_visual = str(done_visual or "").strip() or None
+
+    lstc = LocalLstcState(active_subgoal=cleaned_goal)
+
+    def _finish(
+        *,
+        ok: bool,
+        status: str,
+        action: str,
+        reason: str,
+        steps: list[dict[str, Any]],
+        steps_executed: int,
+        done_verified: bool,
+        ui_epoch: int,
+        active_window: str,
+        available: bool | None = None,
+        steering: list[Any] | None = None,
+        candid_blocked: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "loop": True,
+            "status": status,
+            "action": action,
+            "reason": reason,
+            "executed": steps_executed > 0,
+            "steps_executed": steps_executed,
+            "max_steps": clamped_max_steps,
+            "done_verified": done_verified,
+            "ui_epoch": ui_epoch,
+            "active_window": active_window,
+            "total_ms": _total_ms(),
+            "lstc_summary": lstc.to_dict(),
+            "steps": steps,
+        }
+        if available is not None:
+            payload["available"] = available
+        if steering:
+            payload["steering"] = steering
+        if candid_blocked is not None:
+            payload["candid_blocked"] = candid_blocked
+        return payload
+
+    if not cleaned_goal:
+        return _finish(
+            ok=False,
+            status="escalated",
+            action="escalate_cloud",
+            reason="missing goal",
+            steps=[],
+            steps_executed=0,
+            done_verified=False,
+            ui_epoch=0,
+            active_window="",
+        )
+
+    if plan_fn is None:
+        mp = session.microplanner() if session is not None and hasattr(session, "microplanner") else None
+        if mp is None:
+            return _finish(
+                ok=False,
+                status="escalated",
+                action="escalate_cloud",
+                reason="microplanner not configured (set FREEFALL_MICROPLANNER_URL or microplanner_url)",
+                steps=[],
+                steps_executed=0,
+                done_verified=False,
+                ui_epoch=int(getattr(getattr(session, "_epoch_tracker", None), "epoch", 0) or 0),
+                active_window=str(getattr(getattr(session, "_epoch_tracker", None), "foreground_title", "") or "").strip(),
+                available=False,
+            )
+        planner_callable: Callable[..., Awaitable[Any]] = mp.plan
+    else:
+        planner_callable = plan_fn
+
+    async def _get_snapshot() -> LoopUiSnapshot:
+        if read_state is not None:
+            return _coerce_snapshot(await read_state(fresh=fresh_tree))
+        return await _default_read_state(session, fresh=fresh_tree, max_elements=max_elements)
+
+    async def _run_act(lines: list[str], ui_epoch: int) -> Any:
+        if act_fn is not None:
+            return await act_fn(
+                lines=lines,
+                base_epoch=ui_epoch,
+                verify_inline=verify_inline,
+                return_frame=False,
+            )
+        return await session.call(
+            "act",
+            lines=lines,
+            base_epoch=ui_epoch,
+            verify_inline=verify_inline,
+            return_frame=False,
+        )
+
+    async def _check_done_visual(assertion: str) -> dict[str, Any]:
+        if verify_visual_fn is not None:
+            raw = await verify_visual_fn(assertion)
+            return raw if isinstance(raw, dict) else {"ok": bool(raw)}
+        return await _default_verify_visual(session, assertion)
+
+    tracker = ActionStateTracker(stagnation_limit=validated_stagnation)
+    steps: list[dict[str, Any]] = []
+    steps_executed = 0
+    all_steering: list[Any] = []
+    last_ui_epoch = int(getattr(getattr(session, "_epoch_tracker", None), "epoch", 0) or 0)
+    last_active_window = str(getattr(getattr(session, "_epoch_tracker", None), "foreground_title", "") or "").strip()
+    cached_snap: LoopUiSnapshot | None = None
+
+    if _is_session_paused(session, is_paused_fn):
+        return _finish(
+            ok=True,
+            status="aborted",
+            action="escalate_cloud",
+            reason="paused",
+            steps=steps,
+            steps_executed=0,
+            done_verified=False,
+            ui_epoch=last_ui_epoch,
+            active_window=last_active_window,
+        )
+
+    for step in range(1, clamped_max_steps + 1):
+        if _is_session_paused(session, is_paused_fn):
+            return _finish(
+                ok=True,
+                status="aborted",
+                action="escalate_cloud",
+                reason="paused",
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=last_ui_epoch,
+                active_window=last_active_window,
+                steering=all_steering or None,
+            )
+
+        live_epoch_tracker = getattr(session, "_epoch_tracker", None)
+        live_epoch_now = int(getattr(live_epoch_tracker, "epoch", cached_snap.ui_epoch if cached_snap else 0) or 0)
+        if cached_snap is not None and (live_epoch_tracker is None or live_epoch_now == cached_snap.ui_epoch):
+            snap = cached_snap
+        else:
+            snap = await _get_snapshot()
+        cached_snap = None
+        last_ui_epoch = snap.ui_epoch
+        last_active_window = snap.active_window
+
+        step_goal = _build_step_goal(
+            cleaned_goal,
+            step=step,
+            max_steps=clamped_max_steps,
+            lstc=lstc,
+        )
+
+        t_plan = time.perf_counter()
+        try:
+            plan_res = await _call_planner(
+                planner_callable,
+                active_window=snap.active_window,
+                ui_epoch=snap.ui_epoch,
+                a11y_tree=snap.a11y_tree,
+                task_goal=step_goal,
+                min_confidence=req_min_conf,
+            )
+        except Exception as exc:
+            plan_ms = round((time.perf_counter() - t_plan) * 1000.0, 1)
+            reason = f"planner_error:{type(exc).__name__}"
+            steps.append({
+                "step": step,
+                "ui_epoch": snap.ui_epoch,
+                "active_window": snap.active_window,
+                "action": "escalate_cloud",
+                "reason": reason,
+                "plan_ms": plan_ms,
+                "executed": False,
+            })
+            return _finish(
+                ok=True,
+                status="escalated",
+                action="escalate_cloud",
+                reason=reason,
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=snap.ui_epoch,
+                active_window=snap.active_window,
+                available=False,
+                steering=all_steering or None,
+            )
+
+        plan_ms = float(getattr(plan_res, "ms", 0.0) or 0.0) or round((time.perf_counter() - t_plan) * 1000.0, 1)
+        action = str(getattr(plan_res, "action", "") or "")
+        plan_lines = [str(x).strip() for x in (getattr(plan_res, "lines", None) or []) if str(x).strip()]
+        confidence = float(getattr(plan_res, "confidence", 0.0) or 0.0)
+        reason = str(getattr(plan_res, "reason", "") or "")
+        available = bool(getattr(plan_res, "available", True))
+
+        if action == "batch" and req_min_conf is not None and confidence < req_min_conf:
+            action = "escalate_cloud"
+            plan_lines = []
+            reason = "low_confidence"
+
+        if action != "batch" or not plan_lines:
+            esc_reason = reason or "escalate_cloud"
+            steps.append({
+                "step": step,
+                "ui_epoch": snap.ui_epoch,
+                "active_window": snap.active_window,
+                "action": "escalate_cloud",
+                "confidence": confidence,
+                "reason": esc_reason,
+                "plan_ms": plan_ms,
+                "executed": False,
+            })
+            return _finish(
+                ok=True,
+                status="escalated",
+                action="escalate_cloud",
+                reason=esc_reason,
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=snap.ui_epoch,
+                active_window=snap.active_window,
+                available=available,
+                steering=all_steering or None,
+            )
+
+        batch_sig = _batch_signature(plan_lines)
+        pre_candid = tracker.check_action(
+            batch_sig,
+            window_title=snap.active_window,
+            a11y_hash=snap.a11y_digest,
+            frame_hash=str(snap.ui_epoch),
+        )
+        if pre_candid.get("blocked"):
+            lstc.add_failed_path(f"step {step} stagnated: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "STAGNATED", "blocked": True})
+            steps.append({
+                "step": step,
+                "ui_epoch": snap.ui_epoch,
+                "active_window": snap.active_window,
+                "action": "escalate_cloud",
+                "lines": plan_lines,
+                "confidence": confidence,
+                "plan_ms": plan_ms,
+                "executed": False,
+                "reason": "candid_stagnation",
+                "candid_blocked": pre_candid,
+            })
+            return _finish(
+                ok=True,
+                status="stagnated",
+                action="escalate_cloud",
+                reason="candid_stagnation",
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=snap.ui_epoch,
+                active_window=snap.active_window,
+                available=available,
+                steering=all_steering or None,
+                candid_blocked=pre_candid,
+            )
+
+        t_act = time.perf_counter()
+        try:
+            act_res = await _run_act(plan_lines, snap.ui_epoch)
+        except Exception as exc:
+            act_ms = round((time.perf_counter() - t_act) * 1000.0, 1)
+            msg = str(exc or "").strip()
+            msg_low = msg.lower()
+            if _is_session_paused(session, is_paused_fn) or "paused" in msg_low or "interrupted" in msg_low:
+                halt_status = "aborted"
+                halt_reason = "paused" if ("paused" in msg_low or _is_session_paused(session, is_paused_fn)) else "interrupted"
+            elif _line_is_denied(msg):
+                halt_status = "escalated"
+                halt_reason = f"safety_denied:{msg[:160]}"
+            else:
+                halt_status = "escalated"
+                halt_reason = f"act_error:{type(exc).__name__}:{msg[:120]}" if msg else f"act_error:{type(exc).__name__}"
+            lstc.add_failed_path(f"step {step} {halt_reason}: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": halt_status.upper()})
+            steps.append({
+                "step": step,
+                "ui_epoch": snap.ui_epoch,
+                "active_window": snap.active_window,
+                "action": "batch",
+                "lines": plan_lines,
+                "confidence": confidence,
+                "plan_ms": plan_ms,
+                "act_ms": act_ms,
+                "executed": False,
+                "reason": halt_reason,
+            })
+            return _finish(
+                ok=True,
+                status=halt_status,
+                action="escalate_cloud",
+                reason=halt_reason,
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=snap.ui_epoch,
+                active_window=snap.active_window,
+                available=available,
+                steering=all_steering or None,
+            )
+
+        act_ms = round((time.perf_counter() - t_act) * 1000.0, 1)
+        outcome = _inspect_act_result(act_res, session_paused=_is_session_paused(session, is_paused_fn))
+        if outcome["steering"]:
+            all_steering.extend(outcome["steering"])
+
+        if outcome["halt_status"] is not None:
+            halt_status = outcome["halt_status"]
+            halt_reason = outcome["reason"]
+            lstc.add_failed_path(f"step {step} {halt_reason}: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": halt_status.upper()})
+            steps.append({
+                "step": step,
+                "ui_epoch": snap.ui_epoch,
+                "active_window": snap.active_window,
+                "action": "batch",
+                "lines": plan_lines,
+                "confidence": confidence,
+                "plan_ms": plan_ms,
+                "act_ms": act_ms,
+                "executed": False,
+                "reason": halt_reason,
+                "results": outcome["results"][:6],
+            })
+            return _finish(
+                ok=True,
+                status=halt_status,
+                action="escalate_cloud",
+                reason=halt_reason,
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=snap.ui_epoch,
+                active_window=snap.active_window,
+                available=available,
+                steering=all_steering or None,
+            )
+
+        steps_executed += 1
+        step_entry: dict[str, Any] = {
+            "step": step,
+            "ui_epoch": snap.ui_epoch,
+            "active_window": snap.active_window,
+            "action": "batch",
+            "lines": plan_lines,
+            "confidence": confidence,
+            "plan_ms": plan_ms,
+            "act_ms": act_ms,
+            "executed": True,
+            "results": outcome["results"][:6],
+        }
+
+        if outcome.get("visual_veto"):
+            lstc.add_failed_path(f"step {step} veto: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "VETO"})
+        else:
+            lstc.add_verified_fact(f"step {step}: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "OK"})
+
+        if cleaned_done_visual is not None:
+            vis_res = await _check_done_visual(cleaned_done_visual)
+            step_entry["done_check"] = vis_res
+            if _visual_check_passed(vis_res):
+                steps.append(step_entry)
+                return _finish(
+                    ok=True,
+                    status="done",
+                    action="done",
+                    reason="",
+                    steps=steps,
+                    steps_executed=steps_executed,
+                    done_verified=True,
+                    ui_epoch=snap.ui_epoch,
+                    active_window=snap.active_window,
+                    available=available,
+                    steering=all_steering or None,
+                )
+
+        if outcome.get("candid_blocked") is not None:
+            cb = outcome["candid_blocked"]
+            step_entry["candid_blocked"] = cb
+            lstc.add_failed_path(f"step {step} stagnated: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "STAGNATED", "blocked": True})
+            steps.append(step_entry)
+            return _finish(
+                ok=True,
+                status="stagnated",
+                action="escalate_cloud",
+                reason="candid_stagnation",
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=snap.ui_epoch,
+                active_window=snap.active_window,
+                available=available,
+                steering=all_steering or None,
+                candid_blocked=cb,
+            )
+
+        after_snap = await _get_snapshot()
+        last_ui_epoch = after_snap.ui_epoch
+        last_active_window = after_snap.active_window
+        candid_res = tracker.record_transition(
+            batch_sig,
+            before_state=snap.state_tuple(),
+            after_state=after_snap.state_tuple(),
+        )
+        step_entry["state_changed"] = bool(candid_res.get("state_changed", False))
+        if candid_res.get("blocked"):
+            step_entry["candid_blocked"] = candid_res
+            lstc.add_failed_path(f"step {step} stagnated: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "STAGNATED", "blocked": True})
+            steps.append(step_entry)
+            return _finish(
+                ok=True,
+                status="stagnated",
+                action="escalate_cloud",
+                reason="candid_stagnation",
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=False,
+                ui_epoch=after_snap.ui_epoch,
+                active_window=after_snap.active_window,
+                available=available,
+                steering=all_steering or None,
+                candid_blocked=candid_res,
+            )
+
+        steps.append(step_entry)
+        cached_snap = after_snap
+
+    if cleaned_done_visual is None:
+        return _finish(
+            ok=True,
+            status="completed_steps",
+            action="batch",
+            reason="",
+            steps=steps,
+            steps_executed=steps_executed,
+            done_verified=False,
+            ui_epoch=last_ui_epoch,
+            active_window=last_active_window,
+            available=True,
+            steering=all_steering or None,
+        )
+
+    return _finish(
+        ok=True,
+        status="max_steps",
+        action="escalate_cloud",
+        reason="max_steps_reached",
+        steps=steps,
+        steps_executed=steps_executed,
+        done_verified=False,
+        ui_epoch=last_ui_epoch,
+        active_window=last_active_window,
+        available=True,
+        steering=all_steering or None,
+    )

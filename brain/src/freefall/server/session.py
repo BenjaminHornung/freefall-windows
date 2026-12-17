@@ -2040,6 +2040,80 @@ class Session:
         self._microplanner = microplanner_from_env(url)
         return self._microplanner
 
+    async def _read_microplanner_state(
+        self,
+        *,
+        fresh: bool = False,
+        max_elements: int = 80,
+    ) -> dict:
+        """Capture live `(ui_epoch, active_window, a11y_tree)` formatted for Micro-Planner v4."""
+        ui_epoch = int(self._epoch_tracker.epoch)
+        try:
+            tree_res = await self.call(
+                "ui",
+                subop="tree",
+                fresh=bool(fresh),
+            )
+        except Exception:
+            tree_res = {"elements": [], "windows": []}
+        raw_elements = (
+            tree_res.get("elements")
+            if isinstance(tree_res, dict) and isinstance(tree_res.get("elements"), list)
+            else []
+        )
+        tree_windows = (
+            tree_res.get("windows")
+            if isinstance(tree_res, dict) and isinstance(tree_res.get("windows"), list)
+            else []
+        )
+
+        active_window = str(self._epoch_tracker.foreground_title or "").strip()
+        if not active_window and tree_windows:
+            focused_win = next(
+                (
+                    w
+                    for w in tree_windows
+                    if isinstance(w, dict)
+                    and w.get("focused")
+                    and str(w.get("title") or "").strip()
+                ),
+                None,
+            )
+            first_win = next(
+                (
+                    w
+                    for w in tree_windows
+                    if isinstance(w, dict) and str(w.get("title") or "").strip()
+                ),
+                None,
+            )
+            picked_win = focused_win or first_win
+            if picked_win is not None:
+                active_window = str(picked_win.get("title") or "").strip()
+        if not active_window:
+            active_window = str(
+                self.state.get("active_window")
+                or self.state.get("window")
+                or self.target_app
+                or ""
+            ).strip()
+
+        from .a11y_compressor import compress_a11y_tree
+
+        compressed = compress_a11y_tree(
+            raw_elements,
+            frame_w=None,
+            frame_h=None,
+            windows=tree_windows or None,
+            max_elements=max_elements,
+        )
+        a11y_text = _format_microplanner_a11y_tree(compressed)
+        return {
+            "ui_epoch": ui_epoch,
+            "active_window": active_window,
+            "a11y_tree": a11y_text,
+        }
+
     async def verify_visual_assertion(
         self, assertion: str, *, threshold: float | None = None
     ) -> dict:
@@ -3710,22 +3784,6 @@ class Session:
                 raise ValueError(f"unknown macro op {sub!r}")
             case "plan":
                 goal = str(args.get("goal") or "").strip()
-                if not goal:
-                    return {
-                        "ok": False,
-                        "action": "escalate_cloud",
-                        "reason": "missing goal",
-                        "executed": False,
-                    }
-                mp = self.microplanner()
-                if mp is None:
-                    return {
-                        "ok": False,
-                        "action": "escalate_cloud",
-                        "reason": "microplanner not configured (set FREEFALL_MICROPLANNER_URL or microplanner_url)",
-                        "available": False,
-                        "executed": False,
-                    }
                 raw_min_conf = args.get("min_confidence")
                 req_min_conf: float | None = None
                 if raw_min_conf is not None:
@@ -3742,67 +3800,51 @@ class Session:
                         raise ValueError("max_elements must be a positive integer")
                     max_elements = max(1, raw_max_elements)
 
-                ui_epoch = int(self._epoch_tracker.epoch)
-                try:
-                    tree_res = await self.call(
-                        "ui",
-                        subop="tree",
-                        fresh=bool(args.get("fresh", False)),
-                    )
-                except Exception:
-                    tree_res = {"elements": [], "windows": []}
-                raw_elements = (
-                    tree_res.get("elements")
-                    if isinstance(tree_res, dict) and isinstance(tree_res.get("elements"), list)
-                    else []
-                )
-                tree_windows = (
-                    tree_res.get("windows")
-                    if isinstance(tree_res, dict) and isinstance(tree_res.get("windows"), list)
-                    else []
-                )
+                if bool(args.get("loop", False)):
+                    from .local_loop import run_local_microplanner_loop
 
-                active_window = str(self._epoch_tracker.foreground_title or "").strip()
-                if not active_window and tree_windows:
-                    focused_win = next(
-                        (
-                            w
-                            for w in tree_windows
-                            if isinstance(w, dict)
-                            and w.get("focused")
-                            and str(w.get("title") or "").strip()
-                        ),
-                        None,
+                    raw_max_steps = args.get("max_steps")
+                    raw_stagnation_limit = args.get("stagnation_limit")
+                    raw_verify_inline = args.get("verify_inline")
+                    raw_fresh_tree = args.get("fresh_tree")
+                    if raw_fresh_tree is None:
+                        raw_fresh_tree = args.get("fresh")
+                    return await run_local_microplanner_loop(
+                        self,
+                        goal=goal,
+                        max_steps=5 if raw_max_steps is None else raw_max_steps,
+                        done_visual=args.get("done_visual"),
+                        min_confidence=req_min_conf,
+                        verify_inline=True if raw_verify_inline is None else bool(raw_verify_inline),
+                        stagnation_limit=2 if raw_stagnation_limit is None else raw_stagnation_limit,
+                        fresh_tree=True if raw_fresh_tree is None else bool(raw_fresh_tree),
+                        max_elements=max_elements,
                     )
-                    first_win = next(
-                        (
-                            w
-                            for w in tree_windows
-                            if isinstance(w, dict) and str(w.get("title") or "").strip()
-                        ),
-                        None,
-                    )
-                    picked_win = focused_win or first_win
-                    if picked_win is not None:
-                        active_window = str(picked_win.get("title") or "").strip()
-                if not active_window:
-                    active_window = str(
-                        self.state.get("active_window")
-                        or self.state.get("window")
-                        or self.target_app
-                        or ""
-                    ).strip()
 
-                from .a11y_compressor import compress_a11y_tree
+                if not goal:
+                    return {
+                        "ok": False,
+                        "action": "escalate_cloud",
+                        "reason": "missing goal",
+                        "executed": False,
+                    }
+                mp = self.microplanner()
+                if mp is None:
+                    return {
+                        "ok": False,
+                        "action": "escalate_cloud",
+                        "reason": "microplanner not configured (set FREEFALL_MICROPLANNER_URL or microplanner_url)",
+                        "available": False,
+                        "executed": False,
+                    }
 
-                compressed = compress_a11y_tree(
-                    raw_elements,
-                    frame_w=None,
-                    frame_h=None,
-                    windows=tree_windows or None,
+                snap = await self._read_microplanner_state(
+                    fresh=bool(args.get("fresh", False)),
                     max_elements=max_elements,
                 )
-                a11y_text = _format_microplanner_a11y_tree(compressed)
+                ui_epoch = snap["ui_epoch"]
+                active_window = snap["active_window"]
+                a11y_text = snap["a11y_tree"]
 
                 plan_kwargs: dict = {
                     "active_window": active_window,
