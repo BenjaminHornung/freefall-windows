@@ -533,6 +533,8 @@ class Session:
         self._pointer = None
         self._verifier = None
         self._verifier_init = False
+        self._microplanner = None
+        self._microplanner_init = False
         self._cdp = None
         self._workspace_manager = None
         self._voice_mode = getattr(cfg, "voice_mode", "off") or "off"
@@ -1970,6 +1972,19 @@ class Session:
         self._verifier = verifier_from_env(url)
         return self._verifier
 
+    def microplanner(self):
+        """Return the optional local LFM3-1.7B text micro-planner if configured."""
+        if self._microplanner_init:
+            return self._microplanner
+        self._microplanner_init = True
+        url = str(getattr(self.cfg, "microplanner_url", "") or "").strip()
+        if not url:
+            return None
+        from .microplanner import microplanner_from_env
+
+        self._microplanner = microplanner_from_env(url)
+        return self._microplanner
+
     async def verify_visual_assertion(
         self, assertion: str, *, threshold: float | None = None
     ) -> dict:
@@ -2570,6 +2585,9 @@ class Session:
         if self._verifier is not None and hasattr(self._verifier, "close"):
             await self._verifier.close()
             self._verifier = None
+        if self._microplanner is not None and hasattr(self._microplanner, "close"):
+            await self._microplanner.close()
+            self._microplanner = None
         await self._close_workspace()
         if self.capture:
             self.capture.stop()

@@ -77,6 +77,14 @@ def _quant_from_gguf_path(path: Path) -> str:
         if quant in name:
             return quant
     return GGUF_QUANTIZE
+
+
+def _model_label_for_path(path: Path, quant: str) -> str:
+    """Return a descriptive model label reflecting custom Holo v2 GRPO vs Deixis GGUF."""
+    name = path.name.lower()
+    if "grounder-v2-grpo" in name:
+        return f"holo-3.1-0.8b-v2-grpo-{quant}"
+    return f"deixis-0.8b-{quant}"
 HOST = "127.0.0.1"
 HEALTH_PATH = "/health"
 CHAT_PATH = "/v1/chat/completions"
@@ -113,6 +121,9 @@ IMAGE_MIN_TOKENS_VARIABLE = "FREEFALL_DEIXIS_IMAGE_MIN_TOKENS"
 WINDOWS_LLAMA_SERVER = Path(
     r"C:\IFI_SourceCode\Utils\llama-cpp-cuda\llama-server.exe"
 )
+WINDOWS_GROUNDER_V2_DIR = Path(r"C:\IFI_SourceCode\models\holo-3.1-0.8b-v2")
+WINDOWS_GROUNDER_V2_MODEL = WINDOWS_GROUNDER_V2_DIR / "grounder-v2-grpo-resume-Q8_0.gguf"
+WINDOWS_GROUNDER_V2_MMPROJ = WINDOWS_GROUNDER_V2_DIR / "mmproj-F16.gguf"
 WINDOWS_DEIXIS_DIR = Path(r"C:\IFI_SourceCode\models\deixis-0.8b")
 WINDOWS_DEIXIS_MODEL_Q8 = WINDOWS_DEIXIS_DIR / "Deixis-0.8B-Q8_0.gguf"
 WINDOWS_DEIXIS_MODEL_Q6 = WINDOWS_DEIXIS_DIR / "Deixis-0.8B-Q6_K.gguf"
@@ -210,15 +221,15 @@ class DeixisPaths:
             llama_exe=resolve_llama_server(),
             model=resolve_gguf(
                 MODEL_VARIABLE,
-                WINDOWS_DEIXIS_MODEL_Q8,
-                "Deixis-0.8B GGUF",
-                fallbacks=(WINDOWS_DEIXIS_MODEL_Q6, WINDOWS_DEIXIS_MODEL),
+                WINDOWS_GROUNDER_V2_MODEL,
+                "Deixis/Holo-v2-GRPO 0.8B GGUF",
+                fallbacks=(WINDOWS_DEIXIS_MODEL_Q8, WINDOWS_DEIXIS_MODEL_Q6, WINDOWS_DEIXIS_MODEL),
             ),
             mmproj=resolve_gguf(
                 MMPROJ_VARIABLE,
-                WINDOWS_DEIXIS_MMPROJ_F16,
-                "Deixis-0.8B projector GGUF",
-                fallbacks=(WINDOWS_DEIXIS_MMPROJ,),
+                WINDOWS_GROUNDER_V2_MMPROJ,
+                "Deixis/Holo-v2-GRPO 0.8B projector GGUF",
+                fallbacks=(WINDOWS_DEIXIS_MMPROJ_F16, WINDOWS_DEIXIS_MMPROJ),
             ),
         )
 
@@ -288,15 +299,15 @@ def deixis_assets_available() -> tuple[bool, str]:
         resolve_llama_server()
         resolve_gguf(
             MODEL_VARIABLE,
-            WINDOWS_DEIXIS_MODEL_Q8,
-            "Deixis GGUF model",
-            fallbacks=(WINDOWS_DEIXIS_MODEL_Q6, WINDOWS_DEIXIS_MODEL),
+            WINDOWS_GROUNDER_V2_MODEL,
+            "Deixis/Holo-v2-GRPO GGUF model",
+            fallbacks=(WINDOWS_DEIXIS_MODEL_Q8, WINDOWS_DEIXIS_MODEL_Q6, WINDOWS_DEIXIS_MODEL),
         )
         resolve_gguf(
             MMPROJ_VARIABLE,
-            WINDOWS_DEIXIS_MMPROJ_F16,
-            "Deixis mmproj GGUF",
-            fallbacks=(WINDOWS_DEIXIS_MMPROJ,),
+            WINDOWS_GROUNDER_V2_MMPROJ,
+            "Deixis/Holo-v2-GRPO mmproj GGUF",
+            fallbacks=(WINDOWS_DEIXIS_MMPROJ_F16, WINDOWS_DEIXIS_MMPROJ),
         )
     except DeixisUnavailableError as error:
         return False, str(error)
@@ -858,7 +869,7 @@ class DeixisRunner:
         self.model_label = (
             GUI_OWL_MODEL_LABEL
             if self.model_name == GUI_OWL_MODEL
-            else f"deixis-0.8b-{self.quantize}"
+            else _model_label_for_path(self.paths.model, self.quantize)
         )
         self.device = str(device)
         self.llama_device = (

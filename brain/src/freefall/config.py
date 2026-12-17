@@ -63,6 +63,7 @@ FREEFALL_ENVS = {
     "FREEFALL_DEEPSEEK_THINKING": "deepseek_thinking",
     "FREEFALL_KEEP_AWAKE": "keep_awake",
     "FREEFALL_VERIFIER_URL": "verifier_url",
+    "FREEFALL_MICROPLANNER_URL": "microplanner_url",
 }
 
 # Security-sensitive keys a project-local ./freefall.toml must never control:
@@ -88,6 +89,7 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "ground_fallback",
         "ground_verify_change",
         "verifier_url",
+        "microplanner_url",
         "confirmations",
         "approval_mode",
         # Voice can launch subscription CLIs and shell hooks. A cloned repo's
@@ -208,6 +210,8 @@ class Config:
     dexter_allow_cleartext: bool = False
     # Optional local LiquidAI d1-2B visual verifier (e.g. Intel Arc Vulkan1 llama-server).
     verifier_url: str = ""
+    # Optional local LFM3-1.7B text-only micro-planner (e.g. Intel Arc Vulkan1 llama-server + GBNF).
+    microplanner_url: str = ""
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"
