@@ -2,11 +2,11 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use freefall_app::overlay::OverlayManager;
+use freefall_app::overlay::{state_from_label, OverlayBuddyState, OverlayManager};
 use freefall_app::{
-    find_freefall_brain_executable, is_headless_drive_border_active, read_all_credential_statuses,
-    run_client_session_with_drive_options, SessionDriveOptions, SessionRunConfig, UiBridgeEvent,
-    UiCommand,
+    find_freefall_brain_executable, read_all_credential_statuses,
+    run_client_session_with_drive_options, DriveVisualState, SessionDriveOptions, SessionRunConfig,
+    UiBridgeEvent, UiCommand,
 };
 use freefall_core::frame_gate::FrameGate;
 use freefall_core::activity::ActivityGate;
@@ -29,7 +29,7 @@ fn print_help() {
          \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72] [--width W --height H] [--max-edge M]\n\
          \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT]\n\n\
          ENV (connect):\n\
-         \tFREEFALL_NO_OVERLAY=1       Disable Canopy-Orange Drive screen border overlay\n\
+         \tFREEFALL_NO_OVERLAY=1       Disable Drive HUD, Canopy-Orange border and Drop cursor overlay\n\
          \tFREEFALL_NO_DRIVE_PROMPT=1  Skip pre-Drive confirmation dialog (for CI/benchmarks)"
     );
 }
@@ -335,10 +335,10 @@ fn parse_connect_args(
 async fn run_connect(args: &[String]) -> Result<()> {
     let cli_cfg = parse_connect_args(args, |key| std::env::var(key).ok())?;
     let overlay = if cli_cfg.overlay_enabled() {
-        match OverlayManager::new_border_only(true) {
+        match OverlayManager::new(true) {
             Ok(ov) => Some(ov),
             Err(err) => {
-                eprintln!("warning: drive border overlay unavailable: {err:#}");
+                eprintln!("warning: drive overlay unavailable: {err:#}");
                 None
             }
         }
@@ -346,8 +346,10 @@ async fn run_connect(args: &[String]) -> Result<()> {
         None
     };
 
+    let drive_consent = cli_cfg.drive_consent;
+    let prompt_before_drive = cli_cfg.drive_prompt_enabled();
     let drive_opts = SessionDriveOptions {
-        prompt_before_drive: cli_cfg.drive_prompt_enabled(),
+        prompt_before_drive,
         ..SessionDriveOptions::default()
     };
     let cfg = SessionRunConfig {
@@ -367,26 +369,77 @@ async fn run_connect(args: &[String]) -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
     let logger = tokio::spawn(async move {
+        let mut drive_visual = DriveVisualState::new(prompt_before_drive);
+        let mut last_drive_active = false;
+        let sync_drive_visuals =
+            |overlay: &Option<OverlayManager>, last: &mut bool, active: bool| {
+                if *last != active {
+                    *last = active;
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.set_drive_border(active);
+                        ov.set_drive_cursor_pinned(active);
+                    }
+                }
+            };
+
         while let Some(ev) = ui_rx.recv().await {
             match ev {
                 UiBridgeEvent::Connected { session_id, provider } => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.set_status("Listening", OverlayBuddyState::Listening);
+                    }
+                    if drive_consent {
+                        let active = drive_visual.on_connected();
+                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                    }
                     println!("connected: session={session_id} provider={provider}");
                 }
                 UiBridgeEvent::Label(l) => {
                     if let Some(ov) = overlay.as_ref() {
-                        ov.set_drive_border(is_headless_drive_border_active(&l));
+                        ov.set_status(&l, state_from_label(&l));
+                    }
+                    if drive_consent {
+                        let active = drive_visual.on_label(&l);
+                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
                     }
                     println!("label: {l}");
                 }
-                UiBridgeEvent::Say(t) => println!("say: {t}"),
+                UiBridgeEvent::Say(t) => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.set_speech(&t, 4200);
+                    }
+                    println!("say: {t}");
+                }
                 UiBridgeEvent::InkRect { rect, ttl_ms } => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.show_ink_rect(rect, ttl_ms);
+                    }
                     println!("ink.draw: rect={rect:?} ttl={ttl_ms}ms");
                 }
-                UiBridgeEvent::GhostCursor { .. }
-                | UiBridgeEvent::GhostClick { .. }
-                | UiBridgeEvent::Metrics(_)
-                | UiBridgeEvent::WorkspaceStatus(_)
-                | UiBridgeEvent::VoiceState { .. } => {}
+                UiBridgeEvent::GhostCursor { x, y, ttl_ms } => {
+                    if drive_consent {
+                        let active = drive_visual.on_pointer_activity();
+                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                    }
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.move_cursor(x, y, ttl_ms);
+                    }
+                }
+                UiBridgeEvent::GhostClick { x, y } => {
+                    if drive_consent {
+                        let active = drive_visual.on_pointer_activity();
+                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                    }
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.trigger_click(x, y);
+                    }
+                }
+                UiBridgeEvent::Metrics(metrics) => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.set_metrics(&metrics);
+                    }
+                }
+                UiBridgeEvent::WorkspaceStatus(_) | UiBridgeEvent::VoiceState { .. } => {}
                 UiBridgeEvent::Confirm(c) => {
                     println!("confirm.request ({}): {} -> auto-denying in headless mode", c.confirm_id, c.summary);
                     let _ = cmd_tx.send(UiCommand::ConfirmReply {
@@ -396,16 +449,27 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 }
                 UiBridgeEvent::Log(msg) => {
                     if msg.starts_with("Interrupt:") {
+                        let active = drive_visual.on_log(&msg);
+                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
                         if let Some(ov) = overlay.as_ref() {
-                            ov.set_drive_border(false);
+                            ov.set_status("Paused", OverlayBuddyState::Idle);
                         }
                     }
                     println!("{msg}");
                 }
-                UiBridgeEvent::Error(e) => eprintln!("error: {e}"),
-                UiBridgeEvent::Disconnected => {
+                UiBridgeEvent::Error(e) => {
+                    let active = drive_visual.on_error();
+                    sync_drive_visuals(&overlay, &mut last_drive_active, active);
                     if let Some(ov) = overlay.as_ref() {
-                        ov.set_drive_border(false);
+                        ov.set_status("Error", OverlayBuddyState::Error);
+                    }
+                    eprintln!("error: {e}");
+                }
+                UiBridgeEvent::Disconnected => {
+                    let active = drive_visual.on_disconnected();
+                    sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.set_status("Paused", OverlayBuddyState::Idle);
                     }
                     break;
                 }
@@ -413,6 +477,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
         }
         if let Some(ov) = overlay.as_ref() {
             ov.set_drive_border(false);
+            ov.set_drive_cursor_pinned(false);
         }
         drop(overlay);
     });

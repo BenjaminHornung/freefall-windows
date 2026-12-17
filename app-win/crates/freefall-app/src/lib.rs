@@ -1,3 +1,4 @@
+pub mod drive_dialog;
 pub mod hotkey;
 pub mod mic;
 pub mod overlay;

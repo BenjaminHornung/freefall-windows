@@ -867,7 +867,7 @@ class WireSink(Executor):
         if point := target(cmd, frame):
             item["target"] = point
         await s.label("Working")
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        reply = await s.request(s.cmd_id, "computer.commands", 60, cmds=[item])
         if not reply or reply.get("ok") is not True:
             raw_error = str((reply or {}).get("error") or "no acknowledgement")
             return self._error_result(cmd, raw_error)

@@ -392,6 +392,17 @@ impl OverlayAnimator {
         (now_ms < cursor.expires_ms).then(|| cursor.position_at(now_ms))
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn has_active_trail_or_ripples(&self, now_ms: u64) -> bool {
+        self.trail
+            .iter()
+            .any(|point| now_ms.saturating_sub(point.at_ms) < TRAIL_FADE_MS)
+            || self
+                .ripples
+                .iter()
+                .any(|ripple| now_ms.saturating_sub(ripple.start_ms) < RIPPLE_DURATION_MS)
+    }
+
     pub fn status_label(&self) -> &str {
         &self.status_label
     }
@@ -463,10 +474,49 @@ fn cursor_sprite_origin(cursor_x: f32, cursor_y: f32, sprite_size: u32) -> (i32,
     )
 }
 
+fn pinned_cursor_visual_state(state: OverlayBuddyState) -> OverlayBuddyState {
+    match state {
+        OverlayBuddyState::Thinking => OverlayBuddyState::Thinking,
+        _ => OverlayBuddyState::Acting,
+    }
+}
+
+fn resolve_effective_cursor(
+    animator: &OverlayAnimator,
+    now_ms: u64,
+    pinned_pos: Option<(i32, i32)>,
+) -> Option<((f32, f32), OverlayBuddyState, bool)> {
+    if let Some(pos) = animator.cursor_position(now_ms) {
+        Some((pos, animator.buddy_state(), false))
+    } else if let Some((px, py)) = pinned_pos {
+        Some((
+            (px as f32, py as f32),
+            pinned_cursor_visual_state(animator.buddy_state()),
+            true,
+        ))
+    } else {
+        None
+    }
+}
+
 fn compute_effect_bounds(
     animator: &OverlayAnimator,
     now_ms: u64,
     sprite_size: u32,
+) -> Option<[i32; 4]> {
+    compute_effect_bounds_with_cursor(
+        animator,
+        now_ms,
+        sprite_size,
+        animator.cursor_position(now_ms),
+    )
+}
+
+fn compute_effect_bounds_with_cursor(
+    animator: &OverlayAnimator,
+    now_ms: u64,
+    sprite_size: u32,
+    cursor_pos: Option<(f32, f32)>,
 ) -> Option<[i32; 4]> {
     let mut min_x = i64::MAX;
     let mut min_y = i64::MAX;
@@ -479,7 +529,7 @@ fn compute_effect_bounds(
         max_y = max_y.max(y1);
     };
 
-    if let Some((cx, cy)) = animator.cursor_position(now_ms) {
+    if let Some((cx, cy)) = cursor_pos {
         let (ox, oy) = cursor_sprite_origin(cx, cy, sprite_size);
         let size = sprite_size as i64;
         include(ox as i64, oy as i64, ox as i64 + size, oy as i64 + size);
@@ -1205,9 +1255,9 @@ mod platform {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-        SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, TranslateMessage,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+        GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SetTimer, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, TranslateMessage,
         UpdateLayeredWindow, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE,
         SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
         WM_APP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -1215,11 +1265,11 @@ mod platform {
     };
 
     use super::{
-        animation_phase, animation_phase_step, composite_bgra, compute_effect_bounds,
+        animation_phase, animation_phase_step, composite_bgra, compute_effect_bounds_with_cursor,
         cursor_sprite_origin, ink_accent_for_state, mix_rgb, place_hud_top_right,
-        render_drop_cursor_bgra, render_ink_rect_bgra, render_ripple_and_trail_bgra, state_color,
-        Canvas, OverlayAnimator, OverlayBuddyState, CANOPY_ORANGE, CUTAWAY_RED, HUD_BACKDROP,
-        SKY_BLUE,
+        render_drop_cursor_bgra, render_ink_rect_bgra, render_ripple_and_trail_bgra,
+        resolve_effective_cursor, state_color, Canvas, OverlayAnimator, OverlayBuddyState,
+        CANOPY_ORANGE, CUTAWAY_RED, HUD_BACKDROP, SKY_BLUE,
     };
 
     const WM_APP_WAKE: u32 = WM_APP + 51;
@@ -1227,6 +1277,7 @@ mod platform {
     const WM_APP_SHUTDOWN: u32 = WM_APP + 53;
     const WM_APP_DRIVE_BORDER: u32 = WM_APP + 54;
     const WM_APP_PAUSED: u32 = WM_APP + 55;
+    const WM_APP_DRIVE_CURSOR_PINNED: u32 = WM_APP + 56;
     const DRIVE_BORDER_THICKNESS: i32 = 7;
     const TIMER_ANIM_ID: usize = 1;
     const TIMER_INTERVAL_MS: u32 = 16;
@@ -1250,6 +1301,7 @@ mod platform {
         shutdown: AtomicBool,
         hud_hwnd: AtomicIsize,
         paused: AtomicBool,
+        drive_cursor_pinned: AtomicBool,
         border_only: bool,
         refresh_count: std::sync::atomic::AtomicU64,
     }
@@ -1262,6 +1314,7 @@ mod platform {
                 shutdown: AtomicBool::new(false),
                 hud_hwnd: AtomicIsize::new(0),
                 paused: AtomicBool::new(paused),
+                drive_cursor_pinned: AtomicBool::new(false),
                 border_only,
                 refresh_count: std::sync::atomic::AtomicU64::new(0),
             }
@@ -1319,6 +1372,8 @@ mod platform {
         ink_hwnd: HWND,
         drive_border_hwnds: Vec<HWND>,
         drive_border_active: bool,
+        drive_cursor_pinned: bool,
+        last_pinned_effect_key: Option<(i32, i32, OverlayBuddyState, u8)>,
         timer_active: bool,
         hud_visible: bool,
         effect_visible: bool,
@@ -1363,7 +1418,7 @@ mod platform {
                 tracing::warn!("freefall overlay HUD render failed: {err:#}");
             }
 
-            let should_run = animating || self.demo.is_some();
+            let should_run = animating || self.demo.is_some() || self.drive_cursor_pinned;
             if should_run && !self.timer_active {
                 let timer_id =
                     unsafe { SetTimer(self.hud_hwnd, TIMER_ANIM_ID, TIMER_INTERVAL_MS, None) };
@@ -1409,10 +1464,38 @@ mod platform {
             }
         }
 
+        fn set_drive_cursor_pinned(&mut self, pinned: bool) {
+            if self.shared.border_only {
+                return;
+            }
+            self.shared
+                .drive_cursor_pinned
+                .store(pinned, Ordering::Release);
+            if self.drive_cursor_pinned == pinned {
+                return;
+            }
+            self.drive_cursor_pinned = pinned;
+            self.last_pinned_effect_key = None;
+            if let Err(err) = self.refresh() {
+                tracing::warn!("freefall overlay pinned cursor refresh failed: {err:#}");
+            }
+        }
+
         fn render_effects(&mut self, snapshot: &OverlayAnimator, now_ms: u64) -> Result<()> {
-            let Some([bx, by, bw, bh]) =
-                compute_effect_bounds(snapshot, now_ms, CURSOR_SPRITE_SIZE)
-            else {
+            let pinned_pos = if self.drive_cursor_pinned && !snapshot.is_cursor_visible(now_ms) {
+                let mut pt = POINT::default();
+                unsafe { GetCursorPos(&mut pt).is_ok() }.then_some((pt.x, pt.y))
+            } else {
+                None
+            };
+            let effective_cursor = resolve_effective_cursor(snapshot, now_ms, pinned_pos);
+            let cursor_pos = effective_cursor.map(|(pos, _, _)| pos);
+            let Some([bx, by, bw, bh]) = compute_effect_bounds_with_cursor(
+                snapshot,
+                now_ms,
+                CURSOR_SPRITE_SIZE,
+                cursor_pos,
+            ) else {
                 self.hide_effect_window();
                 return Ok(());
             };
@@ -1421,15 +1504,29 @@ mod platform {
                 return Ok(());
             }
 
+            let only_pinned = matches!(effective_cursor, Some((_, _, true)))
+                && !snapshot.has_active_trail_or_ripples(now_ms);
+            if only_pinned {
+                if let Some(((cx, cy), vis_state, true)) = effective_cursor {
+                    let phase_step = animation_phase_step(vis_state, now_ms);
+                    let key = (cx.round() as i32, cy.round() as i32, vis_state, phase_step);
+                    if self.effect_visible && self.last_pinned_effect_key == Some(key) {
+                        return Ok(());
+                    }
+                    self.last_pinned_effect_key = Some(key);
+                }
+            } else {
+                self.last_pinned_effect_key = None;
+            }
+
             let width = bw as u32;
             let height = bh as u32;
             let mut pixels = render_ripple_and_trail_bgra(width, height, bx, by, snapshot, now_ms);
 
-            if let Some((cx, cy)) = snapshot.cursor_position(now_ms) {
+            if let Some(((cx, cy), vis_state, _)) = effective_cursor {
                 let (ox, oy) = cursor_sprite_origin(cx, cy, CURSOR_SPRITE_SIZE);
-                let phase = animation_phase(snapshot.buddy_state(), now_ms);
-                let sprite =
-                    render_drop_cursor_bgra(CURSOR_SPRITE_SIZE, snapshot.buddy_state(), phase);
+                let phase = animation_phase(vis_state, now_ms);
+                let sprite = render_drop_cursor_bgra(CURSOR_SPRITE_SIZE, vis_state, phase);
                 composite_bgra(
                     &mut pixels,
                     width,
@@ -1509,6 +1606,7 @@ mod platform {
         }
 
         fn hide_effect_window(&mut self) {
+            self.last_pinned_effect_key = None;
             if self.effect_visible {
                 unsafe {
                     let _ = ShowWindow(self.effect_hwnd, SW_HIDE);
@@ -1714,6 +1812,11 @@ mod platform {
         fn shutdown_windows(&mut self) {
             self.clear_drive_borders();
             self.drive_border_active = false;
+            self.drive_cursor_pinned = false;
+            self.last_pinned_effect_key = None;
+            self.shared
+                .drive_cursor_pinned
+                .store(false, Ordering::Release);
             unsafe {
                 if self.timer_active {
                     let _ = KillTimer(self.hud_hwnd, TIMER_ANIM_ID);
@@ -2384,6 +2487,8 @@ mod platform {
             ink_hwnd,
             drive_border_hwnds: Vec::new(),
             drive_border_active: false,
+            drive_cursor_pinned: false,
+            last_pinned_effect_key: None,
             timer_active: false,
             hud_visible: false,
             effect_visible: false,
@@ -2445,6 +2550,11 @@ mod platform {
             WM_APP_PAUSED => {
                 let paused = wparam.0 != 0;
                 let _ = with_thread_ui(|ui| ui.set_paused(paused));
+                LRESULT(0)
+            }
+            WM_APP_DRIVE_CURSOR_PINNED => {
+                let pinned = wparam.0 != 0;
+                let _ = with_thread_ui(|ui| ui.set_drive_cursor_pinned(pinned));
                 LRESULT(0)
             }
             0x007E => {
@@ -2657,6 +2767,35 @@ mod platform {
             }
         }
 
+        /// Keeps the Canopy-Orange Freefall Drop cursor pinned at the live OS mouse
+        /// pointer whenever no active `GhostCursor` flight is running. Ignored when
+        /// `border_only` is enabled so border-only hosts keep zero timer overhead.
+        pub fn set_drive_cursor_pinned(&self, pinned: bool) {
+            if !self.enabled || self.shared.border_only || self.shared.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            self.shared
+                .drive_cursor_pinned
+                .store(pinned, Ordering::Release);
+            let raw = self.shared.hud_hwnd.load(Ordering::SeqCst);
+            if raw == 0 {
+                return;
+            }
+            let hwnd = HWND(raw as usize as *mut c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_APP_DRIVE_CURSOR_PINNED,
+                    WPARAM(if pinned { 1 } else { 0 }),
+                    LPARAM(0),
+                );
+            }
+        }
+
+        pub fn is_drive_cursor_pinned(&self) -> bool {
+            self.shared.drive_cursor_pinned.load(Ordering::Acquire)
+        }
+
         /// Pauses every overlay render/timer while no hub session is connected
         /// or the interactive session is locked; resume repaints immediately.
         pub fn set_paused(&self, paused: bool) {
@@ -2860,6 +2999,7 @@ mod platform {
 
     struct StubState {
         animator: OverlayAnimator,
+        drive_cursor_pinned: bool,
         shutdown: bool,
     }
 
@@ -2892,6 +3032,7 @@ mod platform {
                 clock: Instant::now(),
                 state: Mutex::new(StubState {
                     animator: OverlayAnimator::new(),
+                    drive_cursor_pinned: false,
                     shutdown: false,
                 }),
             })
@@ -2968,6 +3109,22 @@ mod platform {
         }
 
         pub fn set_drive_border(&self, _active: bool) {}
+
+        pub fn set_drive_cursor_pinned(&self, pinned: bool) {
+            if self.border_only {
+                return;
+            }
+            self.with_state(|stub, _| {
+                stub.drive_cursor_pinned = pinned;
+            });
+        }
+
+        pub fn is_drive_cursor_pinned(&self) -> bool {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .drive_cursor_pinned
+        }
 
         pub fn set_paused(&self, _paused: bool) {}
 
@@ -3384,5 +3541,52 @@ mod tests {
         dropped.move_cursor(24, 16, 300);
         dropped.play_demo();
         drop(dropped);
+    }
+
+    #[test]
+    fn pinned_drive_cursor_yields_to_active_flight_and_stays_canopy_orange_when_listening() {
+        let mut animator = OverlayAnimator::new();
+        animator.set_status("Listening".to_string(), OverlayBuddyState::Listening);
+
+        // No active flight -> pinned cursor renders in Canopy-Orange (Acting state), not Listening blue.
+        let resolved = resolve_effective_cursor(&animator, 100, Some((320, 240)));
+        assert_eq!(resolved, Some(((320.0, 240.0), OverlayBuddyState::Acting, true)));
+        assert_eq!(state_color(resolved.unwrap().1), CANOPY_ORANGE);
+
+        // While Thinking -> pinned cursor preserves Thinking shimmer (also Canopy-Orange).
+        animator.set_status("Thinking".to_string(), OverlayBuddyState::Thinking);
+        let thinking = resolve_effective_cursor(&animator, 100, Some((320, 240)));
+        assert_eq!(thinking, Some(((320.0, 240.0), OverlayBuddyState::Thinking, true)));
+
+        // Active GhostCursor flight overrides pinned cursor until it expires.
+        animator.set_status("Acting".to_string(), OverlayBuddyState::Acting);
+        animator.move_cursor(500, 400, 200, 100);
+        let during_flight = resolve_effective_cursor(&animator, 150, Some((320, 240)));
+        assert_eq!(during_flight, Some(((500.0, 400.0), OverlayBuddyState::Acting, false)));
+
+        // Once the flight expires, pinned cursor seamlessly takes over again.
+        let after_flight = resolve_effective_cursor(&animator, 350, Some((320, 240)));
+        assert_eq!(after_flight, Some(((320.0, 240.0), OverlayBuddyState::Acting, true)));
+
+        // Unpinned -> nothing rendered when no flight is active.
+        assert_eq!(resolve_effective_cursor(&animator, 350, None), None);
+    }
+
+    #[test]
+    fn drive_cursor_pinning_toggles_cleanly_and_is_ignored_in_border_only_mode() {
+        let border_only = OverlayManager::new_border_only(true).expect("border-only manager");
+        border_only.set_drive_cursor_pinned(true);
+        assert!(!border_only.is_drive_cursor_pinned());
+        border_only.shutdown();
+
+        let full = OverlayManager::new(true).expect("full overlay manager");
+        assert!(!full.is_drive_cursor_pinned());
+        full.set_drive_cursor_pinned(true);
+        assert!(full.is_drive_cursor_pinned());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        full.set_drive_cursor_pinned(false);
+        assert!(!full.is_drive_cursor_pinned());
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        full.shutdown();
     }
 }

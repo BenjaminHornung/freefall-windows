@@ -302,38 +302,97 @@ pub fn is_headless_drive_border_active(label: &str) -> bool {
     ACTIVE.iter().any(|needle| normalized.contains(needle))
 }
 
-/// Shows the native top-most Windows confirmation dialog before headless Drive
-/// mode takes control of mouse and keyboard. Always invoke via `spawn_blocking`.
-#[cfg(windows)]
-pub fn show_pre_drive_confirmation_dialog() -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
-    };
-
-    const TITLE: &str = "Freefall Drive-Modus";
-    const MESSAGE: &str = "Freefall übernimmt jetzt Maus und Tastatur.\n\
-        Bitte Maus und Tastatur während des orangen Rahmens nicht bewegen.\n\n\
-        OK = Starten  |  Abbrechen = Pausieren";
-
-    let title_wide: Vec<u16> = TITLE.encode_utf16().chain(std::iter::once(0)).collect();
-    let msg_wide: Vec<u16> = MESSAGE.encode_utf16().chain(std::iter::once(0)).collect();
-    let flags = MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND;
-    let choice = unsafe {
-        MessageBoxW(
-            HWND::default(),
-            PCWSTR(msg_wide.as_ptr()),
-            PCWSTR(title_wide.as_ptr()),
-            flags,
-        )
-    };
-    choice == IDOK
+/// Sticky state machine for headless Drive visual indicators (continuous
+/// Canopy-Orange screen border + pinned Freefall Drop cursor).
+///
+/// Once Drive control is approved and active, `drive_active` stays continuously
+/// ON across inter-batch `"Listening"` / `"Thinking"` labels until an explicit
+/// pause, wait, stop, error, disconnect or interrupt hands control back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveVisualState {
+    prompt_before_drive: bool,
+    drive_active: bool,
 }
 
-#[cfg(not(windows))]
+impl DriveVisualState {
+    pub fn new(prompt_before_drive: bool) -> Self {
+        Self {
+            prompt_before_drive,
+            drive_active: false,
+        }
+    }
+
+    pub fn is_drive_active(&self) -> bool {
+        self.drive_active
+    }
+
+    /// Called once the session connects. When pre-Drive prompting is disabled,
+    /// Drive indicators turn ON immediately; otherwise they stay OFF until
+    /// Drive is approved.
+    pub fn on_connected(&mut self) -> bool {
+        if !self.prompt_before_drive {
+            self.drive_active = true;
+        }
+        self.drive_active
+    }
+
+    /// Updates active visual state from a session status label.
+    pub fn on_label(&mut self, label: &str) -> bool {
+        let normalized = label.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return self.drive_active;
+        }
+        const DEACTIVATE: &[&str] = &[
+            "paused",
+            "waiting",
+            "stopped",
+            "error",
+            "failed",
+            "disconnected",
+            "offline",
+            "hold",
+            "confirm",
+        ];
+        if DEACTIVATE.iter().any(|needle| normalized.contains(needle)) {
+            self.drive_active = false;
+            return false;
+        }
+        if is_headless_drive_border_active(&normalized) {
+            self.drive_active = true;
+        }
+        self.drive_active
+    }
+
+    /// Pointer feedback (`GhostCursor` / `GhostClick`) proves live Drive control.
+    pub fn on_pointer_activity(&mut self) -> bool {
+        self.drive_active = true;
+        true
+    }
+
+    /// Interrupt logs immediately hand control back to the user.
+    pub fn on_log(&mut self, message: &str) -> bool {
+        if message.starts_with("Interrupt:") {
+            self.drive_active = false;
+        }
+        self.drive_active
+    }
+
+    pub fn on_error(&mut self) -> bool {
+        self.drive_active = false;
+        false
+    }
+
+    pub fn on_disconnected(&mut self) -> bool {
+        self.drive_active = false;
+        false
+    }
+}
+
+/// Shows the native top-most Windows 11 Dark Fluent confirmation dialog before
+/// headless Drive mode takes control of mouse and keyboard. Always invoke via
+/// `spawn_blocking`.
 pub fn show_pre_drive_confirmation_dialog() -> bool {
-    true
+    crate::drive_dialog::show_pre_drive_confirmation_dialog()
 }
 
 #[derive(Debug, Clone)]
@@ -4444,6 +4503,42 @@ mod headless_drive_ux_tests {
         let aborted_esc =
             wait_drive_prompt_grace(Instant::now() + Duration::from_millis(200), &mut rx).await;
         assert!(aborted_esc, "Escape during grace must abort immediately");
+    }
+
+    #[test]
+    fn drive_visual_state_stays_continuous_between_batches_and_clears_on_pause_or_interrupt() {
+        // With pre-drive prompt enabled: border/cursor stay OFF on connect & while waiting.
+        let mut prompted = DriveVisualState::new(true);
+        assert!(!prompted.on_connected());
+        assert!(!prompted.on_label("Listening"));
+        assert!(!prompted.on_label("Waiting for you"));
+
+        // Approving Drive activates continuous indicators, which survive inter-batch Listening/Thinking.
+        assert!(prompted.on_label("Acting"));
+        assert!(prompted.on_label("Listening"));
+        assert!(prompted.on_label("Thinking"));
+        assert!(prompted.is_drive_active());
+
+        // Interrupt immediately turns indicators OFF and they stay OFF on Listening until re-approved.
+        assert!(!prompted.on_log("Interrupt: user-input"));
+        assert!(!prompted.on_label("Listening"));
+
+        // Pointer feedback activates again; Paused/Waiting/Stopped/Error/Disconnected all clear it.
+        for stop_label in ["Paused", "Waiting for you", "Stopped", "Error", "Disconnected"] {
+            assert!(prompted.on_pointer_activity());
+            assert!(
+                !prompted.on_label(stop_label),
+                "label {stop_label:?} must turn Drive visuals OFF"
+            );
+        }
+
+        // Without pre-drive prompt: activates immediately on connect and clears on disconnect/error.
+        let mut immediate = DriveVisualState::new(false);
+        assert!(immediate.on_connected());
+        assert!(immediate.on_label("Listening"));
+        assert!(!immediate.on_error());
+        assert!(immediate.on_label("Working"));
+        assert!(!immediate.on_disconnected());
     }
 }
 
