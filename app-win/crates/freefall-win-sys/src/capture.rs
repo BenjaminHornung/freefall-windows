@@ -152,6 +152,24 @@ pub fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
     }
 }
 
+/// Fast O(1)-capped check that samples evenly spaced 4-channel pixels across
+/// the buffer and returns `true` when all sampled RGB channels are zero.
+/// Used to reject all-black `PrintWindow` frames on UWP/WinUI3/DirectComposition
+/// windows so capture cleanly falls through to DXGI/GDI.
+pub fn is_frame_all_black(pixels: &[u8]) -> bool {
+    let pixel_count = pixels.len() / 4;
+    if pixel_count == 0 {
+        return true;
+    }
+    let stride = (pixel_count / 256).max(1);
+    for px in pixels.chunks_exact(4).step_by(stride) {
+        if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct WinCapturer {
     quality: u8,
     max_edge: Option<u32>,
@@ -221,6 +239,9 @@ impl WinCapturer {
         #[cfg(windows)]
         {
             use windows::Win32::Foundation::{HWND, RECT};
+            use windows::Win32::Graphics::Dwm::{
+                DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+            };
             use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
 
             if hwnd == 0 {
@@ -232,7 +253,16 @@ impl WinCapturer {
                     anyhow::bail!("window handle is not valid");
                 }
                 let mut rect = RECT::default();
-                GetWindowRect(target, &mut rect)?;
+                let got_dwm = DwmGetWindowAttribute(
+                    target,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut rect as *mut RECT).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok();
+                if !got_dwm || rect.right <= rect.left || rect.bottom <= rect.top {
+                    GetWindowRect(target, &mut rect)?;
+                }
                 [
                     rect.left,
                     rect.top,
@@ -1019,11 +1049,13 @@ fn capture_hwnd_print_window_cached(
         if ok && !cache.bits.is_null() {
             let slice = std::slice::from_raw_parts(cache.bits as *const u8, byte_len);
             bgra = slice.to_vec();
-            if is_sampled_black_or_transparent(&bgra, width, height) {
+            if is_sampled_black_or_transparent(&bgra, width, height) || is_frame_all_black(&bgra) {
                 let ok_legacy = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
                 if ok_legacy {
                     let retry_slice = std::slice::from_raw_parts(cache.bits as *const u8, byte_len);
-                    if !is_sampled_black_or_transparent(retry_slice, width, height) {
+                    if !is_sampled_black_or_transparent(retry_slice, width, height)
+                        && !is_frame_all_black(retry_slice)
+                    {
                         bgra.copy_from_slice(retry_slice);
                         ok = true;
                     }
@@ -1032,6 +1064,10 @@ fn capture_hwnd_print_window_cached(
         }
         SelectObject(mem_dc, old);
         anyhow::ensure!(ok && !bgra.is_empty(), "PrintWindow failed for HWND {hwnd_id}");
+        anyhow::ensure!(
+            !is_frame_all_black(&bgra),
+            "PrintWindow returned an all-black frame for HWND {hwnd_id}"
+        );
 
         Ok(RawFrame {
             width,
@@ -1217,5 +1253,35 @@ mod tests {
         let mut px = vec![10, 20, 30, 0];
         bgra_to_rgba_in_place(&mut px);
         assert_eq!(px, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn is_frame_all_black_detects_black_and_non_black_frames() {
+        assert!(is_frame_all_black(&[]));
+        assert!(is_frame_all_black(&[0, 0, 0]));
+
+        // All-zero RGB with opaque alpha is still an all-black frame.
+        let mut black_opaque = vec![0u8; 64 * 48 * 4];
+        for px in black_opaque.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        assert!(is_frame_all_black(&black_opaque));
+
+        // Large 1920x1080 all-black frame.
+        let large_black = vec![0u8; 1920 * 1080 * 4];
+        assert!(is_frame_all_black(&large_black));
+
+        // Small frame with a single non-black pixel.
+        let mut small_lit = vec![0u8; 16 * 16 * 4];
+        small_lit[40] = 12;
+        assert!(!is_frame_all_black(&small_lit));
+
+        // Large frame with non-black content.
+        let mut large_lit = vec![0u8; 1920 * 1080 * 4];
+        for px in large_lit.chunks_exact_mut(4) {
+            px[1] = 20;
+            px[3] = 255;
+        }
+        assert!(!is_frame_all_black(&large_lit));
     }
 }
