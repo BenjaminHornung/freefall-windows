@@ -1,0 +1,394 @@
+"""EchoPath Compiled Workflow Replay (arXiv:2609.16635) + Terminator selector matching.
+
+Provides deterministic, zero-LLM-call replay of compiled UI workflow macros
+with strict precondition / UIA selector gating, immutable fixed control steps,
+bounded single-attempt local repair per failed step, and lifecycle governance
+(candidate -> verified after 2 clean passes; auto-quarantined after 2
+consecutive failures).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+LifecycleState = Literal["candidate", "verified", "quarantined"]
+
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+PROMOTE_AFTER_SUCCESSES = 2
+QUARANTINE_AFTER_CONSECUTIVE_FAILURES = 2
+
+
+@dataclass
+class WorkflowMacro:
+    """Compiled, parametrized UI workflow macro."""
+
+    macro_id: str
+    name: str
+    process_name: str
+    preconditions: dict[str, Any] = field(default_factory=dict)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    flexible_params: list[str] = field(default_factory=list)
+    lifecycle: LifecycleState = "candidate"
+    success_count: int = 0
+    failure_count: int = 0
+    consecutive_failures: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WorkflowMacro:
+        lifecycle = str(data.get("lifecycle", "candidate"))
+        if lifecycle not in ("candidate", "verified", "quarantined"):
+            lifecycle = "candidate"
+        return cls(
+            macro_id=str(data["macro_id"]),
+            name=str(data.get("name", data["macro_id"])),
+            process_name=str(data.get("process_name", "")),
+            preconditions=copy.deepcopy(dict(data.get("preconditions") or {})),
+            steps=copy.deepcopy(list(data.get("steps") or [])),
+            flexible_params=[str(p) for p in (data.get("flexible_params") or [])],
+            lifecycle=lifecycle,  # type: ignore[arg-type]
+            success_count=int(data.get("success_count", 0)),
+            failure_count=int(data.get("failure_count", 0)),
+            consecutive_failures=int(data.get("consecutive_failures", 0)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _selector_matches(required: Mapping[str, Any], element: Mapping[str, Any]) -> bool:
+    """Check Terminator-style UIA selector compatibility (role + name + automation_id)."""
+    req_role = str(required.get("role") or "").strip()
+    req_name = str(required.get("name") or "").strip()
+    req_aid = str(required.get("automation_id") or "").strip()
+
+    if req_role and str(element.get("role") or "").strip().lower() != req_role.lower():
+        return False
+    if req_name and str(element.get("name") or "").strip() != req_name:
+        return False
+    if req_aid and str(element.get("automation_id") or "").strip() != req_aid:
+        return False
+    return bool(req_role or req_name or req_aid)
+
+
+def _preconditions_match(
+    preconditions: Mapping[str, Any],
+    window_title: str,
+    ui_elements: Sequence[Mapping[str, Any]],
+) -> bool:
+    title = str(window_title or "")
+
+    substr = preconditions.get("window_title_substring")
+    if substr:
+        if str(substr).lower() not in title.lower():
+            return False
+
+    regex = preconditions.get("window_title_regex")
+    if regex:
+        if re.search(str(regex), title) is None:
+            return False
+
+    required_selectors = preconditions.get("required_selectors") or []
+    for req in required_selectors:
+        if not isinstance(req, Mapping):
+            return False
+        if not any(_selector_matches(req, elem) for elem in ui_elements):
+            return False
+
+    return True
+
+
+def _substitute_value(
+    value: Any,
+    params: Mapping[str, Any],
+    allowed: set[str],
+) -> Any:
+    if isinstance(value, str):
+        matches = _PLACEHOLDER_RE.findall(value)
+        for key in matches:
+            if key not in allowed:
+                raise ValueError(f"Placeholder {{{key}}} is not in flexible_params allowlist")
+            if key not in params:
+                raise ValueError(f"Missing required flexible parameter {key!r}")
+        if len(matches) == 1 and value == f"{{{matches[0]}}}":
+            return params[matches[0]]
+        return _PLACEHOLDER_RE.sub(lambda m: str(params[m.group(1)]), value)
+
+    if isinstance(value, list):
+        return [_substitute_value(item, params, allowed) for item in value]
+
+    if isinstance(value, dict):
+        return {k: _substitute_value(v, params, allowed) for k, v in value.items()}
+
+    return copy.deepcopy(value)
+
+
+def bind_params(
+    macro: WorkflowMacro,
+    params: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Bind ``params`` into ``macro.steps`` while enforcing ``flexible_params`` immutability.
+
+    - Only keys present in ``macro.flexible_params`` (or step-level
+      ``flexible_params``) may be supplied in ``params``.
+    - Fixed control steps (``step.get("fixed") is True``) cannot be mutated
+      and cannot accept parameter placeholders.
+    - Returns a deep-copied list of bound steps without mutating ``macro``.
+    """
+    supplied = dict(params or {})
+    macro_allowed = set(macro.flexible_params)
+
+    # Reject any supplied parameter that is not in the macro's flexible_params allowlist.
+    disallowed = set(supplied) - macro_allowed
+    if disallowed:
+        raise ValueError(
+            f"Parameters {sorted(disallowed)} are not in flexible_params allowlist"
+        )
+
+    bound_steps: list[dict[str, Any]] = []
+    for idx, raw_step in enumerate(macro.steps):
+        step = copy.deepcopy(raw_step)
+        is_fixed = bool(step.get("fixed", False))
+        step_allowed = set(step.get("flexible_params") or [])
+        if step_allowed and not step_allowed.issubset(macro_allowed):
+            raise ValueError(
+                f"Step {idx} flexible_params {sorted(step_allowed - macro_allowed)} "
+                "must be a subset of macro.flexible_params"
+            )
+        effective_allowed = step_allowed if step_allowed else macro_allowed
+
+        if is_fixed:
+            # Verify no placeholders exist in fixed control steps.
+            serialized = json.dumps(step, sort_keys=True)
+            found = _PLACEHOLDER_RE.findall(serialized)
+            if found:
+                raise ValueError(
+                    f"Fixed control step {idx} cannot contain mutable placeholders {found}"
+                )
+            bound_steps.append(step)
+            continue
+
+        bound_step: dict[str, Any] = {}
+        for key, val in step.items():
+            if key in ("action", "fixed", "flexible_params"):
+                # Control verb and metadata are never parameter-substituted.
+                bound_step[key] = copy.deepcopy(val)
+            else:
+                bound_step[key] = _substitute_value(val, supplied, effective_allowed)
+        bound_steps.append(bound_step)
+
+    return bound_steps
+
+
+def _step_succeeded(result: Any) -> bool:
+    if isinstance(result, Mapping):
+        return bool(result.get("ok", False))
+    return bool(result)
+
+
+class EchoPathStore:
+    """Atomic JSON-backed store for EchoPath compiled workflow macros."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._macros: dict[str, WorkflowMacro] = {}
+        if self.path.exists():
+            self._load()
+
+    def _load(self) -> None:
+        raw = self.path.read_text(encoding="utf-8")
+        if not raw.strip():
+            self._macros = {}
+            return
+        data = json.loads(raw)
+        items = data.get("macros", []) if isinstance(data, dict) else data
+        self._macros = {}
+        for item in items:
+            macro = WorkflowMacro.from_dict(item)
+            self._macros[macro.macro_id] = macro
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "macros": [m.to_dict() for m in self._macros.values()],
+        }
+        encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent),
+            prefix=f".{self.path.stem}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(encoded)
+            os.replace(tmp_name, self.path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def upsert(self, macro: WorkflowMacro) -> WorkflowMacro:
+        self._macros[macro.macro_id] = copy.deepcopy(macro)
+        self._save()
+        return self.get(macro.macro_id)  # type: ignore[return-value]
+
+    def get(self, macro_id: str) -> WorkflowMacro | None:
+        macro = self._macros.get(macro_id)
+        return copy.deepcopy(macro) if macro is not None else None
+
+    def list_macros(self) -> list[WorkflowMacro]:
+        return [copy.deepcopy(m) for m in self._macros.values()]
+
+    def match(
+        self,
+        process_name: str,
+        window_title: str,
+        ui_elements: Sequence[Mapping[str, Any]] = (),
+    ) -> list[WorkflowMacro]:
+        """Return non-quarantined macros passing process, title, and UIA selector gates."""
+        proc = str(process_name or "").strip().lower()
+        matches: list[WorkflowMacro] = []
+        for macro in self._macros.values():
+            if macro.lifecycle == "quarantined":
+                continue
+            if macro.process_name and macro.process_name.strip().lower() != proc:
+                continue
+            if not _preconditions_match(macro.preconditions, window_title, ui_elements):
+                continue
+            matches.append(copy.deepcopy(macro))
+
+        lifecycle_rank = {"verified": 0, "candidate": 1, "quarantined": 2}
+        matches.sort(
+            key=lambda m: (lifecycle_rank.get(m.lifecycle, 9), -m.success_count, m.macro_id)
+        )
+        return matches
+
+    def bind_params(
+        self,
+        macro: WorkflowMacro,
+        params: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        return bind_params(macro, params)
+
+    def record_outcome(self, macro_id: str, ok: bool) -> WorkflowMacro:
+        """Update counts and apply lifecycle promotion / quarantine governance."""
+        if macro_id not in self._macros:
+            raise KeyError(f"Unknown macro_id {macro_id!r}")
+        macro = self._macros[macro_id]
+        if ok:
+            macro.success_count += 1
+            macro.consecutive_failures = 0
+            if (
+                macro.lifecycle == "candidate"
+                and macro.success_count >= PROMOTE_AFTER_SUCCESSES
+            ):
+                macro.lifecycle = "verified"
+        else:
+            macro.failure_count += 1
+            macro.consecutive_failures += 1
+            if (
+                macro.consecutive_failures >= QUARANTINE_AFTER_CONSECUTIVE_FAILURES
+                and macro.lifecycle != "quarantined"
+            ):
+                macro.lifecycle = "quarantined"
+        self._save()
+        return copy.deepcopy(macro)
+
+
+def replay_macro(
+    macro: WorkflowMacro,
+    params: Mapping[str, Any] | None,
+    executor_fn: Callable[[dict[str, Any]], Any],
+    repair_fn: Callable[[dict[str, Any], Any, int], Any] | None = None,
+    store: EchoPathStore | None = None,
+) -> dict[str, Any]:
+    """Deterministically replay a compiled ``WorkflowMacro`` with 0 LLM calls.
+
+    If a step fails and ``repair_fn`` is provided, invokes ``repair_fn`` at most
+    once for that step and retries execution once. Aborts on failure and records
+    the outcome in ``store`` (if provided) or updates ``macro`` counts.
+    """
+    if macro.lifecycle == "quarantined":
+        return {
+            "ok": False,
+            "macro_id": macro.macro_id,
+            "code": "macro_quarantined",
+            "error": f"Macro {macro.macro_id!r} is quarantined",
+            "steps_executed": 0,
+            "repairs_used": 0,
+            "llm_calls": 0,
+        }
+
+    bound_steps = bind_params(macro, params)
+    repairs_used = 0
+
+    for idx, step in enumerate(bound_steps):
+        result = executor_fn(step)
+        if _step_succeeded(result):
+            continue
+
+        repaired = False
+        if repair_fn is not None:
+            repairs_used += 1
+            repair_out = repair_fn(step, result, idx)
+            if isinstance(repair_out, Mapping):
+                repaired_step = dict(repair_out)
+                result = executor_fn(repaired_step)
+                repaired = _step_succeeded(result)
+            elif repair_out:
+                result = executor_fn(step)
+                repaired = _step_succeeded(result)
+
+        if not repaired:
+            if store is not None:
+                updated = store.record_outcome(macro.macro_id, False)
+                macro.lifecycle = updated.lifecycle
+                macro.success_count = updated.success_count
+                macro.failure_count = updated.failure_count
+                macro.consecutive_failures = updated.consecutive_failures
+            else:
+                macro.failure_count += 1
+                macro.consecutive_failures += 1
+                if macro.consecutive_failures >= QUARANTINE_AFTER_CONSECUTIVE_FAILURES:
+                    macro.lifecycle = "quarantined"
+            return {
+                "ok": False,
+                "macro_id": macro.macro_id,
+                "code": "step_failed",
+                "failed_step": idx,
+                "steps_executed": idx + 1,
+                "repairs_used": repairs_used,
+                "llm_calls": 0,
+                "last_result": result,
+            }
+
+    if store is not None:
+        updated = store.record_outcome(macro.macro_id, True)
+        macro.lifecycle = updated.lifecycle
+        macro.success_count = updated.success_count
+        macro.failure_count = updated.failure_count
+        macro.consecutive_failures = updated.consecutive_failures
+    else:
+        macro.success_count += 1
+        macro.consecutive_failures = 0
+        if macro.lifecycle == "candidate" and macro.success_count >= PROMOTE_AFTER_SUCCESSES:
+            macro.lifecycle = "verified"
+
+    return {
+        "ok": True,
+        "macro_id": macro.macro_id,
+        "steps_executed": len(bound_steps),
+        "repairs_used": repairs_used,
+        "llm_calls": 0,
+    }
