@@ -69,6 +69,22 @@ impl SessionHandle {
             .map_err(|_| anyhow!("session websocket closed"))
     }
 
+    /// Non-blocking variant of [`send_event`](Self::send_event) for
+    /// best-effort real-time pushes (such as WinEvent notices during a popup
+    /// storm): returns `Ok(false)` when the bounded outbound queue is full and
+    /// only errors when the websocket writer is gone.
+    pub fn try_send_event(&self, kind: &str, data: serde_json::Value) -> Result<bool> {
+        let env = Envelope::new(kind, Some(self.session_id.clone()), self.ts(), data);
+        let text = serde_json::to_string(&env)?;
+        match self.tx.try_send(OutboundWs::Text(text)) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(anyhow!("session websocket closed"))
+            }
+        }
+    }
+
     pub async fn send_jpeg_frame(&self, jpeg: Bytes, meta: Option<MediaFrameMetaData>) -> Result<u32> {
         let seq = self.next_seq();
         let ts = self.ts();
@@ -375,5 +391,36 @@ mod tests {
         // A plain connect keeps the OS default, so the assertion above proves a difference.
         let default_socket = TcpStream::connect(addr).await.unwrap();
         assert!(!default_socket.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn try_send_event_reports_full_without_blocking_and_closed_as_error() {
+        let (tx, rx) = mpsc::channel::<OutboundWs>(1);
+        let handle = SessionHandle {
+            session_id: "s_test".into(),
+            brain: "test".into(),
+            provider: "test".into(),
+            decider: "test".into(),
+            tx,
+            seq: std::sync::Arc::new(AtomicU32::new(1)),
+            started: Instant::now(),
+        };
+
+        assert!(handle
+            .try_send_event("window.event", json!({ "n": 1 }))
+            .unwrap());
+        // Queue is saturated; the next push must return Ok(false) immediately
+        // instead of awaiting capacity.
+        let started = Instant::now();
+        assert!(!handle
+            .try_send_event("window.event", json!({ "n": 2 }))
+            .unwrap());
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+
+        // A closed outbound channel is reported as an error.
+        drop(rx);
+        assert!(handle
+            .try_send_event("window.event", json!({ "n": 3 }))
+            .is_err());
     }
 }

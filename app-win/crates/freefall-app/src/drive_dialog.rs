@@ -7,6 +7,21 @@
 
 use crate::theme::{colors, paint_button_body, scale_px, scale_rect, ButtonColors, Canvas, BASE_DPI};
 
+#[cfg(windows)]
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+/// HWND of the currently active modal pre-Drive confirmation dialog, or 0.
+#[cfg(windows)]
+static ACTIVE_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Requests the active pre-Drive confirmation dialog (if any) to close by
+/// posting `WM_CLOSE`, so a Ctrl+C shutdown can exit promptly while the modal
+/// dialog is running on a blocking worker thread.
+pub fn close_active_dialog() {
+    #[cfg(windows)]
+    platform::close_active_dialog();
+}
+
 /// Logical dialog dimensions at 96 DPI (100% scale).
 pub const DIALOG_WIDTH: i32 = 464;
 pub const DIALOG_HEIGHT: i32 = 248;
@@ -371,9 +386,9 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW,
-        SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HTCLIENT,
+        GetSystemMetrics, GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HTCLIENT,
         HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
         SWP_NOACTIVATE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CAPTURECHANGED, WM_CLOSE,
         WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -739,6 +754,17 @@ mod platform {
         }
     }
 
+    pub fn close_active_dialog() {
+        let raw = super::ACTIVE_DIALOG_HWND.load(super::Ordering::SeqCst);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
     pub fn show_dialog() -> bool {
         let _ = freefall_win_sys::dpi::ensure_per_monitor_dpi_aware();
         unsafe {
@@ -790,6 +816,8 @@ mod platform {
             let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(hwnd);
 
+            super::ACTIVE_DIALOG_HWND.store(hwnd.0 as isize, super::Ordering::SeqCst);
+
             let mut msg = MSG::default();
             loop {
                 let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
@@ -798,6 +826,15 @@ mod platform {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            super::ACTIVE_DIALOG_HWND.store(0, super::Ordering::SeqCst);
+
+            // If the message loop exited without WM_DESTROY (for example a
+            // WM_QUIT posted from another source), destroy the window while
+            // `state` is still alive so GWLP_USERDATA can never dangle.
+            if IsWindow(hwnd).as_bool() {
+                let _ = DestroyWindow(hwnd);
             }
 
             // `DialogFonts::drop` frees all HFONT handles when `state` drops.
