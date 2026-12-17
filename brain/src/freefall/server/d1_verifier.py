@@ -340,14 +340,15 @@ class D1VisualVerifier:
             "questions": {
                 "transition": {
                     "type": "choice",
-                    "options": list(_TRANSITION_OPTIONS),
                     "instructions": (
                         f"Expected UI change: {goal}. "
-                        "Unchanged background is dimmed; changed regions are bright. "
-                        "Choose PASS if the expected change clearly occurred, "
-                        "VETO if it clearly failed or an unexpected blocking state appeared, "
-                        "or ABSTAIN if evidence is ambiguous."
+                        "Unchanged background is dimmed; changed regions are bright."
                     ),
+                    "criteria": {
+                        "PASS": "The expected UI change clearly occurred with no blocking dialog or error.",
+                        "VETO": "The expected change clearly failed or an unexpected blocking popup or error appeared.",
+                        "ABSTAIN": "Visual and UI evidence is ambiguous or insufficient to decide.",
+                    },
                 }
             },
         }

@@ -104,7 +104,10 @@ WINDOWS_LLAMA_SERVER = Path(
     r"C:\IFI_SourceCode\Utils\llama-cpp-cuda\llama-server.exe"
 )
 WINDOWS_DEIXIS_DIR = Path(r"C:\IFI_SourceCode\models\deixis-0.8b")
+WINDOWS_DEIXIS_MODEL_Q8 = WINDOWS_DEIXIS_DIR / "Deixis-0.8B-Q8_0.gguf"
+WINDOWS_DEIXIS_MODEL_Q6 = WINDOWS_DEIXIS_DIR / "Deixis-0.8B-Q6_K.gguf"
 WINDOWS_DEIXIS_MODEL = WINDOWS_DEIXIS_DIR / "Deixis-0.8B-Q4_K_M.gguf"
+WINDOWS_DEIXIS_MMPROJ_F16 = WINDOWS_DEIXIS_DIR / "mmproj-Deixis-0.8B-F16.gguf"
 WINDOWS_DEIXIS_MMPROJ = WINDOWS_DEIXIS_DIR / "mmproj-Deixis-0.8B-Q8_0.gguf"
 WINDOWS_GUI_OWL_DIR = Path(r"C:\IFI_SourceCode\Models\gui-owl-1.5-2b")
 WINDOWS_GUI_OWL_MODEL = WINDOWS_GUI_OWL_DIR / "GUI-Owl-1.5-2B-Instruct.Q4_K_M.gguf"
@@ -196,10 +199,16 @@ class DeixisPaths:
         return cls(
             llama_exe=resolve_llama_server(),
             model=resolve_gguf(
-                MODEL_VARIABLE, WINDOWS_DEIXIS_MODEL, "Deixis-0.8B Q4_K_M GGUF"
+                MODEL_VARIABLE,
+                WINDOWS_DEIXIS_MODEL_Q8,
+                "Deixis-0.8B GGUF",
+                fallbacks=(WINDOWS_DEIXIS_MODEL_Q6, WINDOWS_DEIXIS_MODEL),
             ),
             mmproj=resolve_gguf(
-                MMPROJ_VARIABLE, WINDOWS_DEIXIS_MMPROJ, "Deixis-0.8B projector GGUF"
+                MMPROJ_VARIABLE,
+                WINDOWS_DEIXIS_MMPROJ_F16,
+                "Deixis-0.8B projector GGUF",
+                fallbacks=(WINDOWS_DEIXIS_MMPROJ,),
             ),
         )
 
@@ -240,9 +249,19 @@ def resolve_llama_server() -> Path:
     )
 
 
-def resolve_gguf(variable: str, default: Path, what: str) -> Path:
-    """The GGUF the given variable points at, else the bundled default."""
-    candidates = _named_path(variable, default)
+def resolve_gguf(
+    variable: str,
+    default: Path,
+    what: str,
+    *,
+    fallbacks: tuple[Path, ...] = (),
+) -> Path:
+    """The GGUF the given variable points at, else the first existing bundled default."""
+    named = os.environ.get(variable)
+    if named and named.strip():
+        candidates = [Path(named.strip()).expanduser()]
+    else:
+        candidates = [default, *fallbacks]
     found = _first_file(candidates)
     if found is not None:
         return found
@@ -257,8 +276,18 @@ def deixis_assets_available() -> tuple[bool, str]:
     """Read-only probe: whether llama-server and both Deixis GGUF files exist."""
     try:
         resolve_llama_server()
-        resolve_gguf(MODEL_VARIABLE, WINDOWS_DEIXIS_MODEL, "Deixis GGUF model")
-        resolve_gguf(MMPROJ_VARIABLE, WINDOWS_DEIXIS_MMPROJ, "Deixis mmproj GGUF")
+        resolve_gguf(
+            MODEL_VARIABLE,
+            WINDOWS_DEIXIS_MODEL_Q8,
+            "Deixis GGUF model",
+            fallbacks=(WINDOWS_DEIXIS_MODEL_Q6, WINDOWS_DEIXIS_MODEL),
+        )
+        resolve_gguf(
+            MMPROJ_VARIABLE,
+            WINDOWS_DEIXIS_MMPROJ_F16,
+            "Deixis mmproj GGUF",
+            fallbacks=(WINDOWS_DEIXIS_MMPROJ,),
+        )
     except DeixisUnavailableError as error:
         return False, str(error)
     return True, ""

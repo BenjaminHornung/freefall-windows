@@ -366,7 +366,7 @@ def test_verify_transition_pass_veto_abstain_and_offline():
 
         q = seen_payloads[0]["questions"]["transition"]
         assert q["type"] == "choice"
-        assert q["options"] == ["PASS", "VETO", "ABSTAIN"]
+        assert set(q["criteria"].keys()) == {"PASS", "VETO", "ABSTAIN"}
 
         def failing(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(503)
