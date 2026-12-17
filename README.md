@@ -32,7 +32,7 @@ flowchart LR
 | [`dexter-server/`](dexter-server/) | Dexter-1-0.8B pointer model & WebSocket server tuned for CUDA 12.8 Blackwell, AMD ROCm, GTX 1080 FP16, and CPU, with `solve_triangular` Gated Delta Net, NVFP4/INT8/FP8/INT4 quantization, `--compile`, `--idle-unload-s` auto-sleep, and `dexter-server doctor` diagnostics |
 | [`app-win/`](app-win/) | Native Rust workspace (`freefall-core`, `freefall-win-sys`, `freefall-app`) building `freefall-win.exe` (Tray + Control Panel + HUD + Confirm Pill) and `freefall-client.exe` |
 | [`scripts/`](scripts/) | Automated setup scripts for Windows Python/Rust, NVIDIA CUDA 12.8 Blackwell, AMD ROCm (Windows & Linux), MCP registration, and read-only VDD/PiP/RDP readiness checks plus manual VDD install guidance (`scripts/setup-vdd.ps1`) |
-| [`docs/`](docs/) | Architecture specs: [Parallel Workspace, Live PiP & VDD](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md) and [Skyfall Dictation Mode](docs/SPEC_VOICE_SKYFALL_COHERE.md) |
+| [`docs/`](docs/) | Architecture specs: [Split-GPU Architecture](docs/architecture-split-gpu.md), [Parallel Workspace, Live PiP & VDD](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md), and [Skyfall Dictation Mode](docs/SPEC_VOICE_SKYFALL_COHERE.md) |
 
 ---
 
@@ -58,11 +58,11 @@ flowchart LR
 
 | Tool | Operations / behavior |
 |---|---|
-| `freefall_ui` | Zero-GPU X-Ray UI Automation + instant offline Windows OCR. Ops: `tree`, `act`, `find_text`. Actions: `invoke`, `click`, `set_value`, `toggle`, `expand`, `collapse`, `select`, `scroll`, `focus`. Prefer before pixel clicks for standard Windows apps. |
+| `freefall_ui` | Zero-GPU X-Ray UI Automation + instant offline Windows OCR. Ops: `tree`, `act`, `find_text`, plus Fast Channels `office` (allowlisted WinCOM Excel/Word subops, formula-injection guarded, never saves), `macro` (EchoPath `list`/`match`/`save`/`replay`/`auto_replay`), and `plan` (local Micro-Planner v4 single-step and `loop` fast-loop with `done_visual`, CANDID, and fail-closed `escalate_cloud`). Actions: `invoke`, `click`, `set_value`, `toggle`, `expand`, `collapse`, `select`, `scroll`, `focus`. |
 | `freefall_window` | Ops: `list`, `launch` (`background=True` launches without stealing focus), `focus`, `set_target`, `set_display`. |
 | `freefall_workspace` | Parallel Windows workspaces without stealing focus. Ops: `status`, `create`, `launch`, `attach`, `pip_open`, `pip_close`, `close`; `mode` is `auto`, `vdd`, `pip`, or `rdp-child`. Default immediate mode is the zero-admin DWM thumbnail PiP viewport; optional IddCx VDD and read-only RDP loopback child-session readiness. See [the workspace spec](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md). |
 | `freefall_clipboard` | Read or write plain text in the Windows clipboard (`read`, `write`) without extra roundtrips. |
-| `freefall_browser` | Zero-dependency CDP DOM/AX lane for Chrome, Edge, and Lightpanda. Ops: `tabs`, `launch`, `navigate`, `snapshot`, `click`, `fill`, `press`, `eval`, `screenshot`; use `snapshot` -> `@eN` refs -> `click`/`fill` for token-efficient web automation. |
+| `freefall_browser` | Zero-dependency CDP DOM/AX lane for Chrome, Edge, and Lightpanda. Ops: `tabs`, `launch`, `navigate`, `snapshot`, `click`, `fill`, `press`, `eval`, `screenshot`; O(1) compact AX `snapshot` -> `@eN` refs -> `click`/`fill`, navigation allowlist `http`/`https`/`about:blank`, loopback-only cleartext CDP, and one automatic retry on transient navigation resets. |
 
 ---
 
@@ -324,8 +324,14 @@ Fresh local measurements (`PyTorch 2.10.0+cu128`, `nvJPEG CUDA` enabled, without
 
 ## Architecture Specifications
 
+- [Split-GPU Architecture](docs/architecture-split-gpu.md) - MCP Agent -> Brain (`:8765`) -> RTX `CUDA0` Holo v2 grounder (`:8771`) + Intel Arc `Vulkan1` d1-2B verifier (`:8782`) and Micro-Planner v4 (`:8082`) -> Rust native host; Fast Channels decision matrix, safety invariants, and developer commands.
 - [Parallel Workspace, Live PiP & VDD](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md) - Option A IddCx VDD, Option B RDP loopback child-session PiP, Option C zero-admin DWM thumbnail PiP (default immediate mode), comparison matrix, `freefall_workspace` / `freefall workspace` surface, and security non-goals.
 - [Skyfall Dictation Mode (PTT + Cohere Transcribe 2)](docs/SPEC_VOICE_SKYFALL_COHERE.md) - optional local Push-to-Talk dual-path voice: Cohere Transcribe 2 (2B) / Nano (450M), deterministic fast-lane single-step commands, complex requests to the Host MCP Main Brain, and single-host VRAM/RAM budgets.
+
+### Local Models & Unified Tests
+
+- Start/stop/status the split-GPU stack with `.\scripts\start-local-models.ps1` (`-Action start|stop|status`, optional `-DexterWsPort`, `-DexterPort`, `-VerifierPort`, `-MicroPlannerPort`; defaults `8770`, `8771`, `8782`, `8082`).
+- Run Brain + Dexter + Rust suites with a PASS/FAIL summary via `.\scripts\test-all.ps1` (`-Suite All|Brain|Dexter|Rust`).
 
 ---
 

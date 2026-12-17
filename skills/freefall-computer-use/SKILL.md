@@ -1,6 +1,6 @@
 ---
 name: freefall-computer-use
-description: Operate Windows desktop applications cleanly, fast, and with minimal vision-token quota through Freefall MCP tools (Drive/Background modes, bundled batches, self-healing UIA/OCR/Deixis clicks, diff-crops, and live steering). Use whenever driving Windows GUI apps via Freefall MCP.
+description: Operate Windows desktop applications cleanly, fast, and with minimal vision-token quota through Freefall MCP tools (Drive/Background modes, Windowless Office COM, EchoPath replay, local Micro-Planner fast-loop, CDP browser, bundled batches, self-healing UIA/OCR/Deixis clicks, diff-crops, and live steering). Use whenever driving Windows GUI apps via Freefall MCP.
 ---
 
 # Freefall Computer Use (Windows MCP)
@@ -13,25 +13,53 @@ Before acting on any app, check the current mode with `freefall_observe(mode="te
 
 - **`drive` mode**: Full live desktop control via `SendInput`. Required for Microsoft Office (Excel, Word, PowerPoint), modifier shortcuts (`ctrl+v`, `ctrl+t`, `ctrl+shift+l`, `f5`), drag selections, and complex canvas apps. Never open off-screen PiP in Drive mode; launch apps visibly with `freefall_window(op="launch", exe="excel.exe", background=False)`.
 - **`background` mode**: Hands-free mode via UIA (`freefall_ui`) and `PostMessageW`. Great for standard UIA buttons (`invoke`), text fields (`set_value`), and CDP browser automation (`freefall_browser`). **Cannot** deliver modifier shortcuts (`ctrl+...`, `shift+...`, `alt+...`) reliably to Office or WinUI3 apps.
-- **`dry-run` mode**: Simulation only; nothing reaches the desktop.
+- **`dry-run` mode**: Simulation only; nothing reaches the desktop. Mutating Office COM ops return `dry_run_only`.
 - **Headless MCP Mode**: Start with `freefall mcp --headless` or `FREEFALL_HEADLESS=1` to run with zero GUI, tray, or overlay—auto-bootstraps headless Brain + `freefall-client.exe`.
+
+### Headless Drive UX (`freefall-client connect`)
+
+Start the native client directly against Brain (default `ws://127.0.0.1:8765/v1/session`):
+
+```powershell
+freefall-client.exe connect --mode drive --drive-consent
+```
+
+- **Canopy Pre-Drive confirmation popup**: In Drive mode with `--drive-consent`, the Fluent Canopy dialog appears once per active run before the first live input batch and before visible `window(op="launch"|"focus")` actions. Approval resets after Pause/Interrupt; Cancel leaves the session Paused and injects nothing.
+- **Live indicators**: After approval, a continuous Canopy-Orange screen border, the Listening HUD, and the pinned Freefall Drop cursor stay active across inter-batch `Listening`/`Thinking` labels and turn off on Pause, Stop, Error, Disconnect, or Interrupt.
+- **CI / unattended opt-outs**: `--no-drive-prompt` skips the confirmation dialog; `--no-overlay` disables the border, HUD, and Drop cursor. Equivalent env vars: `FREEFALL_NO_DRIVE_PROMPT=1`, `FREEFALL_NO_OVERLAY=1`.
+- **Other connect flags**: `--url`, `--mode dry-run|background|drive`, `--drive-consent`, `--target-app APP`, `--keep-awake`, `--fps 4`, `--max-edge 1366`, `--text PROMPT`.
+- **Client diagnostics**: `freefall-client.exe doctor` reports DPI awareness, virtual desktop bounds, displays, visible windows, Brain binary path, Brain `127.0.0.1:8765` reachability, and credential presence.
 
 **Fail-fast rule on wrong mode:** If the task needs `drive` mode (Office shortcuts, canvas, drag) and `mode != "drive"`, **stop immediately** after checking and ask the user in one sentence to click **Drive (Full Control)** in the Freefall app. Never burn multiple turns trying to work around `background` or `dry-run` mode.
 
-## 2. Tool Priority Ladder & Fast Channels (Fastest & Cheapest First)
+## 2. Fast Channels Priority Ladder (Fastest & Cheapest First)
 
 Always pick the highest reliable tier:
 
-1. **Web / Browser pages -> `freefall_browser`** (CDP `snapshot`, `click`, `fill`, `press`, `navigate`). Deterministic, 0 vision tokens.
-2. **Fast Channel — WinCOM Office -> `freefall_ui(op="office", params={...})`** (`subop`: `excel_inspect`, `excel_read_range`, `excel_write_range`, `excel_format_table`, `word_inspect`). Atomic WinCOM operations + deterministic Level-3 verification, 0 vision tokens, never auto-saves or runs VBA.
-3. **Fast Channel — EchoPath Replay -> `freefall_ui(op="macro", params={...})`** (`subop`: `match` -> `replay`). Replays compiled UIA macros with 0 LLM calls and automatic quarantine on drift; clean multi-step semantic batches auto-promote from `candidate` to `verified` after 2 passes.
-4. **Fast Channel — Local Micro-Planner & Fast-Loop -> `freefall_ui(op="plan", query="<goal>", params={"execute": True})` or `freefall_ui(op="plan", query="<multi-step goal>", params={"loop": True, "max_steps": 5, "done_visual": "..."})`** (when `FREEFALL_MICROPLANNER_URL` is configured). Runs the local LFM3-1.7B Micro-Planner v4 on Intel Arc with 0 cloud tokens against the compressed A11y tree and `ui_epoch`, forwarding grounded batches through `act` (keeping all safety, epoch, Holo v2 grounding, and d1-2B verification guards intact). With `params={"loop": True, "max_steps": 5, "done_visual": "..."}`, multi-step UI sub-tasks run completely locally on Intel Arc + RTX (~1-2 s/step, 0 Cloud LLM roundtrips) with `LocalLstcState` step memory and CANDID stagnation protection until `done_visual` passes or a fail-closed `escalate_cloud` hands control back.
-5. **Bulk GUI data / tables -> `clipboard` + `press ctrl+v`** inside one `freefall_act` batch (both escaped `\\t`/`\\n` and multiline `clipboard "..."` strings work, or call `freefall_clipboard(op="write", text=...)` before pasting). Never type spreadsheets cell-by-cell.
-6. **Keyboard navigation & shortcuts -> `press`** inside a bundled `freefall_act` (`f5` / `ctrl+g` in Excel to select ranges like `A1:D11`, `ctrl+t` for Excel Tables, `ctrl+shift+l` for Autofilter, `ctrl+b` for bold, `alt+f4` to close). Prefer keyboard over fragile mouse drags.
-7. **Named buttons, tabs, menu items -> `click ui:"Name"` or `click text:"Label"`** inside `freefall_act` (or `freefall_ui(op="act")` for known UIA IDs). Semantic clicks self-heal locally through **UIA -> Windows OCR (~25 ms) -> local ground lane (~150 ms, 0 cloud tokens)** with **GroundCascade (PACE + UI-Zoomer)** automatic 50% crop confirmation and refusal on uncertain targets. The ground lane defaults to Deixis-0.8B; `--ground-model gui-owl-1.5-2b` opts into the slower, more accurate GUI-Owl-1.5-2B.
-8. **Unlabelled icons / ribbon swatches / canvas targets -> `point "Click the ..."`** (local ground lane + GroundCascade 50% crop confirmation). Use short, visual descriptions. Do not guess raw pixel coordinates when a semantic or `point` target is clearer.
-9. **Raw pixel clicks (`click X Y`) -> last resort.** Screenshots, UIA boxes, OCR boxes, Set-of-Mark, and clicks share the **exact same `full_width x full_height` coordinate space** (1:1 at `960x600` in default `detail="brief"`). If an image ever reports `crop_rect` or `coord_note`, follow that note or use `click ui:"..."` / `point "..."` instead of manual scaling.
-10. **Checkboxes, tabs & expandable controls -> read UIA `value` first (`0` vision tokens).** Use `freefall_ui(op="tree", query="keyword")` to return only matching controls instead of dumping the whole ribbon. `freefall_ui(op="tree")` reports `"checked"`, `"unchecked"`, `"indeterminate"`, `"selected"`, `"expanded"`, and `"collapsed"` directly in each element's `value` field, and automatically follows active owned modal dialogs even when `target_app` is pinned. Modal dialog buttons (like `"Weitere Farben..."` or `"Formatieren..."`) invoke safely without blocking follow-up UIA queries.
+1. **WinCOM Office -> `freefall_ui(op="office", params={"subop": "...", ...})`** (0 vision tokens, atomic COM + deterministic verification). Allowlisted subops:
+   - Excel: `excel_inspect`, `excel_read_range`, `excel_write_range`, `excel_format_table`, `excel_list_sheets`, `excel_auto_fit`, `excel_add_formula` (formula-injection guarded), `excel_apply_theme`.
+   - Word: `word_inspect`, `word_read_paragraphs`, `word_insert_text`.
+   - Never auto-saves, never runs VBA; writes are bounded (`MAX_CELLS=5000`, formula writes `<=500` cells / `8192` chars). Mutating ops (`excel_write_range`, `excel_format_table`, `excel_auto_fit`, `excel_add_formula`, `excel_apply_theme`, `word_insert_text`) are blocked in `dry-run`.
+2. **EchoPath Zero-LLM Replay -> `freefall_ui(op="macro", params={"subop": "...", ...})`**. Clean verified multi-step batches auto-learn into the macro store. Use `params={"subop": "auto_replay", "goal": "...", "process_name": "..."}` to replay only a `verified` macro with **0 LLM calls** and a fail-closed live UIA selector gate. Other subops: `list`, `match`, `save`, `replay`. Lifecycle: `candidate` -> `verified` after 2 clean passes; `quarantined` after 2 consecutive failures and never auto-matched. Secrets and raw-coordinate-only batches are not recorded.
+3. **Web / Browser pages -> `freefall_browser`** (CDP `tabs`, `launch`, `navigate`, `snapshot`, `click`, `fill`, `press`, `eval`, `screenshot`). O(1) compact AX snapshot with `@eN` refs, deterministic, 0 vision tokens. Navigation allowlist accepts only `http://`, `https://`, and `about:blank` (bare hostnames normalize to `https://`); dangerous schemes (`javascript:`, `file:`, `data:`, `chrome://`, `edge://`) are rejected. Cleartext CDP endpoints (`http://`, `ws://`) must be loopback. Transient navigation-reset errors retry once automatically.
+4. **Local Micro-Planner Fast-Loop -> `freefall_ui(op="plan", query="<goal>", params={"execute": true})` or `params={"loop": true, "max_steps": 5, "done_visual": "..."}`** (when `FREEFALL_MICROPLANNER_URL` is configured). Runs the local LFM3-1.7B Micro-Planner v4 on Intel Arc (`Vulkan1`, GBNF-constrained) with 0 cloud tokens against the compressed A11y tree and `ui_epoch`; grounded batches still flow through `act` with all safety, epoch, Holo v2 grounding, and d1-2B verification guards intact. Loop options: `max_steps` 1–10 (default 5), `stagnation_limit` (default 2), `min_confidence`, `verify_inline` (default true in loop), `fresh`/`fresh_tree`, `max_elements`. Runs multi-step UI sub-tasks locally with `LocalLstcState` step memory and CANDID stagnation blocking until `done_visual` passes, `max_steps` completes, or a fail-closed `escalate_cloud` returns control to the cloud planner.
+5. **Bundled GUI Batches -> `freefall_act`** with:
+   - **Adaptive mid-batch UI wait**: when a UIA lookup misses right after a recent mutating step, Freefall waits up to `MIDBATCH_UI_WAIT_S` (0.65 s, 80 ms polls) for just-opened dropdowns/menus/dialogs; ambiguity and cold first steps stay fast-path.
+   - **UIA Ribbon-role disambiguation + safety guard**: duplicate UIA matches are ranked by exact title, role priority (TabItem/MenuItem/SplitButton first), and vertical region; destructive titles (`Close`, `Delete`, `Exit`, `Minimize`, `Maximize`, `Remove`, German equivalents) are **never** auto-disambiguated and return `ambiguous`.
+   - **Per-word Windows OCR centers**: `click text:"..."` resolves the exact union-box center of matching OCR words (e.g. `"Filter"` inside `"Apply Filter"`), with punctuation-normalized token matching.
+   - **Idempotent Ribbon tabs**: clicking an already-selected UIA tab/control that produces no pixel change verifies as `already_selected` instead of failing.
+   - **Substantial `changed_rect` verification**: a changed frame region of at least `2500 px²` (dropdown/ribbon/menu) counts as real off-target UI transition; tiny cursor blinks do not.
+   - **Known-clipboard `ctrl+v`**: `clipboard "..."` inside a batch or `freefall_clipboard(op="write", text=...)` marks clipboard contents known-safe so `press ctrl+v` skips the unknown-clipboard confirmation; dangerous shell text clears trust and unknown clipboard still confirms.
+   - **Local `d1-2B` visual assertions**: `expect visual:"Claim A && Claim B" 4000` and `verify_inline=True` run locally when `FREEFALL_VERIFIER_URL` is configured (0 cloud vision tokens).
+
+Then for lower-tier GUI work:
+
+6. **Bulk GUI data / tables -> `clipboard` + `press ctrl+v`** inside one `freefall_act` batch (escaped `\t`/`\n` and multiline strings work, or call `freefall_clipboard(op="write", text=...)` first). Never type spreadsheets cell-by-cell.
+7. **Keyboard navigation & shortcuts -> `press`** inside a bundled `freefall_act` (`f5` / `ctrl+g` in Excel to select ranges like `A1:D11`, `ctrl+t` for Excel Tables, `ctrl+shift+l` for Autofilter, `ctrl+b` for bold, `alt+f4` to close). Prefer keyboard over fragile mouse drags.
+8. **Named buttons, tabs, menu items -> `click ui:"Name"` or `click text:"Label"`** inside `freefall_act` (or `freefall_ui(op="act")` for known UIA IDs). Semantic clicks self-heal locally through **UIA -> Windows OCR (~25 ms) -> local ground lane (~150 ms, 0 cloud tokens)** with **GroundCascade (PACE + UI-Zoomer)** automatic 50% crop confirmation and refusal on uncertain targets. The ground lane defaults to Deixis-0.8B / Holo v2 (`FREEFALL_GROUND_URL`); `--ground-model gui-owl-1.5-2b` opts into the slower, more accurate GUI-Owl-1.5-2B.
+9. **Unlabelled icons / ribbon swatches / canvas targets -> `point "Click the ..."`** (local ground lane + GroundCascade 50% crop confirmation). Use short, visual descriptions. Do not guess raw pixel coordinates when a semantic or `point` target is clearer.
+10. **Raw pixel clicks (`click X Y`) -> last resort.** Screenshots, UIA boxes, OCR boxes, Set-of-Mark, and clicks share the **exact same `full_width x full_height` coordinate space** (1:1 at `960x600` in default `detail="brief"`). If an image ever reports `crop_rect` or `coord_note`, follow that note or use `click ui:"..."` / `point "..."` instead of manual scaling.
+11. **Checkboxes, tabs & expandable controls -> read UIA `value` first (`0` vision tokens).** Use `freefall_ui(op="tree", query="keyword")` to return only matching controls instead of dumping the whole ribbon. `freefall_ui(op="tree")` reports `"checked"`, `"unchecked"`, `"indeterminate"`, `"selected"`, `"expanded"`, and `"collapsed"` directly in each element's `value` field, and automatically follows active owned modal dialogs even when `target_app` is pinned. Modal dialog buttons (like `"Weitere Farben..."` or `"Formatieren..."`) invoke safely without blocking follow-up UIA queries.
 
 ## 3. Multi-Step Batching & Vision-Quota Discipline
 
@@ -58,7 +86,9 @@ Always pick the highest reliable tier:
 
 ## 4. Anti-Loop, Steering & Safety Rules
 
+- **Hard safety invariants:** `DENY_TEXT` blocks dangerous shell payloads (`rm -rf`, `sudo`, `mkfs`, `curl | sh`, etc.) in typed and clipboard text; Excel formula injection guard blocks `WEBSERVICE`/`HYPERLINK`/`CALL`/DDE pipes/external links/URLs; browser navigation uses the `http`/`https`/`about:blank` allowlist; Office COM never saves or runs VBA. See [docs/architecture-split-gpu.md](../../docs/architecture-split-gpu.md) for the full invariant table.
 - **Temporal epoch safety (`base_epoch` & `ui_epoch`) & CANDID anti-loop:** `freefall_observe` returns a monotonic `ui_epoch`. Pass `base_epoch=<epoch>` (and optional `expected_window`) into `freefall_act` before destructive or multi-step batches so Freefall aborts cleanly if an unexpected popup or focus hijack shifts UI state. When `verify_inline=True` returns `candid_blocked`, do not repeat the blocked action—follow its `alternative_hint` or switch channels.
+- **KillSwitch:** Press **Esc twice within 1 second** to stop everything; a single Escape aborts pre-drive grace and interrupts the active batch.
 - **Honor live voice steering:** If any tool response includes a non-empty `steering` list, treat those entries as immediate high-priority user instructions spoken live while you worked.
 - **Respect `Paused` / `interrupted`:** If Freefall reports `label: "Paused"` or `ValueError: interrupted`, stop immediately and wait for the user to resume.
 - **No unintended destructive actions:** Confirm with the user before overwriting existing files, sending messages/emails, deleting data, or closing unsaved user documents you did not create.
