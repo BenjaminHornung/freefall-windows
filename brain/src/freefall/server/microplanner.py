@@ -1,0 +1,380 @@
+"""Local text-only Micro-Planner client backed by llama.cpp (`batch_grammar.gbnf`).
+
+Converts `[Active Window]`, `[ui_epoch]`, `[Compressed A11y Tree]`, and
+`[Task Goal]` into either a strictly grounded Freefall DSL batch or a
+fail-closed `escalate_cloud` decision. Plain HTTP is accepted only for
+loopback endpoints; remote endpoints must use `https://`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from ..point.dexter import is_loopback
+
+log = logging.getLogger(__name__)
+
+DEFAULT_TIMEOUT_S = 3.0
+DEFAULT_MIN_CONFIDENCE = 0.75
+DEFAULT_MAX_TOKENS = 160
+
+SYSTEM_PROMPT = (
+    "You are Freefall Micro-Planner, a universal, language-agnostic Windows desktop action planner. "
+    "Given a Compressed A11y Tree, Active Window, ui_epoch, and Task Goal in any language, "
+    "respond ONLY with valid JSON: either "
+    '{"action": "batch", "lines": ["<freefall-dsl-line>", ...], "confidence": 0.0..1.0} '
+    "using ONLY grounded UI-IDs/labels present in the input (or ocr:/pt:/key/type/scroll/wait/focus/clipboard/expect), "
+    'or {"action": "escalate_cloud", "reason": "..."} when the target is missing, '
+    "the task requires visual-only reasoning, ui_epoch/modal state conflicts, or destructive confirmation is needed."
+)
+
+VALID_DSL_VERBS: frozenset[str] = frozenset({
+    "click",
+    "double_click",
+    "double",
+    "right_click",
+    "type",
+    "press",
+    "key",
+    "hold",
+    "release",
+    "scroll",
+    "wait",
+    "wait_settle",
+    "focus",
+    "clipboard",
+    "expect",
+    "move",
+    "drag",
+    "point",
+})
+
+_QUOTED_LABEL_RE = re.compile(r"""'[^']*'|"[^"]*""" + '"')
+_A11Y_ID_RE = re.compile(r"#([a-zA-Z0-9_-]+)")
+_DSL_UI_REF_RE = re.compile(r"\bui#([a-zA-Z0-9_-]+)")
+
+
+@dataclass(frozen=True)
+class MicroPlanResult:
+    """Validated result from the local micro-planner (or fail-closed escalation)."""
+
+    action: str
+    lines: list[str] = field(default_factory=list)
+    confidence: float = 0.0
+    reason: str = ""
+    available: bool = True
+    ms: float = 0.0
+
+
+def check_microplanner_url(url: str) -> str:
+    """Validate micro-planner endpoint URL (cleartext HTTP restricted to loopback)."""
+    raw = str(url or "").strip().rstrip("/")
+    if not raw:
+        raise ValueError("empty microplanner url")
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        raise ValueError("invalid microplanner url") from None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("microplanner url must not carry a user or password")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"invalid microplanner url scheme {parsed.scheme or 'none'!r}")
+    if parsed.scheme == "http" and not is_loopback(parsed.hostname.lower()):
+        raise ValueError("non-loopback microplanner url must use https://")
+    return raw
+
+
+def format_microplanner_prompt(
+    active_window: str,
+    ui_epoch: int,
+    a11y_tree: str,
+    task_goal: str,
+) -> str:
+    """Format the exact prompt layout trained by Colab Notebook #2."""
+    return (
+        f"[Active Window]: {active_window}\n"
+        f"[ui_epoch]: {ui_epoch}\n"
+        f"[Compressed A11y Tree]\n{(a11y_tree or '').strip()}\n"
+        f"[Task Goal]\n{(task_goal or '').strip()}"
+    )
+
+
+def extract_allowed_ui_ids(a11y_tree: str) -> set[str]:
+    """Extract `#<id>` tokens from compressed A11y tree lines (e.g. `button#e12`, `ui#e12`)."""
+    if not a11y_tree:
+        return set()
+    stripped = _QUOTED_LABEL_RE.sub(" ", a11y_tree)
+    return set(_A11Y_ID_RE.findall(stripped))
+
+
+def _escalate(reason: str, *, confidence: float = 0.0) -> MicroPlanResult:
+    return MicroPlanResult(
+        action="escalate_cloud",
+        lines=[],
+        confidence=confidence,
+        reason=reason,
+    )
+
+
+def validate_microplanner_output(
+    raw_text: str,
+    *,
+    a11y_tree: str,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+) -> MicroPlanResult:
+    """Strictly validate micro-planner JSON output and UI-ID grounding; fail closed on any anomaly."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return _escalate("parse_error")
+    try:
+        data = json.loads(text)
+    except Exception:
+        return _escalate("parse_error")
+
+    if not isinstance(data, dict):
+        return _escalate("parse_error")
+
+    action = data.get("action")
+    if action == "escalate_cloud":
+        reason = str(data.get("reason") or "escalate_cloud").strip() or "escalate_cloud"
+        return _escalate(reason)
+
+    if action != "batch":
+        return _escalate("parse_error")
+
+    raw_lines = data.get("lines")
+    if not isinstance(raw_lines, list) or not raw_lines:
+        return _escalate("parse_error")
+
+    cleaned_lines: list[str] = []
+    for item in raw_lines:
+        if not isinstance(item, str):
+            return _escalate("parse_error")
+        line = item.strip()
+        if not line:
+            return _escalate("parse_error")
+        parts = line.split(None, 1)
+        verb = parts[0]
+        if verb not in VALID_DSL_VERBS or (verb != "wait_settle" and len(parts) < 2):
+            return _escalate(f"invalid_dsl_verb:{verb}")
+        cleaned_lines.append(line)
+
+    allowed_ids = extract_allowed_ui_ids(a11y_tree)
+    for line in cleaned_lines:
+        for ui_id in _DSL_UI_REF_RE.findall(line):
+            if ui_id not in allowed_ids:
+                return _escalate(f"hallucinated_ui_id:{ui_id}")
+
+    raw_conf = data.get("confidence")
+    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+        return _escalate("parse_error")
+    conf = float(raw_conf)
+    if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+        return _escalate("parse_error")
+
+    if conf < float(min_confidence):
+        return _escalate("low_confidence", confidence=conf)
+
+    return MicroPlanResult(
+        action="batch",
+        lines=cleaned_lines,
+        confidence=conf,
+        reason="",
+    )
+
+
+def _extract_response_text(body: Any) -> str:
+    if not isinstance(body, dict):
+        return ""
+    choices = body.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            msg = first.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                return msg["content"]
+            if isinstance(first.get("text"), str):
+                return first["text"]
+    if isinstance(body.get("content"), str):
+        return body["content"]
+    return ""
+
+
+class MicroPlannerClient:
+    """Async client for a local `llama-server` micro-planner using GBNF constrained decoding."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        grammar_path: Path | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.url = check_microplanner_url(url)
+        self.timeout_s = float(timeout_s)
+        self.min_confidence = float(min_confidence)
+        self.max_tokens = int(max_tokens)
+        self._client = client
+        self._owns_client = client is None
+
+        resolved_grammar = grammar_path or Path(__file__).with_name("batch_grammar.gbnf")
+        self._grammar_text = resolved_grammar.read_text(encoding="utf-8")
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self.timeout_s, trust_env=False)
+        return self._client
+
+    async def close(self) -> None:
+        if self._owns_client and self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+
+    async def health(self) -> bool:
+        try:
+            resp = await self._http().get(
+                f"{self.url}/health",
+                timeout=min(1.5, self.timeout_s),
+            )
+            return resp.status_code == 200
+        except Exception as exc:
+            log.debug("microplanner health request failed: %s", type(exc).__name__)
+            return False
+
+    async def plan(
+        self,
+        *,
+        active_window: str,
+        ui_epoch: int,
+        a11y_tree: str,
+        task_goal: str,
+    ) -> MicroPlanResult:
+        """Request a grounded DSL batch or cloud escalation from the local micro-planner."""
+        started = time.perf_counter()
+        user_prompt = format_microplanner_prompt(active_window, ui_epoch, a11y_tree, task_goal)
+        chat_payload = {
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            "grammar": self._grammar_text,
+            "temperature": 0.0,
+            "max_tokens": self.max_tokens,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+        def _elapsed_ms() -> float:
+            return round((time.perf_counter() - started) * 1000.0, 1)
+
+        try:
+            resp = await self._http().post(
+                f"{self.url}/v1/chat/completions",
+                json=chat_payload,
+                timeout=self.timeout_s,
+            )
+            if resp.status_code in (404, 501):
+                completion_payload = {
+                    "prompt": f"{SYSTEM_PROMPT}\n\n{user_prompt}\n",
+                    "grammar": self._grammar_text,
+                    "temperature": 0.0,
+                    "n_predict": self.max_tokens,
+                }
+                resp = await self._http().post(
+                    f"{self.url}/completion",
+                    json=completion_payload,
+                    timeout=self.timeout_s,
+                )
+
+            elapsed_ms = _elapsed_ms()
+            if resp.status_code != 200:
+                log.debug("microplanner answered HTTP %s", resp.status_code)
+                return MicroPlanResult(
+                    action="escalate_cloud",
+                    lines=[],
+                    confidence=0.0,
+                    reason=f"http_{resp.status_code}",
+                    available=False,
+                    ms=elapsed_ms,
+                )
+
+            try:
+                body = resp.json()
+            except Exception:
+                return MicroPlanResult(
+                    action="escalate_cloud",
+                    lines=[],
+                    confidence=0.0,
+                    reason="parse_error",
+                    available=True,
+                    ms=elapsed_ms,
+                )
+
+            raw_text = _extract_response_text(body)
+            result = validate_microplanner_output(
+                raw_text,
+                a11y_tree=a11y_tree,
+                min_confidence=self.min_confidence,
+            )
+            return replace(result, available=True, ms=elapsed_ms)
+
+        except httpx.TimeoutException:
+            return MicroPlanResult(
+                action="escalate_cloud",
+                lines=[],
+                confidence=0.0,
+                reason="timeout",
+                available=False,
+                ms=_elapsed_ms(),
+            )
+        except Exception as exc:
+            log.debug("microplanner request failed: %s", type(exc).__name__)
+            return MicroPlanResult(
+                action="escalate_cloud",
+                lines=[],
+                confidence=0.0,
+                reason="offline",
+                available=False,
+                ms=_elapsed_ms(),
+            )
+
+
+def microplanner_from_env(url: str | None = None) -> MicroPlannerClient | None:
+    """Create a `MicroPlannerClient` from `FREEFALL_MICROPLANNER_URL` if configured and safe."""
+    resolved = str(url or os.environ.get("FREEFALL_MICROPLANNER_URL") or "").strip()
+    if not resolved:
+        return None
+
+    min_conf = DEFAULT_MIN_CONFIDENCE
+    raw_conf = str(os.environ.get("FREEFALL_MICROPLANNER_MIN_CONFIDENCE") or "").strip()
+    if raw_conf:
+        try:
+            parsed_conf = float(raw_conf)
+            if math.isfinite(parsed_conf) and 0.0 <= parsed_conf <= 1.0:
+                min_conf = parsed_conf
+            else:
+                log.warning("ignoring out-of-range FREEFALL_MICROPLANNER_MIN_CONFIDENCE: %r", raw_conf)
+        except ValueError:
+            log.warning("ignoring invalid FREEFALL_MICROPLANNER_MIN_CONFIDENCE: %r", raw_conf)
+
+    try:
+        return MicroPlannerClient(resolved, min_confidence=min_conf)
+    except ValueError as exc:
+        log.warning("ignoring invalid FREEFALL_MICROPLANNER_URL: %s", exc)
+        return None
