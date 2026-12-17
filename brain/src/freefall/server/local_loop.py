@@ -149,6 +149,19 @@ def _line_is_interrupted(line: str) -> bool:
     )
 
 
+def _line_has_step_error(line: str) -> bool:
+    low = str(line or "").strip().lower()
+    return (
+        "(error:" in low
+        or "error:" in low
+        or "occluded" in low
+        or "not_found" in low
+        or "stale_target" in low
+        or "ambiguous" in low
+        or "timed out" in low
+    )
+
+
 def _inspect_act_result(act_res: Any, *, session_paused: bool) -> dict[str, Any]:
     """Classify an `act` response for pause/interrupt, safety deny, epoch abort, and CANDID block."""
     lines = _extract_result_lines(act_res)
@@ -211,6 +224,12 @@ def _inspect_act_result(act_res: Any, *, session_paused: bool) -> dict[str, Any]
         if isinstance(vt, dict) and str(vt.get("verdict") or "").strip().upper() == "VETO":
             visual_veto = True
 
+    step_error = False
+    if isinstance(act_res, dict) and act_res.get("ok") is False:
+        step_error = True
+    if any(_line_has_step_error(line) for line in lines):
+        step_error = True
+
     return {
         "halt_status": None,
         "reason": "",
@@ -218,6 +237,7 @@ def _inspect_act_result(act_res: Any, *, session_paused: bool) -> dict[str, Any]
         "steering": steering,
         "candid_blocked": candid_blocked,
         "visual_veto": visual_veto,
+        "step_error": step_error,
     }
 
 
@@ -723,14 +743,18 @@ async def run_local_microplanner_loop(
             "results": outcome["results"][:6],
         }
 
+        step_failed = bool(outcome.get("visual_veto") or outcome.get("step_error"))
         if outcome.get("visual_veto"):
             lstc.add_failed_path(f"step {step} veto: {batch_sig}")
             lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "VETO"})
+        elif outcome.get("step_error"):
+            lstc.add_failed_path(f"step {step} error: {batch_sig}")
+            lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "ERROR"})
         else:
             lstc.add_verified_fact(f"step {step}: {batch_sig}")
             lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "OK"})
 
-        if cleaned_done_visual is not None:
+        if cleaned_done_visual is not None and not step_failed:
             vis_res = await _check_done_visual(cleaned_done_visual)
             step_entry["done_check"] = vis_res
             if _visual_check_passed(vis_res):

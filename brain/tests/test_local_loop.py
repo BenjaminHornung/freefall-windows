@@ -484,3 +484,50 @@ def test_mcp_14_tool_invariant_and_freefall_ui_plan_loop_forwarding(
             await sess.close()
 
     asyncio.run(_run())
+
+
+def test_local_loop_never_marks_done_verified_after_occluded_step_error():
+    async def _run():
+        visual_calls = 0
+
+        async def read_state(*, fresh: bool = True) -> LoopUiSnapshot:
+            return LoopUiSnapshot(
+                ui_epoch=1,
+                active_window="Mappe1 - Excel",
+                a11y_tree="button#e10 'Schnellformatvorlagen' [100,100,140,30]",
+                a11y_digest="d1",
+            )
+
+        async def plan_fn(**_kwargs) -> MicroPlanResult:
+            return MicroPlanResult(
+                action="batch",
+                lines=["click ui#e10"],
+                confidence=0.92,
+                available=True,
+                ms=12.0,
+            )
+
+        async def act_fn(**_kwargs):
+            return {"results": ["click ui#e10 (error: occluded: click did not change screen)"]}
+
+        async def verify_visual_fn(_assertion: str):
+            nonlocal visual_calls
+            visual_calls += 1
+            return {"ok": True, "verdict": "PASS"}
+
+        res = await run_local_microplanner_loop(
+            None,
+            goal="Open Quick Styles gallery",
+            max_steps=2,
+            done_visual="Quick Styles gallery open",
+            read_state=read_state,
+            plan_fn=plan_fn,
+            act_fn=act_fn,
+            verify_visual_fn=verify_visual_fn,
+        )
+        assert res["done_verified"] is False
+        assert res["status"] != "done"
+        assert visual_calls == 0
+
+    asyncio.run(_run())
+

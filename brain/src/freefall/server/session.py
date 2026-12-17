@@ -2044,7 +2044,7 @@ class Session:
         self,
         *,
         fresh: bool = False,
-        max_elements: int = 45,
+        max_elements: int = 35,
     ) -> dict:
         """Capture live `(ui_epoch, active_window, a11y_tree)` formatted for Micro-Planner v4."""
         ui_epoch = int(self._epoch_tracker.epoch)
@@ -3552,10 +3552,11 @@ class Session:
                 sub = str(args.get("subop") or "list")
                 if "window.op" in self.capabilities and not self.local:
                     key = "win_" + uuid.uuid4().hex
+                    win_timeout = 60.0 if (self.mode == "drive" and sub in ("launch", "focus")) else 5.0
                     reply = await self.request(
                         key,
                         "window.op",
-                        5.0,
+                        win_timeout,
                         req_id=key,
                         op=sub,
                         target=args.get("target"),
@@ -3794,7 +3795,7 @@ class Session:
                         raise ValueError("min_confidence must be between 0.0 and 1.0")
                     req_min_conf = parsed_conf
                 raw_max_elements = args.get("max_elements")
-                max_elements = 45
+                max_elements = 35
                 if raw_max_elements is not None:
                     if isinstance(raw_max_elements, bool) or not isinstance(raw_max_elements, int):
                         raise ValueError("max_elements must be a positive integer")

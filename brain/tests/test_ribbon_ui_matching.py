@@ -223,3 +223,46 @@ def test_ocr_match_center_targets_substring_offset_on_multi_tab_ribbon_line():
     # "Start" sits near the left (~20% across), NOT line center.
     assert 55 <= pt_start[0] <= 95 and pt_start[1] == 56
 
+
+def test_lookup_strategy_marks_already_selected_uia_tabitem():
+    import asyncio
+    from freefall.commands import Target
+    from freefall.server.dispatch import _lookup_strategy
+
+    class _FakeSession:
+        async def ax_query(self, fresh: bool = False):
+            return [
+                {
+                    "id": "e10",
+                    "role": "TabItem",
+                    "title": "Tabellenentwurf",
+                    "value": "selected",
+                    "x": 790,
+                    "y": 44,
+                    "w": 96,
+                    "h": 24,
+                },
+                {
+                    "id": "e11",
+                    "role": "TabItem",
+                    "title": "Seitenlayout",
+                    "value": "",
+                    "x": 220,
+                    "y": 44,
+                    "w": 84,
+                    "h": 24,
+                },
+            ]
+
+    selected_lookup = asyncio.run(
+        _lookup_strategy(_FakeSession(), Target("ui", "Tabellenentwurf"), "uia", None)
+    )
+    unselected_lookup = asyncio.run(
+        _lookup_strategy(_FakeSession(), Target("ui", "Seitenlayout"), "uia", None)
+    )
+    assert selected_lookup.point == (838, 56)
+    assert selected_lookup.already_selected is True
+    assert unselected_lookup.point == (262, 56)
+    assert unselected_lookup.already_selected is False
+
+

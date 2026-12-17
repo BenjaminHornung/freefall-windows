@@ -1151,6 +1151,22 @@ fn batch_requires_drive_input(
     })
 }
 
+/// Returns `true` when a `window.op` takes visible foreground control in Drive
+/// mode (`"launch"` or `"focus"`) and must therefore pass through the pre-drive
+/// confirmation prompt before launching or focusing any window.
+pub fn window_op_requires_drive_prompt(op: &str, mode: &str, background: bool) -> bool {
+    if mode != "drive" {
+        return false;
+    }
+    match op {
+        // Drive mode promotes every `"launch"` to a visible foreground launch
+        // (`is_visible_launch = !background || mode == "drive"`).
+        "launch" => !background || mode == "drive",
+        "focus" => true,
+        _ => false,
+    }
+}
+
 fn aborted_batch_results(cmds: &[RemoteCommand], reason: &str) -> Vec<CommandResultItem> {
     cmds.iter()
         .map(|cmd| CommandResultItem {
@@ -1201,6 +1217,86 @@ async fn wait_drive_prompt_grace(
         }
     }
     false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreDrivePromptOutcome {
+    /// Proceed with the Drive action (already approved/disabled, or newly approved & settled).
+    Proceed,
+    /// Aborted during the post-OK grace window by pressing Escape.
+    AbortedByEscape,
+    /// Cancelled by the user in the confirmation dialog.
+    Cancelled,
+}
+
+/// Runs the shared pre-drive confirmation dialog, interrupt drain, and post-OK
+/// grace settle sequence before live Drive input or visible Drive window ops.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_pre_drive_confirmation(
+    drive_prompt_gate: &mut DrivePromptGate,
+    drive_opts: &SessionDriveOptions,
+    interrupt_rx: &mut mpsc::UnboundedReceiver<InputInterrupt>,
+    suppress_user_input_until: &mut Option<Instant>,
+    held: &mut HeldTracker,
+    drive_act: &mut WinDriveActuator,
+    handle: &SessionHandle,
+    ui_tx: &mpsc::UnboundedSender<UiBridgeEvent>,
+    approved_log: &str,
+) -> PreDrivePromptOutcome {
+    if !drive_prompt_gate.needs_prompt() {
+        return PreDrivePromptOutcome::Proceed;
+    }
+    let _ = ui_tx.send(UiBridgeEvent::Label("Waiting for you".into()));
+    let _ = ui_tx.send(UiBridgeEvent::Log(
+        "Pre-drive confirmation required before live input...".into(),
+    ));
+    let prompt_fn = drive_opts.drive_prompt_fn.clone();
+    let decision = drive_prompt_gate
+        .evaluate_async(|| async move {
+            tokio::task::spawn_blocking(move || match prompt_fn {
+                Some(f) => f(),
+                None => show_pre_drive_confirmation_dialog(),
+            })
+            .await
+            .unwrap_or(false)
+        })
+        .await;
+    drain_all_interrupts(interrupt_rx);
+    match decision {
+        DrivePromptDecision::Proceed => PreDrivePromptOutcome::Proceed,
+        DrivePromptDecision::Approved => {
+            let grace_deadline = Instant::now() + Duration::from_millis(drive_opts.grace_ms);
+            let aborted_by_esc = wait_drive_prompt_grace(grace_deadline, interrupt_rx).await;
+            if aborted_by_esc {
+                drive_prompt_gate.reset_on_pause();
+                *suppress_user_input_until = None;
+                let (keys, btns) = held.drain_all();
+                let _ = drive_act.release_all(&keys, &btns);
+                let _ = handle.send_client_state(&held.snapshot(), None).await;
+                let _ = ui_tx.send(UiBridgeEvent::Label("Paused".into()));
+                let _ = ui_tx.send(UiBridgeEvent::Log(
+                    "Pre-drive grace period aborted by Escape".into(),
+                ));
+                return PreDrivePromptOutcome::AbortedByEscape;
+            }
+            // Keep a short cushion after grace so any hook message
+            // already crossing the channel never trips user-input.
+            *suppress_user_input_until =
+                (drive_opts.grace_ms > 0).then(|| Instant::now() + Duration::from_millis(50));
+            let _ = ui_tx.send(UiBridgeEvent::Log(approved_log.into()));
+            let _ = ui_tx.send(UiBridgeEvent::Label("Acting".into()));
+            PreDrivePromptOutcome::Proceed
+        }
+        DrivePromptDecision::Cancelled => {
+            drive_prompt_gate.reset_on_pause();
+            *suppress_user_input_until = None;
+            let _ = ui_tx.send(UiBridgeEvent::Label("Paused".into()));
+            let _ = ui_tx.send(UiBridgeEvent::Log(
+                "Pre-drive confirmation cancelled by user -> Paused".into(),
+            ));
+            PreDrivePromptOutcome::Cancelled
+        }
+    }
 }
 
 /// Reacts to an interrupt that arrived while slow work was in flight: drop held
@@ -2269,68 +2365,30 @@ pub async fn run_client_session_with_drive_options(
                                 && drive_prompt_gate.needs_prompt()
                                 && batch_requires_drive_input(&cmds, &config.mode, config.drive_consent)
                             {
-                                let _ = ui_tx.send(UiBridgeEvent::Label("Waiting for you".into()));
-                                let _ = ui_tx.send(UiBridgeEvent::Log(
-                                    "Pre-drive confirmation required before live input...".into(),
-                                ));
-                                let prompt_fn = drive_opts.drive_prompt_fn.clone();
-                                let decision = drive_prompt_gate
-                                    .evaluate_async(|| async move {
-                                        tokio::task::spawn_blocking(move || match prompt_fn {
-                                            Some(f) => f(),
-                                            None => show_pre_drive_confirmation_dialog(),
-                                        })
-                                        .await
-                                        .unwrap_or(false)
-                                    })
-                                    .await;
-                                drain_all_interrupts(&mut interrupt_rx);
-                                match decision {
-                                    DrivePromptDecision::Proceed => {}
-                                    DrivePromptDecision::Approved => {
-                                        let grace_deadline =
-                                            Instant::now() + Duration::from_millis(drive_opts.grace_ms);
-                                        let aborted_by_esc =
-                                            wait_drive_prompt_grace(grace_deadline, &mut interrupt_rx)
-                                                .await;
-                                        if aborted_by_esc {
-                                            drive_prompt_gate.reset_on_pause();
-                                            suppress_user_input_until = None;
-                                            let (keys, btns) = held.drain_all();
-                                            let _ = drive_act.release_all(&keys, &btns);
-                                            let _ = handle
-                                                .send_client_state(&held.snapshot(), None)
-                                                .await;
-                                            let _ = ui_tx.send(UiBridgeEvent::Label("Paused".into()));
-                                            let _ = ui_tx.send(UiBridgeEvent::Log(
-                                                "Pre-drive grace period aborted by Escape".into(),
-                                            ));
-                                            let results = aborted_batch_results(
-                                                &cmds,
-                                                "interrupted: escape during pre-drive grace",
-                                            );
-                                            handle.send_command_results(results).await?;
-                                            let _ = handle.send_nack("escape", Vec::new()).await;
-                                            continue;
-                                        }
-                                        // Keep a short cushion after grace so any hook message
-                                        // already crossing the channel never trips user-input.
-                                        suppress_user_input_until = (drive_opts.grace_ms > 0)
-                                            .then(|| Instant::now() + Duration::from_millis(50));
-                                        let _ = ui_tx.send(UiBridgeEvent::Log(
-                                            "Pre-drive confirmation approved; starting Drive batch"
-                                                .into(),
-                                        ));
-                                        let _ = ui_tx.send(UiBridgeEvent::Label("Acting".into()));
+                                match ensure_pre_drive_confirmation(
+                                    &mut drive_prompt_gate,
+                                    &drive_opts,
+                                    &mut interrupt_rx,
+                                    &mut suppress_user_input_until,
+                                    &mut held,
+                                    &mut drive_act,
+                                    &handle,
+                                    &ui_tx,
+                                    "Pre-drive confirmation approved; starting Drive batch",
+                                )
+                                .await
+                                {
+                                    PreDrivePromptOutcome::Proceed => {}
+                                    PreDrivePromptOutcome::AbortedByEscape => {
+                                        let results = aborted_batch_results(
+                                            &cmds,
+                                            "interrupted: escape during pre-drive grace",
+                                        );
+                                        handle.send_command_results(results).await?;
+                                        let _ = handle.send_nack("escape", Vec::new()).await;
+                                        continue;
                                     }
-                                    DrivePromptDecision::Cancelled => {
-                                        drive_prompt_gate.reset_on_pause();
-                                        suppress_user_input_until = None;
-                                        let _ = ui_tx.send(UiBridgeEvent::Label("Paused".into()));
-                                        let _ = ui_tx.send(UiBridgeEvent::Log(
-                                            "Pre-drive confirmation cancelled by user -> Paused"
-                                                .into(),
-                                        ));
+                                    PreDrivePromptOutcome::Cancelled => {
                                         let results = aborted_batch_results(
                                             &cmds,
                                             "interrupted: user cancelled pre-drive prompt",
@@ -3092,6 +3150,51 @@ pub async fn run_client_session_with_drive_options(
                             background,
                             display_id,
                         } => {
+                            if drive_prompt_gate.needs_prompt()
+                                && window_op_requires_drive_prompt(&op, &config.mode, background)
+                            {
+                                match ensure_pre_drive_confirmation(
+                                    &mut drive_prompt_gate,
+                                    &drive_opts,
+                                    &mut interrupt_rx,
+                                    &mut suppress_user_input_until,
+                                    &mut held,
+                                    &mut drive_act,
+                                    &handle,
+                                    &ui_tx,
+                                    "Pre-drive confirmation approved; starting Drive window op",
+                                )
+                                .await
+                                {
+                                    PreDrivePromptOutcome::Proceed => {}
+                                    PreDrivePromptOutcome::AbortedByEscape => {
+                                        handle
+                                            .send_window_op_result(WindowOpResultData {
+                                                req_id,
+                                                ok: false,
+                                                error: "interrupted: escape during pre-drive grace"
+                                                    .into(),
+                                                data: json!({}),
+                                            })
+                                            .await?;
+                                        let _ = handle.send_nack("escape", Vec::new()).await;
+                                        continue;
+                                    }
+                                    PreDrivePromptOutcome::Cancelled => {
+                                        handle
+                                            .send_window_op_result(WindowOpResultData {
+                                                req_id,
+                                                ok: false,
+                                                error: "interrupted: user cancelled pre-drive prompt"
+                                                    .into(),
+                                                data: json!({}),
+                                            })
+                                            .await?;
+                                        let _ = handle.send_nack("user-cancel", Vec::new()).await;
+                                        continue;
+                                    }
+                                }
+                            }
                             let res: Result<serde_json::Value> = match op.as_str() {
                                 "list" => list_visible_windows().map(|wins| {
                                     json!({
@@ -4570,6 +4673,76 @@ mod headless_drive_ux_tests {
         assert!(!should_maximize_launch(true, Some(false)));
         assert!(!should_maximize_launch(false, None));
         assert!(!should_maximize_launch(false, Some(true)));
+    }
+
+    #[test]
+    fn window_op_requires_drive_prompt_gates_visible_drive_launch_and_focus_only() {
+        assert!(window_op_requires_drive_prompt("launch", "drive", false));
+        assert!(window_op_requires_drive_prompt("launch", "drive", true));
+        assert!(window_op_requires_drive_prompt("focus", "drive", false));
+        assert!(window_op_requires_drive_prompt("focus", "drive", true));
+
+        assert!(!window_op_requires_drive_prompt("list", "drive", false));
+        assert!(!window_op_requires_drive_prompt("set_target", "drive", false));
+        assert!(!window_op_requires_drive_prompt("set_display", "drive", false));
+
+        for mode in ["dry-run", "background"] {
+            assert!(!window_op_requires_drive_prompt("launch", mode, false));
+            assert!(!window_op_requires_drive_prompt("launch", mode, true));
+            assert!(!window_op_requires_drive_prompt("focus", mode, false));
+            assert!(!window_op_requires_drive_prompt("list", mode, false));
+        }
+    }
+
+    #[test]
+    fn drive_prompt_gate_approved_on_launch_proceeds_on_subsequent_act_batch() {
+        let mut gate = DrivePromptGate::new(true);
+        let mut prompt_calls = 0usize;
+
+        // First visible Drive launch: user cancels -> stays unapproved.
+        assert!(window_op_requires_drive_prompt("launch", "drive", false));
+        let cancelled = gate.evaluate(|| {
+            prompt_calls += 1;
+            false
+        });
+        assert_eq!(cancelled, DrivePromptDecision::Cancelled);
+        assert_eq!(prompt_calls, 1);
+        assert!(gate.needs_prompt());
+
+        // Retry launch: user approves -> gate becomes approved for this burst.
+        let launch_decision = gate.evaluate(|| {
+            prompt_calls += 1;
+            true
+        });
+        assert_eq!(launch_decision, DrivePromptDecision::Approved);
+        assert_eq!(prompt_calls, 2);
+        assert!(!gate.needs_prompt());
+
+        // Subsequent live Drive `act` batch proceeds immediately with zero second popup.
+        let click_batch = vec![RemoteCommand {
+            cmd_id: "c1".into(),
+            line: "click 100 200".into(),
+            target: None,
+            mode: None,
+            seq: None,
+            frame_seq: None,
+        }];
+        assert!(batch_requires_drive_input(&click_batch, "drive", true));
+        let act_decision = gate.evaluate(|| {
+            prompt_calls += 1;
+            panic!("act batch after approved launch must not re-prompt");
+        });
+        assert_eq!(act_decision, DrivePromptDecision::Proceed);
+        assert_eq!(prompt_calls, 2);
+
+        // Subsequent focus in the same burst also proceeds without re-prompting.
+        assert!(window_op_requires_drive_prompt("focus", "drive", false));
+        let focus_decision = gate.evaluate(|| {
+            prompt_calls += 1;
+            panic!("focus after approved launch must not re-prompt");
+        });
+        assert_eq!(focus_decision, DrivePromptDecision::Proceed);
+        assert_eq!(prompt_calls, 2);
     }
 }
 

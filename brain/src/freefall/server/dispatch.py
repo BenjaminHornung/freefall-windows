@@ -286,6 +286,7 @@ class SemanticLookup:
     detail: str = ""
     hint: str | None = None
     ui_snapshot: object | None = None
+    already_selected: bool = False
 
     def failure(self, strategy: str) -> ActionFailure:
         detail = self.detail or f"{strategy} could not resolve the target"
@@ -484,7 +485,16 @@ async def _lookup_strategy(
                 "offscreen",
                 f"UIA element at {point[0]},{point[1]} is outside the {frame.width}x{frame.height} frame",
             )
-        return SemanticLookup(point, ui_snapshot=_ui_snapshot_of(elements))
+        already_selected = (
+            bool(el.get("selected"))
+            or str(el.get("value") or "").strip().lower() == "selected"
+            or "selected" in str(el.get("state") or "").strip().lower()
+        )
+        return SemanticLookup(
+            point,
+            ui_snapshot=_ui_snapshot_of(elements),
+            already_selected=already_selected,
+        )
     if strategy == "ocr":
         lookup = await _ocr_center_lookup(session, target_value.value)
         if lookup.point is not None and not _within_frame(lookup.point, frame):
@@ -959,6 +969,10 @@ class WireSink(Executor):
                 verified = verdict.verified
                 method = verdict.method
                 detail = verdict.detail
+            if not verified and strategy == "uia" and lookup.already_selected:
+                verified = True
+                method = "already_selected"
+                detail = "UIA control already selected (idempotent)"
             if not verified:
                 failure = action_failure(
                     "occluded", f"{strategy} click at {x},{y} did not change the screen"
