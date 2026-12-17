@@ -367,8 +367,34 @@ pub fn resolve_launch_exe(exe: &str) -> String {
     trimmed.to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchShowWindow {
+    Normal,
+    Maximized,
+    NoActivate,
+}
+
+/// Resolves the Win32 `STARTUPINFOW.wShowWindow` behavior for an app launch.
+///
+/// Background launches always use `NoActivate` (`SW_SHOWNOACTIVATE`) and never maximize.
+/// Visible foreground launches use `Maximized` (`SW_SHOWMAXIMIZED`) when `maximize` is
+/// enabled and no explicit target position was supplied; otherwise `Normal` (`SW_SHOWNORMAL`).
+pub fn resolve_launch_show_window(
+    background: bool,
+    has_position: bool,
+    maximize: bool,
+) -> LaunchShowWindow {
+    if background {
+        LaunchShowWindow::NoActivate
+    } else if maximize && !has_position {
+        LaunchShowWindow::Maximized
+    } else {
+        LaunchShowWindow::Normal
+    }
+}
+
 pub fn launch_app(exe: &str, args: &[String], background: bool) -> Result<u32> {
-    launch_app_at(exe, args, background, None)
+    launch_app_with_options(exe, args, background, None, !background)
 }
 
 pub fn launch_app_at(
@@ -377,10 +403,27 @@ pub fn launch_app_at(
     background: bool,
     position: Option<(i32, i32, i32, i32)>,
 ) -> Result<u32> {
+    launch_app_with_options(
+        exe,
+        args,
+        background,
+        position,
+        !background && position.is_none(),
+    )
+}
+
+pub fn launch_app_with_options(
+    exe: &str,
+    args: &[String],
+    background: bool,
+    position: Option<(i32, i32, i32, i32)>,
+    maximize: bool,
+) -> Result<u32> {
     let resolved = resolve_launch_exe(exe);
     let trimmed = resolved.trim();
     anyhow::ensure!(!trimmed.is_empty(), "exe must not be empty");
     let effective_args = augment_launch_args_for_position(trimmed, args, position);
+    let show_window = resolve_launch_show_window(background, position.is_some(), maximize);
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -390,7 +433,9 @@ pub fn launch_app_at(
             CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USEPOSITION,
             STARTF_USESHOWWINDOW, STARTF_USESIZE, STARTUPINFOW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+        };
 
         fn quote_arg(s: &str) -> String {
             if s.is_empty() || s.contains([' ', '\t', '"']) {
@@ -411,10 +456,10 @@ pub fn launch_app_at(
         let mut si = STARTUPINFOW::default();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = if background {
-            SW_SHOWNOACTIVATE.0 as u16
-        } else {
-            SW_SHOWNORMAL.0 as u16
+        si.wShowWindow = match show_window {
+            LaunchShowWindow::NoActivate => SW_SHOWNOACTIVATE.0 as u16,
+            LaunchShowWindow::Maximized => SW_SHOWMAXIMIZED.0 as u16,
+            LaunchShowWindow::Normal => SW_SHOWNORMAL.0 as u16,
         };
         if let Some((x, y, w, h)) = position {
             si.dwFlags |= STARTF_USEPOSITION;
@@ -451,7 +496,7 @@ pub fn launch_app_at(
     }
     #[cfg(not(windows))]
     {
-        let _ = (effective_args, background, position);
+        let _ = (effective_args, show_window, position);
         anyhow::bail!("launch_app only runs on Windows")
     }
 }
@@ -697,14 +742,61 @@ fn exe_stem_lower(path_or_name: &str) -> String {
     file.strip_suffix(".exe").unwrap_or(&file).to_string()
 }
 
+/// Maximizes `hwnd_raw` via `ShowWindow(hwnd, SW_MAXIMIZE)` and returns its
+/// updated `[x, y, width, height]` bounding rectangle when available.
+pub fn maximize_window_hwnd(hwnd_raw: usize) -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, IsWindow, ShowWindow, SW_MAXIMIZE,
+        };
+
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return None;
+            }
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            invalidate_visible_windows_cache();
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
+            } else {
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
 /// After a visible `launch_app`, waits briefly for the new top-level window to appear,
-/// normalizes it onto `work` if it opened off-screen or oversized, and focuses it.
+/// normalizes it onto `work` if it opened off-screen or oversized, maximizes it by default,
+/// and focuses it.
 pub fn wait_and_normalize_launched_window(
     pid: u32,
     exe: &str,
     before_ids: &[u64],
     work: (i32, i32, i32, i32),
     max_wait: Duration,
+) -> Option<WindowSummary> {
+    wait_and_normalize_launched_window_with_options(pid, exe, before_ids, work, max_wait, true)
+}
+
+/// After a visible `launch_app`, waits briefly for the new top-level window to appear,
+/// normalizes it onto `work` if it opened off-screen or oversized, optionally maximizes it
+/// (`ShowWindow(hwnd, SW_MAXIMIZE)`) before focusing, and brings it to the foreground.
+pub fn wait_and_normalize_launched_window_with_options(
+    pid: u32,
+    exe: &str,
+    before_ids: &[u64],
+    work: (i32, i32, i32, i32),
+    max_wait: Duration,
+    maximize: bool,
 ) -> Option<WindowSummary> {
     let wanted_stem = exe_stem_lower(exe);
     let deadline = Instant::now() + max_wait;
@@ -725,6 +817,11 @@ pub fn wait_and_normalize_launched_window(
             if let Some(mut win) = found {
                 if let Some(next_rect) = normalize_window_onto_work_area(win.id as usize, work) {
                     win.rect = next_rect;
+                }
+                if maximize {
+                    if let Some(max_rect) = maximize_window_hwnd(win.id as usize) {
+                        win.rect = max_rect;
+                    }
                 }
                 let _ = bring_hwnd_to_foreground(win.id as usize);
                 return Some(win);
@@ -931,5 +1028,37 @@ mod window_cache_tests {
             compute_visible_drive_rect([100, 20, 1200, 3200], work).expect("normalize oversized");
         assert_eq!(fixed_tall[2], 1200);
         assert_eq!(fixed_tall[3], 900);
+    }
+
+    #[test]
+    fn resolve_launch_show_window_maximizes_visible_foreground_and_keeps_background_unchanged() {
+        // Visible foreground launch maximizes by default when no explicit position is given.
+        assert_eq!(
+            resolve_launch_show_window(false, false, true),
+            LaunchShowWindow::Maximized
+        );
+        // Caller opting out of maximize gets SW_SHOWNORMAL.
+        assert_eq!(
+            resolve_launch_show_window(false, false, false),
+            LaunchShowWindow::Normal
+        );
+        // Explicit window placement respects position instead of forcing maximize.
+        assert_eq!(
+            resolve_launch_show_window(false, true, true),
+            LaunchShowWindow::Normal
+        );
+        // Background / offscreen launches ALWAYS use SW_SHOWNOACTIVATE and never maximize.
+        assert_eq!(
+            resolve_launch_show_window(true, false, true),
+            LaunchShowWindow::NoActivate
+        );
+        assert_eq!(
+            resolve_launch_show_window(true, true, true),
+            LaunchShowWindow::NoActivate
+        );
+        assert_eq!(
+            resolve_launch_show_window(true, false, false),
+            LaunchShowWindow::NoActivate
+        );
     }
 }

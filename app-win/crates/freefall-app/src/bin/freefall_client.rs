@@ -2,6 +2,10 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+use freefall_app::cursor_hide::{
+    parse_restore_cursor_args, run_restore_cursor_on_exit, OsCursorHider,
+    RESTORE_CURSOR_SUBCOMMAND,
+};
 use freefall_app::overlay::{state_from_label, OverlayBuddyState, OverlayManager};
 use freefall_app::{
     find_freefall_brain_executable, read_all_credential_statuses,
@@ -265,6 +269,10 @@ impl ConnectCliConfig {
     }
 }
 
+fn should_hide_os_cursor(drive_active: bool, overlay_active: bool) -> bool {
+    drive_active && overlay_active
+}
+
 fn parse_connect_args(
     args: &[String],
     env_lookup: impl Fn(&str) -> Option<String>,
@@ -370,17 +378,21 @@ async fn run_connect(args: &[String]) -> Result<()> {
 
     let logger = tokio::spawn(async move {
         let mut drive_visual = DriveVisualState::new(prompt_before_drive);
+        let mut cursor_hider = OsCursorHider::new();
         let mut last_drive_active = false;
-        let sync_drive_visuals =
-            |overlay: &Option<OverlayManager>, last: &mut bool, active: bool| {
-                if *last != active {
-                    *last = active;
-                    if let Some(ov) = overlay.as_ref() {
-                        ov.set_drive_border(active);
-                        ov.set_drive_cursor_pinned(active);
-                    }
+        let sync_drive_visuals = |overlay: &Option<OverlayManager>,
+                                  cursor_hider: &mut OsCursorHider,
+                                  last: &mut bool,
+                                  active: bool| {
+            if *last != active {
+                *last = active;
+                if let Some(ov) = overlay.as_ref() {
+                    ov.set_drive_border(active);
+                    ov.set_drive_cursor_pinned(active);
                 }
-            };
+                cursor_hider.set_hidden(should_hide_os_cursor(active, overlay.is_some()));
+            }
+        };
 
         while let Some(ev) = ui_rx.recv().await {
             match ev {
@@ -390,7 +402,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                     }
                     if drive_consent {
                         let active = drive_visual.on_connected();
-                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                        sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                     }
                     println!("connected: session={session_id} provider={provider}");
                 }
@@ -400,7 +412,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                     }
                     if drive_consent {
                         let active = drive_visual.on_label(&l);
-                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                        sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                     }
                     println!("label: {l}");
                 }
@@ -419,7 +431,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 UiBridgeEvent::GhostCursor { x, y, ttl_ms } => {
                     if drive_consent {
                         let active = drive_visual.on_pointer_activity();
-                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                        sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                     }
                     if let Some(ov) = overlay.as_ref() {
                         ov.move_cursor(x, y, ttl_ms);
@@ -428,7 +440,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 UiBridgeEvent::GhostClick { x, y } => {
                     if drive_consent {
                         let active = drive_visual.on_pointer_activity();
-                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                        sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                     }
                     if let Some(ov) = overlay.as_ref() {
                         ov.trigger_click(x, y);
@@ -450,7 +462,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 UiBridgeEvent::Log(msg) => {
                     if msg.starts_with("Interrupt:") {
                         let active = drive_visual.on_log(&msg);
-                        sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                        sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                         if let Some(ov) = overlay.as_ref() {
                             ov.set_status("Paused", OverlayBuddyState::Idle);
                         }
@@ -459,7 +471,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 }
                 UiBridgeEvent::Error(e) => {
                     let active = drive_visual.on_error();
-                    sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                    sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                     if let Some(ov) = overlay.as_ref() {
                         ov.set_status("Error", OverlayBuddyState::Error);
                     }
@@ -467,7 +479,7 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 }
                 UiBridgeEvent::Disconnected => {
                     let active = drive_visual.on_disconnected();
-                    sync_drive_visuals(&overlay, &mut last_drive_active, active);
+                    sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                     if let Some(ov) = overlay.as_ref() {
                         ov.set_status("Paused", OverlayBuddyState::Idle);
                     }
@@ -475,10 +487,12 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 }
             }
         }
+        cursor_hider.set_hidden(false);
         if let Some(ov) = overlay.as_ref() {
             ov.set_drive_border(false);
             ov.set_drive_cursor_pinned(false);
         }
+        drop(cursor_hider);
         drop(overlay);
     });
 
@@ -487,18 +501,29 @@ async fn run_connect(args: &[String]) -> Result<()> {
     session_res
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn run_restore_cursor_watchdog(args: &[String]) -> Result<()> {
+    let pid = parse_restore_cursor_args(args)?;
+    run_restore_cursor_on_exit(pid)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(RESTORE_CURSOR_SUBCOMMAND) {
+        return run_restore_cursor_watchdog(&args[2..]);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("doctor") => run_doctor(),
         Some("workspace") => run_workspace(),
         Some("bench-capture") => run_bench_capture(&args[2..]),
-        Some("connect") => run_connect(&args[2..]).await,
+        Some("connect") => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(run_connect(&args[2..])),
         Some("-h") | Some("--help") | None => {
             print_help();
             Ok(())
@@ -589,5 +614,46 @@ mod tests {
         .unwrap();
         assert!(env_zero.overlay_enabled());
         assert!(env_zero.drive_prompt_enabled());
+    }
+
+    #[test]
+    fn os_cursor_hiding_requires_active_drive_and_enabled_overlay() {
+        let no_env = |_: &str| None;
+
+        // Dry-run and background never enable overlay -> never hide OS cursor.
+        let dry = parse_connect_args(&to_args(&[]), no_env).unwrap();
+        assert!(!should_hide_os_cursor(true, dry.overlay_enabled()));
+
+        let bg = parse_connect_args(
+            &to_args(&["--mode", "background", "--drive-consent"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(!should_hide_os_cursor(true, bg.overlay_enabled()));
+
+        // Drive with --no-overlay must NEVER hide the real OS cursor.
+        let no_ov = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent", "--no-overlay"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(!should_hide_os_cursor(true, no_ov.overlay_enabled()));
+
+        // Drive with overlay active hides only while drive_active is true, and restores immediately on pause/wait/interrupt/disconnect.
+        let drive = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent"]),
+            no_env,
+        )
+        .unwrap();
+        let mut visual = DriveVisualState::new(drive.drive_prompt_enabled());
+        assert!(!should_hide_os_cursor(visual.on_connected(), drive.overlay_enabled()));
+        assert!(should_hide_os_cursor(visual.on_label("Acting"), drive.overlay_enabled()));
+        assert!(!should_hide_os_cursor(visual.on_label("Paused"), drive.overlay_enabled()));
+        assert!(should_hide_os_cursor(visual.on_pointer_activity(), drive.overlay_enabled()));
+        assert!(!should_hide_os_cursor(visual.on_label("Waiting for you"), drive.overlay_enabled()));
+        assert!(should_hide_os_cursor(visual.on_pointer_activity(), drive.overlay_enabled()));
+        assert!(!should_hide_os_cursor(visual.on_log("Interrupt: user-input"), drive.overlay_enabled()));
+        assert!(should_hide_os_cursor(visual.on_pointer_activity(), drive.overlay_enabled()));
+        assert!(!should_hide_os_cursor(visual.on_disconnected(), drive.overlay_enabled()));
     }
 }

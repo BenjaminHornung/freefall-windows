@@ -39,9 +39,10 @@ use freefall_win_sys::session::is_session_locked;
 use freefall_win_sys::thread_priority::boost_capture_thread;
 use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor};
 use freefall_win_sys::window_find::{
-    focus_window, invalidate_visible_windows_cache, launch_app, list_visible_windows,
-    list_visible_windows_cached, match_target_window, normalize_window_onto_work_area,
-    wait_and_normalize_launched_window, VISIBLE_WINDOWS_TTL_MS,
+    focus_window, invalidate_visible_windows_cache, launch_app, launch_app_with_options,
+    list_visible_windows, list_visible_windows_cached, match_target_window,
+    normalize_window_onto_work_area, wait_and_normalize_launched_window_with_options,
+    VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
@@ -386,6 +387,17 @@ impl DriveVisualState {
         self.drive_active = false;
         false
     }
+}
+
+/// Resolves whether a `window.op` `"launch"` should maximize the launched app window.
+///
+/// Background launches never maximize. Visible foreground launches default to `true`,
+/// while allowing callers to opt out with `Some(false)`.
+pub(crate) fn should_maximize_launch(
+    visible_launch: bool,
+    explicit_maximize: Option<bool>,
+) -> bool {
+    visible_launch && explicit_maximize.unwrap_or(true)
 }
 
 /// Shows the native top-most Windows 11 Dark Fluent confirmation dialog before
@@ -3096,6 +3108,8 @@ pub async fn run_client_session_with_drive_options(
                                     let exe_str = exe.as_deref().unwrap_or_default().to_string();
                                     let launch_args = args.clone();
                                     let is_visible_launch = !background || config.mode == "drive";
+                                    let maximize_launch =
+                                        should_maximize_launch(is_visible_launch, None);
                                     let work = display_work_area(display_id, active_display.id);
                                     if is_visible_launch {
                                         let before_ids: Vec<u64> = list_visible_windows()
@@ -3103,16 +3117,23 @@ pub async fn run_client_session_with_drive_options(
                                             .into_iter()
                                             .map(|w| w.id)
                                             .collect();
-                                        match launch_app(&exe_str, &launch_args, false) {
+                                        match launch_app_with_options(
+                                            &exe_str,
+                                            &launch_args,
+                                            false,
+                                            None,
+                                            maximize_launch,
+                                        ) {
                                             Ok(pid) => {
                                                 let exe_for_wait = exe_str.clone();
                                                 let settled = tokio::task::spawn_blocking(move || {
-                                                    wait_and_normalize_launched_window(
+                                                    wait_and_normalize_launched_window_with_options(
                                                         pid,
                                                         &exe_for_wait,
                                                         &before_ids,
                                                         work,
                                                         Duration::from_millis(2500),
+                                                        maximize_launch,
                                                     )
                                                 })
                                                 .await
@@ -3154,6 +3175,7 @@ pub async fn run_client_session_with_drive_options(
                                                         "title": w.title,
                                                         "rect": w.rect,
                                                         "focused": true,
+                                                        "maximized": maximize_launch,
                                                         "target_app": pinned_target,
                                                     }))
                                                 } else {
@@ -4539,6 +4561,15 @@ mod headless_drive_ux_tests {
         assert!(!immediate.on_error());
         assert!(immediate.on_label("Working"));
         assert!(!immediate.on_disconnected());
+    }
+
+    #[test]
+    fn should_maximize_launch_defaults_on_for_foreground_and_off_for_background() {
+        assert!(should_maximize_launch(true, None));
+        assert!(should_maximize_launch(true, Some(true)));
+        assert!(!should_maximize_launch(true, Some(false)));
+        assert!(!should_maximize_launch(false, None));
+        assert!(!should_maximize_launch(false, Some(true)));
     }
 }
 
