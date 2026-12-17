@@ -15,6 +15,7 @@ from PIL import Image
 from freefall.commands import Command, Rejected, Target, parse_line
 from freefall.config import CWD_CONFIG_UNTRUSTED, Config, load_config
 from freefall.server.d1_verifier import D1VisualVerifier, check_verifier_url
+from freefall.server.dim_chrome import build_roi_zoom_crop
 from freefall.server.dispatch import _expect_matches, _wait_expect, _wait_expect_outcome
 from freefall.server.session import Session
 
@@ -382,3 +383,143 @@ def test_verify_transition_pass_veto_abstain_and_offline():
             assert res_off["verdict"] == "ABSTAIN"
 
     asyncio.run(_run())
+
+
+def test_verify_assertion_uncertain_claim_recovers_on_roi_zoom_pass():
+    async def _run():
+        payloads: list[dict] = []
+        probs = [0.52, 0.88]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            payloads.append(body)
+            prob = probs[len(payloads) - 1]
+            return httpx.Response(200, json={"answers": {"match": {"noul": prob}}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            res = await verifier.verify_assertion(
+                _jpeg_bytes(size=(640, 480)),
+                "Excel filter dropdown arrows visible",
+            )
+        assert len(payloads) == 2
+        assert res["ok"] is True
+        assert res["prob"] == pytest.approx(0.88)
+        assert res["zoom_checked"] is True
+        assert res["zoom_prob"] == pytest.approx(0.88)
+        assert payloads[1]["files"][0] != payloads[0]["files"][0]
+
+    asyncio.run(_run())
+
+
+def test_verify_assertion_clear_negative_skips_roi_zoom_pass():
+    async def _run():
+        calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"answers": {"match": {"noul": 0.15}}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            res = await verifier.verify_assertion(_jpeg_bytes(), "blue chart is visible")
+        assert len(calls) == 1
+        assert res["ok"] is False
+        assert res["prob"] == pytest.approx(0.15)
+        assert res["zoom_checked"] is False
+        assert res["zoom_prob"] is None
+
+    asyncio.run(_run())
+
+
+def test_verify_assertion_clear_positive_skips_roi_zoom_pass():
+    async def _run():
+        calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"answers": {"match": {"noul": 0.91}}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            res = await verifier.verify_assertion(_jpeg_bytes(), "orange table is visible")
+        assert len(calls) == 1
+        assert res["ok"] is True
+        assert res["prob"] == pytest.approx(0.91)
+        assert res["zoom_checked"] is False
+        assert res["zoom_prob"] is None
+
+    asyncio.run(_run())
+
+
+def test_verify_assertion_compound_rechecks_only_uncertain_claim_on_zoom():
+    async def _run():
+        payloads: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            payloads.append(body)
+            if len(payloads) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "c0": {"type": "noul", "noul": 0.94},
+                            "c1": {"type": "noul", "noul": 0.48},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"answers": {"c1": {"type": "noul", "noul": 0.88}}},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            res = await verifier.verify_assertion(
+                _jpeg_bytes(size=(640, 480)),
+                "Orange header visible && Filter arrows visible",
+            )
+        assert len(payloads) == 2
+        assert set(payloads[1]["questions"]) == {"c1"}
+        assert "filter arrows" in payloads[1]["questions"]["c1"]["instructions"].lower()
+        assert res["ok"] is True
+        assert res["failed"] == []
+        assert res["zoom_checked"] is True
+        assert res["zoom_prob"] == pytest.approx(0.88)
+        assert res["claims"][0]["prob"] == pytest.approx(0.94)
+        assert res["claims"][0].get("zoom_checked") is not True
+        assert res["claims"][1]["prob"] == pytest.approx(0.88)
+        assert res["claims"][1]["zoom_checked"] is True
+        assert res["claims"][1]["zoom_prob"] == pytest.approx(0.88)
+
+    asyncio.run(_run())
+
+
+def test_build_roi_zoom_crop_shifts_into_bounds_and_returns_valid_jpeg():
+    im = Image.new("RGB", (1000, 800), (10, 10, 10))
+    from PIL import ImageDraw
+
+    # ROI hugs the bottom-right corner; crop must shift left/up, never clip it.
+    ImageDraw.Draw(im).rectangle([950, 750, 999, 799], fill=(240, 30, 30))
+    # Top OS chrome band distinct from content workspace for the default ROI
+    # (800px height -> default top offset is 4% = 32px).
+    ImageDraw.Draw(im).rectangle([0, 0, 999, 31], fill=(0, 0, 220))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=95)
+    jpg = buf.getvalue()
+
+    roi_bytes = build_roi_zoom_crop(jpg, roi_box=(950, 750, 50, 50), zoom_fraction=0.5)
+    with Image.open(io.BytesIO(roi_bytes)) as out_im:
+        assert out_im.format == "JPEG"
+        assert out_im.size == (500, 400)
+        corner = out_im.getpixel((out_im.width - 4, out_im.height - 4))
+    assert corner[0] > 180 and corner[1] < 90 and corner[2] < 90
+
+    default_bytes = build_roi_zoom_crop(jpg)
+    with Image.open(io.BytesIO(default_bytes)) as out_default:
+        assert out_default.format == "JPEG"
+        assert max(out_default.size) <= 960
+        top_px = out_default.getpixel((4, 4))
+    # Default crop starts below the OS top chrome band (blue), inside content.
+    assert top_px[2] < 90 and max(top_px[0], top_px[1]) < 90

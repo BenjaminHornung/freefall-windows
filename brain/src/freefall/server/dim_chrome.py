@@ -146,3 +146,70 @@ def build_dimmed_transition_crop(
         "ms": elapsed_ms,
     }
     return out_jpeg, stats
+
+
+def _roi_zoom_crop_box(
+    roi_box: tuple[int, int, int, int] | None,
+    img_w: int,
+    img_h: int,
+    zoom_fraction: float,
+) -> tuple[int, int, int, int]:
+    frac = max(0.05, min(1.0, float(zoom_fraction)))
+    if roi_box is None:
+        top = min(48, int(round(img_h * 0.04)))
+        right = max(1, int(round(img_w * 0.55)))
+        bottom = max(top + 1, int(round(img_h * 0.65)))
+        return (0, top, min(img_w, right), min(img_h, bottom))
+
+    x, y, w, h = (int(v) for v in roi_box)
+    if w <= 0 or h <= 0:
+        return _roi_zoom_crop_box(None, img_w, img_h, zoom_fraction)
+    x0 = max(0, min(img_w - 1, x))
+    y0 = max(0, min(img_h - 1, y))
+    x1 = max(x0 + 1, min(img_w, x + w))
+    y1 = max(y0 + 1, min(img_h, y + h))
+    roi_w = x1 - x0
+    roi_h = y1 - y0
+
+    pad = int(round(max(roi_w, roi_h) * 0.25))
+    crop_w = min(img_w, max(roi_w + 2 * pad, int(round(img_w * frac))))
+    crop_h = min(img_h, max(roi_h + 2 * pad, int(round(img_h * frac))))
+    cx = (x0 + x1) // 2
+    cy = (y0 + y1) // 2
+    left = max(0, min(img_w - crop_w, cx - crop_w // 2))
+    top = max(0, min(img_h - crop_h, cy - crop_h // 2))
+    return (left, top, left + crop_w, top + crop_h)
+
+
+def build_roi_zoom_crop(
+    jpeg_bytes: bytes,
+    *,
+    roi_box: tuple[int, int, int, int] | None = None,
+    zoom_fraction: float = 0.5,
+    out_max_edge: int = 960,
+    quality: int = 85,
+) -> bytes:
+    """Build a fast high-resolution ROI zoom crop for uncertain visual claims.
+
+    `roi_box` is `(x, y, w, h)` in full-frame pixels. When provided, crops around
+    it with generous context padding (at least `zoom_fraction` of the frame) and
+    shifts the crop window into bounds instead of clipping the ROI. When omitted,
+    crops the primary upper-left content workspace quadrant so dense tables,
+    ribbons and forms get roughly 2x effective pixel density.
+    """
+    rgb = _load_rgb(jpeg_bytes, "frame")
+    crop_box = _roi_zoom_crop_box(roi_box, rgb.width, rgb.height, zoom_fraction)
+    cropped = rgb.crop(crop_box)
+
+    max_edge = max(64, int(out_max_edge))
+    longest = max(cropped.width, cropped.height)
+    if longest > max_edge:
+        scale = max_edge / longest
+        resized = (
+            max(1, int(round(cropped.width * scale))),
+            max(1, int(round(cropped.height * scale))),
+        )
+        cropped = cropped.resize(resized, Image.Resampling.LANCZOS)
+
+    q = max(1, min(95, int(quality)))
+    return encode_jpeg(cropped, quality=q)

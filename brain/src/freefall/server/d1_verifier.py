@@ -23,7 +23,7 @@ from PIL import Image
 
 from ..capture.gate import downscale, encode_jpeg
 from ..point.dexter import is_loopback
-from .dim_chrome import build_dimmed_transition_crop
+from .dim_chrome import build_dimmed_transition_crop, build_roi_zoom_crop
 
 log = logging.getLogger(__name__)
 
@@ -209,8 +209,15 @@ class D1VisualVerifier:
         assertions: list[str],
         *,
         threshold: float | None = None,
+        enable_roi_zoom: bool = True,
+        roi_zoom_band: tuple[float, float] = (0.38, 0.65),
+        roi_box: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
-        """Evaluate multiple visual assertions in a single d1-2B forward pass."""
+        """Evaluate multiple visual assertions in a single d1-2B forward pass.
+
+        Claims landing in the uncertain band (`roi_zoom_band`) get one fast 2x
+        zoomed ROI re-check; clear positives and clear negatives never do.
+        """
         claims = [str(item or "").strip() for item in assertions if str(item or "").strip()]
         if not claims:
             return {"ok": False, "prob": 0.0, "ms": 0.0, "available": False}
@@ -226,14 +233,61 @@ class D1VisualVerifier:
         )
         if not probs or any(f"c{idx}" not in probs for idx in range(len(claims))):
             return {"ok": False, "prob": None, "ms": elapsed_ms, "available": False}
+
+        low, high = roi_zoom_band
+        low = float(low)
+        upper = min(max(float(high), low), cutoff)
+        uncertain: list[int] = []
+        zoom_probs: dict[str, float] = {}
+        zoom_checked = False
+        zoom_elapsed_ms = 0.0
+        if enable_roi_zoom:
+            uncertain = [
+                idx
+                for idx in range(len(claims))
+                if low <= probs[f"c{idx}"] < upper
+            ]
+            if uncertain:
+                zoom_checked = True
+                zoom_questions = {
+                    f"c{idx}": questions[f"c{idx}"]
+                    for idx in uncertain
+                }
+                try:
+                    crop_jpeg = build_roi_zoom_crop(jpeg, roi_box=roi_box)
+                    zoom_probs, zoom_elapsed_ms = await self.ask(
+                        crop_jpeg,
+                        state=(
+                            "Verify visual assertions on a zoomed ROI crop of Windows desktop: "
+                            + "; ".join(claims[idx] for idx in uncertain)
+                        ),
+                        questions=zoom_questions,
+                    )
+                except Exception as exc:
+                    log.debug("d1 verifier ROI zoom crop failed: %s", type(exc).__name__)
+                    zoom_probs = {}
+                    zoom_elapsed_ms = 0.0
+
+        uncertain_set = set(uncertain) if zoom_checked else set()
         results = []
         failed = []
         min_prob = 1.0
+        passed_zoom_probs: list[float] = []
         for idx, claim in enumerate(claims):
-            prob = probs[f"c{idx}"]
+            full_prob = probs[f"c{idx}"]
+            prob = full_prob
+            claim_zoom_prob: float | None = None
+            if idx in uncertain_set:
+                claim_zoom_prob = zoom_probs.get(f"c{idx}")
+                if claim_zoom_prob is not None:
+                    prob = max(full_prob, claim_zoom_prob)
+                    passed_zoom_probs.append(claim_zoom_prob)
             min_prob = min(min_prob, prob)
             passed = prob >= cutoff
-            entry = {"assertion": claim, "prob": prob, "ok": passed}
+            entry: dict[str, Any] = {"assertion": claim, "prob": prob, "ok": passed}
+            if idx in uncertain_set:
+                entry["zoom_checked"] = True
+                entry["zoom_prob"] = claim_zoom_prob
             results.append(entry)
             if not passed:
                 failed.append(entry)
@@ -241,10 +295,13 @@ class D1VisualVerifier:
             "ok": not failed,
             "prob": round(min_prob, 4),
             "threshold": cutoff,
-            "ms": elapsed_ms,
+            "ms": round(elapsed_ms + zoom_elapsed_ms, 1),
             "available": True,
             "claims": results,
             "failed": failed,
+            "zoom_checked": zoom_checked,
+            "zoom_prob": round(min(passed_zoom_probs), 4) if passed_zoom_probs else None,
+            "zoom_ms": round(zoom_elapsed_ms, 1) if zoom_checked else 0.0,
         }
 
     async def verify_assertion(
@@ -253,16 +310,27 @@ class D1VisualVerifier:
         assertion: str,
         *,
         threshold: float | None = None,
+        enable_roi_zoom: bool = True,
+        roi_zoom_band: tuple[float, float] = (0.38, 0.65),
+        roi_box: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
         """Evaluate `expect visual:"<assertion>"` locally in ~350 ms (0 cloud tokens).
 
         Compound assertions separated by `&&` are evaluated in one single forward pass.
+        A claim in the uncertain band gets one fast 2x zoomed ROI re-check pass.
         """
         claims = split_visual_assertions(assertion)
         if not claims:
             return {"ok": False, "prob": 0.0, "ms": 0.0, "available": False}
         if len(claims) > 1:
-            return await self.verify_assertions(jpeg, claims, threshold=threshold)
+            return await self.verify_assertions(
+                jpeg,
+                claims,
+                threshold=threshold,
+                enable_roi_zoom=enable_roi_zoom,
+                roi_zoom_band=roi_zoom_band,
+                roi_box=roi_box,
+            )
         text = claims[0]
         cutoff = self.threshold if threshold is None else float(threshold)
         probs, elapsed_ms = await self.ask(
@@ -275,12 +343,40 @@ class D1VisualVerifier:
         if "match" not in probs:
             return {"ok": False, "prob": None, "ms": elapsed_ms, "available": False}
         prob = probs["match"]
+
+        low, high = roi_zoom_band
+        low = float(low)
+        upper = min(max(float(high), low), cutoff)
+        final_prob = prob
+        zoom_checked = False
+        zoom_prob: float | None = None
+        zoom_elapsed_ms = 0.0
+        if enable_roi_zoom and low <= prob < upper:
+            zoom_checked = True
+            try:
+                crop_jpeg = build_roi_zoom_crop(jpeg, roi_box=roi_box)
+                zoom_probs, zoom_elapsed_ms = await self.ask(
+                    crop_jpeg,
+                    state=f"Verify visual state on a zoomed ROI crop of Windows desktop: {text}",
+                    questions={
+                        "match": f"Does the screenshot clearly show or satisfy: {text}?",
+                    },
+                )
+                zoom_prob = zoom_probs.get("match")
+                if zoom_prob is not None:
+                    final_prob = max(prob, zoom_prob)
+            except Exception as exc:
+                log.debug("d1 verifier ROI zoom crop failed: %s", type(exc).__name__)
+
         return {
-            "ok": prob >= cutoff,
-            "prob": prob,
+            "ok": final_prob >= cutoff,
+            "prob": final_prob,
             "threshold": cutoff,
-            "ms": elapsed_ms,
+            "ms": round(elapsed_ms + zoom_elapsed_ms, 1),
             "available": True,
+            "zoom_checked": zoom_checked,
+            "zoom_prob": zoom_prob,
+            "zoom_ms": round(zoom_elapsed_ms, 1) if zoom_checked else 0.0,
         }
 
     async def check_screen_guard(self, jpeg: bytes, goal: str = "") -> dict[str, Any]:
