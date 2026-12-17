@@ -25,9 +25,10 @@ from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from concurrent.futures import Executor
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 from dexter_model.grounder import PEAK_ESTIMATES_MB
 from dexter_server.config import (
@@ -210,6 +211,13 @@ class VramBudget:
         return cls(int(requested_cap_mb), total_mb, accept_vram_risk)
 
 
+def _load_torch():
+    """Imports torch on demand so importing this module never loads PyTorch."""
+    import torch  # noqa: PLC0415
+
+    return torch
+
+
 def _device_index(target: torch.device) -> int | None:
     if target.type != "cuda":
         return None
@@ -218,10 +226,11 @@ def _device_index(target: torch.device) -> int | None:
 
 def read_device(device: object) -> torch.device | None:
     """Parses a device without touching CUDA, mapping `auto` to cuda:0."""
-    if isinstance(device, torch.device):
-        return device
     if device is None:
         return None
+    torch = _load_torch()
+    if isinstance(device, torch.device):
+        return device
     text = str(device).strip()
     if text.lower() == "auto":
         text = "cuda:0"
@@ -253,7 +262,10 @@ def resolve_quantize(
 def device_total_mb(device: object) -> float | None:
     target = read_device(device)
     index = None if target is None else _device_index(target)
-    if index is None or not torch.cuda.is_available():
+    if index is None:
+        return None
+    torch = _load_torch()
+    if not torch.cuda.is_available():
         return None
     try:
         properties = torch.cuda.get_device_properties(index)
@@ -270,6 +282,7 @@ def apply_vram_cap(
     index = None if target is None else _device_index(target)
     if index is None or not total_mb or total_mb <= 0:
         return None
+    torch = _load_torch()
     if not torch.cuda.is_available():
         return None
     fraction = min(MAX_DEVICE_FRACTION, float(cap_mb) / float(total_mb))
@@ -297,7 +310,10 @@ class VramMemory:
     def _index(self) -> int | None:
         target = read_device(self.device)
         index = None if target is None else _device_index(target)
-        if index is None or not torch.cuda.is_available():
+        if index is None:
+            return None
+        torch = _load_torch()
+        if not torch.cuda.is_available():
             return None
         return index
 
@@ -305,6 +321,7 @@ class VramMemory:
         index = self._index()
         if index is None:
             return 0.0
+        torch = _load_torch()
         try:
             return float(torch.cuda.memory_reserved(index)) / DEVICE_UNITS_MB
         except Exception:
@@ -315,8 +332,9 @@ class VramMemory:
         index = self._index()
         if index is None:
             return
+        torch = _load_torch()
         try:
-            import gc
+            import gc  # noqa: PLC0415
 
             gc.collect()
             with torch.cuda.device(index):
