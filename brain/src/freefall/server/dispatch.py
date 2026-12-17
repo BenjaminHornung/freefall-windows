@@ -412,6 +412,56 @@ async def _locate_via_dexter_lookup(session, label: str) -> SemanticLookup:
     return SemanticLookup(None, failure.reason_code, failure.detail, failure.hint)
 
 
+_OCR_TOKEN_PUNCTUATION = ".,;:!?()[]{}<>\"'«»„“”‚‘’…-–—/\\|"
+
+
+def _normalize_ocr_token(text: object) -> str:
+    return str(text or "").strip().strip(_OCR_TOKEN_PUNCTUATION).lower()
+
+
+def _ocr_word_match_center(line: dict, needle: str) -> tuple[int, int] | None:
+    """Return exact union-box center for a word/phrase in ``line['words']``."""
+    words = line.get("words")
+    if not isinstance(words, list) or not words:
+        return None
+    needle_tokens = [
+        token
+        for token in (_normalize_ocr_token(part) for part in needle.split())
+        if token
+    ]
+    if not needle_tokens:
+        return None
+    parsed: list[tuple[str, float, float, float, float]] = []
+    for word in words:
+        if not isinstance(word, dict):
+            continue
+        token = _normalize_ocr_token(word.get("text"))
+        if not token:
+            continue
+        x = _finite_float(word.get("x"))
+        y = _finite_float(word.get("y"))
+        w = _finite_float(word.get("w"))
+        h = _finite_float(word.get("h"))
+        if x is None or y is None or w is None or h is None:
+            continue
+        parsed.append((token, x, y, w, h))
+    span = len(needle_tokens)
+    if len(parsed) < span:
+        return None
+    for start in range(0, len(parsed) - span + 1):
+        window = parsed[start : start + span]
+        if [entry[0] for entry in window] != needle_tokens:
+            continue
+        min_x = min(entry[1] for entry in window)
+        min_y = min(entry[2] for entry in window)
+        max_x = max(entry[1] + entry[3] for entry in window)
+        max_y = max(entry[2] + entry[4] for entry in window)
+        if max_x <= min_x or max_y <= min_y:
+            continue
+        return round((min_x + max_x) / 2.0), round((min_y + max_y) / 2.0)
+    return None
+
+
 def _ocr_match_center(line: dict, needle: str) -> tuple[int, int] | None:
     """Resolve the click center of ``needle`` within a potentially multi-word OCR line."""
     try:
@@ -419,6 +469,9 @@ def _ocr_match_center(line: dict, needle: str) -> tuple[int, int] | None:
         w, h = float(line.get("w", 0)), float(line.get("h", 0))
     except (TypeError, ValueError):
         return None
+    word_center = _ocr_word_match_center(line, needle)
+    if word_center is not None:
+        return word_center
     text = str(line.get("text") or "")
     low = needle.strip().lower()
     if low and len(text) > len(low) and w > 0:

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use freefall_core::ocr_index::OcrIndex;
-use freefall_core::protocol::OcrLine;
+use freefall_core::protocol::{OcrLine, OcrWord};
 
 #[derive(Debug, Clone)]
 struct OcrJob {
@@ -165,6 +165,10 @@ impl OcrWorker {
                 for l in &mut lines {
                     l.x += x0 as i32;
                     l.y += y0 as i32;
+                    for word in &mut l.words {
+                        word.x += x0 as i32;
+                        word.y += y0 as i32;
+                    }
                 }
                 if let Some(q) = needle {
                     let ql = q.trim().to_ascii_lowercase();
@@ -314,6 +318,7 @@ pub fn recognize_pixels(
         let mut min_y = f32::MAX;
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
+        let mut line_words = Vec::with_capacity(wcount as usize);
         for j in 0..wcount {
             let word = words.GetAt(j)?;
             let r = word.BoundingRect()?;
@@ -321,6 +326,16 @@ pub fn recognize_pixels(
             min_y = min_y.min(r.Y);
             max_x = max_x.max(r.X + r.Width);
             max_y = max_y.max(r.Y + r.Height);
+            let word_text = word.Text()?.to_string();
+            if !word_text.trim().is_empty() {
+                line_words.push(OcrWord {
+                    text: word_text.trim().to_string(),
+                    x: r.X.floor() as i32,
+                    y: r.Y.floor() as i32,
+                    w: r.Width.ceil().max(1.0) as i32,
+                    h: r.Height.ceil().max(1.0) as i32,
+                });
+            }
         }
         if min_x < max_x && min_y < max_y {
             out.push(OcrLine {
@@ -329,6 +344,7 @@ pub fn recognize_pixels(
                 y: min_y.floor() as i32,
                 w: (max_x - min_x).ceil().max(1.0) as i32,
                 h: (max_y - min_y).ceil().max(1.0) as i32,
+                words: line_words,
             });
         }
     }

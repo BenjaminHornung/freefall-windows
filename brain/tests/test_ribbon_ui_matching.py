@@ -224,6 +224,57 @@ def test_ocr_match_center_targets_substring_offset_on_multi_tab_ribbon_line():
     assert 55 <= pt_start[0] <= 95 and pt_start[1] == 56
 
 
+def test_ocr_match_center_uses_exact_proportional_word_boxes():
+    from freefall.server.dispatch import _ocr_match_center
+
+    # Proportional font: "I" is 4px wide while "Seitenlayout" is 180px wide.
+    line = {
+        "text": "I Seitenlayout",
+        "x": 10,
+        "y": 44,
+        "w": 194,
+        "h": 24,
+        "words": [
+            {"text": "I", "x": 10, "y": 44, "w": 4, "h": 24},
+            {"text": "Seitenlayout", "x": 24, "y": 44, "w": 180, "h": 24},
+        ],
+    }
+    # Naive char-offset would land at 121 instead of the exact word center 114.
+    assert _ocr_match_center(line, "Seitenlayout") == (114, 56)
+    assert _ocr_match_center(line, "SEITENLAYOUT") == (114, 56)
+    # Narrow "I" center is 12, not the proportional ~17.
+    assert _ocr_match_center(line, "I") == (12, 56)
+
+    # Empty words falls back to the legacy proportional calculation.
+    fallback = {key: value for key, value in line.items() if key != "words"}
+    fallback["words"] = []
+    assert _ocr_match_center(fallback, "Seitenlayout") == (121, 56)
+
+
+def test_ocr_match_center_unions_contiguous_multi_word_phrase_boxes():
+    from freefall.server.dispatch import _ocr_match_center
+
+    line = {
+        "text": "Layout Als Tabelle formatieren Optionen",
+        "x": 10,
+        "y": 50,
+        "w": 350,
+        "h": 20,
+        "words": [
+            {"text": "Layout", "x": 10, "y": 50, "w": 40, "h": 20},
+            {"text": "Als", "x": 120, "y": 50, "w": 18, "h": 20},
+            {"text": "Tabelle,", "x": 142, "y": 50, "w": 58, "h": 20},
+            {"text": "formatieren.", "x": 204, "y": 50, "w": 74, "h": 20},
+            {"text": "Optionen", "x": 300, "y": 50, "w": 60, "h": 20},
+        ],
+    }
+    # Union box spans x=120..278 -> center x=199; char-offset would give 176.
+    assert _ocr_match_center(line, "Als Tabelle formatieren") == (199, 60)
+    # Punctuation on OCR word tokens and needle is ignored.
+    assert _ocr_match_center(line, '"Tabelle,"') == (171, 60)
+    assert _ocr_match_center(line, "formatieren") == (241, 60)
+
+
 def test_lookup_strategy_marks_already_selected_uia_tabitem():
     import asyncio
     from freefall.commands import Target
