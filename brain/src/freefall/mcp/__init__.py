@@ -420,7 +420,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         fresh: bool = False,
         params: dict | None = None,
     ):
-        """Zero-GPU X-Ray UI Automation, offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...}), and local Micro-Planner v4 batch planning/execution (op='plan', query='<goal>', params={'execute': False, 'min_confidence': ..., 'verify_inline': False, 'fresh': False, 'max_elements': ...})."""
+        """Zero-GPU X-Ray UI Automation, offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...}), and local Micro-Planner v4 single-step or multi-step fast-loop execution (op='plan', query='<goal>', params={'execute': False, 'loop': False, 'max_steps': 5, 'done_visual': '...', 'stagnation_limit': 2, 'min_confidence': ..., 'verify_inline': ..., 'fresh': ..., 'max_elements': ...})."""
         t0 = time.perf_counter()
         if op in ("office", "macro"):
             call_params = dict(params or {})
@@ -430,13 +430,33 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         if op == "plan":
             raw_params = dict(params or {})
             goal = str(raw_params.get("goal") or query or value or "").strip()
+            loop_enabled = bool(raw_params.get("loop", False))
             call_params: dict = {
                 "goal": goal,
                 "execute": bool(raw_params.get("execute", False)),
-                "verify_inline": bool(raw_params.get("verify_inline", False)),
                 "return_frame": raw_params.get("return_frame", return_frame),
-                "fresh": bool(raw_params.get("fresh", fresh)),
             }
+            if loop_enabled:
+                call_params["loop"] = True
+                if raw_params.get("verify_inline") is not None:
+                    call_params["verify_inline"] = bool(raw_params["verify_inline"])
+                else:
+                    call_params["verify_inline"] = True
+                if raw_params.get("fresh_tree") is not None:
+                    call_params["fresh_tree"] = bool(raw_params["fresh_tree"])
+                elif raw_params.get("fresh") is not None:
+                    call_params["fresh_tree"] = bool(raw_params["fresh"])
+                elif fresh:
+                    call_params["fresh_tree"] = True
+                if raw_params.get("max_steps") is not None:
+                    call_params["max_steps"] = raw_params["max_steps"]
+                if raw_params.get("done_visual") is not None:
+                    call_params["done_visual"] = raw_params["done_visual"]
+                if raw_params.get("stagnation_limit") is not None:
+                    call_params["stagnation_limit"] = raw_params["stagnation_limit"]
+            else:
+                call_params["verify_inline"] = bool(raw_params.get("verify_inline", False))
+                call_params["fresh"] = bool(raw_params.get("fresh", fresh))
             if raw_params.get("min_confidence") is not None:
                 call_params["min_confidence"] = raw_params["min_confidence"]
             if raw_params.get("max_elements") is not None:
