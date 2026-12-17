@@ -22,7 +22,9 @@ Before acting on any app, check the current mode with `freefall_observe(mode="te
 Always pick the highest reliable tier:
 
 1. **Web / Browser pages -> `freefall_browser`** (CDP `snapshot`, `click`, `fill`, `press`, `navigate`). Deterministic, 0 vision tokens.
-2. **Bulk data / tables -> `clipboard` + `press ctrl+v`** inside one `freefall_act` batch (escape tabs/newlines as literal `\\t` and `\\n`, e.g. `clipboard "Col1\\tCol2\\n1\\t2"`, `press ctrl+v`, or call `freefall_clipboard(op="write", text=...)` before pasting). Never type spreadsheets cell-by-cell.
+2. **Microsoft Office data / tables / inspection (when not restricted to GUI-only) -> `freefall_ui(op="office", params={...})`** (`subop`: `excel_inspect`, `excel_read_range`, `excel_write_range`, `excel_format_table`, `word_inspect`). Atomic WinCOM operations + deterministic Level-3 verification, 0 vision tokens, never auto-saves or runs VBA.
+3. **Repeated verified workflows -> `freefall_ui(op="macro", params={...})`** (`subop`: `match` -> `replay` via EchoPath). Replays compiled UIA macros with 0 LLM calls and automatic quarantine on drift.
+4. **Bulk GUI data / tables -> `clipboard` + `press ctrl+v`** inside one `freefall_act` batch (both escaped `\\t`/`\\n` and multiline `clipboard "..."` strings work, or call `freefall_clipboard(op="write", text=...)` before pasting). Never type spreadsheets cell-by-cell.
 3. **Keyboard navigation & shortcuts -> `press`** inside a bundled `freefall_act` (`f5` / `ctrl+g` in Excel to select ranges like `A1:D11`, `ctrl+t` for Excel Tables, `ctrl+shift+l` for Autofilter, `ctrl+b` for bold, `alt+f4` to close). Prefer keyboard over fragile mouse drags.
 4. **Named buttons, tabs, menu items -> `click ui:"Name"` or `click text:"Label"`** inside `freefall_act` (or `freefall_ui(op="act")` for known UIA IDs). Semantic clicks self-heal locally through **UIA -> Windows OCR (~25 ms) -> local ground lane (~150 ms, 0 cloud tokens)**. The ground lane defaults to Deixis-0.8B; `--ground-model gui-owl-1.5-2b` opts into the slower, more accurate GUI-Owl-1.5-2B.
 5. **Unlabelled icons / ribbon swatches / canvas targets -> `point "Click the ..."`** (local ground lane, Deixis-0.8B default). Use short, visual descriptions. Do not guess raw pixel coordinates when a semantic or `point` target is clearer.
@@ -54,7 +56,7 @@ Always pick the highest reliable tier:
 
 ## 4. Anti-Loop, Steering & Safety Rules
 
-- **2-strike rule:** If the same click, shortcut, or dialog action fails **twice in a row**, stop repeating it. Switch strategy (e.g. semantic UIA -> `point` -> keyboard shortcut), or stop and tell the user clearly what blocked.
+- **Temporal epoch safety (`base_epoch`) & CANDID anti-loop:** `freefall_observe` returns a monotonic `ui_epoch`. Pass `base_epoch=<epoch>` (and optional `expected_window`) on speculative `freefall_act` batches so Freefall aborts cleanly before the first step if an unexpected modal or focus hijack happens during planning. When `verify_inline=True` returns `candid_blocked`, do not repeat the blocked action—follow its `alternative_hint` or switch channels.
 - **Honor live voice steering:** If any tool response includes a non-empty `steering` list, treat those entries as immediate high-priority user instructions spoken live while you worked.
 - **Respect `Paused` / `interrupted`:** If Freefall reports `label: "Paused"` or `ValueError: interrupted`, stop immediately and wait for the user to resume.
 - **No unintended destructive actions:** Confirm with the user before overwriting existing files, sending messages/emails, deleting data, or closing unsaved user documents you did not create.

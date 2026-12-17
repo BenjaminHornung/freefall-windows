@@ -311,17 +311,19 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         verify_inline: bool = False,
         background: bool = False,
         compact: bool = True,
+        base_epoch: int | None = None,
+        expected_window: str | None = None,
     ):
         """Run a multi-step command batch in one turn to minimize LLM roundtrips and vision quota.
         Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 120 1500, expect window:"Word" 5000, expect visual:"Orange header && filter arrows visible" 4000, point "Click Save".
         Semantic clicks (click ui:"..." / click text:"...") self-heal locally via UIA -> OCR -> local Deixis-0.8B (~150 ms, 0 cloud tokens), so prefer them over guessing pixel coordinates.
         Compound visual assertions separated by `&&` are verified in one single local d1-2B forward pass (0 cloud vision tokens).
+        Pass base_epoch from freefall_observe to abort cleanly before destructive steps if an unexpected popup shifts the UI epoch during deliberation.
         Keep wait_settle quiet_ms small (100-250 ms). Avoid follow-up freefall_observe calls: pass return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
         By default compact=True summarizes consecutive plain `(ok)` lines into `ok (N steps)` while keeping errors, strategies and steering intact.
         If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""
         t0 = time.perf_counter()
-        res = await bridge.call(
-            "act",
+        act_kwargs = dict(
             lines=lines,
             return_frame=return_frame,
             wait_change_ms=wait_change_ms,
@@ -329,6 +331,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             verify_inline=verify_inline,
             background=background,
         )
+        if base_epoch is not None:
+            act_kwargs["base_epoch"] = base_epoch
+        if expected_window is not None:
+            act_kwargs["expected_window"] = expected_window
+        res = await bridge.call("act", **act_kwargs)
         if compact and not background:
             if isinstance(res, list):
                 res = _compact_act_results(res)
@@ -400,7 +407,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_ui(
-        op: Literal["tree", "act", "find_text"] = "tree",
+        op: Literal["tree", "act", "find_text", "office", "macro"] = "tree",
         id: str | None = None,
         action: Literal["invoke", "click", "set_value", "toggle", "expand", "collapse", "select", "scroll", "focus"] = "invoke",
         value: str | None = None,
@@ -409,9 +416,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return_frame: bool = False,
         wait_change_ms: int = 600,
         fresh: bool = False,
+        params: dict | None = None,
     ):
-        """Zero-GPU X-Ray UI Automation + instant Windows offline OCR (find_text). Prefer before pixel clicks for standard Windows apps."""
+        """Zero-GPU X-Ray UI Automation, offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), and EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...})."""
         t0 = time.perf_counter()
+        if op in ("office", "macro"):
+            call_params = dict(params or {})
+            if "subop" not in call_params and value:
+                call_params["subop"] = value
+            return await bridge.call(op, **call_params)
         res = await bridge.call(
             "ui",
             subop=op,

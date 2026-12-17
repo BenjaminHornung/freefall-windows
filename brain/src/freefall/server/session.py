@@ -541,6 +541,15 @@ class Session:
         self._voice_reflex_brain = None
         self._voice_router = None
         self.recent_events = deque(maxlen=16)
+        from .candid_control import ActionStateTracker, LocalLstcState
+        from .epoch_guard import UiEpochTracker
+        from .office_com import OfficeComAdapter
+
+        self._epoch_tracker = UiEpochTracker()
+        self._candid = ActionStateTracker(stagnation_limit=2)
+        self._lstc = LocalLstcState()
+        self._office_com = OfficeComAdapter()
+        self._echopath = None
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -1155,6 +1164,7 @@ class Session:
             case "window.event" | "ui.changed":
                 if not _is_noisy_window_event(d):
                     self.recent_events.append(dict(d))
+                    self._epoch_tracker.record_event(d)
                     self._signal_ui_event()
             case "voice.mode":
                 mode = str(d.get("mode") or "off").strip().lower()
@@ -2641,6 +2651,26 @@ class Session:
                     windows = await self.window_list()
                     timings["window_ms"] = self._elapsed_ms(t_win)
                     compact = [_compact_value(el) for el in format_ui_tree_compact(raw_elements)]
+                    a11y_ctx_header = None
+                    want_compress = args.get("compress_a11y")
+                    should_compress = (
+                        bool(want_compress)
+                        if want_compress is not None
+                        else (detail == "brief" and not include_ui_tree and len(compact) > 20)
+                    )
+                    if compact and should_compress:
+                        from .a11y_compressor import compress_a11y_tree
+
+                        compressed = compress_a11y_tree(
+                            compact,
+                            frame_w=f.width,
+                            frame_h=f.height,
+                            windows=windows,
+                            max_elements=80,
+                        )
+                        if compressed.elements:
+                            compact = compressed.elements
+                            a11y_ctx_header = compressed.context_header
                     ui_limit = BRIEF_UI_LIMIT if detail == "brief" else 32
                     summary = _ui_summary(compact, limit=ui_limit)
                     ui_diff = _ui_diff(self._last_ui_snapshot, compact)
@@ -2674,6 +2704,7 @@ class Session:
                         width=f.width,
                         height=f.height,
                         seq=f.seq,
+                        ui_epoch=self._epoch_tracker.epoch,
                         label=self.status,
                         mode=self.mode,
                         observe_mode=view_mode,
@@ -2699,6 +2730,8 @@ class Session:
                     )
                     if focus:
                         out["focus"] = focus
+                    if a11y_ctx_header:
+                        out["modal_context"] = a11y_ctx_header
                     if include_ui_tree:
                         out["ui_tree"] = compact
                     sparse = not raw_elements and not ocr_lines
@@ -2902,6 +2935,26 @@ class Session:
                 return_frame = return_frame_mode is not None
                 verify_inline = bool(args.get("verify_inline", False))
                 wait_change_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 800)
+                base_epoch = args.get("base_epoch")
+                expected_window = args.get("expected_window")
+                if base_epoch is not None:
+                    from .epoch_guard import BatchPrecondition, EpochGuard, GuardVerdict
+
+                    guard_res = EpochGuard(self._epoch_tracker).evaluate(
+                        BatchPrecondition(
+                            base_epoch=int(base_epoch),
+                            expected_window=str(expected_window) if expected_window else None,
+                            allow_modal=bool(args.get("allow_modal", False)),
+                        )
+                    )
+                    if guard_res.verdict == GuardVerdict.ABORT:
+                        return {
+                            "ok": False,
+                            "aborted": "epoch_mismatch",
+                            "guard": guard_res.to_dict(),
+                            "results": [],
+                            "timings": {"total_ms": self._elapsed_ms(t_total)},
+                        }
 
                 if background:
                     from ..commands import Command, normalize_batch_line, parse_line
@@ -3083,6 +3136,34 @@ class Session:
                     t_verify = self.clock.now()
                     verify_timings["settle_ms"] = timings["wait_ms"]
                     out["verify"] = await self._inline_verify_round(before_state, verify_timings)
+                    if before_state is not None:
+                        import hashlib
+
+                        def _state_sig(st: dict | None, fallback_seq: int | None = None) -> tuple[str, str, str]:
+                            if not isinstance(st, dict):
+                                return ("", "", str(fallback_seq or ""))
+                            wins = st.get("windows") or []
+                            win_title = str(wins[0].get("title") or "") if wins and isinstance(wins[0], dict) else ""
+                            ui_hash = hashlib.sha256(_compact_json(st.get("ui") or []).encode("utf-8")).hexdigest()[:12]
+                            return (win_title, ui_hash, str(st.get("frame_seq") or fallback_seq or ""))
+
+                        after_frame = self.ring.newest()
+                        after_seq = after_frame.seq if after_frame is not None else None
+                        after_ui_changed = bool(out["verify"].get("ui_diff")) or bool(out["verify"].get("window_diff"))
+                        before_sig = _state_sig(before_state)
+                        after_sig = (
+                            (before_sig[0], before_sig[1] + ":changed", str(after_seq or ""))
+                            if after_ui_changed or (before_state.get("frame_seq") != after_seq)
+                            else before_sig
+                        )
+                        action_sig = " | ".join(str(x).strip() for x in lines[:3])
+                        candid_res = self._candid.record_transition(
+                            action_sig,
+                            before_state=before_sig,
+                            after_state=after_sig,
+                        )
+                        if candid_res.get("blocked"):
+                            out["verify"]["candid_blocked"] = candid_res
                     timings["verify_ms"] = self._elapsed_ms(t_verify)
                     if trace is not None:
                         guard_ms = float(
@@ -3334,6 +3415,72 @@ class Session:
                     )
                     return {"jpeg": b64}
                 raise ValueError(f"unknown browser op {sub!r}")
+            case "office":
+                sub = str(args.get("subop") or "excel_inspect")
+                if self.mode == "dry-run" and sub in {"excel_write_range", "excel_format_table"}:
+                    return {
+                        "ok": False,
+                        "op": sub,
+                        "code": "dry_run_only",
+                        "error": f"{sub} is blocked in dry-run mode",
+                    }
+                call_kwargs = {
+                    k: v
+                    for k, v in args.items()
+                    if k != "subop" and v is not None
+                }
+                return await asyncio.to_thread(self._office_com.execute, sub, **call_kwargs)
+            case "macro":
+                from pathlib import Path
+                from .echopath import EchoPathStore, WorkflowMacro, bind_params
+
+                if self._echopath is None:
+                    self._echopath = EchoPathStore(Path(self.cfg.runs_dir) / "echopath_macros.json")
+                store = self._echopath
+                sub = str(args.get("subop") or "list")
+                if sub == "list":
+                    return {"ok": True, "macros": [m.to_dict() for m in store.list_macros()]}
+                if sub == "match":
+                    proc = str(args.get("process_name") or self.target_app or "")
+                    title = str(args.get("window_title") or self._epoch_tracker.foreground_title or "")
+                    ui_els = await self.ax_query() if "ax.query" in self.capabilities else []
+                    matches = store.match(proc, title, ui_els or [])
+                    return {"ok": True, "matches": [m.to_dict() for m in matches]}
+                if sub == "save":
+                    raw_macro = args.get("macro")
+                    if not isinstance(raw_macro, dict) or not raw_macro.get("macro_id"):
+                        return {"ok": False, "error": "macro dict with macro_id is required"}
+                    saved = store.save_macro(WorkflowMacro.from_dict(raw_macro))
+                    return {"ok": True, "macro": saved.to_dict()}
+                if sub == "replay":
+                    macro_id = str(args.get("macro_id") or "")
+                    macro = store.get_macro(macro_id)
+                    if macro is None:
+                        return {"ok": False, "error": f"unknown macro_id {macro_id!r}"}
+                    if macro.lifecycle == "quarantined":
+                        return {"ok": False, "code": "macro_quarantined", "macro_id": macro_id}
+                    bound = bind_params(macro, args.get("params") or {})
+                    lines = [
+                        str(step.get("line") or "").strip()
+                        for step in bound
+                        if isinstance(step, dict) and str(step.get("line") or "").strip()
+                    ]
+                    if not lines:
+                        return {"ok": False, "error": "macro has no executable line steps"}
+                    act_res = await self._call("act", lines=lines, verify_inline=True)
+                    ok = not any(
+                        "error" in str(r).lower() or "denied" in str(r).lower()
+                        for r in (act_res.get("results") if isinstance(act_res, dict) else act_res)
+                    )
+                    updated = store.record_outcome(macro_id, ok)
+                    return {
+                        "ok": ok,
+                        "macro_id": macro_id,
+                        "lifecycle": updated.lifecycle,
+                        "llm_calls": 0,
+                        "result": act_res,
+                    }
+                raise ValueError(f"unknown macro op {sub!r}")
             case "decide":
                 answers = await get_decider(self.cfg.decider, self.cfg).decide(
                     [Question(**q) for q in args["questions"]],
