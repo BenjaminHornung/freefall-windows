@@ -435,6 +435,60 @@ def _is_noisy_window_event(event: dict) -> bool:
     return title in {"olemainthreadwndname", "olechannelwnd"}
 
 
+_MICROPLANNER_STATE_WORDS: frozenset[str] = frozenset({
+    "checked",
+    "unchecked",
+    "indeterminate",
+    "selected",
+    "expanded",
+    "collapsed",
+})
+
+
+def _format_microplanner_a11y_tree(compressed) -> str:
+    """Render compressed A11y elements in Micro-Planner v4 `<role>#<id> '<label>' ...` format."""
+    lines: list[str] = []
+    if compressed.context_header:
+        lines.append(compressed.context_header)
+    for idx, el in enumerate(compressed.elements, start=1):
+        role = str(el.get("role") or "ui").strip().lower() or "ui"
+        eid = str(el.get("id") or f"e{idx}").strip().lstrip("#") or f"e{idx}"
+        raw_title = (
+            str(el.get("title") or "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("'", "")
+            .strip()
+        )
+        parts = [f"{role}#{eid}", f"'{raw_title[:64]}'"]
+        value = el.get("value")
+        if value not in (None, ""):
+            val_text = (
+                str(value)
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .replace("'", "")
+                .strip()
+            )
+            if val_text:
+                if val_text.lower() in _MICROPLANNER_STATE_WORDS:
+                    parts.append(val_text.lower())
+                elif val_text != raw_title:
+                    parts.append(f"val='{val_text[:64]}'")
+        flags = [k for k in ("focused", "checked", "selected", "expanded") if el.get(k) is True]
+        if el.get("enabled") is False:
+            flags.append("disabled")
+        for flag in flags:
+            if flag not in parts:
+                parts.append(flag)
+        box = el.get("box")
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            x, y, w, h = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+            parts.append(f"[{x},{y},{x + w},{y + h}]")
+        lines.append(" ".join(parts))
+    return "\n".join(lines)
+
+
 def _text_summary(ui_summary: list[dict], windows: list[dict], ocr_lines: list[dict]) -> str:
     parts: list[str] = []
     for win in windows[:3]:
@@ -3654,6 +3708,181 @@ class Session:
                         "result": act_res,
                     }
                 raise ValueError(f"unknown macro op {sub!r}")
+            case "plan":
+                goal = str(args.get("goal") or "").strip()
+                if not goal:
+                    return {
+                        "ok": False,
+                        "action": "escalate_cloud",
+                        "reason": "missing goal",
+                        "executed": False,
+                    }
+                mp = self.microplanner()
+                if mp is None:
+                    return {
+                        "ok": False,
+                        "action": "escalate_cloud",
+                        "reason": "microplanner not configured (set FREEFALL_MICROPLANNER_URL or microplanner_url)",
+                        "available": False,
+                        "executed": False,
+                    }
+                raw_min_conf = args.get("min_confidence")
+                req_min_conf: float | None = None
+                if raw_min_conf is not None:
+                    if isinstance(raw_min_conf, bool) or not isinstance(raw_min_conf, (int, float)):
+                        raise ValueError("min_confidence must be a number between 0.0 and 1.0")
+                    parsed_conf = float(raw_min_conf)
+                    if not math.isfinite(parsed_conf) or parsed_conf < 0.0 or parsed_conf > 1.0:
+                        raise ValueError("min_confidence must be between 0.0 and 1.0")
+                    req_min_conf = parsed_conf
+                raw_max_elements = args.get("max_elements")
+                max_elements = 80
+                if raw_max_elements is not None:
+                    if isinstance(raw_max_elements, bool) or not isinstance(raw_max_elements, int):
+                        raise ValueError("max_elements must be a positive integer")
+                    max_elements = max(1, raw_max_elements)
+
+                ui_epoch = int(self._epoch_tracker.epoch)
+                try:
+                    tree_res = await self.call(
+                        "ui",
+                        subop="tree",
+                        fresh=bool(args.get("fresh", False)),
+                    )
+                except Exception:
+                    tree_res = {"elements": [], "windows": []}
+                raw_elements = (
+                    tree_res.get("elements")
+                    if isinstance(tree_res, dict) and isinstance(tree_res.get("elements"), list)
+                    else []
+                )
+                tree_windows = (
+                    tree_res.get("windows")
+                    if isinstance(tree_res, dict) and isinstance(tree_res.get("windows"), list)
+                    else []
+                )
+
+                active_window = str(self._epoch_tracker.foreground_title or "").strip()
+                if not active_window and tree_windows:
+                    focused_win = next(
+                        (
+                            w
+                            for w in tree_windows
+                            if isinstance(w, dict)
+                            and w.get("focused")
+                            and str(w.get("title") or "").strip()
+                        ),
+                        None,
+                    )
+                    first_win = next(
+                        (
+                            w
+                            for w in tree_windows
+                            if isinstance(w, dict) and str(w.get("title") or "").strip()
+                        ),
+                        None,
+                    )
+                    picked_win = focused_win or first_win
+                    if picked_win is not None:
+                        active_window = str(picked_win.get("title") or "").strip()
+                if not active_window:
+                    active_window = str(
+                        self.state.get("active_window")
+                        or self.state.get("window")
+                        or self.target_app
+                        or ""
+                    ).strip()
+
+                from .a11y_compressor import compress_a11y_tree
+
+                compressed = compress_a11y_tree(
+                    raw_elements,
+                    frame_w=None,
+                    frame_h=None,
+                    windows=tree_windows or None,
+                    max_elements=max_elements,
+                )
+                a11y_text = _format_microplanner_a11y_tree(compressed)
+
+                plan_kwargs: dict = {
+                    "active_window": active_window,
+                    "ui_epoch": ui_epoch,
+                    "a11y_tree": a11y_text,
+                    "task_goal": goal,
+                }
+                if req_min_conf is not None:
+                    try:
+                        sig = inspect.signature(mp.plan)
+                        if "min_confidence" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            plan_kwargs["min_confidence"] = req_min_conf
+                    except (TypeError, ValueError):
+                        pass
+
+                plan_res = await mp.plan(**plan_kwargs)
+                action = str(getattr(plan_res, "action", "") or "")
+                plan_lines = list(getattr(plan_res, "lines", None) or [])
+                confidence = float(getattr(plan_res, "confidence", 0.0) or 0.0)
+                reason = str(getattr(plan_res, "reason", "") or "")
+                available = bool(getattr(plan_res, "available", False))
+                ms = float(getattr(plan_res, "ms", 0.0) or 0.0)
+
+                if (
+                    action == "batch"
+                    and req_min_conf is not None
+                    and confidence < req_min_conf
+                ):
+                    action = "escalate_cloud"
+                    plan_lines = []
+                    reason = "low_confidence"
+
+                if action != "batch" or not plan_lines:
+                    return {
+                        "ok": True,
+                        "action": "escalate_cloud",
+                        "reason": reason or "escalate_cloud",
+                        "confidence": confidence,
+                        "available": available,
+                        "ms": ms,
+                        "ui_epoch": ui_epoch,
+                        "active_window": active_window,
+                        "executed": False,
+                    }
+
+                if not bool(args.get("execute", False)):
+                    return {
+                        "ok": True,
+                        "action": "batch",
+                        "lines": plan_lines,
+                        "confidence": confidence,
+                        "available": available,
+                        "ms": ms,
+                        "ui_epoch": ui_epoch,
+                        "active_window": active_window,
+                        "executed": False,
+                    }
+
+                act_res = await self.call(
+                    "act",
+                    lines=plan_lines,
+                    base_epoch=ui_epoch,
+                    verify_inline=bool(args.get("verify_inline", False)),
+                    return_frame=args.get("return_frame", False),
+                )
+                return {
+                    "ok": True,
+                    "action": "batch",
+                    "lines": plan_lines,
+                    "confidence": confidence,
+                    "available": available,
+                    "ms": ms,
+                    "ui_epoch": ui_epoch,
+                    "active_window": active_window,
+                    "executed": True,
+                    "act": act_res,
+                }
             case "decide":
                 answers = await get_decider(self.cfg.decider, self.cfg).decide(
                     [Question(**q) for q in args["questions"]],

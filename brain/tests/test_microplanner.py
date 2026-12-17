@@ -254,3 +254,259 @@ def test_microplanner_from_env_and_loopback_safety(monkeypatch: pytest.MonkeyPat
     assert client.url == "http://127.0.0.1:8783"
     assert client.min_confidence == pytest.approx(0.82)
     asyncio.run(client.close())
+
+
+def _make_plan_session(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    microplanner_client: MicroPlannerClient | None,
+    elements: list[dict] | None = None,
+    foreground_title: str = "Notepad - Untitled",
+    epoch: int = 4,
+):
+    from freefall.config import Config
+    from freefall.server.session import Session
+
+    cfg = Config()
+    cfg.microplanner_url = "http://127.0.0.1:8783" if microplanner_client is not None else ""
+    sess = Session(cfg)
+    sess._microplanner = microplanner_client
+    sess._microplanner_init = True
+    for idx in range(epoch):
+        sess._epoch_tracker.record_event({
+            "kind": "window_focus",
+            "title": foreground_title if idx == epoch - 1 else f"Win {idx}",
+            "exe": "notepad.exe",
+        })
+    sample_elements = (
+        elements
+        if elements is not None
+        else [
+            {"id": "e12", "role": "button", "title": "Save", "x": 10, "y": 20, "w": 80, "h": 28},
+            {"id": "e14", "role": "edit", "title": "Filename", "x": 10, "y": 60, "w": 200, "h": 28},
+        ]
+    )
+
+    async def fake_ax_query(*, fresh: bool = False):
+        return list(sample_elements)
+
+    monkeypatch.setattr(sess, "ax_query", fake_ax_query)
+    return sess
+
+
+def test_session_plan_dry_run_and_mcp_forwarding_without_act(monkeypatch: pytest.MonkeyPatch) -> None:
+    from freefall.mcp import build
+
+    async def _run() -> None:
+        seen_prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            seen_prompts.append(payload["messages"][1]["content"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps({
+                                    "action": "batch",
+                                    "lines": ["click ui#e12", "wait_settle"],
+                                    "confidence": 0.89,
+                                })
+                            }
+                        }
+                    ]
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            mp = MicroPlannerClient("http://127.0.0.1:8783", client=http)
+            sess = _make_plan_session(monkeypatch, microplanner_client=mp, epoch=5)
+
+            act_calls: list[dict] = []
+            orig_call = sess.call
+
+            async def spy_call(op, **kwargs):
+                if op == "act":
+                    act_calls.append(kwargs)
+                    return ["ok"]
+                return await orig_call(op, **kwargs)
+
+            monkeypatch.setattr(sess, "call", spy_call)
+
+            mcp = build(sess)
+            ui_fn = mcp._tool_manager._tools["freefall_ui"].fn
+            res = await ui_fn(op="plan", query="Click Save")
+
+            assert res["ok"] is True
+            assert res["action"] == "batch"
+            assert res["lines"] == ["click ui#e12", "wait_settle"]
+            assert res["confidence"] == pytest.approx(0.89)
+            assert res["available"] is True
+            assert res["ui_epoch"] == 5
+            assert res["active_window"] == "Notepad - Untitled"
+            assert res["executed"] is False
+            assert act_calls == []
+            assert len(seen_prompts) == 1
+            assert "button#e12 'Save' [10,20,90,48]" in seen_prompts[0]
+
+            # Stricter per-call min_confidence fails closed without calling act
+            strict = await ui_fn(
+                op="plan",
+                query="Click Save",
+                params={"execute": True, "min_confidence": 0.95},
+            )
+            assert strict["ok"] is True
+            assert strict["action"] == "escalate_cloud"
+            assert strict["reason"] == "low_confidence"
+            assert strict["executed"] is False
+            assert act_calls == []
+
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_session_plan_execute_forwards_lines_and_base_epoch_to_act(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps({
+                                    "action": "batch",
+                                    "lines": ["click ui#e12"],
+                                    "confidence": 0.94,
+                                })
+                            }
+                        }
+                    ]
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            mp = MicroPlannerClient("http://127.0.0.1:8783", client=http)
+            sess = _make_plan_session(monkeypatch, microplanner_client=mp, epoch=7)
+
+            act_calls: list[dict] = []
+            orig_call = sess.call
+
+            async def spy_call(op, **kwargs):
+                if op == "act":
+                    act_calls.append(kwargs)
+                    return {"results": ["click ui#e12 (ok)"], "verify": {"verdict": "PASS"}}
+                return await orig_call(op, **kwargs)
+
+            monkeypatch.setattr(sess, "call", spy_call)
+
+            res = await sess.call(
+                "plan",
+                goal="Save file",
+                execute=True,
+                verify_inline=True,
+                return_frame="diff",
+            )
+
+            assert res["ok"] is True
+            assert res["action"] == "batch"
+            assert res["lines"] == ["click ui#e12"]
+            assert res["ui_epoch"] == 7
+            assert res["executed"] is True
+            assert res["act"] == {"results": ["click ui#e12 (ok)"], "verify": {"verdict": "PASS"}}
+            assert act_calls == [
+                {
+                    "lines": ["click ui#e12"],
+                    "base_epoch": 7,
+                    "verify_inline": True,
+                    "return_frame": "diff",
+                }
+            ]
+
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_session_plan_escalate_cloud_never_executes_act(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps({
+                                    "action": "escalate_cloud",
+                                    "reason": "destructive_confirmation_needed",
+                                })
+                            }
+                        }
+                    ]
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            mp = MicroPlannerClient("http://127.0.0.1:8783", client=http)
+            sess = _make_plan_session(monkeypatch, microplanner_client=mp, epoch=3)
+
+            act_calls: list[dict] = []
+            orig_call = sess.call
+
+            async def spy_call(op, **kwargs):
+                if op == "act":
+                    act_calls.append(kwargs)
+                    return ["should not run"]
+                return await orig_call(op, **kwargs)
+
+            monkeypatch.setattr(sess, "call", spy_call)
+
+            res = await sess.call("plan", goal="Delete production database", execute=True)
+
+            assert res["ok"] is True
+            assert res["action"] == "escalate_cloud"
+            assert res["reason"] == "destructive_confirmation_needed"
+            assert res["available"] is True
+            assert res["ui_epoch"] == 3
+            assert res["executed"] is False
+            assert "act" not in res
+            assert act_calls == []
+
+            await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_session_plan_unconfigured_or_missing_goal_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run() -> None:
+        sess = _make_plan_session(monkeypatch, microplanner_client=None, epoch=2)
+        sess._microplanner_init = False  # exercise real cfg.microplanner_url == "" path
+
+        missing_goal = await sess.call("plan", goal="   ", execute=True)
+        assert missing_goal == {
+            "ok": False,
+            "action": "escalate_cloud",
+            "reason": "missing goal",
+            "executed": False,
+        }
+
+        unconfigured = await sess.call("plan", goal="Click Save", execute=True)
+        assert unconfigured["ok"] is False
+        assert unconfigured["action"] == "escalate_cloud"
+        assert unconfigured["available"] is False
+        assert unconfigured["executed"] is False
+        assert "FREEFALL_MICROPLANNER_URL" in unconfigured["reason"]
+
+        await sess.close()
+
+    asyncio.run(_run())

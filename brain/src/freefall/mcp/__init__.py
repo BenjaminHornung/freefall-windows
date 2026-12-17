@@ -409,7 +409,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_ui(
-        op: Literal["tree", "act", "find_text", "office", "macro"] = "tree",
+        op: Literal["tree", "act", "find_text", "office", "macro", "plan"] = "tree",
         id: str | None = None,
         action: Literal["invoke", "click", "set_value", "toggle", "expand", "collapse", "select", "scroll", "focus"] = "invoke",
         value: str | None = None,
@@ -420,13 +420,44 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         fresh: bool = False,
         params: dict | None = None,
     ):
-        """Zero-GPU X-Ray UI Automation, offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), and EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...})."""
+        """Zero-GPU X-Ray UI Automation, offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...}), and local Micro-Planner v4 batch planning/execution (op='plan', query='<goal>', params={'execute': False, 'min_confidence': ..., 'verify_inline': False, 'fresh': False, 'max_elements': ...})."""
         t0 = time.perf_counter()
         if op in ("office", "macro"):
             call_params = dict(params or {})
             if "subop" not in call_params and value:
                 call_params["subop"] = value
             return await bridge.call(op, **call_params)
+        if op == "plan":
+            raw_params = dict(params or {})
+            goal = str(raw_params.get("goal") or query or value or "").strip()
+            call_params: dict = {
+                "goal": goal,
+                "execute": bool(raw_params.get("execute", False)),
+                "verify_inline": bool(raw_params.get("verify_inline", False)),
+                "return_frame": raw_params.get("return_frame", return_frame),
+                "fresh": bool(raw_params.get("fresh", fresh)),
+            }
+            if raw_params.get("min_confidence") is not None:
+                call_params["min_confidence"] = raw_params["min_confidence"]
+            if raw_params.get("max_elements") is not None:
+                call_params["max_elements"] = raw_params["max_elements"]
+            res = await bridge.call("plan", **call_params)
+            if (
+                isinstance(res, dict)
+                and isinstance(res.get("act"), dict)
+                and isinstance(res["act"].get("frame"), dict)
+                and res["act"]["frame"].get("jpeg")
+            ):
+                act_copy = dict(res["act"])
+                frame_copy = dict(act_copy["frame"])
+                jpeg = frame_copy.pop("jpeg", None)
+                act_copy["frame"] = frame_copy
+                payload = {**res, "act": act_copy}
+                content = [TextContent(type="text", text=_tool_json(payload))]
+                if jpeg:
+                    content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+                return content
+            return res
         res = await bridge.call(
             "ui",
             subop=op,
