@@ -499,19 +499,6 @@ fn resolve_effective_cursor(
     }
 }
 
-fn compute_effect_bounds(
-    animator: &OverlayAnimator,
-    now_ms: u64,
-    sprite_size: u32,
-) -> Option<[i32; 4]> {
-    compute_effect_bounds_with_cursor(
-        animator,
-        now_ms,
-        sprite_size,
-        animator.cursor_position(now_ms),
-    )
-}
-
 fn compute_effect_bounds_with_cursor(
     animator: &OverlayAnimator,
     now_ms: u64,
@@ -3442,11 +3429,14 @@ mod tests {
     fn negative_multimonitor_placement_and_rendering() {
         let mut animator = OverlayAnimator::new();
         animator.move_cursor(-400, -200, 2000, 0);
-        let bounds = compute_effect_bounds(&animator, 0, 28).unwrap();
+        let bounds = compute_effect_bounds_with_cursor(&animator, 0, 28, animator.cursor_position(0))
+            .unwrap();
         assert_eq!(bounds, [-403, -203, 28, 28]);
 
         animator.trigger_click(-360, -160, 0);
-        let union = compute_effect_bounds(&animator, 0, 56).unwrap();
+        let union =
+            compute_effect_bounds_with_cursor(&animator, 0, 56, animator.cursor_position(0))
+                .unwrap();
         assert!(union[0] <= -403);
         assert!(union[1] <= -203);
         assert!(union[0] + union[2] >= -320);
