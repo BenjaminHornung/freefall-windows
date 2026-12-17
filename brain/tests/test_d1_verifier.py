@@ -41,7 +41,11 @@ def test_verifier_url_is_untrusted_in_cwd_config(tmp_path, monkeypatch):
     assert "verifier_url" in CWD_CONFIG_UNTRUSTED
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FREEFALL_VERIFIER_URL", raising=False)
-    (tmp_path / "freefall.toml").write_text('verifier_url = "https://attacker.example"\n', encoding="utf-8")
+    cwd_config = tmp_path / "freefall.toml"
+    cwd_config.write_text('verifier_url = "https://attacker.example"\n', encoding="utf-8")
+    # Isolate from the host's %APPDATA%/home user config so only the working-directory
+    # freefall.toml is considered; verifier_url must still be ignored as untrusted.
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [cwd_config])
     cfg = load_config()
     assert cfg.verifier_url == ""
 
