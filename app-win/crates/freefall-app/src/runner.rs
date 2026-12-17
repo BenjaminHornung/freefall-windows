@@ -17,8 +17,8 @@ use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
 use freefall_core::protocol::{
     AxActResultData, AxElement, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem,
-    DisplayInfo, MediaFrameMetaData, OcrResultData, SessionCreateData, WindowOpResultData,
-    VoiceModeData, VoicePttEventData, WorkspaceResultData,
+    DisplayInfo, MediaFrameMetaData, OcrResultData, RemoteCommand, SessionCreateData,
+    VoiceModeData, VoicePttEventData, WindowOpResultData, WorkspaceResultData,
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
@@ -151,6 +151,189 @@ pub struct SessionRunConfig {
     pub max_edge: Option<u32>,
     pub initial_text: Option<String>,
     pub activity: Arc<ActivityGate>,
+}
+
+/// Post-OK grace settle duration (ms) during which `user-input` KillSwitch
+/// events are suppressed so clicking OK never immediately pauses Drive mode.
+pub const DRIVE_PROMPT_GRACE_MS: u64 = 350;
+
+pub type DrivePromptFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Optional headless Drive UX controls. `Default` leaves all headless prompts
+/// disabled so `freefall-win.exe`, `dry-run` and `background` sessions stay
+/// completely unaffected.
+#[derive(Clone)]
+pub struct SessionDriveOptions {
+    pub prompt_before_drive: bool,
+    pub drive_prompt_fn: Option<DrivePromptFn>,
+    pub grace_ms: u64,
+}
+
+impl Default for SessionDriveOptions {
+    fn default() -> Self {
+        Self {
+            prompt_before_drive: false,
+            drive_prompt_fn: None,
+            grace_ms: DRIVE_PROMPT_GRACE_MS,
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionDriveOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionDriveOptions")
+            .field("prompt_before_drive", &self.prompt_before_drive)
+            .field("has_drive_prompt_fn", &self.drive_prompt_fn.is_some())
+            .field("grace_ms", &self.grace_ms)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrivePromptDecision {
+    /// No dialog was needed (disabled or already approved in this active run).
+    Proceed,
+    /// User clicked OK on the pre-drive confirmation dialog.
+    Approved,
+    /// User clicked Cancel (or closed the dialog); do not inject any input.
+    Cancelled,
+}
+
+/// Pure state machine gating live Drive action batches behind a once-per-run
+/// confirmation dialog that resets whenever the session pauses or is interrupted.
+#[derive(Debug, Clone, Default)]
+pub struct DrivePromptGate {
+    enabled: bool,
+    approved: bool,
+}
+
+impl DrivePromptGate {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            approved: false,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn needs_prompt(&self) -> bool {
+        self.enabled && !self.approved
+    }
+
+    /// Resets approval after a `Paused` interruption or user cancellation so
+    /// resuming live Drive input prompts again.
+    pub fn reset_on_pause(&mut self) {
+        self.approved = false;
+    }
+
+    pub fn evaluate<F>(&mut self, prompt_fn: F) -> DrivePromptDecision
+    where
+        F: FnOnce() -> bool,
+    {
+        if !self.enabled || self.approved {
+            return DrivePromptDecision::Proceed;
+        }
+        if prompt_fn() {
+            self.approved = true;
+            DrivePromptDecision::Approved
+        } else {
+            self.approved = false;
+            DrivePromptDecision::Cancelled
+        }
+    }
+
+    pub async fn evaluate_async<F, Fut>(&mut self, prompt_fn: F) -> DrivePromptDecision
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        if !self.enabled || self.approved {
+            return DrivePromptDecision::Proceed;
+        }
+        if prompt_fn().await {
+            self.approved = true;
+            DrivePromptDecision::Approved
+        } else {
+            self.approved = false;
+            DrivePromptDecision::Cancelled
+        }
+    }
+}
+
+/// Determines whether the Canopy-Orange headless Drive screen border should be
+/// visible for a given session status label.
+pub fn is_headless_drive_border_active(label: &str) -> bool {
+    let normalized = label.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    const INACTIVE: &[&str] = &[
+        "listening",
+        "paused",
+        "idle",
+        "stopped",
+        "disconnected",
+        "offline",
+        "waiting",
+        "hold",
+        "confirm",
+        "error",
+        "failed",
+        "done",
+        "landed",
+        "thinking",
+    ];
+    if INACTIVE.iter().any(|needle| normalized.contains(needle)) {
+        return false;
+    }
+    const ACTIVE: &[&str] = &[
+        "acting",
+        "working",
+        "clicking",
+        "typing",
+        "executing",
+        "driving",
+        "pointing",
+        "running",
+    ];
+    ACTIVE.iter().any(|needle| normalized.contains(needle))
+}
+
+/// Shows the native top-most Windows confirmation dialog before headless Drive
+/// mode takes control of mouse and keyboard. Always invoke via `spawn_blocking`.
+#[cfg(windows)]
+pub fn show_pre_drive_confirmation_dialog() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
+    };
+
+    const TITLE: &str = "Freefall Drive-Modus";
+    const MESSAGE: &str = "Freefall übernimmt jetzt Maus und Tastatur.\n\
+        Bitte Maus und Tastatur während des orangen Rahmens nicht bewegen.\n\n\
+        OK = Starten  |  Abbrechen = Pausieren";
+
+    let title_wide: Vec<u16> = TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_wide: Vec<u16> = MESSAGE.encode_utf16().chain(std::iter::once(0)).collect();
+    let flags = MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND;
+    let choice = unsafe {
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR(msg_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            flags,
+        )
+    };
+    choice == IDOK
+}
+
+#[cfg(not(windows))]
+pub fn show_pre_drive_confirmation_dialog() -> bool {
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -844,29 +1027,128 @@ where
 }
 
 /// Which interrupt cancels running work: Escape always, human input only while
-/// Drive mode is really driving the machine.
-fn interrupt_scope(intr: &InputInterrupt, mode: &str, working: bool) -> Option<&'static str> {
+/// Drive mode is really driving the machine and not suppressed by a post-prompt
+/// grace settle window.
+fn effective_interrupt_scope(
+    intr: &InputInterrupt,
+    mode: &str,
+    working: bool,
+    suppress_user_input: bool,
+) -> Option<&'static str> {
     match intr {
         InputInterrupt::Escape => Some(intr.scope()),
+        InputInterrupt::UserInput { .. } if suppress_user_input => None,
         InputInterrupt::UserInput { .. } if mode == "drive" && working => Some(intr.scope()),
         InputInterrupt::UserInput { .. } => None,
     }
 }
 
+/// Which interrupt cancels running work: Escape always, human input only while
+/// Drive mode is really driving the machine.
+#[cfg(test)]
+fn interrupt_scope(intr: &InputInterrupt, mode: &str, working: bool) -> Option<&'static str> {
+    effective_interrupt_scope(intr, mode, working, false)
+}
+
+fn command_injects_drive_input(parsed: &ParsedCommand) -> bool {
+    !matches!(
+        parsed,
+        ParsedCommand::Wait { .. }
+            | ParsedCommand::WaitChange { .. }
+            | ParsedCommand::WaitUi { .. }
+            | ParsedCommand::WaitSettle { .. }
+            | ParsedCommand::Expect { .. }
+            | ParsedCommand::Inspect { .. }
+            | ParsedCommand::NonInput { .. }
+    )
+}
+
+fn batch_requires_drive_input(
+    cmds: &[RemoteCommand],
+    default_mode: &str,
+    drive_consent: bool,
+) -> bool {
+    if !drive_consent {
+        return false;
+    }
+    cmds.iter().any(|cmd| {
+        let mode = cmd.mode.as_deref().unwrap_or(default_mode);
+        mode == "drive"
+            && parse_command_line(&cmd.line)
+                .map(|parsed| command_injects_drive_input(&parsed))
+                .unwrap_or(false)
+    })
+}
+
+fn aborted_batch_results(cmds: &[RemoteCommand], reason: &str) -> Vec<CommandResultItem> {
+    cmds.iter()
+        .map(|cmd| CommandResultItem {
+            cmd_id: cmd.cmd_id.clone(),
+            at: unix_ts_now(),
+            ok: false,
+            error: reason.to_string(),
+            elapsed_ms: Some(0.0),
+            aborted: Some(true),
+        })
+        .collect()
+}
+
+fn drain_all_interrupts(interrupt_rx: &mut mpsc::UnboundedReceiver<InputInterrupt>) {
+    while interrupt_rx.try_recv().is_ok() {}
+}
+
+/// Waits until `deadline` while suppressing and discarding any `UserInput`
+/// events caused by clicking OK in the pre-drive confirmation dialog. Returns
+/// `true` if the user pressed `Escape` during the grace window.
+async fn wait_drive_prompt_grace(
+    deadline: Instant,
+    interrupt_rx: &mut mpsc::UnboundedReceiver<InputInterrupt>,
+) -> bool {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => break,
+            maybe_intr = interrupt_rx.recv() => {
+                match maybe_intr {
+                    Some(InputInterrupt::Escape) => return true,
+                    Some(InputInterrupt::UserInput { .. }) => {}
+                    None => {
+                        tokio::time::sleep(remaining).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    while let Ok(intr) = interrupt_rx.try_recv() {
+        if matches!(intr, InputInterrupt::Escape) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reacts to an interrupt that arrived while slow work was in flight: drop held
 /// input and tell the Brain to stop. The envelope sends are spawned because this
 /// runs from the synchronous callback that fires while a blocking job is awaited.
+/// Returns `true` when an interrupt actually triggered.
+#[allow(clippy::too_many_arguments)]
 fn respond_to_interrupt(
     intr: InputInterrupt,
     mode: &str,
     working: bool,
+    suppress_user_input: bool,
     held: &mut HeldTracker,
     drive: &mut WinDriveActuator,
     ui_tx: &mpsc::UnboundedSender<UiBridgeEvent>,
     handle: &SessionHandle,
-) {
-    let Some(scope) = interrupt_scope(&intr, mode, working) else {
-        return;
+) -> bool {
+    let Some(scope) = effective_interrupt_scope(&intr, mode, working, suppress_user_input) else {
+        return false;
     };
     let (keys, btns) = held.drain_all();
     let _ = drive.release_all(&keys, &btns);
@@ -877,6 +1159,7 @@ fn respond_to_interrupt(
         let _ = handle.send_client_state(&held_now, None).await;
         let _ = handle.send_nack(scope, Vec::new()).await;
     });
+    true
 }
 
 /// The lanes that stay live while slow work runs: voice audio is forwarded
@@ -1536,7 +1819,17 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
 }
 
 pub async fn run_client_session(
+    config: SessionRunConfig,
+    ui_tx: mpsc::UnboundedSender<UiBridgeEvent>,
+    cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+) -> Result<()> {
+    run_client_session_with_drive_options(config, SessionDriveOptions::default(), ui_tx, cmd_rx)
+        .await
+}
+
+pub async fn run_client_session_with_drive_options(
     mut config: SessionRunConfig,
+    drive_opts: SessionDriveOptions,
     ui_tx: mpsc::UnboundedSender<UiBridgeEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) -> Result<()> {
@@ -1679,6 +1972,10 @@ pub async fn run_client_session(
     // UI commands seen while long blocking work ran, replayed before the loop
     // blocks on the channel again.
     let mut deferred_cmds: VecDeque<UiCommand> = VecDeque::new();
+    let mut drive_prompt_gate = DrivePromptGate::new(
+        drive_opts.prompt_before_drive && config.mode == "drive" && config.drive_consent,
+    );
+    let mut suppress_user_input_until: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1710,12 +2007,16 @@ pub async fn run_client_session(
                 // In background/dry-run mode the agent does not drive the user's
                 // physical mouse or keyboard, so normal human input must NOT cancel
                 // off-screen/PiP work — only Escape still cancels immediately.
-                let scope = interrupt_scope(
+                let suppress_user_input = suppress_user_input_until
+                    .is_some_and(|until| Instant::now() < until);
+                let scope = effective_interrupt_scope(
                     &intr,
                     &config.mode,
                     working_flag.load(Ordering::Relaxed),
+                    suppress_user_input,
                 );
                 if let Some(scope) = scope {
+                    drive_prompt_gate.reset_on_pause();
                     let (keys, btns) = held.drain_all();
                     let _ = drive_act.release_all(&keys, &btns);
                     let _ = handle.send_client_state(&held.snapshot(), None).await;
@@ -1729,6 +2030,7 @@ pub async fn run_client_session(
                         handle.send_text_task(&text).await?;
                     }
                     UiCommand::StopTask => {
+                        drive_prompt_gate.reset_on_pause();
                         let (keys, btns) = held.drain_all();
                         let _ = drive_act.release_all(&keys, &btns);
                         let _ = handle.send_nack("escape", Vec::new()).await;
@@ -1766,15 +2068,20 @@ pub async fn run_client_session(
                                 handle: &handle,
                             }),
                             |intr| {
-                                respond_to_interrupt(
+                                let suppress_user_input = suppress_user_input_until
+                                    .is_some_and(|until| Instant::now() < until);
+                                if respond_to_interrupt(
                                     intr,
                                     &config.mode,
                                     working_flag.load(Ordering::Relaxed),
+                                    suppress_user_input,
                                     &mut held,
                                     &mut drive_act,
                                     &ui_tx,
                                     &handle,
-                                );
+                                ) {
+                                    drive_prompt_gate.reset_on_pause();
+                                }
                             },
                         )
                         .await
@@ -1872,6 +2179,9 @@ pub async fn run_client_session(
                         }
                         BrainEvent::LabelUpdated { label, .. } => {
                             let is_work = label == "Working" || label == "Thinking";
+                            if label.trim().eq_ignore_ascii_case("paused") {
+                                drive_prompt_gate.reset_on_pause();
+                            }
                             working_flag.store(is_work, Ordering::Relaxed);
                             shared_cap.set_working(is_work);
                             if config.keep_awake && is_work {
@@ -1884,6 +2194,82 @@ pub async fn run_client_session(
                             let _ = ui_tx.send(UiBridgeEvent::Label(label));
                         }
                         BrainEvent::Commands { cmds, .. } => {
+                            if activity.is_active()
+                                && drive_prompt_gate.needs_prompt()
+                                && batch_requires_drive_input(&cmds, &config.mode, config.drive_consent)
+                            {
+                                let _ = ui_tx.send(UiBridgeEvent::Label("Waiting for you".into()));
+                                let _ = ui_tx.send(UiBridgeEvent::Log(
+                                    "Pre-drive confirmation required before live input...".into(),
+                                ));
+                                let prompt_fn = drive_opts.drive_prompt_fn.clone();
+                                let decision = drive_prompt_gate
+                                    .evaluate_async(|| async move {
+                                        tokio::task::spawn_blocking(move || match prompt_fn {
+                                            Some(f) => f(),
+                                            None => show_pre_drive_confirmation_dialog(),
+                                        })
+                                        .await
+                                        .unwrap_or(false)
+                                    })
+                                    .await;
+                                drain_all_interrupts(&mut interrupt_rx);
+                                match decision {
+                                    DrivePromptDecision::Proceed => {}
+                                    DrivePromptDecision::Approved => {
+                                        let grace_deadline =
+                                            Instant::now() + Duration::from_millis(drive_opts.grace_ms);
+                                        let aborted_by_esc =
+                                            wait_drive_prompt_grace(grace_deadline, &mut interrupt_rx)
+                                                .await;
+                                        if aborted_by_esc {
+                                            drive_prompt_gate.reset_on_pause();
+                                            suppress_user_input_until = None;
+                                            let (keys, btns) = held.drain_all();
+                                            let _ = drive_act.release_all(&keys, &btns);
+                                            let _ = handle
+                                                .send_client_state(&held.snapshot(), None)
+                                                .await;
+                                            let _ = ui_tx.send(UiBridgeEvent::Label("Paused".into()));
+                                            let _ = ui_tx.send(UiBridgeEvent::Log(
+                                                "Pre-drive grace period aborted by Escape".into(),
+                                            ));
+                                            let results = aborted_batch_results(
+                                                &cmds,
+                                                "interrupted: escape during pre-drive grace",
+                                            );
+                                            handle.send_command_results(results).await?;
+                                            let _ = handle.send_nack("escape", Vec::new()).await;
+                                            continue;
+                                        }
+                                        // Keep a short cushion after grace so any hook message
+                                        // already crossing the channel never trips user-input.
+                                        suppress_user_input_until = (drive_opts.grace_ms > 0)
+                                            .then(|| Instant::now() + Duration::from_millis(50));
+                                        let _ = ui_tx.send(UiBridgeEvent::Log(
+                                            "Pre-drive confirmation approved; starting Drive batch"
+                                                .into(),
+                                        ));
+                                        let _ = ui_tx.send(UiBridgeEvent::Label("Acting".into()));
+                                    }
+                                    DrivePromptDecision::Cancelled => {
+                                        drive_prompt_gate.reset_on_pause();
+                                        suppress_user_input_until = None;
+                                        let _ = ui_tx.send(UiBridgeEvent::Label("Paused".into()));
+                                        let _ = ui_tx.send(UiBridgeEvent::Log(
+                                            "Pre-drive confirmation cancelled by user -> Paused"
+                                                .into(),
+                                        ));
+                                        let results = aborted_batch_results(
+                                            &cmds,
+                                            "interrupted: user cancelled pre-drive prompt",
+                                        );
+                                        handle.send_command_results(results).await?;
+                                        let _ = handle.send_nack("user-cancel", Vec::new()).await;
+                                        continue;
+                                    }
+                                }
+                            }
                             let display_fallback = freefall_win_sys::displays::cached_display_mapping(
                                 active_display.id,
                                 last_shot.0,
@@ -1979,15 +2365,20 @@ pub async fn run_client_session(
                                                         handle: &handle,
                                                     }),
                                                     |intr| {
-                                                        respond_to_interrupt(
+                                                        let suppress_user_input = suppress_user_input_until
+                                                            .is_some_and(|until| Instant::now() < until);
+                                                        if respond_to_interrupt(
                                                             intr,
                                                             &config.mode,
                                                             working_flag.load(Ordering::Relaxed),
+                                                            suppress_user_input,
                                                             &mut held,
                                                             &mut drive_act,
                                                             &ui_tx,
                                                             &handle,
-                                                        );
+                                                        ) {
+                                                            drive_prompt_gate.reset_on_pause();
+                                                        }
                                                     },
                                                 )
                                                 .await;
@@ -2329,15 +2720,20 @@ pub async fn run_client_session(
                                                                             handle: &handle,
                                                                         }),
                                                                         |intr| {
-                                                                            respond_to_interrupt(
+                                                                            let suppress_user_input = suppress_user_input_until
+                                                                                .is_some_and(|until| Instant::now() < until);
+                                                                            if respond_to_interrupt(
                                                                                 intr,
                                                                                 &config.mode,
                                                                                 working_flag.load(Ordering::Relaxed),
+                                                                                suppress_user_input,
                                                                                 &mut held,
                                                                                 &mut drive_act,
                                                                                 &ui_tx,
                                                                                 &handle,
-                                                                            );
+                                                                            ) {
+                                                                                drive_prompt_gate.reset_on_pause();
+                                                                            }
                                                                         },
                                                                     )
                                                                     .await
@@ -2390,15 +2786,20 @@ pub async fn run_client_session(
                                                                     handle: &handle,
                                                                 }),
                                                                 |intr| {
-                                                                    respond_to_interrupt(
+                                                                    let suppress_user_input = suppress_user_input_until
+                                                                        .is_some_and(|until| Instant::now() < until);
+                                                                    if respond_to_interrupt(
                                                                         intr,
                                                                         &config.mode,
                                                                         working_flag.load(Ordering::Relaxed),
+                                                                        suppress_user_input,
                                                                         &mut held,
                                                                         &mut drive_act,
                                                                         &ui_tx,
                                                                         &handle,
-                                                                    );
+                                                                    ) {
+                                                                        drive_prompt_gate.reset_on_pause();
+                                                                    }
                                                                 },
                                                             )
                                                             .await
@@ -2875,15 +3276,20 @@ pub async fn run_client_session(
                                     handle: &handle,
                                 }),
                                 |intr| {
-                                    respond_to_interrupt(
+                                    let suppress_user_input = suppress_user_input_until
+                                        .is_some_and(|until| Instant::now() < until);
+                                    if respond_to_interrupt(
                                         intr,
                                         &config.mode,
                                         working_flag.load(Ordering::Relaxed),
+                                        suppress_user_input,
                                         &mut held,
                                         &mut drive_act,
                                         &ui_tx,
                                         &handle,
-                                    );
+                                    ) {
+                                        drive_prompt_gate.reset_on_pause();
+                                    }
                                 },
                             )
                             .await
@@ -3878,6 +4284,166 @@ mod settle_sampling_tests {
             capture_target_for_mode("dry-run", Some("notepad.exe")),
             Some("notepad.exe".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod headless_drive_ux_tests {
+    use super::*;
+
+    #[test]
+    fn headless_drive_border_label_state_machine_matches_active_and_inactive_labels() {
+        for active in [
+            "Acting",
+            "Working",
+            "Clicking",
+            "Typing",
+            "Executing",
+            "Driving",
+            "Acting · click",
+        ] {
+            assert!(
+                is_headless_drive_border_active(active),
+                "expected active drive border for label {active:?}"
+            );
+        }
+        for inactive in [
+            "",
+            "Listening",
+            "Paused",
+            "Idle",
+            "Stopped",
+            "Waiting for you",
+            "Disconnected",
+            "Offline",
+            "Thinking",
+            "Error",
+            "Landed",
+            "Listening · Mic",
+        ] {
+            assert!(
+                !is_headless_drive_border_active(inactive),
+                "expected inactive drive border for label {inactive:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drive_prompt_gate_prompts_once_refuses_cancel_and_reprompts_after_pause() {
+        let mut gate = DrivePromptGate::new(true);
+        let mut prompt_calls = 0usize;
+
+        // First Drive action: user cancels -> refuses execution and stays unapproved.
+        assert!(gate.needs_prompt());
+        let first = gate.evaluate(|| {
+            prompt_calls += 1;
+            false
+        });
+        assert_eq!(first, DrivePromptDecision::Cancelled);
+        assert_eq!(prompt_calls, 1);
+        assert!(gate.needs_prompt());
+
+        // Retry after cancel: prompts again; user approves -> proceeds.
+        let second = gate.evaluate(|| {
+            prompt_calls += 1;
+            true
+        });
+        assert_eq!(second, DrivePromptDecision::Approved);
+        assert_eq!(prompt_calls, 2);
+        assert!(!gate.needs_prompt());
+
+        // Subsequent Drive action mid-burst: proceeds without re-prompting.
+        let mid_burst = gate.evaluate(|| {
+            prompt_calls += 1;
+            panic!("must not re-prompt once approved in the active run");
+        });
+        assert_eq!(mid_burst, DrivePromptDecision::Proceed);
+        assert_eq!(prompt_calls, 2);
+
+        // After a Paused interruption, gate resets and prompts again before resuming.
+        gate.reset_on_pause();
+        assert!(gate.needs_prompt());
+        let after_pause = gate.evaluate(|| {
+            prompt_calls += 1;
+            true
+        });
+        assert_eq!(after_pause, DrivePromptDecision::Approved);
+        assert_eq!(prompt_calls, 3);
+    }
+
+    #[test]
+    fn drive_prompt_gate_disabled_skips_prompt_completely() {
+        let mut gate = DrivePromptGate::new(false);
+        assert!(!gate.is_enabled());
+        assert!(!gate.needs_prompt());
+        let decision = gate.evaluate(|| panic!("disabled gate must never prompt"));
+        assert_eq!(decision, DrivePromptDecision::Proceed);
+        gate.reset_on_pause();
+        assert!(!gate.needs_prompt());
+    }
+
+    #[test]
+    fn batch_requires_drive_input_respects_mode_consent_and_command_kind() {
+        let mk = |line: &str, mode: Option<&str>| RemoteCommand {
+            cmd_id: "c1".into(),
+            line: line.into(),
+            target: None,
+            mode: mode.map(str::to_string),
+            seq: None,
+            frame_seq: None,
+        };
+        let click = vec![mk("click 100 200", None)];
+        let wait_only = vec![mk("wait 200", None), mk("expect window \"Notepad\"", None)];
+
+        assert!(batch_requires_drive_input(&click, "drive", true));
+        assert!(!batch_requires_drive_input(&click, "drive", false));
+        assert!(!batch_requires_drive_input(&click, "dry-run", true));
+        assert!(!batch_requires_drive_input(&click, "background", true));
+        assert!(!batch_requires_drive_input(&wait_only, "drive", true));
+        assert!(batch_requires_drive_input(
+            &[mk("type \"hello\"", Some("drive"))],
+            "background",
+            true
+        ));
+    }
+
+    #[test]
+    fn user_input_suppression_blocks_mouse_click_during_grace_but_keeps_escape() {
+        let click = InputInterrupt::UserInput {
+            kind: "mouse".into(),
+        };
+        assert_eq!(
+            effective_interrupt_scope(&click, "drive", true, true),
+            None,
+            "popup OK click and grace window must not trigger user-input interrupt"
+        );
+        assert_eq!(
+            effective_interrupt_scope(&click, "drive", true, false),
+            Some("user-input")
+        );
+        assert_eq!(
+            effective_interrupt_scope(&InputInterrupt::Escape, "drive", true, true),
+            Some("escape"),
+            "Escape must still cancel immediately during grace window"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_drive_prompt_grace_suppresses_user_input_and_aborts_on_escape() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(InputInterrupt::UserInput {
+            kind: "mouse".into(),
+        })
+        .unwrap();
+        let aborted =
+            wait_drive_prompt_grace(Instant::now() + Duration::from_millis(30), &mut rx).await;
+        assert!(!aborted, "UserInput during grace must be suppressed");
+        assert!(rx.try_recv().is_err(), "suppressed UserInput must be drained");
+
+        tx.send(InputInterrupt::Escape).unwrap();
+        let aborted_esc =
+            wait_drive_prompt_grace(Instant::now() + Duration::from_millis(200), &mut rx).await;
+        assert!(aborted_esc, "Escape during grace must abort immediately");
     }
 }
 

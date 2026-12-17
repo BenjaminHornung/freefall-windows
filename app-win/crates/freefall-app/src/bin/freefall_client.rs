@@ -2,9 +2,11 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+use freefall_app::overlay::OverlayManager;
 use freefall_app::{
-    find_freefall_brain_executable, read_all_credential_statuses, run_client_session,
-    SessionRunConfig, UiBridgeEvent, UiCommand,
+    find_freefall_brain_executable, is_headless_drive_border_active, read_all_credential_statuses,
+    run_client_session_with_drive_options, SessionDriveOptions, SessionRunConfig, UiBridgeEvent,
+    UiCommand,
 };
 use freefall_core::frame_gate::FrameGate;
 use freefall_core::activity::ActivityGate;
@@ -25,7 +27,10 @@ fn print_help() {
          \tfreefall-client doctor\n\
          \tfreefall-client workspace\n\
          \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72] [--width W --height H] [--max-edge M]\n\
-         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT]"
+         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT]\n\n\
+         ENV (connect):\n\
+         \tFREEFALL_NO_OVERLAY=1       Disable Canopy-Orange Drive screen border overlay\n\
+         \tFREEFALL_NO_DRIVE_PROMPT=1  Skip pre-Drive confirmation dialog (for CI/benchmarks)"
     );
 }
 
@@ -228,23 +233,58 @@ fn run_bench_capture(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn run_connect(args: &[String]) -> Result<()> {
-    let env_max_edge = std::env::var("FREEFALL_MAX_EDGE")
-        .ok()
+fn env_flag_enabled(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ConnectCliConfig {
+    url: String,
+    mode: String,
+    drive_consent: bool,
+    approval_mode: Option<String>,
+    target_app: Option<String>,
+    keep_awake: bool,
+    fps: f64,
+    max_edge: Option<u32>,
+    initial_text: Option<String>,
+    no_overlay: bool,
+    no_drive_prompt: bool,
+}
+
+impl ConnectCliConfig {
+    fn overlay_enabled(&self) -> bool {
+        self.mode == "drive" && !self.no_overlay
+    }
+
+    fn drive_prompt_enabled(&self) -> bool {
+        self.mode == "drive" && self.drive_consent && !self.no_drive_prompt
+    }
+}
+
+fn parse_connect_args(
+    args: &[String],
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ConnectCliConfig> {
+    let env_max_edge = env_lookup("FREEFALL_MAX_EDGE")
         .and_then(|v| v.parse::<u32>().ok())
         .map(|v| (v > 0).then_some(v))
         .unwrap_or(Some(1366));
-    let mut cfg = SessionRunConfig {
+    let mut cfg = ConnectCliConfig {
         url: "ws://127.0.0.1:8765/v1/session".into(),
         mode: "dry-run".into(),
         drive_consent: false,
-        approval_mode: std::env::var("FREEFALL_APPROVAL_MODE").ok(),
+        approval_mode: env_lookup("FREEFALL_APPROVAL_MODE"),
         target_app: None,
         keep_awake: false,
         fps: 4.0,
         max_edge: env_max_edge,
         initial_text: None,
-        activity: std::sync::Arc::new(ActivityGate::new()),
+        no_overlay: env_flag_enabled(env_lookup("FREEFALL_NO_OVERLAY").as_deref()),
+        no_drive_prompt: env_flag_enabled(env_lookup("FREEFALL_NO_DRIVE_PROMPT").as_deref()),
     };
 
     let mut i = 0;
@@ -263,6 +303,8 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 }
             }
             "--drive-consent" => cfg.drive_consent = true,
+            "--no-overlay" => cfg.no_overlay = true,
+            "--no-drive-prompt" => cfg.no_drive_prompt = true,
             "--keep-awake" => cfg.keep_awake = true,
             "--target-app" => {
                 i += 1;
@@ -287,6 +329,40 @@ async fn run_connect(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    Ok(cfg)
+}
+
+async fn run_connect(args: &[String]) -> Result<()> {
+    let cli_cfg = parse_connect_args(args, |key| std::env::var(key).ok())?;
+    let overlay = if cli_cfg.overlay_enabled() {
+        match OverlayManager::new_border_only(true) {
+            Ok(ov) => Some(ov),
+            Err(err) => {
+                eprintln!("warning: drive border overlay unavailable: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let drive_opts = SessionDriveOptions {
+        prompt_before_drive: cli_cfg.drive_prompt_enabled(),
+        ..SessionDriveOptions::default()
+    };
+    let cfg = SessionRunConfig {
+        url: cli_cfg.url,
+        mode: cli_cfg.mode,
+        drive_consent: cli_cfg.drive_consent,
+        approval_mode: cli_cfg.approval_mode,
+        target_app: cli_cfg.target_app,
+        keep_awake: cli_cfg.keep_awake,
+        fps: cli_cfg.fps,
+        max_edge: cli_cfg.max_edge,
+        initial_text: cli_cfg.initial_text,
+        activity: std::sync::Arc::new(ActivityGate::new()),
+    };
+
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
@@ -296,7 +372,12 @@ async fn run_connect(args: &[String]) -> Result<()> {
                 UiBridgeEvent::Connected { session_id, provider } => {
                     println!("connected: session={session_id} provider={provider}");
                 }
-                UiBridgeEvent::Label(l) => println!("label: {l}"),
+                UiBridgeEvent::Label(l) => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.set_drive_border(is_headless_drive_border_active(&l));
+                    }
+                    println!("label: {l}");
+                }
                 UiBridgeEvent::Say(t) => println!("say: {t}"),
                 UiBridgeEvent::InkRect { rect, ttl_ms } => {
                     println!("ink.draw: rect={rect:?} ttl={ttl_ms}ms");
@@ -313,16 +394,32 @@ async fn run_connect(args: &[String]) -> Result<()> {
                         approved: false,
                     });
                 }
-                UiBridgeEvent::Log(msg) => println!("{msg}"),
+                UiBridgeEvent::Log(msg) => {
+                    if msg.starts_with("Interrupt:") {
+                        if let Some(ov) = overlay.as_ref() {
+                            ov.set_drive_border(false);
+                        }
+                    }
+                    println!("{msg}");
+                }
                 UiBridgeEvent::Error(e) => eprintln!("error: {e}"),
-                UiBridgeEvent::Disconnected => break,
+                UiBridgeEvent::Disconnected => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.set_drive_border(false);
+                    }
+                    break;
+                }
             }
         }
+        if let Some(ov) = overlay.as_ref() {
+            ov.set_drive_border(false);
+        }
+        drop(overlay);
     });
 
-    run_client_session(cfg, ui_tx, cmd_rx).await?;
+    let session_res = run_client_session_with_drive_options(cfg, drive_opts, ui_tx, cmd_rx).await;
     let _ = logger.await;
-    Ok(())
+    session_res
 }
 
 #[tokio::main]
@@ -342,5 +439,90 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(other) => bail!("unknown subcommand {other:?} (try --help)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn connect_flags_and_env_control_overlay_and_drive_prompt() {
+        let no_env = |_: &str| None;
+
+        // Default dry-run: neither drive overlay nor pre-drive prompt is active.
+        let dry = parse_connect_args(&to_args(&[]), no_env).unwrap();
+        assert!(!dry.overlay_enabled());
+        assert!(!dry.drive_prompt_enabled());
+
+        // Background mode (even with --drive-consent): never prompts or shows drive border.
+        let bg = parse_connect_args(
+            &to_args(&["--mode", "background", "--drive-consent"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(!bg.overlay_enabled());
+        assert!(!bg.drive_prompt_enabled());
+
+        // Drive without --drive-consent: no pre-drive prompt (live drive commands refused).
+        let drive_no_consent = parse_connect_args(&to_args(&["--mode", "drive"]), no_env).unwrap();
+        assert!(drive_no_consent.overlay_enabled());
+        assert!(!drive_no_consent.drive_prompt_enabled());
+
+        // Drive with --drive-consent: both overlay and prompt enabled by default.
+        let drive = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(drive.overlay_enabled());
+        assert!(drive.drive_prompt_enabled());
+
+        // CLI opt-outs work independently.
+        let no_ov = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent", "--no-overlay"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(!no_ov.overlay_enabled());
+        assert!(no_ov.drive_prompt_enabled());
+
+        let no_prompt = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent", "--no-drive-prompt"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(no_prompt.overlay_enabled());
+        assert!(!no_prompt.drive_prompt_enabled());
+
+        // Env opt-outs (`FREEFALL_NO_OVERLAY=1`, `FREEFALL_NO_DRIVE_PROMPT=1`).
+        let env_disabled = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent"]),
+            |k| match k {
+                "FREEFALL_NO_OVERLAY" => Some("1".into()),
+                "FREEFALL_NO_DRIVE_PROMPT" => Some("1".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert!(!env_disabled.overlay_enabled());
+        assert!(!env_disabled.drive_prompt_enabled());
+
+        // Explicit `0` env values keep features enabled.
+        let env_zero = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent"]),
+            |k| match k {
+                "FREEFALL_NO_OVERLAY" => Some("0".into()),
+                "FREEFALL_NO_DRIVE_PROMPT" => Some("0".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert!(env_zero.overlay_enabled());
+        assert!(env_zero.drive_prompt_enabled());
     }
 }
