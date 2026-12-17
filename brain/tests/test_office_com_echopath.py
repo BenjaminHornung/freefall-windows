@@ -1,0 +1,402 @@
+"""Focused unit tests for WinCOM Office adapter, EchoPath replay, and Colab trace exporter."""
+
+from __future__ import annotations
+
+import builtins
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from freefall.server.echopath import (
+    EchoPathStore,
+    WorkflowMacro,
+    bind_params,
+    replay_macro,
+)
+from freefall.server.office_com import ALLOWLIST_OPS, MAX_CELLS, OfficeComAdapter
+from freefall.server.trace_export import export_colab_shards, redact_secrets
+
+
+# ---------------------------------------------------------------------------
+# Injectable COM doubles for headless / cross-platform testing
+# ---------------------------------------------------------------------------
+
+
+class _FakeRange:
+    def __init__(self, address: str, sheet: _FakeWorksheet) -> None:
+        self.Address = address
+        self._sheet = sheet
+
+    @property
+    def Value(self):
+        return self._sheet.values.get(self.Address)
+
+    @Value.setter
+    def Value(self, data) -> None:
+        self._sheet.write_calls.append((self.Address, data))
+        self._sheet.values[self.Address] = data
+
+
+class _FakeListObject:
+    def __init__(self, name: str, rng: _FakeRange, has_headers: bool) -> None:
+        self.Name = name
+        self.Range = rng
+        self.TableStyle = ""
+        self.ShowAutoFilter = False
+        self.AutoFilter = None
+        if has_headers:
+            raw = rng.Value
+            headers = raw[0] if isinstance(raw, (list, tuple)) and raw else ()
+            self.HeaderRowRange = SimpleNamespace(Value=(headers,))
+        else:
+            self.HeaderRowRange = None
+
+
+class _FakeListObjects(list):
+    def __init__(self, sheet: _FakeWorksheet) -> None:
+        super().__init__()
+        self._sheet = sheet
+
+    def Add(self, _src_type, rng: _FakeRange, _link, xl_yes_no: int) -> _FakeListObject:
+        lo = _FakeListObject(f"Table{len(self) + 1}", rng, has_headers=(xl_yes_no == 1))
+        self.append(lo)
+        return lo
+
+
+class _FakeWorksheet:
+    def __init__(self, name: str = "Sheet1") -> None:
+        self.Name = name
+        self.values: dict[str, object] = {}
+        self.write_calls: list[tuple[str, object]] = []
+        self.ListObjects = _FakeListObjects(self)
+        self.UsedRange = SimpleNamespace(Address="$A$1:$C$3")
+
+    def Range(self, address: str) -> _FakeRange:
+        return _FakeRange(address, self)
+
+
+class _FakeExcelApp:
+    def __init__(self) -> None:
+        self.sheet = _FakeWorksheet("Sales")
+        self.ActiveWorkbook = SimpleNamespace(Name="Q4_Report.xlsx", ActiveSheet=self.sheet)
+        self.ActiveSheet = self.sheet
+
+
+class _FakeWordApp:
+    def __init__(self) -> None:
+        self.ActiveDocument = SimpleNamespace(
+            Name="Brief.docx",
+            Paragraphs=SimpleNamespace(Count=4),
+            Content=SimpleNamespace(Text="Executive Summary: Revenue grew 18% YoY."),
+        )
+
+
+# ---------------------------------------------------------------------------
+# OfficeComAdapter tests
+# ---------------------------------------------------------------------------
+
+
+def test_office_com_allowlist_refuses_unknown_and_unsafe_ops():
+    adapter = OfficeComAdapter(com_factory=lambda _prog_id: None)
+    assert ALLOWLIST_OPS == frozenset(
+        {
+            "excel_inspect",
+            "excel_read_range",
+            "excel_write_range",
+            "excel_format_table",
+            "word_inspect",
+        }
+    )
+    for bad_op in ("excel_save_as", "run_vba", "execute_macro", "unknown_op"):
+        res = adapter.execute(bad_op)
+        assert res["ok"] is False
+        assert res["code"] == "unsupported_op"
+        assert res["op"] == bad_op
+
+
+def test_office_com_excel_write_format_read_and_inspect_roundtrip():
+    excel = _FakeExcelApp()
+    word = _FakeWordApp()
+    adapter = OfficeComAdapter(
+        com_factory=lambda prog_id: excel if "Excel" in prog_id else word
+    )
+
+    write_res = adapter.execute(
+        "excel_write_range",
+        start_cell="A1",
+        rows=[
+            ["Item", "Qty", "Price"],
+            ["Widget", 3, 12.5],
+            ["Gadget", 5],  # ragged row should be padded to 3 cols
+        ],
+    )
+    assert write_res["ok"] is True
+    assert write_res["range"] == "A1:C3"
+    assert write_res["cells_written"] == 9
+    assert len(excel.sheet.write_calls) == 1  # single atomic COM write
+    assert excel.sheet.values["A1:C3"][2] == ("Gadget", 5, None)
+
+    fmt_res = adapter.execute(
+        "excel_format_table",
+        cell_range="A1:C3",
+        style_name="TableStyleMedium3",
+        has_headers=True,
+    )
+    assert fmt_res["ok"] is True
+    assert fmt_res["style"] == "TableStyleMedium3"
+    assert fmt_res["autofilter"] is True
+
+    read_res = adapter.execute("excel_read_range", cell_range="A1:C3")
+    assert read_res["ok"] is True
+    assert read_res["rows"][0] == ["Item", "Qty", "Price"]
+    assert read_res["rows"][2] == ["Gadget", 5, None]
+
+    inspect_res = adapter.execute("excel_inspect")
+    assert inspect_res["ok"] is True
+    assert inspect_res["workbook"] == "Q4_Report.xlsx"
+    assert inspect_res["sheet"] == "Sales"
+    assert len(inspect_res["tables"]) == 1
+    assert inspect_res["tables"][0]["style"] == "TableStyleMedium3"
+    assert inspect_res["tables"][0]["headers"] == ["Item", "Qty", "Price"]
+    assert inspect_res["tables"][0]["autofilter"] is True
+
+    word_res = adapter.execute("word_inspect", max_chars=17)
+    assert word_res["ok"] is True
+    assert word_res["title"] == "Brief.docx"
+    assert word_res["paragraph_count"] == 4
+    assert word_res["preview"] == "Executive Summary"
+
+
+def test_office_com_bounds_cells_and_handles_missing_pywin32(monkeypatch):
+    excel = _FakeExcelApp()
+    adapter = OfficeComAdapter(com_factory=lambda _prog_id: excel)
+
+    too_big_read = adapter.execute("excel_read_range", cell_range="A1:Z300")
+    assert too_big_read["ok"] is False
+    assert too_big_read["code"] == "range_too_large"
+
+    too_big_write = adapter.execute(
+        "excel_write_range",
+        start_cell="A1",
+        rows=[[1] * 100 for _ in range((MAX_CELLS // 100) + 1)],
+    )
+    assert too_big_write["ok"] is False
+    assert too_big_write["code"] == "range_too_large"
+
+    real_import = builtins.__import__
+
+    def _no_win32(name, *args, **kwargs):
+        if name.startswith("win32com"):
+            raise ImportError("No module named 'win32com'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_win32)
+    headless_adapter = OfficeComAdapter()
+    res = headless_adapter.execute("excel_inspect")
+    assert res["ok"] is False
+    assert res["code"] == "com_unavailable"
+
+
+# ---------------------------------------------------------------------------
+# EchoPath tests
+# ---------------------------------------------------------------------------
+
+
+def _sample_macro() -> WorkflowMacro:
+    return WorkflowMacro(
+        macro_id="m_invoice_filter",
+        name="Filter Invoices",
+        process_name="EXCEL.EXE",
+        preconditions={
+            "window_title_regex": r"Invoices.*\.xlsx",
+            "required_selectors": [
+                {"role": "Edit", "name": "Search", "automation_id": "SearchBox"},
+                {"role": "Button", "name": "Apply", "automation_id": "ApplyBtn"},
+            ],
+        },
+        steps=[
+            {"action": "type", "target": "ui#SearchBox", "text": "{query}"},
+            {"action": "click", "target": "ui#ApplyBtn", "fixed": True},
+        ],
+        flexible_params=["query"],
+    )
+
+
+def test_echopath_match_selector_gate_and_persistence(tmp_path: Path):
+    store_path = tmp_path / "macros.json"
+    store = EchoPathStore(store_path)
+    store.upsert(_sample_macro())
+
+    reloaded = EchoPathStore(store_path)
+    ui_ok = [
+        {"role": "Edit", "name": "Search", "automation_id": "SearchBox"},
+        {"role": "Button", "name": "Apply", "automation_id": "ApplyBtn"},
+    ]
+    assert len(reloaded.match("excel.exe", "Invoices_2026.xlsx - Excel", ui_ok)) == 1
+    # Wrong process
+    assert reloaded.match("WINWORD.EXE", "Invoices_2026.xlsx", ui_ok) == []
+    # Wrong window title
+    assert reloaded.match("EXCEL.EXE", "Budget.xlsx", ui_ok) == []
+    # Missing required UIA selector
+    assert reloaded.match("EXCEL.EXE", "Invoices_2026.xlsx", ui_ok[:1]) == []
+
+
+def test_echopath_flexible_params_and_fixed_step_immutability():
+    macro = _sample_macro()
+    bound = bind_params(macro, {"query": "ACME"})
+    assert bound[0]["text"] == "ACME"
+    assert bound[1] == {"action": "click", "target": "ui#ApplyBtn", "fixed": True}
+    # Original macro steps remain unmutated
+    assert macro.steps[0]["text"] == "{query}"
+
+    with pytest.raises(ValueError, match="flexible_params"):
+        bind_params(macro, {"query": "ACME", "target": "ui#DeleteAll"})
+
+    bad_fixed = WorkflowMacro(
+        macro_id="m_bad",
+        name="Bad",
+        process_name="EXCEL.EXE",
+        steps=[{"action": "click", "target": "{evil}", "fixed": True}],
+        flexible_params=["evil"],
+    )
+    with pytest.raises(ValueError, match="Fixed control step"):
+        bind_params(bad_fixed, {"evil": "ui#Danger"})
+
+
+def test_echopath_replay_bounded_repair_and_lifecycle_governance(tmp_path: Path):
+    store = EchoPathStore(tmp_path / "macros.json")
+    macro = store.upsert(_sample_macro())
+
+    # 1st clean pass (uses 1 bounded repair on step 0) -> stays candidate
+    attempts = {"step0": 0}
+    repairs = []
+
+    def exec_with_transient_fail(step):
+        if step["action"] == "type":
+            attempts["step0"] += 1
+            return {"ok": attempts["step0"] >= 2}
+        return {"ok": True}
+
+    def repair_once(step, _result, idx):
+        repairs.append((idx, step["action"]))
+        return True
+
+    r1 = replay_macro(macro, {"query": "Q1"}, exec_with_transient_fail, repair_once, store=store)
+    assert r1["ok"] is True
+    assert r1["llm_calls"] == 0
+    assert r1["repairs_used"] == 1
+    assert len(repairs) == 1
+    assert store.get(macro.macro_id).lifecycle == "candidate"
+
+    # 2nd clean pass -> auto-promote candidate -> verified
+    r2 = replay_macro(macro, {"query": "Q2"}, lambda _s: {"ok": True}, store=store)
+    assert r2["ok"] is True
+    assert store.get(macro.macro_id).lifecycle == "verified"
+
+    # Persistent failure: repair_fn is called at most once per failed step, then aborts
+    repair_calls = {"n": 0}
+
+    def always_fail(_step):
+        return {"ok": False, "error": "element_missing"}
+
+    def failing_repair(_step, _res, _idx):
+        repair_calls["n"] += 1
+        return True
+
+    f1 = replay_macro(macro, {"query": "Q3"}, always_fail, failing_repair, store=store)
+    assert f1["ok"] is False
+    assert repair_calls["n"] == 1  # bounded to at most 1 repair attempt
+    assert store.get(macro.macro_id).lifecycle == "verified"
+
+    # 2nd consecutive failure -> auto-quarantine
+    f2 = replay_macro(macro, {"query": "Q4"}, always_fail, failing_repair, store=store)
+    assert f2["ok"] is False
+    assert store.get(macro.macro_id).lifecycle == "quarantined"
+    assert store.match(
+        "EXCEL.EXE",
+        "Invoices_2026.xlsx",
+        [
+            {"role": "Edit", "name": "Search", "automation_id": "SearchBox"},
+            {"role": "Button", "name": "Apply", "automation_id": "ApplyBtn"},
+        ],
+    ) == []
+
+
+# ---------------------------------------------------------------------------
+# Trace exporter tests
+# ---------------------------------------------------------------------------
+
+
+def test_trace_export_colab_shards_redaction_and_balancing(tmp_path: Path):
+    src_dir = tmp_path / "session_artifacts"
+    src_dir.mkdir()
+    img1 = src_dir / "s1_before.jpg"
+    img2 = src_dir / "s1_after.jpg"
+    img3 = src_dir / "s2_before.jpg"
+    img1.write_bytes(b"\xff\xd8\xff\xe0fakejpeg1")
+    img2.write_bytes(b"\xff\xd8\xff\xe0fakejpeg2")
+    img3.write_bytes(b"\xff\xd8\xff\xe0fakejpeg3")
+
+    transitions = [
+        {
+            "step_id": "s1",
+            "before_jpeg": str(img1),
+            "after_jpeg": str(img2),
+            "uia_diff": {"added": ["Bearer secret_tok_1234567890abcdef"]},
+            "action_line": 'type ui#Token "sk-proj-abc1234567890xyz"',
+            "verdict": "pass",
+            "bbox": [10, 20, 110, 60],
+            "xy": [60, 40],
+        },
+        {
+            "step_id": "s2",
+            "before_jpeg": str(img3),
+            "after_jpeg": None,
+            "uia_diff": {"note": "password=SuperSecret99"},
+            "action_line": "click ui#MissingBtn",
+            "verdict": "fail",
+            "not_found": True,
+        },
+    ]
+    jsonl_in = src_dir / "transitions.jsonl"
+    jsonl_in.write_text(
+        "\n".join(json.dumps(t) for t in transitions) + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "colab_export"
+    summary = export_colab_shards(src_dir, out_dir, hard_negative_ratio=1.0)
+    assert summary["ok"] is True
+    assert summary["stepreflect_count"] == 2
+    assert summary["grounding_count"] == 2
+
+    sr_rows = [
+        json.loads(line)
+        for line in (out_dir / "stepreflect_train.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    gr_rows = [
+        json.loads(line)
+        for line in (out_dir / "grounding_de_train.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+
+    # Relative POSIX image paths and copied images
+    assert sr_rows[0]["before_image"] == "images/s1_before.jpg"
+    assert sr_rows[0]["after_image"] == "images/s1_after.jpg"
+    assert (out_dir / sr_rows[0]["before_image"]).exists()
+
+    # Secret redaction
+    assert "secret_tok_1234567890abcdef" not in json.dumps(sr_rows)
+    assert "sk-proj-abc1234567890xyz" not in json.dumps(sr_rows)
+    assert "SuperSecret99" not in json.dumps(sr_rows)
+    assert "Bearer [REDACTED]" in sr_rows[0]["uia_diff"]["added"][0]
+    assert "[REDACTED_KEY]" in sr_rows[0]["action_line"]
+    assert "ghp_" not in redact_secrets("token=ghp_1234567890abcdefghij")
+
+    # Hard-negative balancing metadata
+    assert sr_rows[0]["is_hard_negative"] is False
+    assert sr_rows[1]["is_hard_negative"] is True
+    assert sr_rows[1]["balancing"]["sample_weight"] == 1.0
+    assert gr_rows[1]["not_found"] is True
+    assert gr_rows[1]["balancing"]["split_bucket"] == "hard_negative"
