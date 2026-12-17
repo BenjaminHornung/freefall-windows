@@ -33,7 +33,7 @@ This generates `train.jsonl`, `val.jsonl`, `manifest.json`, `images/`, and `harv
 Upload `harvested_traces.zip` to:
 `MyDrive/freefall/harvested_traces.zip`
 
-*(If omitted, the notebook automatically re-normalizes the public MIT/Apache-2.0 mix: `GroundCUA`, `Jedi`, `OS-Atlas-data`, `ShowUI`.)*
+*(If omitted, the notebook automatically loads verified direct-Parquet public mixes: `showlab/ShowUI-desktop` + `agentsea/wave-ui` with 20% automatic hard-negative synthesis and `HongxinLi/ScreenSpot_v2` holdout dedup.)*
 
 ## 3. Run in Google Colab (L4 or A100)
 

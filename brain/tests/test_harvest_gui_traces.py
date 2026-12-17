@@ -235,3 +235,18 @@ def test_colab_notebook_valid_nbformat4_and_ast_parse() -> None:
         src = "".join(cell.get("source", []))
         assert src.strip(), f"Empty code cell at index {idx}"
         ast.parse(src, filename=f"{nb_path.name}:cell_{idx}")
+
+    full_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    for marker in (
+        "showlab/ShowUI-desktop",
+        "agentsea/wave-ui",
+        "HongxinLi/ScreenSpot_v2",
+        "assert len(train_records) >= 200",
+        "synthesize_hard_negatives",
+        "run_streamed",
+        "-DGGML_CUDA=OFF",
+        "llama-quantize",
+        "llama-mtmd-cli",
+        "runtime.unassign()",
+    ):
+        assert marker in full_text, f"Missing hardened marker in Notebook 1: {marker}"
