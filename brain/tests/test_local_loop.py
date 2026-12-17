@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import httpx
 import pytest
@@ -530,4 +531,152 @@ def test_local_loop_never_marks_done_verified_after_occluded_step_error():
         assert visual_calls == 0
 
     asyncio.run(_run())
+
+
+def test_local_loop_echopath_zero_llm_fast_path_and_fallback() -> None:
+    async def _run() -> None:
+        snap = LoopUiSnapshot(
+            ui_epoch=5,
+            active_window="Invoices_2026.xlsx - Excel",
+            a11y_tree="button#e1 'Apply'",
+            a11y_digest="d1",
+        )
+        plan_calls = 0
+        acts: list[list[str]] = []
+
+        async def plan_fn(**_kwargs) -> MicroPlanResult:
+            nonlocal plan_calls
+            plan_calls += 1
+            return MicroPlanResult(action="batch", lines=["click ui#e1"], confidence=0.93, ms=20.0)
+
+        async def act_fn(*, lines: list[str], **_kwargs):
+            acts.append(lines)
+            return [f"{line} (ok)" for line in lines]
+
+        async def replay_hit(*, goal: str, active_window: str, **_kwargs):
+            assert goal == "Filter Invoices"
+            assert active_window == "Invoices_2026.xlsx - Excel"
+            return {
+                "ok": True,
+                "matched": True,
+                "replayed": True,
+                "passed": True,
+                "macro_id": "m_verified_invoice_filter",
+                "steps": 2,
+            }
+
+        res = await run_local_microplanner_loop(
+            None,
+            "Filter Invoices",
+            max_steps=4,
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            act_fn=act_fn,
+            auto_replay_fn=replay_hit,
+        )
+        assert res["status"] == "done"
+        assert res["action"] == "done"
+        assert res["via"] == "echopath"
+        assert res["steps_executed"] == 0
+        assert res["steps"] == []
+        assert res["done_verified"] is True
+        assert res["macro_id"] == "m_verified_invoice_filter"
+        assert plan_calls == 0
+        assert res["llm_calls"] == 0
+        assert res["plan_ms_total"] == 0.0
+        assert res["act_ms_total"] == 0.0
+        assert res["verify_ms_total"] == 0.0
+        assert res["prompt_chars_avg"] == 0.0
+        assert acts == []
+
+        # matched=False falls through cleanly to the local Micro-Planner (step 1).
+        async def replay_miss(**_kwargs):
+            return {"ok": True, "matched": False, "replayed": False, "reason": "no verified macro matched"}
+
+        async def verify_visual_fn(_assertion: str):
+            return {"ok": True, "verdict": "PASS"}
+
+        miss = await run_local_microplanner_loop(
+            None,
+            "Click Apply",
+            max_steps=1,
+            done_visual="Applied toast visible",
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            act_fn=act_fn,
+            verify_visual_fn=verify_visual_fn,
+            auto_replay_fn=replay_miss,
+        )
+        assert miss["status"] == "done"
+        assert miss["via"] == "microplanner"
+        assert miss["steps_executed"] == 1
+        assert plan_calls == 1
+        assert miss["llm_calls"] == 1
+        assert miss["plan_ms_total"] == 20.0
+        assert miss["act_ms_total"] >= 0.0
+        assert miss["verify_ms_total"] >= 0.0
+        assert miss["prompt_chars_avg"] > 0
+        assert miss["steps"][0]["prompt_chars"] > 0
+        assert "verify_ms" in miss["steps"][0]
+        assert acts == [["click ui#e1"]]
+
+        # Default callback wires `session.call("macro", subop="auto_replay", goal=...)`.
+        class _FakeSession:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict]] = []
+
+            async def call(self, op: str, **kwargs):
+                self.calls.append((op, kwargs))
+                if op == "macro":
+                    return {"ok": True, "matched": False, "replayed": False}
+                raise AssertionError(f"unexpected op {op}")
+
+        sess = _FakeSession()
+        default_res = await run_local_microplanner_loop(
+            sess,
+            "Click Apply",
+            max_steps=1,
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            act_fn=act_fn,
+        )
+        assert sess.calls == [("macro", {"subop": "auto_replay", "goal": "Click Apply"})]
+        assert default_res["status"] == "completed_steps"
+        assert default_res["via"] == "microplanner"
+
+    asyncio.run(_run())
+
+
+def test_compact_a11y_for_planner_preserves_ids_trims_titles_and_bounds_tree() -> None:
+    from freefall.server.microplanner import compact_a11y_for_planner, extract_allowed_ui_ids
+
+    long_title = "Seitenlayout " + "mit einem sehr langen Titel " * 4
+    tree = (
+        f"tab#e10 '{long_title}' [10,20,90,24]\n"
+        "\n\n"
+        "button#e11 'Save' [10,50,80,28]\n"
+        "\n\n"
+        "edit#e12 'Search' [10,90,180,28]\n"
+    )
+    out = compact_a11y_for_planner(tree)
+    assert extract_allowed_ui_ids(out) == {"e10", "e11", "e12"}
+    assert "#e10" in out and "#e11" in out and "#e12" in out
+    assert long_title not in out
+    assert "..." in out
+    assert "\n\n\n" not in out
+    for line in out.splitlines():
+        if not line:
+            continue
+        for match in re.finditer(r"'([^']*)'", line):
+            assert len(match.group(1)) <= 60
+    assert compact_a11y_for_planner(tree, max_chars=0) == ""
+
+    runaway = "\n".join(f"button#e{i} 'Click {i}' [10,{i},80,24]" for i in range(1, 401))
+    bounded = compact_a11y_for_planner(runaway, max_chars=500)
+    assert 0 < len(bounded) <= 500
+    kept_lines = bounded.splitlines()
+    assert len(kept_lines) < 400
+    for line in kept_lines:
+        assert line.startswith("button#e")
+        assert line.endswith("]")
 

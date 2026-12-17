@@ -341,6 +341,41 @@ async def _call_planner(
     return await planner_fn(**plan_kwargs)
 
 
+async def _invoke_auto_replay(
+    auto_replay_fn: Callable[..., Awaitable[Any]] | None,
+    *,
+    session: Any,
+    goal: str,
+    active_window: str,
+    a11y_tree: str,
+    ui_epoch: int,
+) -> Any:
+    """Run the EchoPath fast-path callback or fall back to `session.call("macro", ...)`."""
+    if auto_replay_fn is None:
+        if session is None or not callable(getattr(session, "call", None)):
+            return None
+        return await session.call("macro", subop="auto_replay", goal=goal)
+
+    kwargs: dict[str, Any] = {
+        "goal": goal,
+        "active_window": active_window,
+        "a11y_tree": a11y_tree,
+        "ui_epoch": ui_epoch,
+    }
+    try:
+        sig = inspect.signature(auto_replay_fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            call_kwargs = kwargs
+        else:
+            call_kwargs = {key: value for key, value in kwargs.items() if key in params}
+            if not call_kwargs:
+                return await auto_replay_fn(goal)
+    except (TypeError, ValueError):
+        call_kwargs = {"goal": goal}
+    return await auto_replay_fn(**call_kwargs)
+
+
 async def _default_verify_visual(session: Any, assertion: str) -> dict[str, Any]:
     if hasattr(session, "verify_visual_assertion"):
         res = await session.verify_visual_assertion(assertion)
@@ -371,6 +406,8 @@ async def run_local_microplanner_loop(
     act_fn: Callable[..., Awaitable[Any]] | None = None,
     verify_visual_fn: Callable[[str], Awaitable[Any]] | None = None,
     is_paused_fn: Callable[[], bool] | None = None,
+    auto_replay_fn: Callable[..., Awaitable[Any]] | None = None,
+    use_echopath: bool = True,
 ) -> dict[str, Any]:
     """Execute a multi-step local micro-planner loop with CANDID and LocalLSTC guards."""
     t_start = time.perf_counter()
@@ -385,6 +422,11 @@ async def run_local_microplanner_loop(
     cleaned_done_visual = str(done_visual or "").strip() or None
 
     lstc = LocalLstcState(active_subgoal=cleaned_goal)
+    plan_ms_total = 0.0
+    act_ms_total = 0.0
+    verify_ms_total = 0.0
+    prompt_chars_total = 0
+    plan_calls = 0
 
     def _finish(
         *,
@@ -400,6 +442,8 @@ async def run_local_microplanner_loop(
         available: bool | None = None,
         steering: list[Any] | None = None,
         candid_blocked: dict[str, Any] | None = None,
+        via: str = "microplanner",
+        macro_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "ok": ok,
@@ -407,6 +451,7 @@ async def run_local_microplanner_loop(
             "status": status,
             "action": action,
             "reason": reason,
+            "via": via,
             "executed": steps_executed > 0,
             "steps_executed": steps_executed,
             "max_steps": clamped_max_steps,
@@ -414,6 +459,13 @@ async def run_local_microplanner_loop(
             "ui_epoch": ui_epoch,
             "active_window": active_window,
             "total_ms": _total_ms(),
+            "llm_calls": plan_calls,
+            "plan_ms_total": round(plan_ms_total, 1),
+            "act_ms_total": round(act_ms_total, 1),
+            "verify_ms_total": round(verify_ms_total, 1),
+            "prompt_chars_avg": (
+                round(prompt_chars_total / plan_calls, 1) if plan_calls else 0.0
+            ),
             "lstc_summary": lstc.to_dict(),
             "steps": steps,
         }
@@ -423,6 +475,8 @@ async def run_local_microplanner_loop(
             payload["steering"] = steering
         if candid_blocked is not None:
             payload["candid_blocked"] = candid_blocked
+        if macro_id:
+            payload["macro_id"] = macro_id
         return payload
 
     if not cleaned_goal:
@@ -437,25 +491,6 @@ async def run_local_microplanner_loop(
             ui_epoch=0,
             active_window="",
         )
-
-    if plan_fn is None:
-        mp = session.microplanner() if session is not None and hasattr(session, "microplanner") else None
-        if mp is None:
-            return _finish(
-                ok=False,
-                status="escalated",
-                action="escalate_cloud",
-                reason="microplanner not configured (set FREEFALL_MICROPLANNER_URL or microplanner_url)",
-                steps=[],
-                steps_executed=0,
-                done_verified=False,
-                ui_epoch=int(getattr(getattr(session, "_epoch_tracker", None), "epoch", 0) or 0),
-                active_window=str(getattr(getattr(session, "_epoch_tracker", None), "foreground_title", "") or "").strip(),
-                available=False,
-            )
-        planner_callable: Callable[..., Awaitable[Any]] = mp.plan
-    else:
-        planner_callable = plan_fn
 
     async def _get_snapshot() -> LoopUiSnapshot:
         if read_state is not None:
@@ -505,6 +540,73 @@ async def run_local_microplanner_loop(
             active_window=last_active_window,
         )
 
+    # EchoPath 0-LLM fast-path: a verified macro matching (active_window, goal, live UIA)
+    # can replay deterministically without ever waking the 1.7B Micro-Planner.
+    has_echo_callback = auto_replay_fn is not None or (
+        session is not None and callable(getattr(session, "call", None))
+    )
+    if use_echopath and has_echo_callback:
+        try:
+            replay_snap = await _get_snapshot()
+        except Exception:
+            replay_snap = None
+        if replay_snap is not None:
+            last_ui_epoch = replay_snap.ui_epoch
+            last_active_window = replay_snap.active_window
+            try:
+                replay_res = await _invoke_auto_replay(
+                    auto_replay_fn,
+                    session=session,
+                    goal=cleaned_goal,
+                    active_window=replay_snap.active_window,
+                    a11y_tree=replay_snap.a11y_tree,
+                    ui_epoch=replay_snap.ui_epoch,
+                )
+            except Exception:
+                replay_res = None
+            if (
+                isinstance(replay_res, dict)
+                and replay_res.get("matched") is True
+                and replay_res.get("passed") is True
+            ):
+                return _finish(
+                    ok=True,
+                    status="done",
+                    action="done",
+                    reason="",
+                    steps=[],
+                    steps_executed=0,
+                    done_verified=True,
+                    ui_epoch=replay_snap.ui_epoch,
+                    active_window=replay_snap.active_window,
+                    available=True,
+                    via="echopath",
+                    macro_id=str(replay_res.get("macro_id") or "") or None,
+                )
+            if isinstance(replay_res, dict) and replay_res.get("replayed") is True:
+                cached_snap = None
+            else:
+                cached_snap = replay_snap
+
+    if plan_fn is None:
+        mp = session.microplanner() if session is not None and hasattr(session, "microplanner") else None
+        if mp is None:
+            return _finish(
+                ok=False,
+                status="escalated",
+                action="escalate_cloud",
+                reason="microplanner not configured (set FREEFALL_MICROPLANNER_URL or microplanner_url)",
+                steps=[],
+                steps_executed=0,
+                done_verified=False,
+                ui_epoch=int(getattr(getattr(session, "_epoch_tracker", None), "epoch", 0) or 0),
+                active_window=str(getattr(getattr(session, "_epoch_tracker", None), "foreground_title", "") or "").strip(),
+                available=False,
+            )
+        planner_callable: Callable[..., Awaitable[Any]] = mp.plan
+    else:
+        planner_callable = plan_fn
+
     for step in range(1, clamped_max_steps + 1):
         if _is_session_paused(session, is_paused_fn):
             return _finish(
@@ -537,6 +639,22 @@ async def run_local_microplanner_loop(
             lstc=lstc,
         )
 
+        try:
+            from .microplanner import compact_a11y_for_planner, format_microplanner_prompt
+
+            prompt_chars = len(
+                format_microplanner_prompt(
+                    snap.active_window,
+                    snap.ui_epoch,
+                    compact_a11y_for_planner(snap.a11y_tree),
+                    step_goal,
+                )
+            )
+        except Exception:
+            prompt_chars = len(snap.a11y_tree) + len(step_goal) + len(snap.active_window)
+        prompt_chars_total += prompt_chars
+        plan_calls += 1
+
         t_plan = time.perf_counter()
         try:
             plan_res = await _call_planner(
@@ -549,6 +667,7 @@ async def run_local_microplanner_loop(
             )
         except Exception as exc:
             plan_ms = round((time.perf_counter() - t_plan) * 1000.0, 1)
+            plan_ms_total += plan_ms
             reason = f"planner_error:{type(exc).__name__}"
             steps.append({
                 "step": step,
@@ -557,6 +676,7 @@ async def run_local_microplanner_loop(
                 "action": "escalate_cloud",
                 "reason": reason,
                 "plan_ms": plan_ms,
+                "prompt_chars": prompt_chars,
                 "executed": False,
             })
             return _finish(
@@ -574,6 +694,7 @@ async def run_local_microplanner_loop(
             )
 
         plan_ms = float(getattr(plan_res, "ms", 0.0) or 0.0) or round((time.perf_counter() - t_plan) * 1000.0, 1)
+        plan_ms_total += plan_ms
         action = str(getattr(plan_res, "action", "") or "")
         plan_lines = [str(x).strip() for x in (getattr(plan_res, "lines", None) or []) if str(x).strip()]
         confidence = float(getattr(plan_res, "confidence", 0.0) or 0.0)
@@ -595,6 +716,7 @@ async def run_local_microplanner_loop(
                 "confidence": confidence,
                 "reason": esc_reason,
                 "plan_ms": plan_ms,
+                "prompt_chars": prompt_chars,
                 "executed": False,
             })
             return _finish(
@@ -629,6 +751,7 @@ async def run_local_microplanner_loop(
                 "lines": plan_lines,
                 "confidence": confidence,
                 "plan_ms": plan_ms,
+                "prompt_chars": prompt_chars,
                 "executed": False,
                 "reason": "candid_stagnation",
                 "candid_blocked": pre_candid,
@@ -653,6 +776,7 @@ async def run_local_microplanner_loop(
             act_res = await _run_act(plan_lines, snap.ui_epoch)
         except Exception as exc:
             act_ms = round((time.perf_counter() - t_act) * 1000.0, 1)
+            act_ms_total += act_ms
             msg = str(exc or "").strip()
             msg_low = msg.lower()
             if _is_session_paused(session, is_paused_fn) or "paused" in msg_low or "interrupted" in msg_low:
@@ -675,6 +799,7 @@ async def run_local_microplanner_loop(
                 "confidence": confidence,
                 "plan_ms": plan_ms,
                 "act_ms": act_ms,
+                "prompt_chars": prompt_chars,
                 "executed": False,
                 "reason": halt_reason,
             })
@@ -693,6 +818,7 @@ async def run_local_microplanner_loop(
             )
 
         act_ms = round((time.perf_counter() - t_act) * 1000.0, 1)
+        act_ms_total += act_ms
         outcome = _inspect_act_result(act_res, session_paused=_is_session_paused(session, is_paused_fn))
         if outcome["steering"]:
             all_steering.extend(outcome["steering"])
@@ -711,6 +837,7 @@ async def run_local_microplanner_loop(
                 "confidence": confidence,
                 "plan_ms": plan_ms,
                 "act_ms": act_ms,
+                "prompt_chars": prompt_chars,
                 "executed": False,
                 "reason": halt_reason,
                 "results": outcome["results"][:6],
@@ -739,6 +866,7 @@ async def run_local_microplanner_loop(
             "confidence": confidence,
             "plan_ms": plan_ms,
             "act_ms": act_ms,
+            "prompt_chars": prompt_chars,
             "executed": True,
             "results": outcome["results"][:6],
         }
@@ -755,7 +883,11 @@ async def run_local_microplanner_loop(
             lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "OK"})
 
         if cleaned_done_visual is not None and not step_failed:
+            t_verify = time.perf_counter()
             vis_res = await _check_done_visual(cleaned_done_visual)
+            verify_ms = round((time.perf_counter() - t_verify) * 1000.0, 1)
+            verify_ms_total += verify_ms
+            step_entry["verify_ms"] = verify_ms
             step_entry["done_check"] = vis_res
             if _visual_check_passed(vis_res):
                 steps.append(step_entry)
