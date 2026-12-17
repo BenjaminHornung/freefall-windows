@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +14,26 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.error import URLError
+from urllib.parse import urlsplit, urlunsplit
+
+_ALLOWED_NAVIGATION_SCHEMES = frozenset({"http", "https"})
+_ALLOWED_CDP_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+_CLEARTEXT_CDP_SCHEMES = frozenset({"http", "ws"})
+_LOOPBACK_HOSTNAMES = frozenset({"localhost"})
+_BARE_HOST_RE = re.compile(
+    r"^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d+)?(?:[/?#].*)?$"
+)
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
+
+_TRANSIENT_NAVIGATION_ERRORS = (
+    "execution context was destroyed",
+    "cannot find context with specified id",
+    "inspected target navigated or closed",
+)
+_NAVIGATION_RETRY_DELAY_S = 0.15
+
+_MAX_SNAPSHOT_TEXT_CHARS = 120
+_DEFAULT_MAX_SNAPSHOT_ELEMENTS = 80
 
 _INTERACTIVE_ROLES = frozenset({
     "button",
@@ -34,9 +56,142 @@ _INTERACTIVE_ROLES = frozenset({
 })
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() in _LOOPBACK_HOSTNAMES:
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_navigation_url(url: str) -> str:
+    """Validate and normalize a browser navigation target.
+
+    Only http://, https:// and about:blank are allowed. Dangerous schemes such
+    as javascript:, file://, data:, chrome://, edge:// and vbscript: are
+    rejected so prompt-injected pages cannot pivot into local files or script
+    URLs through the browser tool.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("navigation URL must not be empty")
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        raise ValueError(f"navigation URL must not contain whitespace or control characters: {url!r}")
+    if raw.lower() == "about:blank":
+        return "about:blank"
+
+    scheme_match = _SCHEME_RE.match(raw)
+    if not scheme_match:
+        # Normalize a bare hostname (example.com/foo) to https://, but keep
+        # rejecting scheme-like or path-like strings such as C:\... cleanly.
+        if _BARE_HOST_RE.match(raw):
+            raw = f"https://{raw}"
+        else:
+            raise ValueError(
+                f"navigation URL must include an allowed scheme (http://, https:// or about:blank): {url!r}"
+            )
+
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme == "about":
+        if raw.lower() == "about:blank":
+            return "about:blank"
+        raise ValueError(f"blocked navigation URL: only about:blank is allowed, got {url!r}")
+    if scheme not in _ALLOWED_NAVIGATION_SCHEMES:
+        raise ValueError(
+            f"blocked navigation URL scheme {scheme!r}: only http://, https:// and about:blank are allowed"
+        )
+    if not parts.hostname:
+        raise ValueError(f"navigation URL must include a host: {url!r}")
+    return urlunsplit((scheme, parts.netloc, parts.path, parts.query, parts.fragment))
+
+
+def validate_cdp_url(url: str) -> str:
+    """Validate a CDP endpoint URL.
+
+    Cleartext http:// and ws:// endpoints are restricted to loopback
+    (127.0.0.1, localhost, ::1 / loopback IPs), matching Freefall's loopback
+    policy. Remote endpoints must use https:// or wss://.
+    """
+    raw = str(url or "").strip().rstrip("/")
+    if not raw:
+        raise ValueError("CDP endpoint URL must not be empty")
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in _ALLOWED_CDP_SCHEMES:
+        raise ValueError(
+            f"unsupported CDP endpoint scheme {scheme!r}: use http://, https://, ws:// or wss://"
+        )
+    host = parts.hostname
+    if not host:
+        raise ValueError(f"CDP endpoint URL must include a host: {url!r}")
+    if scheme in _CLEARTEXT_CDP_SCHEMES and not _is_loopback_host(host):
+        raise ValueError(
+            f"cleartext {scheme}:// CDP endpoint is restricted to loopback "
+            f"(127.0.0.1, localhost, ::1): {url!r}"
+        )
+    return raw
+
+
 def _default_cdp_url(cdp_url: str | None = None) -> str:
     url = (cdp_url or os.environ.get("FREEFALL_CDP_URL") or "http://127.0.0.1:9222").strip()
-    return url.rstrip("/")
+    return validate_cdp_url(url).rstrip("/")
+
+
+def _is_transient_navigation_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return any(fragment in message for fragment in _TRANSIENT_NAVIGATION_ERRORS)
+
+
+def _trim_snapshot_text(text: str, limit: int = _MAX_SNAPSHOT_TEXT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3] + "..."
+
+
+def _ax_node_hidden(node: dict) -> bool:
+    for prop in node.get("properties") or []:
+        if not isinstance(prop, dict):
+            continue
+        if str(prop.get("name", "")).lower() in {"hidden", "invisible"}:
+            value = (prop.get("value") or {}).get("value")
+            if value:
+                return True
+    for key in ("bounds", "rect", "box"):
+        geom = node.get(key)
+        if isinstance(geom, dict):
+            for dim in ("width", "height"):
+                if dim in geom:
+                    try:
+                        if float(geom.get(dim) or 0) <= 0:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+    for dim in ("width", "height"):
+        if dim in node:
+            try:
+                if float(node.get(dim) or 0) <= 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _box_model_has_area(box: dict) -> bool:
+    quad = (box.get("model") or {}).get("content") or []
+    if len(quad) < 8:
+        return True  # unknown geometry: keep the node
+    try:
+        xs = [float(value) for value in quad[0::2][:4]]
+        ys = [float(value) for value in quad[1::2][:4]]
+    except (TypeError, ValueError):
+        return True
+    return (max(xs) - min(xs)) > 0 and (max(ys) - min(ys)) > 0
 
 
 def _http_json_sync(url: str, timeout: float = 2.5) -> Any:
@@ -196,7 +351,8 @@ class CdpBrowser:
                 cmd.append(
                     f"--window-size={max(320, int(window_size[0]))},{max(240, int(window_size[1]))}"
                 )
-        cmd.append(url or "about:blank")
+        target_url = validate_navigation_url(url) if url else "about:blank"
+        cmd.append(target_url)
         self.base_url = f"http://127.0.0.1:{int(port)}"
         self._proc = subprocess.Popen(
             cmd,
@@ -270,7 +426,8 @@ class CdpBrowser:
             self._enabled_domains = existing.enabled_domains
             return tid, existing
 
-        ws = await connect(chosen["ws_url"], max_size=16 * 1024 * 1024, compression=None)
+        ws_url = validate_cdp_url(str(chosen["ws_url"]))
+        ws = await connect(ws_url, max_size=16 * 1024 * 1024, compression=None)
         pending: dict[int, asyncio.Future] = {}
 
         async def _reader():
@@ -294,7 +451,7 @@ class CdpBrowser:
         task = asyncio.create_task(_reader())
         enabled_domains: set[str] = set()
         conn = _TabConn(
-            ws_url=chosen["ws_url"],
+            ws_url=ws_url,
             ws=ws,
             reader_task=task,
             pending=pending,
@@ -357,41 +514,64 @@ class CdpBrowser:
                 conn.pending.pop(mid, None)
                 raise
 
+    async def _with_nav_retry(self, operation):
+        """Retry a context-sensitive CDP operation once after a navigation reset."""
+        try:
+            return await operation()
+        except Exception as exc:
+            if not _is_transient_navigation_error(exc):
+                raise
+            await asyncio.sleep(_NAVIGATION_RETRY_DELAY_S)
+            return await operation()
+
     async def navigate(
         self, url: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> dict:
+        target = validate_navigation_url(url)
         tid = await self._ensure_domain("Page", tab_id=tab_id, cdp_url=cdp_url)
         tid, res = await self._rpc(
-            "Page.navigate", {"url": url}, tab_id=tid, cdp_url=cdp_url
+            "Page.navigate", {"url": target}, tab_id=tid, cdp_url=cdp_url
         )
         await asyncio.sleep(0.15)
-        return {"tab_id": tid, "url": url, "frame_id": res.get("frameId")}
+        return {"tab_id": tid, "url": target, "frame_id": res.get("frameId")}
 
     async def snapshot(
         self,
         *,
         tab_id: str | None = None,
         cdp_url: str | None = None,
-        max_nodes: int = 200,
+        max_elements: int = _DEFAULT_MAX_SNAPSHOT_ELEMENTS,
+        max_nodes: int | None = None,
     ) -> dict:
+        limit = max(1, int(max_nodes if max_nodes is not None else max_elements))
         tid = await self._ensure_domain("Accessibility", tab_id=tab_id, cdp_url=cdp_url)
         await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
+        dom_available = False
+        try:
+            await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
+            dom_available = True
+        except Exception:
+            dom_available = False
         tid, tree = await self._rpc(
             "Accessibility.getFullAXTree", tab_id=tid, cdp_url=cdp_url
         )
-        _, info = await self._rpc(
-            "Runtime.evaluate",
-            {"expression": "({url: location.href, title: document.title})", "returnByValue": True},
-            tab_id=tid,
-            cdp_url=cdp_url,
-        )
-        meta = (info.get("result") or {}).get("value") or {}
+
+        async def _read_meta() -> dict:
+            _, info = await self._rpc(
+                "Runtime.evaluate",
+                {"expression": "({url: location.href, title: document.title})", "returnByValue": True},
+                tab_id=tid,
+                cdp_url=cdp_url,
+            )
+            return (info.get("result") or {}).get("value") or {}
+
+        meta = await self._with_nav_retry(_read_meta)
 
         refs_list: list[dict] = []
         self._refs = {k: v for k, v in self._refs.items() if v[0] != tid}
         idx = 1
         for node in tree.get("nodes", []):
-            if node.get("ignored"):
+            if node.get("ignored") or _ax_node_hidden(node):
                 continue
             role = ((node.get("role") or {}).get("value") or "").lower()
             name = str((node.get("name") or {}).get("value") or "").strip()
@@ -403,6 +583,20 @@ class CdpBrowser:
                 continue
             if not name and not value and role not in ("textbox", "searchbox", "combobox"):
                 continue
+            if dom_available:
+                try:
+                    _, box = await self._rpc(
+                        "DOM.getBoxModel",
+                        {"backendNodeId": int(backend_id)},
+                        tab_id=tid,
+                        cdp_url=cdp_url,
+                    )
+                    if not _box_model_has_area(box):
+                        continue
+                except Exception:
+                    pass  # geometry unavailable (for example on Lightpanda): keep node
+            name = _trim_snapshot_text(name)
+            value = _trim_snapshot_text(value)
             ref = f"@e{idx}"
             idx += 1
             self._refs[ref] = (tid, int(backend_id))
@@ -410,7 +604,7 @@ class CdpBrowser:
             if value:
                 item["value"] = value
             refs_list.append(item)
-            if len(refs_list) >= max_nodes:
+            if len(refs_list) >= limit:
                 break
 
         return {
@@ -430,74 +624,82 @@ class CdpBrowser:
     async def click(
         self, ref: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> dict:
-        tid, backend_id = self._resolve_ref(ref, tab_id)
-        await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
-        await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
-        try:
-            await self._rpc(
-                "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
-            )
-            _, box = await self._rpc(
-                "DOM.getBoxModel", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
-            )
-            quad = (box.get("model") or {}).get("content") or []
-            if len(quad) >= 8:
-                xs = quad[0::2]
-                ys = quad[1::2]
-                cx = sum(xs) / 4.0
-                cy = sum(ys) / 4.0
-                for evt in ("mouseMoved", "mousePressed", "mouseReleased"):
-                    params: dict[str, Any] = {"type": evt, "x": cx, "y": cy}
-                    if evt != "mouseMoved":
-                        params["button"] = "left"
-                        params["clickCount"] = 1
-                    await self._rpc("Input.dispatchMouseEvent", params, tab_id=tid, cdp_url=cdp_url)
-                return {"ok": True, "ref": ref, "x": round(cx, 1), "y": round(cy, 1)}
-        except Exception:
-            pass
-        _, resolved = await self._rpc(
-            "DOM.resolveNode", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
-        )
-        obj_id = (resolved.get("object") or {}).get("objectId")
-        if not obj_id:
-            raise RuntimeError(f"Could not resolve DOM node for {ref}")
-        await self._rpc(
-            "Runtime.callFunctionOn",
-            {"objectId": obj_id, "functionDeclaration": "function(){ this.click(); }"},
-            tab_id=tid,
-            cdp_url=cdp_url,
-        )
-        return {"ok": True, "ref": ref, "method": "dom_click"}
-
-    async def fill(
-        self, ref: str, text: str, *, tab_id: str | None = None, cdp_url: str | None = None
-    ) -> dict:
-        tid, backend_id = self._resolve_ref(ref, tab_id)
-        await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
-        await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
-        await self._rpc("DOM.focus", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url)
-        try:
+        async def _once() -> dict:
+            tid, backend_id = self._resolve_ref(ref, tab_id)
+            await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
+            await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
+            try:
+                await self._rpc(
+                    "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
+                )
+                _, box = await self._rpc(
+                    "DOM.getBoxModel", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
+                )
+                quad = (box.get("model") or {}).get("content") or []
+                if len(quad) >= 8:
+                    xs = quad[0::2]
+                    ys = quad[1::2]
+                    cx = sum(xs) / 4.0
+                    cy = sum(ys) / 4.0
+                    for evt in ("mouseMoved", "mousePressed", "mouseReleased"):
+                        params: dict[str, Any] = {"type": evt, "x": cx, "y": cy}
+                        if evt != "mouseMoved":
+                            params["button"] = "left"
+                            params["clickCount"] = 1
+                        await self._rpc("Input.dispatchMouseEvent", params, tab_id=tid, cdp_url=cdp_url)
+                    return {"ok": True, "ref": ref, "x": round(cx, 1), "y": round(cy, 1)}
+            except Exception as exc:
+                if _is_transient_navigation_error(exc):
+                    raise
             _, resolved = await self._rpc(
                 "DOM.resolveNode", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
             )
             obj_id = (resolved.get("object") or {}).get("objectId")
-            if obj_id:
-                await self._rpc(
-                    "Runtime.callFunctionOn",
-                    {
-                        "objectId": obj_id,
-                        "functionDeclaration": (
-                            "function(){ this.focus(); if ('value' in this) { this.value = ''; "
-                            "this.dispatchEvent(new Event('input', {bubbles:true})); } }"
-                        ),
-                    },
-                    tab_id=tid,
-                    cdp_url=cdp_url,
+            if not obj_id:
+                raise RuntimeError(f"Could not resolve DOM node for {ref}")
+            await self._rpc(
+                "Runtime.callFunctionOn",
+                {"objectId": obj_id, "functionDeclaration": "function(){ this.click(); }"},
+                tab_id=tid,
+                cdp_url=cdp_url,
+            )
+            return {"ok": True, "ref": ref, "method": "dom_click"}
+
+        return await self._with_nav_retry(_once)
+
+    async def fill(
+        self, ref: str, text: str, *, tab_id: str | None = None, cdp_url: str | None = None
+    ) -> dict:
+        async def _once() -> dict:
+            tid, backend_id = self._resolve_ref(ref, tab_id)
+            await self._ensure_domain("DOM", tab_id=tid, cdp_url=cdp_url)
+            await self._ensure_domain("Runtime", tab_id=tid, cdp_url=cdp_url)
+            await self._rpc("DOM.focus", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url)
+            try:
+                _, resolved = await self._rpc(
+                    "DOM.resolveNode", {"backendNodeId": backend_id}, tab_id=tid, cdp_url=cdp_url
                 )
-        except Exception:
-            pass
-        await self._rpc("Input.insertText", {"text": text}, tab_id=tid, cdp_url=cdp_url)
-        return {"ok": True, "ref": ref, "chars": len(text)}
+                obj_id = (resolved.get("object") or {}).get("objectId")
+                if obj_id:
+                    await self._rpc(
+                        "Runtime.callFunctionOn",
+                        {
+                            "objectId": obj_id,
+                            "functionDeclaration": (
+                                "function(){ this.focus(); if ('value' in this) { this.value = ''; "
+                                "this.dispatchEvent(new Event('input', {bubbles:true})); } }"
+                            ),
+                        },
+                        tab_id=tid,
+                        cdp_url=cdp_url,
+                    )
+            except Exception as exc:
+                if _is_transient_navigation_error(exc):
+                    raise
+            await self._rpc("Input.insertText", {"text": text}, tab_id=tid, cdp_url=cdp_url)
+            return {"ok": True, "ref": ref, "chars": len(text)}
+
+        return await self._with_nav_retry(_once)
 
     async def press(
         self, key: str, *, tab_id: str | None = None, cdp_url: str | None = None
@@ -514,14 +716,17 @@ class CdpBrowser:
     async def eval(
         self, script: str, *, tab_id: str | None = None, cdp_url: str | None = None
     ) -> Any:
-        tid = await self._ensure_domain("Runtime", tab_id=tab_id, cdp_url=cdp_url)
-        _, res = await self._rpc(
-            "Runtime.evaluate",
-            {"expression": script, "returnByValue": True, "awaitPromise": True},
-            tab_id=tid,
-            cdp_url=cdp_url,
-        )
-        return (res.get("result") or {}).get("value")
+        async def _once() -> Any:
+            tid = await self._ensure_domain("Runtime", tab_id=tab_id, cdp_url=cdp_url)
+            _, res = await self._rpc(
+                "Runtime.evaluate",
+                {"expression": script, "returnByValue": True, "awaitPromise": True},
+                tab_id=tid,
+                cdp_url=cdp_url,
+            )
+            return (res.get("result") or {}).get("value")
+
+        return await self._with_nav_retry(_once)
 
     async def screenshot(
         self, *, tab_id: str | None = None, cdp_url: str | None = None, quality: int = 75
