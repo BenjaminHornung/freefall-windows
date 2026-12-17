@@ -11,6 +11,7 @@ from PIL import Image
 from freefall.config import Config
 from freefall.point.dexter import PointResult
 from freefall.server import dispatch as dispatch_mod
+from freefall.server.epoch_guard import UiEpochTracker
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -297,6 +298,60 @@ def test_midbatch_wait_does_not_spin_on_ambiguous_step():
     assert "strategy=uia" in result[0]
     assert "ambiguous" in result[1]
     assert ws.ax_queries == 2
+    assert ws.fresh_queries == 0
+    assert elapsed < 0.3
+
+
+def test_epoch_guard_menu_and_window_show_hide_events_preserve_modal_state():
+    tracker = UiEpochTracker(
+        initial_epoch=1,
+        foreground_title="Save As",
+        foreground_exe="notepad.exe",
+    )
+    tracker.record_event({"kind": "dialog_opened", "title": "Save As"})
+    assert tracker.modal_active is True
+    assert tracker.modal_title == "Save As"
+    before = tracker.epoch
+
+    assert tracker.record_event({"kind": "menu_opened", "title": "File"}) == before + 1
+    assert tracker.modal_active is True
+    assert tracker.modal_title == "Save As"
+
+    assert tracker.record_event({"kind": "menu_closed", "title": "File"}) == before + 2
+    assert tracker.modal_active is True
+    assert tracker.modal_title == "Save As"
+
+    assert (
+        tracker.record_event({"kind": "menu_opened", "title": "Context", "modal": True})
+        == before + 3
+    )
+    assert tracker.modal_active is True
+    assert tracker.modal_title == "Save As"
+
+    for kind in ("window_show", "window_hide", "window_opened"):
+        current = tracker.epoch
+        assert tracker.record_event({"kind": kind, "title": "Save As"}) == current + 1
+        assert tracker.modal_active is True
+        assert tracker.modal_title == "Save As"
+
+
+def test_midbatch_wait_skips_when_prior_batch_line_is_non_mutating():
+    async def run():
+        sess, ws = _remote_session(elements=[], command_handler=None)
+        started = time.monotonic()
+        try:
+            result = await sess.call(
+                "act",
+                lines=['note "hi"', 'click ui:"Missing"'],
+                wait_change_ms=0,
+            )
+        finally:
+            await sess.close()
+        return result, ws, time.monotonic() - started
+
+    result, ws, elapsed = asyncio.run(run())
+    assert len(result) == 2
+    assert "not_found" in result[1]
     assert ws.fresh_queries == 0
     assert elapsed < 0.3
 

@@ -46,6 +46,7 @@ class _FakeSession(Session):
         super().__init__(Config(decider="local", log_sessions=False))
         self.capabilities = {"ax.query", "ax.act", "window.op"}
         self.ui_elements = list(ui_elements or [])
+        self.ax_elements = list(ui_elements or [])
         self.windows_list = [
             {"id": 1, "title": "Invoices_2026.xlsx - Excel", "exe": "EXCEL.EXE", "rect": [0, 0, 320, 240]}
         ]
@@ -59,6 +60,7 @@ class _FakeSession(Session):
         return None
 
     async def ax_query(self, *, fresh: bool = False):
+        self.ax_elements = list(self.ui_elements)
         return list(self.ui_elements)
 
     async def ocr_query(self):
@@ -126,9 +128,9 @@ def _verified_invoice_macro(lifecycle: str = "verified") -> WorkflowMacro:
 def test_auto_learning_promotes_clean_multi_step_act_batches(tmp_path: Path):
     async def _run():
         store_path = tmp_path / "macros.json"
-        sess = _FakeSession(store_path)
+        sess = _FakeSession(store_path, ui_elements=_invoice_elements())
         _prepare(sess)
-        lines = ['click ui:"Search"', 'type ui#SearchBox "ACME"']
+        lines = ['click ui:"Search"', "click ui#ApplyBtn"]
 
         first = await sess.call("act", lines=lines, goal_tag="Filter Invoices")
         assert isinstance(first, list) and len(first) == 2
@@ -138,6 +140,9 @@ def test_auto_learning_promotes_clean_multi_step_act_batches(tmp_path: Path):
         assert macro.lifecycle == "candidate"
         assert macro.success_count == 1
         assert [step["line"] for step in macro.steps] == lines
+        selectors = macro.preconditions.get("required_selectors") or []
+        assert len(selectors) == 2
+        assert all(sel.get("automation_id") for sel in selectors)
 
         await sess.call("act", lines=lines, goal_tag="Filter Invoices")
         reloaded = EchoPathStore(store_path)
@@ -168,6 +173,16 @@ def test_unclean_raw_or_secret_act_batches_are_never_recorded(tmp_path: Path):
                 ['click ui:"Editor"', 'type "sk-proj-secret1234567890"'],
                 None,
             ),
+            (
+                "missing_ok_dict",
+                ['click ui:"Search"', 'click ui:"Apply"'],
+                [[{"line": 'click ui:"Search"'}, {"line": 'click ui:"Apply"'}]],
+            ),
+            (
+                "string_without_ok_marker",
+                ['click ui:"Search"', 'click ui:"Apply"'],
+                [['click ui:"Search"', 'click ui:"Apply"']],
+            ),
         ]
         for name, lines, responses in scenarios:
             store_path = tmp_path / f"{name}.json"
@@ -176,6 +191,230 @@ def test_unclean_raw_or_secret_act_batches_are_never_recorded(tmp_path: Path):
             await sess.call("act", lines=lines, goal_tag=f"Task {name}")
             assert sess._echopath.list_macros() == [], name
             assert not store_path.exists(), name
+
+    asyncio.run(_run())
+
+
+def test_auto_learning_refuses_literal_type_and_clipboard_and_redacts_metadata(
+    tmp_path: Path,
+):
+    async def _run():
+        for name, lines in (
+            ("type_payload", ['click ui:"Editor"', 'type "hunter2"']),
+            ("clipboard_payload", ['click ui:"Editor"', 'clipboard "secret clipboard"']),
+        ):
+            store_path = tmp_path / f"{name}.json"
+            sess = _FakeSession(store_path)
+            _prepare(sess)
+            await sess.call("act", lines=lines, goal_tag=f"Task {name}")
+            assert sess._echopath.list_macros() == [], name
+            assert not store_path.exists(), name
+
+        store = EchoPathStore(tmp_path / "redact.json")
+        macro = store.record_verified_batch(
+            process_name="EXCEL.EXE",
+            window_title="Invoices_2026.xlsx password=WindowSecret42",
+            lines=['click ui:"Search"', 'click ui:"Apply"'],
+            goal_tag="Filter sk-proj-secret1234567890",
+        )
+        assert macro is not None
+        serialized = macro.to_dict()
+        blob = str(serialized)
+        assert "WindowSecret42" not in blob
+        assert "sk-proj-secret1234567890" not in blob
+        assert "WindowSecret42" not in macro.preconditions.get(
+            "window_title_substring", ""
+        )
+        assert "sk-proj-secret1234567890" not in macro.name
+
+    asyncio.run(_run())
+
+
+def test_auto_learning_refuses_empty_process_name_and_process_change(tmp_path: Path):
+    async def _run():
+        store = EchoPathStore(tmp_path / "empty.json")
+        assert (
+            store.record_verified_batch(
+                process_name="",
+                window_title="Invoices_2026.xlsx",
+                lines=['click ui:"Search"', 'click ui:"Apply"'],
+            )
+            is None
+        )
+
+        # Changing foreground process during the batch aborts auto-recording.
+        class _SwitchingBrain(_FakeBrain):
+            async def raw(self, lines):
+                sess._epoch_tracker.foreground_exe = "WINWORD.EXE"
+                return await super().raw(lines)
+
+        store_path = tmp_path / "changed.json"
+        sess = _FakeSession(store_path)
+        sess._fake_brain = _SwitchingBrain()
+        _prepare(sess)
+        await sess.call(
+            "act",
+            lines=['click ui:"Search"', 'click ui:"Apply"'],
+            goal_tag="Filter Invoices",
+        )
+        assert sess._echopath.list_macros() == []
+        assert not store_path.exists()
+
+    asyncio.run(_run())
+
+
+def test_find_verified_match_requires_process_and_goal_coverage(tmp_path: Path):
+    store = EchoPathStore(tmp_path / "macros.json")
+    store.upsert(
+        WorkflowMacro(
+            macro_id="m_delete_all_rows",
+            name="Delete all rows",
+            process_name="EXCEL.EXE",
+            steps=[
+                {"action": "click", "line": 'click ui:"Select All"'},
+                {"action": "click", "line": 'click ui:"Delete"'},
+            ],
+            lifecycle="verified",
+            success_count=1,
+        )
+    )
+    store.upsert(
+        WorkflowMacro(
+            macro_id="m_delete_rows",
+            name="Delete rows",
+            process_name="EXCEL.EXE",
+            steps=[
+                {"action": "click", "line": 'click ui:"Delete"'},
+                {"action": "click", "line": 'click ui:"Confirm"'},
+            ],
+            lifecycle="verified",
+            success_count=100,
+        )
+    )
+    store.upsert(
+        WorkflowMacro(
+            macro_id="m_global_unnamed_process",
+            name="Filter Invoices",
+            process_name="",
+            steps=[{"action": "click", "line": 'click ui:"Apply"'}],
+            lifecycle="verified",
+            success_count=999,
+        )
+    )
+
+    # Empty caller process or empty macro process never matches.
+    assert (
+        store.find_verified_match(
+            process_name="", window_title="Invoices", goal="Filter Invoices"
+        )
+        is None
+    )
+    assert (
+        store.find_verified_match(
+            process_name="EXCEL.EXE", window_title="Invoices", goal="Filter Invoices"
+        )
+        is None
+    )
+
+    # Short query "Delete" must not match broader "Delete all rows".
+    assert (
+        store.find_verified_match(
+            process_name="EXCEL.EXE", window_title="Sheet1", goal="Delete"
+        )
+        is None
+    )
+    exact = store.find_verified_match(
+        process_name="EXCEL.EXE", window_title="Sheet1", goal="Delete all rows"
+    )
+    assert exact is not None and exact.macro_id == "m_delete_all_rows"
+
+    # Goal similarity ranks above raw success_count.
+    best = store.find_verified_match(
+        process_name="EXCEL.EXE",
+        window_title="Sheet1",
+        goal="Delete all rows automatically",
+    )
+    assert best is not None and best.macro_id == "m_delete_all_rows"
+
+
+def test_selector_compatibility_requires_all_fields_on_one_live_element(tmp_path: Path):
+    store = EchoPathStore(tmp_path / "macros.json")
+    store.upsert(_verified_invoice_macro("verified"))
+    mismatched_elements = [
+        {
+            "id": "e1",
+            "role": "Edit",
+            "title": "Other",
+            "automation_id": "SearchBox",
+        },
+        {
+            "id": "e2",
+            "role": "Edit",
+            "title": "Search",
+            "automation_id": "WrongId",
+        },
+        {
+            "id": "e3",
+            "role": "Button",
+            "title": "Apply",
+            "automation_id": "WrongApplyId",
+        },
+    ]
+    assert (
+        store.find_verified_match(
+            process_name="EXCEL.EXE",
+            window_title="Invoices_2026.xlsx - Excel",
+            goal="Filter Invoices",
+            available_ui_ids={"SearchBox", "WrongId"},
+            available_labels={"Search", "Apply"},
+            available_elements=mismatched_elements,
+        )
+        is None
+    )
+    matched = store.find_verified_match(
+        process_name="EXCEL.EXE",
+        window_title="Invoices_2026.xlsx - Excel",
+        goal="Filter Invoices",
+        available_ui_ids={"SearchBox", "ApplyBtn"},
+        available_labels={"Search", "Apply"},
+        available_elements=_invoice_elements(),
+    )
+    assert matched is not None and matched.macro_id == "m_verified_invoice_filter"
+
+
+def test_dry_run_never_mutates_echopath_stats_or_promotes(tmp_path: Path):
+    async def _run():
+        sess = _FakeSession(tmp_path / "macros.json", ui_elements=_invoice_elements())
+        _prepare(sess)
+        verified = sess._echopath.upsert(_verified_invoice_macro("verified"))
+        candidate = _verified_invoice_macro("candidate")
+        candidate.macro_id = "m_candidate_invoice_filter"
+        candidate.success_count = 0
+        candidate.failure_count = 0
+        candidate.consecutive_failures = 0
+        sess._echopath.upsert(candidate)
+        sess.mode = "dry-run"
+
+        res = await sess.call("macro", subop="auto_replay", goal="Filter Invoices")
+        assert res["dry_run"] is True
+        assert res["simulated"] is True
+        assert res["matched"] is True
+        assert res["passed"] is False
+        assert sess._fake_brain.calls == []
+        after_verified = sess._echopath.get(verified.macro_id)
+        assert after_verified is not None
+        assert after_verified.success_count == verified.success_count
+        assert after_verified.lifecycle == "verified"
+
+        replay_res = await sess.call("macro", subop="replay", macro_id=candidate.macro_id)
+        assert replay_res["dry_run"] is True
+        assert replay_res["passed"] is False
+        assert replay_res["steps"] == 2
+        assert sess._fake_brain.calls == []
+        after_candidate = sess._echopath.get(candidate.macro_id)
+        assert after_candidate is not None
+        assert after_candidate.success_count == 0
+        assert after_candidate.lifecycle == "candidate"
 
     asyncio.run(_run())
 

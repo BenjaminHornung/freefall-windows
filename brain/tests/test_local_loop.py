@@ -577,8 +577,13 @@ def test_local_loop_echopath_zero_llm_fast_path_and_fallback() -> None:
         assert res["status"] == "done"
         assert res["action"] == "done"
         assert res["via"] == "echopath"
-        assert res["steps_executed"] == 0
-        assert res["steps"] == []
+        assert res["steps_executed"] == 2
+        assert len(res["steps"]) == 1
+        assert res["steps"][0]["action"] == "macro"
+        assert res["steps"][0]["via"] == "echopath"
+        assert res["steps"][0]["macro_id"] == "m_verified_invoice_filter"
+        assert res["steps"][0]["steps"] == 2
+        assert res["steps"][0]["executed"] is True
         assert res["done_verified"] is True
         assert res["macro_id"] == "m_verified_invoice_filter"
         assert plan_calls == 0
@@ -640,9 +645,172 @@ def test_local_loop_echopath_zero_llm_fast_path_and_fallback() -> None:
             plan_fn=plan_fn,
             act_fn=act_fn,
         )
-        assert sess.calls == [("macro", {"subop": "auto_replay", "goal": "Click Apply"})]
+        assert sess.calls == [
+            (
+                "macro",
+                {
+                    "subop": "auto_replay",
+                    "goal": "Click Apply",
+                    "process_name": "",
+                    "window_title": "Invoices_2026.xlsx - Excel",
+                    "ui_epoch": 5,
+                    "verify_inline": True,
+                },
+            )
+        ]
         assert default_res["status"] == "completed_steps"
         assert default_res["via"] == "microplanner"
+
+    asyncio.run(_run())
+
+
+def test_local_loop_echopath_fast_path_runs_done_visual_before_done_verified() -> None:
+    async def _run() -> None:
+        snap = LoopUiSnapshot(
+            ui_epoch=5,
+            active_window="Invoices_2026.xlsx - Excel",
+            a11y_tree="button#e1 'Apply'",
+            a11y_digest="d1",
+            process_name="EXCEL.EXE",
+        )
+        plan_calls = 0
+        replay_calls: list[dict] = []
+
+        async def plan_fn(**_kwargs) -> MicroPlanResult:
+            nonlocal plan_calls
+            plan_calls += 1
+            return MicroPlanResult(action="batch", lines=["click ui#e1"], confidence=0.93)
+
+        async def replay_hit(**kwargs):
+            replay_calls.append(kwargs)
+            return {
+                "ok": True,
+                "matched": True,
+                "replayed": True,
+                "passed": True,
+                "macro_id": "m_verified_invoice_filter",
+                "steps": 3,
+            }
+
+        visual_calls: list[str] = []
+        visual_passed = True
+
+        async def verify_visual_fn(assertion: str):
+            visual_calls.append(assertion)
+            return {"ok": visual_passed, "verdict": "PASS" if visual_passed else "FAIL"}
+
+        res = await run_local_microplanner_loop(
+            None,
+            "Filter Invoices",
+            max_steps=4,
+            done_visual="Invoices filtered badge visible",
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            auto_replay_fn=replay_hit,
+            verify_visual_fn=verify_visual_fn,
+        )
+        assert res["status"] == "done"
+        assert res["done_verified"] is True
+        assert res["steps_executed"] == 3
+        assert len(res["steps"]) == 1
+        assert res["steps"][0]["done_check"]["ok"] is True
+        assert res["steps"][0]["verify_ms"] >= 0.0
+        assert visual_calls == ["Invoices filtered badge visible"]
+        assert replay_calls[0]["process_name"] == "EXCEL.EXE"
+        assert replay_calls[0]["window_title"] == "Invoices_2026.xlsx - Excel"
+        assert replay_calls[0]["ui_epoch"] == 5
+        assert replay_calls[0]["verify_inline"] is True
+        assert plan_calls == 0
+
+        visual_calls.clear()
+        visual_passed = False
+        failed = await run_local_microplanner_loop(
+            None,
+            "Filter Invoices",
+            max_steps=4,
+            done_visual="Invoices filtered badge visible",
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            auto_replay_fn=replay_hit,
+            verify_visual_fn=verify_visual_fn,
+        )
+        assert failed["status"] != "done"
+        assert failed["done_verified"] is False
+        assert failed["steps_executed"] == 3
+        assert failed["steps"][0]["done_check"]["ok"] is False
+        assert visual_calls == ["Invoices filtered badge visible"]
+        assert plan_calls == 0
+
+        # Dry-run matches must never take the done fast-path.
+        async def replay_dry_run(**kwargs):
+            return {
+                "ok": True,
+                "matched": True,
+                "replayed": False,
+                "passed": True,
+                "dry_run": True,
+                "macro_id": "m_verified_invoice_filter",
+                "steps": 3,
+            }
+
+        async def ok_act(*, lines: list[str], **_kwargs):
+            return [f"{line} (ok)" for line in lines]
+
+        dry = await run_local_microplanner_loop(
+            None,
+            "Filter Invoices",
+            max_steps=1,
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            act_fn=ok_act,
+            auto_replay_fn=replay_dry_run,
+        )
+        assert dry["via"] == "microplanner"
+        assert dry["status"] == "completed_steps"
+        assert dry["done_verified"] is False
+        assert plan_calls == 1
+
+    asyncio.run(_run())
+
+
+def test_local_loop_passes_goal_tag_to_act_for_echopath_learning() -> None:
+    from freefall.config import Config
+    from freefall.server.session import Session
+
+    async def _run() -> None:
+        snap = LoopUiSnapshot(
+            ui_epoch=1,
+            active_window="Invoices_2026.xlsx - Excel",
+            a11y_tree="button#e1 'Apply'",
+            a11y_digest="d1",
+            process_name="EXCEL.EXE",
+        )
+        sess = Session(Config(decider="local", log_sessions=False))
+        sess.mode = "dry-run"
+        act_calls: list[dict] = []
+
+        async def fake_call(op: str, **kwargs):
+            if op == "macro":
+                return {"ok": True, "matched": False, "replayed": False}
+            if op == "act":
+                act_calls.append(kwargs)
+                return {"results": ["click ui#e1 (ok)"]}
+            return await orig_call(op, **kwargs)
+
+        orig_call = sess.call
+        sess.call = fake_call  # type: ignore[method-assign]
+        res = await run_local_microplanner_loop(
+            sess,
+            "Filter Invoices",
+            max_steps=1,
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=lambda **_kw: asyncio.sleep(
+                0, result=MicroPlanResult(action="batch", lines=["click ui#e1"], confidence=0.9)
+            ),
+        )
+        assert res["status"] == "completed_steps"
+        assert act_calls and act_calls[0]["goal_tag"] == "Filter Invoices"
+        await sess.close()
 
     asyncio.run(_run())
 

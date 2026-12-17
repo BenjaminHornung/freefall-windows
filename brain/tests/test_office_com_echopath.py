@@ -335,8 +335,8 @@ def test_echopath_record_verified_batch_creates_candidate_and_promotes_on_second
     store = EchoPathStore(store_path)
     lines = [
         'click ui:"Search"',
-        'type ui#SearchBox "ACME"',
         'click ui#ApplyBtn',
+        'click ui:"Apply"',
     ]
 
     first = store.record_verified_batch(

@@ -32,6 +32,10 @@ _RAW_COORD_ACTION_RE = re.compile(
 _EXTRA_SECRET_RE = re.compile(
     r"(?i)(?:\bBearer\s+|\bsk-[A-Za-z0-9_\-]{6,}|\bpassword\s*=)"
 )
+_LITERAL_INPUT_ACTION_RE = re.compile(r"^(?:type|clipboard)\b", re.IGNORECASE)
+_GOAL_STOPWORDS: frozenset[str] = frozenset(
+    {"a", "an", "and", "for", "in", "of", "on", "or", "please", "the", "then", "to", "with"}
+)
 
 PROMOTE_AFTER_SUCCESSES = 2
 QUARANTINE_AFTER_CONSECUTIVE_FAILURES = 2
@@ -75,6 +79,12 @@ class WorkflowMacro:
         return asdict(self)
 
 
+def _element_name(element: Mapping[str, Any]) -> str:
+    return str(
+        element.get("name") or element.get("title") or element.get("label") or ""
+    ).strip()
+
+
 def _selector_matches(required: Mapping[str, Any], element: Mapping[str, Any]) -> bool:
     """Check Terminator-style UIA selector compatibility (role + name + automation_id)."""
     req_role = str(required.get("role") or "").strip()
@@ -83,7 +93,7 @@ def _selector_matches(required: Mapping[str, Any], element: Mapping[str, Any]) -
 
     if req_role and str(element.get("role") or "").strip().lower() != req_role.lower():
         return False
-    if req_name and str(element.get("name") or "").strip() != req_name:
+    if req_name and _element_name(element) != req_name:
         return False
     if req_aid and str(element.get("automation_id") or "").strip() != req_aid:
         return False
@@ -134,11 +144,22 @@ def _selector_sets_compatible(
     preconditions: Mapping[str, Any],
     available_ui_ids: set[str] | None,
     available_labels: set[str] | None,
+    available_elements: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Fail-closed selector validation against live UIA ids/labels when supplied."""
+    """Fail-closed selector validation against live UIA elements/ids/labels when supplied."""
     required = preconditions.get("required_selectors") or []
     if not required:
         return True
+
+    if available_elements is not None:
+        elements = [el for el in available_elements if isinstance(el, Mapping)]
+        for req in required:
+            if not isinstance(req, Mapping):
+                return False
+            if not any(_selector_matches(req, el) for el in elements):
+                return False
+        return True
+
     if available_ui_ids is None and available_labels is None:
         return True
 
@@ -170,22 +191,48 @@ def _selector_sets_compatible(
     return True
 
 
+def _normalize_goal_text(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
+def _goal_tokens(text: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", str(text or "").lower())
+        if token not in _GOAL_STOPWORDS
+    }
+
+
 def _goal_matches(macro: "WorkflowMacro", goal: str) -> bool:
     query = str(goal or "").strip().lower()
     if not query:
         return True
-    haystack = f"{macro.name} {macro.macro_id}".lower()
-    if query in haystack:
+    macro_goal = _normalize_goal_text(macro.name)
+    query_norm = _normalize_goal_text(query)
+    if query_norm and query_norm == macro_goal:
         return True
-    query_slug = re.sub(r"[^a-z0-9]+", "_", query).strip("_")
-    haystack_slug = re.sub(r"[^a-z0-9]+", "_", haystack).strip("_")
-    if query_slug and query_slug in haystack_slug:
-        return True
-    query_tokens = set(re.findall(r"[a-z0-9]+", query))
-    if not query_tokens:
-        return True
-    haystack_tokens = set(re.findall(r"[a-z0-9]+", haystack))
-    return query_tokens.issubset(haystack_tokens)
+    macro_tokens = _goal_tokens(macro.name)
+    query_tokens = _goal_tokens(query)
+    if not macro_tokens or not query_tokens:
+        return False
+    # The macro's goal tokens must all be covered by the query. A short query
+    # (for example "Delete") must never match a broader macro ("Delete all rows").
+    return macro_tokens.issubset(query_tokens)
+
+
+def _goal_similarity(macro: "WorkflowMacro", goal: str) -> float:
+    query = str(goal or "").strip().lower()
+    if not query:
+        return 1.0
+    query_norm = _normalize_goal_text(query)
+    macro_goal = _normalize_goal_text(macro.name)
+    if query_norm and query_norm == macro_goal:
+        return 2.0
+    macro_tokens = _goal_tokens(macro.name)
+    query_tokens = _goal_tokens(query)
+    if not macro_tokens or not query_tokens:
+        return 0.0
+    return len(macro_tokens & query_tokens) / max(1, len(query_tokens))
 
 
 def _substitute_value(
@@ -364,34 +411,42 @@ class EchoPathStore:
         goal: str = "",
         available_ui_ids: set[str] | None = None,
         available_labels: set[str] | None = None,
+        available_elements: Sequence[Mapping[str, Any]] | None = None,
     ) -> WorkflowMacro | None:
         """Return the best verified macro matching process, title, goal and live UIA.
 
         Only macros with lifecycle ``verified`` are eligible. Candidate and
-        quarantined macros never match. When live UI ids/labels are supplied,
+        quarantined macros never match. Empty process names fail closed on both
+        the macro and the caller. When live UI elements/ids/labels are supplied,
         required selectors must be present (fail closed otherwise).
         """
         proc = str(process_name or "").strip().lower()
-        matches: list[WorkflowMacro] = []
+        if not proc:
+            return None
+        matches: list[tuple[float, WorkflowMacro]] = []
         for macro in self._macros.values():
             if macro.lifecycle != "verified":
                 continue
-            if macro.process_name and macro.process_name.strip().lower() != proc:
+            macro_proc = str(macro.process_name or "").strip().lower()
+            if not macro_proc or macro_proc != proc:
                 continue
             if not _title_preconditions_match(macro.preconditions, window_title):
                 continue
             if not _selector_sets_compatible(
-                macro.preconditions, available_ui_ids, available_labels
+                macro.preconditions,
+                available_ui_ids,
+                available_labels,
+                available_elements,
             ):
                 continue
             if not _goal_matches(macro, goal):
                 continue
-            matches.append(copy.deepcopy(macro))
+            matches.append((_goal_similarity(macro, goal), copy.deepcopy(macro)))
 
         if not matches:
             return None
-        matches.sort(key=lambda m: (-m.success_count, m.macro_id))
-        return matches[0]
+        matches.sort(key=lambda item: (-item[0], -item[1].success_count, item[1].macro_id))
+        return matches[0][1]
 
     def bind_params(
         self,
@@ -447,7 +502,18 @@ class EchoPathStore:
         return bool(_RAW_COORD_ACTION_RE.match(line))
 
     @staticmethod
-    def _parse_selector_tag(raw: str) -> dict[str, str] | None:
+    def _is_literal_input_step(line: str) -> bool:
+        return bool(_LITERAL_INPUT_ACTION_RE.match(str(line or "").strip()))
+
+    @staticmethod
+    def _parse_selector_tag(raw: str | Mapping[str, Any]) -> dict[str, str] | None:
+        if isinstance(raw, Mapping):
+            out: dict[str, str] = {}
+            for key in ("role", "name", "automation_id"):
+                value = str(raw.get(key) or "").strip()
+                if value:
+                    out[key] = value
+            return out or None
         sel = str(raw or "").strip()
         if not sel:
             return None
@@ -462,7 +528,7 @@ class EchoPathStore:
         window_title: str,
         lines: list[str],
         goal_tag: str = "",
-        uia_selectors: list[str] | None = None,
+        uia_selectors: list[str | Mapping[str, Any]] | None = None,
         allow_raw_coords: bool = False,
     ) -> WorkflowMacro | None:
         """Auto-record a clean multi-step batch and promote after 2 clean passes."""
@@ -471,15 +537,20 @@ class EchoPathStore:
             return None
 
         for line in cleaned:
+            if self._is_literal_input_step(line):
+                # Never persist literal typed/clipboard payloads (passwords, PII).
+                return None
             if self._contains_secret(line):
                 return None
             if not allow_raw_coords and self._is_raw_coord_step(line):
                 return None
 
         proc = str(process_name or "").strip()
+        if not proc:
+            return None
         proc_norm = proc.lower()
         proc_slug = re.sub(r"[^a-z0-9]+", "_", proc_norm).strip("_") or "app"
-        tag = str(goal_tag or "").strip()
+        tag = redact_secrets(str(goal_tag or "").strip())
         if tag:
             key_source = tag.lower()
             slug = re.sub(r"[^a-z0-9]+", "_", key_source).strip("_")[:40] or "goal"
@@ -496,7 +567,7 @@ class EchoPathStore:
         self._evict_if_full()
 
         preconditions: dict[str, Any] = {}
-        title = str(window_title or "").strip()
+        title = redact_secrets(str(window_title or "").strip())
         if title:
             preconditions["window_title_substring"] = title
         parsed_selectors = [
