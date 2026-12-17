@@ -309,6 +309,27 @@ def test_a_clean_answer_maps_back_to_original_pixels():
     assert result.reason is None
 
 
+def test_dynamic_quant_label_reflects_q8_gguf(tmp_path, farm):
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"")
+    model = tmp_path / "Deixis-0.8B-Q8_0.gguf"
+    model.write_bytes(b"GGUF")
+    mmproj = tmp_path / "mmproj-Deixis-0.8B-F16.gguf"
+    mmproj.write_bytes(b"GGUF")
+    runner = DeixisRunner(
+        paths=DeixisPaths(llama_exe=exe, model=model, mmproj=mmproj),
+        device="cpu",
+        launcher=farm,
+    )
+    try:
+        assert runner.model_label == "deixis-0.8b-q8_0"
+        result = runner.run(GroundRequest(instruction="click Save", image_jpeg=screenshot()))
+        assert result.found is True
+        assert result.model == "deixis-0.8b-q8_0"
+    finally:
+        runner.close()
+
+
 def test_the_geometry_of_a_crop_and_pad_is_honoured():
     geometry = ImageGeometry(
         original_size=(1000, 800),

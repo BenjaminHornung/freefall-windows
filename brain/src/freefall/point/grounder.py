@@ -33,6 +33,12 @@ from PIL import Image
 from ..act.errors import classify_point_failure
 from ..trace import current_trace
 from .dexter import PointResult, PointerError, is_loopback
+from .ground_cascade import (
+    DEFAULT_AGREE_PX,
+    compute_shift_crop,
+    crop_image_bytes,
+    crop_to_full,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +302,7 @@ class GroundPointer:
         cache_size: int = 16,
         cache_ttl_s: float = 2.0,
         cache_enabled: bool = True,
+        cascade_enabled: bool | None = None,
         now: Callable[[], float] | None = None,
         window_identity: str | Callable[[], str] | None = None,
     ):
@@ -307,6 +314,15 @@ class GroundPointer:
         self.package_version = package_version
         self._client = client
         self.cache_enabled = bool(cache_enabled)
+        if cascade_enabled is None:
+            raw_cascade = os.environ.get("FREEFALL_GROUND_CASCADE")
+            self.cascade_enabled = (
+                True
+                if raw_cascade is None or not raw_cascade.strip()
+                else raw_cascade.strip().lower() not in {"0", "false", "no", "off"}
+            )
+        else:
+            self.cascade_enabled = bool(cascade_enabled)
         self.cache_size = max(1, int(cache_size))
         self.cache_ttl_s = max(0.0, float(cache_ttl_s))
         self._now = now or time.monotonic
@@ -429,6 +445,33 @@ class GroundPointer:
             **_request_kwargs(self.key, self.timeout_s),
         )
 
+    async def _post_ground(self, payload: dict, trace) -> tuple[dict | None, PointResult | None]:
+        http_mark = trace.mark() if trace is not None else None
+        try:
+            try:
+                resp = await self._post_json(payload)
+            finally:
+                if trace is not None:
+                    trace.add_since("ground_ms", http_mark)
+        except httpx.TimeoutException:
+            return None, _failure_result("timeout", "timeout")
+        except httpx.HTTPError as exc:
+            return None, _failure_result("error", f"error: {type(exc).__name__}")
+        except Exception as exc:
+            return None, _failure_result("error", f"error: {type(exc).__name__}")
+
+        if resp.status_code == 503:
+            return None, _failure_result("error", "busy")
+        if resp.status_code != 200:
+            return None, _failure_result("error", f"http_{resp.status_code}")
+        try:
+            body = resp.json()
+        except ValueError:
+            return None, _failure_result("error", "parse_error")
+        if not isinstance(body, dict):
+            return None, _failure_result("error", "parse_error")
+        return body, None
+
     async def health(self) -> dict:
         """Return the parsed /v1/health JSON (for callers that need the fields)."""
         resp = await self._connection().get(
@@ -528,50 +571,37 @@ class GroundPointer:
         }
         if trace is not None:
             trace.add_since("prep_ms", prep_mark)
-            http_mark = trace.mark()
-        try:
-            try:
-                resp = await self._post_json(payload)
-            finally:
-                if trace is not None:
-                    trace.add_since("ground_ms", http_mark)
-        except httpx.TimeoutException:
-            return _failure_result("timeout", "timeout")
-        except httpx.HTTPError as exc:
-            return _failure_result("error", f"error: {type(exc).__name__}")
-        except Exception as exc:
-            return _failure_result("error", f"error: {type(exc).__name__}")
-
-        if resp.status_code == 503:
-            return _failure_result("error", "busy")
-        if resp.status_code != 200:
-            return _failure_result("error", f"http_{resp.status_code}")
-        try:
-            body = resp.json()
-        except ValueError:
-            return _failure_result("error", "parse_error")
-        if not isinstance(body, dict):
-            return _failure_result("error", "parse_error")
-        if trace is not None:
-            raw_timings = body.get("timings")
-            if isinstance(raw_timings, dict):
-                timings = {}
-                for key in ("prep_ms", "prefill_ms", "decode_ms", "total_ms", "wake_ms"):
-                    value = raw_timings.get(key)
-                    if (
-                        isinstance(value, (int, float))
-                        and not isinstance(value, bool)
-                        and math.isfinite(value)
-                    ):
-                        timings[key] = round(float(value), 2)
-                if timings:
-                    trace.note(ground_timings=timings)
+        body, failure = await self._post_ground(payload, trace)
+        if failure is not None:
+            return failure
+        assert body is not None
+        raw_timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+        if trace is not None and raw_timings:
+            timings = {}
+            for key in ("prep_ms", "prefill_ms", "decode_ms", "total_ms", "wake_ms"):
+                value = raw_timings.get(key)
+                if (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                ):
+                    timings[key] = round(float(value), 2)
+            if timings:
+                trace.note(ground_timings=timings)
         found = body.get("found")
         if not isinstance(found, bool):
             return _failure_result("error", "parse_error")
         if not found:
             reason = str(body.get("reason") or "not_found").strip().lower()
-            if reason in ("low_confidence", "server_crashed", "unavailable", "timeout", "parse", "busy"):
+            if reason in (
+                "low_confidence",
+                "server_crashed",
+                "unavailable",
+                "timeout",
+                "parse",
+                "busy",
+                "pace_refused",
+            ):
                 return _failure_result("error", reason)
             return _failure_result("error", "not_found")
 
@@ -585,13 +615,58 @@ class GroundPointer:
         if confidence < self.min_confidence:
             return _failure_result("error", "low_confidence")
 
+        cascade_stage: str | None = None
+        cascade_probes = 1
+        pace_code = raw_timings.get("pace_decision_code")
+        is_zoom = body.get("pace_decision") == "zoom" or (
+            isinstance(pace_code, (int, float))
+            and not isinstance(pace_code, bool)
+            and float(pace_code) == 1.0
+        )
+        if self.cascade_enabled and is_zoom:
+            crop_box = compute_shift_crop(frame.width, frame.height, x, y)
+            crop_jpeg = crop_image_bytes(frame.jpeg, crop_box)
+            detail_payload = {
+                "instruction": text,
+                "image_jpeg_b64": base64.b64encode(crop_jpeg).decode("ascii"),
+                "min_confidence": self.min_confidence,
+            }
+            detail_body, detail_failure = await self._post_ground(detail_payload, trace)
+            if detail_failure is not None:
+                return detail_failure
+            assert detail_body is not None
+            cascade_probes = 2
+            detail_found = detail_body.get("found")
+            detail_conf = _confidence(detail_body)
+            dx_crop = _coord(detail_body, "x", crop_box[2])
+            dy_crop = _coord(detail_body, "y", crop_box[3])
+            if (
+                not isinstance(detail_found, bool)
+                or not detail_found
+                or detail_conf is None
+                or dx_crop is None
+                or dy_crop is None
+            ):
+                return _failure_result("error", "cascade_disagreement")
+            rx, ry = crop_to_full(dx_crop, dy_crop, crop_box)
+            if math.hypot(rx - x, ry - y) > DEFAULT_AGREE_PX:
+                return _failure_result("error", "cascade_disagreement")
+            x, y = rx, ry
+            confidence = max(confidence, detail_conf)
+            cascade_stage = "stage1_zoom"
+            if trace is not None:
+                trace.note(cascade_stage=cascade_stage, cascade_probes=cascade_probes)
+
         line = click_line(text, x, y)
         try:
             ok = await dispatch(line)
         except Exception as exc:
             return _failure_result("error", f"dispatch: {type(exc).__name__}")
         elapsed_ms = (time.perf_counter() - t0) * 1000
-        timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+        timings = dict(raw_timings)
+        if cascade_stage is not None:
+            timings["cascade_stage"] = cascade_stage
+            timings["cascade_probes"] = cascade_probes
         inference_ms = timings.get("total_ms")
         if isinstance(inference_ms, bool) or not isinstance(inference_ms, (int, float)):
             inference_ms = elapsed_ms

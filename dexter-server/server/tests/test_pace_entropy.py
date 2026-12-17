@@ -110,7 +110,17 @@ def test_pace_supports_pair_and_multitoken_digits():
 
 
 def test_pace_refuse_and_env_overrides(monkeypatch: pytest.MonkeyPatch):
-    # Uniform 4-way split => entropy = ln(4) ≈ 1.386 > 0.85 => refuse
+    # Entropy around 1.03 routes to zoom (not premature refusal) under DEFAULT_TAU_REFUSE = 1.15.
+    mid_entropy = _json_coord_logprobs(
+        [("6", [0.45, 0.35, 0.15, 0.05]), ("0", [1.0]), ("6", [1.0])],
+        [("6", [0.45, 0.35, 0.15, 0.05]), ("9", [1.0])],
+    )
+    res_mid = assess_pace_from_logprobs(mid_entropy)
+    assert res_mid is not None
+    assert 0.90 < res_mid.entropy < 1.15
+    assert res_mid.decision == "zoom"
+
+    # Uniform 4-way split => entropy = ln(4) ≈ 1.386 > 1.15 => refuse
     content = _json_coord_logprobs(
         [("6", [0.25, 0.25, 0.25, 0.25]), ("0", [1.0]), ("6", [1.0])],
         [("6", [0.25, 0.25, 0.25, 0.25]), ("9", [1.0])],
