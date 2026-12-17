@@ -86,11 +86,17 @@ if ($runRust) {
         $previousRustupHome = $env:RUSTUP_HOME
         $env:CARGO_HOME = "C:\IFI_SourceCode\Utils\Rust\cargo-home"
         $env:RUSTUP_HOME = "C:\IFI_SourceCode\Utils\Rust\rustup-home"
-        $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
-        if ($cargo) {
-            $cargoExe = $cargo.Source
+        $managedCargo = Join-Path $env:CARGO_HOME "bin\cargo.exe"
+        if (Test-Path $managedCargo) {
+            $cargoExe = $managedCargo
         } else {
-            $cargoExe = Join-Path $env:RUSTUP_HOME "toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe"
+            $toolchainCargo = Join-Path $env:RUSTUP_HOME "toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe"
+            if (Test-Path $toolchainCargo) {
+                $cargoExe = $toolchainCargo
+            } else {
+                $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
+                $cargoExe = if ($cargo) { $cargo.Source } else { $managedCargo }
+            }
         }
         if (-not (Test-Path $cargoExe)) { throw "Missing cargo.exe: $cargoExe" }
         Push-Location (Join-Path $RepoRoot "app-win")
