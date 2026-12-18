@@ -454,6 +454,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
                     call_params["done_visual"] = raw_params["done_visual"]
                 if raw_params.get("stagnation_limit") is not None:
                     call_params["stagnation_limit"] = raw_params["stagnation_limit"]
+                if raw_params.get("smart_verify") is not None:
+                    call_params["smart_verify"] = bool(raw_params["smart_verify"])
+                if raw_params.get("use_echopath") is not None:
+                    call_params["use_echopath"] = bool(raw_params["use_echopath"])
+                if raw_params.get("use_fast_router") is not None:
+                    call_params["use_fast_router"] = bool(raw_params["use_fast_router"])
             else:
                 call_params["verify_inline"] = bool(raw_params.get("verify_inline", False))
                 call_params["fresh"] = bool(raw_params.get("fresh", fresh))

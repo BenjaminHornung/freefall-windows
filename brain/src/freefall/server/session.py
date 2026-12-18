@@ -4406,6 +4406,9 @@ class Session:
                     raw_max_steps = args.get("max_steps")
                     raw_stagnation_limit = args.get("stagnation_limit")
                     raw_verify_inline = args.get("verify_inline")
+                    raw_smart_verify = args.get("smart_verify")
+                    raw_use_echopath = args.get("use_echopath")
+                    raw_use_fast_router = args.get("use_fast_router")
                     raw_fresh_tree = args.get("fresh_tree")
                     if raw_fresh_tree is None:
                         raw_fresh_tree = args.get("fresh")
@@ -4416,6 +4419,9 @@ class Session:
                         done_visual=args.get("done_visual"),
                         min_confidence=req_min_conf,
                         verify_inline=True if raw_verify_inline is None else bool(raw_verify_inline),
+                        smart_verify=False if raw_smart_verify is None else bool(raw_smart_verify),
+                        use_echopath=True if raw_use_echopath is None else bool(raw_use_echopath),
+                        use_fast_router=True if raw_use_fast_router is None else bool(raw_use_fast_router),
                         stagnation_limit=2 if raw_stagnation_limit is None else raw_stagnation_limit,
                         fresh_tree=True if raw_fresh_tree is None else bool(raw_fresh_tree),
                         max_elements=max_elements,
