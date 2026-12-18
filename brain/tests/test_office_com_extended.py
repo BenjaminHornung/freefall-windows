@@ -508,3 +508,49 @@ def test_word_insert_text_bounds_positions_and_never_saves():
     assert max_allowed["ok"] is True
     assert max_allowed["chars_inserted"] == MAX_WORD_INSERT_CHARS
     assert doc.save_calls == []
+
+
+def test_default_com_factory_fails_closed_without_spawning_dispatch(monkeypatch):
+    import sys
+    import types
+
+    import freefall.server.office_com as office_com
+
+    dispatch_calls: list[str] = []
+
+    fake_win32_client = types.SimpleNamespace(
+        GetActiveObject=lambda prog_id: (_ for _ in ()).throw(RuntimeError("MK_E_UNAVAILABLE")),
+        Dispatch=lambda prog_id: dispatch_calls.append(prog_id),
+    )
+    fake_win32 = types.SimpleNamespace(client=fake_win32_client)
+    monkeypatch.setitem(sys.modules, "win32com", fake_win32)
+    monkeypatch.setitem(sys.modules, "win32com.client", fake_win32_client)
+    monkeypatch.setattr(office_com, "_excel_app_from_window", lambda: None)
+
+    adapter = OfficeComAdapter()
+    res = adapter.execute("excel_inspect")
+
+    assert res["ok"] is False
+    assert res["code"] == "office_not_running"
+    assert dispatch_calls == []
+
+
+def test_excel_execute_accepts_range_alias_for_all_range_ops():
+    excel = _FakeExcelApp()
+    adapter = OfficeComAdapter(com_factory=lambda _prog_id: excel)
+
+    read_res = adapter.execute("excel_read_range", range="A1:B2")
+    assert read_res["ok"] is True
+    assert read_res["range"] == "A1:B2"
+
+    write_res = adapter.execute("excel_write_range", range="E1:E1", rows=[["Summe"]])
+    assert write_res["ok"] is True
+    assert write_res["range"] == "E1:E1"
+
+    formula_res = adapter.execute("excel_add_formula", range="E2:E3", formula="=SUM(A2:D2)")
+    assert formula_res["ok"] is True
+    assert formula_res["cell"] == "E2:E3"
+
+    fit_res = adapter.execute("excel_auto_fit", range="A1:E3")
+    assert fit_res["ok"] is True
+    assert excel.sales.autofit_calls == ["A1:E3"]

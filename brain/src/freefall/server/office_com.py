@@ -229,14 +229,96 @@ def _flatten_row(raw: Any) -> list[Any]:
     return rows[0]
 
 
+def _excel_app_from_window() -> Any | None:
+    """Attach to a running Excel instance via AccessibleObjectFromWindow (EXCEL7).
+
+    Windows Excel may not register in the Running Object Table (ROT) until it
+    loses focus once. Querying OBJID_NATIVEOM on an existing EXCEL7 child window
+    reaches the live Application object immediately without spawning a new process.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        import pythoncom  # type: ignore[import-not-found]
+        import win32com.client  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    user32 = ctypes.windll.user32
+    oleacc = ctypes.windll.oleacc
+    found_hwnds: list[int] = []
+
+    enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _collect_excel7(hwnd: int, _lparam: int) -> bool:
+        buf = ctypes.create_unicode_buffer(64)
+        if user32.GetClassNameW(hwnd, buf, 64) and buf.value == "EXCEL7":
+            found_hwnds.append(int(hwnd))
+            return False
+        return True
+
+    def _collect_main(hwnd: int, _lparam: int) -> bool:
+        buf = ctypes.create_unicode_buffer(64)
+        if user32.GetClassNameW(hwnd, buf, 64) and buf.value == "XLMAIN":
+            user32.EnumChildWindows(hwnd, enum_proc_t(_collect_excel7), 0)
+            if found_hwnds:
+                return False
+        return True
+
+    user32.EnumWindows(enum_proc_t(_collect_main), 0)
+    if not found_hwnds:
+        return None
+
+    # OBJID_NATIVEOM = 0xFFFFFFF0 (-16), IID_IDispatch
+    iid_bytes = bytes(pythoncom.IID_IDispatch)
+    iid_buf = (ctypes.c_byte * 16).from_buffer_copy(iid_bytes)
+    ppv = ctypes.c_void_p()
+    hr = oleacc.AccessibleObjectFromWindow(
+        wintypes.HWND(found_hwnds[0]),
+        ctypes.c_uint(0xFFFFFFF0),
+        ctypes.byref(iid_buf),
+        ctypes.byref(ppv),
+    )
+    if hr != 0 or not ppv.value:
+        return None
+    try:
+        disp = pythoncom.ObjectFromAddress(ppv.value, pythoncom.IID_IDispatch)
+        win = win32com.client.Dispatch(disp)
+        return getattr(win, "Application", None)
+    except Exception:
+        return None
+
+
+class _OfficeNotRunningError(RuntimeError):
+    """Raised when no running Office COM instance is available."""
+
+
 def _default_com_factory(prog_id: str) -> Any:
-    """Lazily import ``win32com.client`` and attach to a running Office app."""
+    """Lazily import ``win32com.client`` and attach to a running Office app.
+
+    Never falls back to ``Dispatch(prog_id)`` so missing Office apps fail fast
+    instead of spawning invisible empty background instances.
+    """
+    try:
+        import pythoncom  # type: ignore[import-not-found]
+
+        pythoncom.CoInitialize()
+    except Exception:
+        pass
+
     import win32com.client  # type: ignore[import-not-found]
 
     try:
         return win32com.client.GetActiveObject(prog_id)
-    except Exception:
-        return win32com.client.Dispatch(prog_id)
+    except Exception as exc:
+        if prog_id == _EXCEL_PROG_ID:
+            app = _excel_app_from_window()
+            if app is not None:
+                return app
+        raise _OfficeNotRunningError(
+            f"{prog_id} is not running or not registered in ROT: {exc}"
+        ) from exc
 
 
 def _error(code: str, message: str, *, op: str | None = None, **extra: Any) -> dict[str, Any]:
@@ -435,6 +517,8 @@ class OfficeComAdapter:
             app = factory(prog_id)
         except ImportError as exc:
             return None, _error("com_unavailable", f"win32com.client unavailable: {exc}", op=op)
+        except _OfficeNotRunningError as exc:
+            return None, _error("office_not_running", str(exc), op=op)
         except Exception as exc:
             return None, _error("com_error", f"failed to acquire {prog_id}: {exc}", op=op)
         if app is None:
@@ -449,9 +533,18 @@ class OfficeComAdapter:
                 f"Operation {op!r} is not allowed; permitted ops: {sorted(ALLOWLIST_OPS)}",
                 op=op,
             )
+        call_kwargs = dict(kwargs)
+        if "range" in call_kwargs:
+            if op in {"excel_read_range", "excel_auto_fit"} and "cell_range" not in call_kwargs:
+                call_kwargs["cell_range"] = call_kwargs.pop("range")
+            elif op == "excel_add_formula" and "cell_ref" not in call_kwargs:
+                call_kwargs["cell_ref"] = call_kwargs.pop("range")
+            elif op == "excel_write_range" and "start_cell" not in call_kwargs:
+                raw_range = str(call_kwargs.pop("range") or "").strip()
+                call_kwargs["start_cell"] = raw_range.split(":", 1)[0]
         handler = getattr(self, op)
         try:
-            return handler(**kwargs)
+            return handler(**call_kwargs)
         except TypeError as exc:
             return _error("invalid_args", str(exc), op=op)
         except Exception as exc:
