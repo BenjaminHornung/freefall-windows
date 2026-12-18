@@ -51,6 +51,7 @@ HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
 POINTER_WARMUP_TIMEOUT_S = 1.5
 OBSERVE_DETAILS = ("brief", "normal", "full")
+LAZY_OCR_MIN_UIA_ELEMENTS = 10
 BRIEF_UI_LIMIT = 8
 BRIEF_OCR_LIMIT = 12
 BRIEF_WINDOW_LIMIT = 3
@@ -3136,7 +3137,7 @@ class Session:
                     self.fresh_after = None
                     self._voice_fresh_after = None
                     self.lease.note_fresh_observe()
-                timings: dict[str, float] = {}
+                timings: dict[str, float | str] = {}
 
                 async def finish(out: dict) -> dict:
                     if args.get("startup"):
@@ -3234,19 +3235,53 @@ class Session:
                     return await finish(out)
 
                 if view_mode in ("text", "auto"):
-                    t_uia = self.clock.now()
-                    raw_elements = await self.ax_query(fresh=fresh) if "ax.query" in self.capabilities else []
+
+                    async def _timed(key: str, call):
+                        started = self.clock.now()
+                        result = await call
+                        timings[key] = self._elapsed_ms(started)
+                        return result
+
+                    async def _ax_call() -> list[dict]:
+                        if "ax.query" not in self.capabilities:
+                            return []
+                        return await self.ax_query(fresh=fresh) or []
+
+                    # `mode="auto"` is the default text-first observe: when the
+                    # compact brief view already has a rich UIA tree, skip the
+                    # expensive OCR pass entirely. Sparse trees still fall back
+                    # to OCR. Explicit `mode="text"` keeps OCR as requested.
+                    lazy_ocr = (
+                        view_mode == "auto" and detail == "brief" and not include_ocr
+                    )
+                    if lazy_ocr:
+                        raw_elements, windows = await asyncio.gather(
+                            _timed("uia_ms", _ax_call()),
+                            _timed("window_ms", self.window_list()),
+                        )
+                        if len(raw_elements) >= LAZY_OCR_MIN_UIA_ELEMENTS:
+                            ocr_lines = []
+                            timings["ocr_ms"] = 0.0
+                            timings["ocr_skipped"] = "rich_uia"
+                        else:
+                            ocr_res = await _timed("ocr_ms", self.ocr_query())
+                            ocr_lines = [
+                                line
+                                for line in ((ocr_res or {}).get("lines") or [])
+                                if isinstance(line, dict)
+                            ]
+                    else:
+                        raw_elements, ocr_res, windows = await asyncio.gather(
+                            _timed("uia_ms", _ax_call()),
+                            _timed("ocr_ms", self.ocr_query()),
+                            _timed("window_ms", self.window_list()),
+                        )
+                        ocr_lines = [
+                            line
+                            for line in ((ocr_res or {}).get("lines") or [])
+                            if isinstance(line, dict)
+                        ]
                     raw_elements = raw_elements or []
-                    timings["uia_ms"] = self._elapsed_ms(t_uia)
-                    t_ocr = self.clock.now()
-                    ocr_res = await self.ocr_query()
-                    ocr_lines = [
-                        line for line in ((ocr_res or {}).get("lines") or []) if isinstance(line, dict)
-                    ]
-                    timings["ocr_ms"] = self._elapsed_ms(t_ocr)
-                    t_win = self.clock.now()
-                    windows = await self.window_list()
-                    timings["window_ms"] = self._elapsed_ms(t_win)
                     compact = [_compact_value(el) for el in format_ui_tree_compact(raw_elements)]
                     a11y_ctx_header = None
                     a11y_compression_stats = None
