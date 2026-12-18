@@ -169,14 +169,22 @@ def _ui_title_match_rank(el: dict, needle: str | None) -> int:
     return 0
 
 
-def _score_ui_candidate(
+def _ui_match_sort_key(
     el: dict, *, ref_h: float, needle: str | None = None
-) -> tuple[int, int, int]:
+) -> tuple[bool, int, int, int]:
     return (
+        # An unobstructed element always wins over an occluded duplicate.
+        el.get("occluded") is not True,
         _ui_title_match_rank(el, needle),
         _ui_role_score(el),
         _ui_region_score(el, ref_h),
     )
+
+
+def _score_ui_candidate(
+    el: dict, *, ref_h: float, needle: str | None = None
+) -> tuple[bool, int, int, int]:
+    return _ui_match_sort_key(el, ref_h=ref_h, needle=needle)
 
 
 _NEVER_DISAMBIGUATE_TITLES: frozenset[str] = frozenset({
@@ -213,10 +221,16 @@ def _disambiguate_ui_candidates(
         return candidates[0]
     norm_needle = needle.strip().lower() if needle else None
     if norm_needle in _NEVER_DISAMBIGUATE_TITLES:
+        # Only occlusion information may single out a visible duplicate; tied
+        # destructive candidates stay ambiguous.
+        visible = [el for el in candidates if el.get("occluded") is not True]
+        occluded = [el for el in candidates if el.get("occluded") is True]
+        if len(visible) == 1 and occluded:
+            return visible[0]
         return None
     ref_h = _infer_reference_height(candidates, frame_h=frame_h)
     scored = [
-        (_score_ui_candidate(el, ref_h=ref_h, needle=norm_needle), el)
+        (_ui_match_sort_key(el, ref_h=ref_h, needle=norm_needle), el)
         for el in candidates
     ]
     scored.sort(key=lambda item: item[0], reverse=True)

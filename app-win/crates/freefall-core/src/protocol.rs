@@ -114,6 +114,10 @@ pub struct AxElement {
     pub patterns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_password: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occluded: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -723,6 +727,8 @@ mod tests {
                 h: 40,
                 patterns: vec![],
                 enabled: Some(true),
+                is_password: None,
+                occluded: None,
             }],
             age_ms: Some(42),
             seq: Some(7),
@@ -732,6 +738,40 @@ mod tests {
         assert_eq!(encoded["seq"], json!(7));
         let decoded: AxResultData = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn ax_element_password_and_occlusion_fields_are_optional_and_omitted_when_none() {
+        let legacy_json = json!({
+            "id": "e1",
+            "role": "Button",
+            "title": "Save",
+            "description": "",
+            "value": "",
+            "x": 10,
+            "y": 20,
+            "w": 30,
+            "h": 40
+        });
+        let legacy: AxElement = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(legacy.is_password, None);
+        assert_eq!(legacy.occluded, None);
+
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded.get("is_password").is_none());
+        assert!(encoded.get("occluded").is_none());
+        assert_eq!(encoded, legacy_json);
+
+        let flagged = AxElement {
+            is_password: Some(true),
+            occluded: Some(true),
+            ..legacy
+        };
+        let encoded = serde_json::to_value(&flagged).unwrap();
+        assert_eq!(encoded["is_password"], json!(true));
+        assert_eq!(encoded["occluded"], json!(true));
+        let decoded: AxElement = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, flagged);
     }
 
     #[test]

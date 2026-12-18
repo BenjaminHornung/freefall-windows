@@ -55,6 +55,60 @@ def test_excel_seitenlayout_prefers_ribbon_tabitem_over_status_bar_button():
     assert el_same_band is ribbon_tab
 
 
+def test_match_ui_detailed_prefers_unobstructed_duplicate_over_occluded():
+    occluded_tab = {
+        "id": "occluded_tab",
+        "role": "TabItem",
+        "title": "Seitenlayout",
+        "x": 240,
+        "y": 110,
+        "w": 92,
+        "h": 26,
+        "occluded": True,
+    }
+    visible_button = {
+        "id": "visible_button",
+        "role": "Button",
+        "title": "Seitenlayout",
+        "x": 240,
+        "y": 110,
+        "w": 92,
+        "h": 26,
+    }
+
+    el, reason, detail = _match_ui_detailed(
+        [occluded_tab, visible_button], "Seitenlayout", frame_h=1080
+    )
+    assert reason is None
+    assert detail == ""
+    assert el is visible_button
+
+    occluded_close = {
+        "id": "occluded_close",
+        "role": "Button",
+        "title": "Schließen",
+        "x": 1880,
+        "y": 12,
+        "w": 36,
+        "h": 28,
+        "occluded": True,
+    }
+    visible_close = {
+        "id": "visible_close",
+        "role": "Button",
+        "title": "Schließen",
+        "x": 1870,
+        "y": 460,
+        "w": 24,
+        "h": 24,
+    }
+    close_el, close_reason, _ = _match_ui_detailed(
+        [occluded_close, visible_close], "Schließen", frame_h=1080
+    )
+    assert close_reason is None
+    assert close_el is visible_close
+
+
 def test_top_toolbar_button_beats_status_bar_button_with_same_title():
     status_btn = {
         "id": "status_zoom",

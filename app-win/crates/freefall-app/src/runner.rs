@@ -3757,6 +3757,8 @@ mod tests {
             h,
             patterns: vec!["invoke".into()],
             enabled: Some(true),
+            is_password: None,
+            occluded: None,
         }
     }
 
@@ -4597,6 +4599,8 @@ mod settle_sampling_tests {
             h: 48,
             patterns: vec!["invoke".into()],
             enabled: Some(true),
+            is_password: None,
+            occluded: None,
         };
         let win_rect = [240, 126, 1440, 900];
         let full_screen = [0, 0, 1920, 1200];

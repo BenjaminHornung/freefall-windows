@@ -155,6 +155,44 @@ def test_auto_learning_promotes_clean_multi_step_act_batches(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_auto_learning_refuses_recording_when_targeted_element_is_password(
+    tmp_path: Path,
+):
+    async def _run():
+        store_path = tmp_path / "password.json"
+        elements = [
+            {
+                "id": "e1",
+                "role": "Edit",
+                "title": "Password",
+                "automation_id": "PasswordBox",
+                "x": 10,
+                "y": 10,
+                "w": 120,
+                "h": 24,
+                "is_password": True,
+            },
+            {
+                "id": "e2",
+                "role": "Button",
+                "title": "Sign in",
+                "automation_id": "SignInBtn",
+                "x": 140,
+                "y": 10,
+                "w": 80,
+                "h": 24,
+            },
+        ]
+        sess = _FakeSession(store_path, ui_elements=elements)
+        _prepare(sess)
+        lines = ['click ui:"Password"', 'click ui:"Sign in"']
+        await sess.call("act", lines=lines, goal_tag="Sign in")
+        assert sess._echopath.list_macros() == []
+        assert not store_path.exists()
+
+    asyncio.run(_run())
+
+
 def test_unclean_raw_or_secret_act_batches_are_never_recorded(tmp_path: Path):
     async def _run():
         scenarios = [

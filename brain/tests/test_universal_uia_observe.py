@@ -128,6 +128,40 @@ def _session(elements, ocr_lines, windows) -> tuple[Session, _ObserveWs]:
     return sess, ws
 
 
+def test_format_ui_tree_compact_wipes_password_value_and_keeps_security_flags():
+    from freefall.capture.annotate import format_ui_tree_compact
+
+    elements = [
+        {
+            "id": "pw",
+            "role": "Edit",
+            "title": "Password",
+            "value": "hunter2",
+            "x": 1,
+            "y": 2,
+            "w": 30,
+            "h": 15,
+            "is_password": True,
+        },
+        {
+            "id": "ok",
+            "role": "Button",
+            "title": "Sign in",
+            "value": "visible",
+            "x": 4,
+            "y": 5,
+            "w": 30,
+            "h": 15,
+            "occluded": True,
+        },
+    ]
+    compact = format_ui_tree_compact(elements)
+    assert compact[0]["is_password"] is True
+    assert "value" not in compact[0]
+    assert compact[1]["value"] == "visible"
+    assert compact[1]["occluded"] is True
+
+
 def test_ui_tree_query_searches_all_raw_elements_including_description_and_tokens():
     async def _run():
         sess = Session(Config(decider="local"))

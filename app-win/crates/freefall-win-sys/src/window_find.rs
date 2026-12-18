@@ -14,6 +14,193 @@ pub fn is_freefall_pip_window(w: &WindowSummary) -> bool {
     title_low.starts_with("freefall pip") || title_low.starts_with("freefall rdp")
 }
 
+/// Result of a pre-click `WindowFromPoint` hit-test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointOcclusion {
+    Clear,
+    Occluded {
+        blocker_hwnd: u64,
+        blocker_pid: u32,
+        blocker_exe: String,
+        blocker_title: String,
+    },
+}
+
+/// Pure occlusion decision used by [`check_point_occlusion`].
+///
+/// Returns `true` when the hit window belongs to the expected app (or is
+/// unclassifiable, failing open), and `false` when a foreign window covers the
+/// point.
+pub fn classify_point_hit(
+    expected_root: usize,
+    expected_pid: u32,
+    self_pid: u32,
+    hit_root: usize,
+    hit_owner: usize,
+    hit_pid: u32,
+) -> bool {
+    if hit_root == 0 {
+        return true;
+    }
+    // Freefall's own overlay/HUD/border must never occlude a target window.
+    if hit_pid != 0 && hit_pid == self_pid {
+        return true;
+    }
+    if hit_root == expected_root {
+        return true;
+    }
+    if expected_pid != 0 && hit_pid == expected_pid {
+        return true;
+    }
+    if hit_owner != 0 && hit_owner == expected_root {
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn resolve_window_exe_and_title(hwnd: windows::Win32::Foundation::HWND) -> (String, String) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::Path;
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
+
+    unsafe {
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if tlen > 0 {
+            OsString::from_wide(&title_buf[..tlen as usize])
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut exe = String::new();
+        if pid != 0 {
+            if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = [0u16; 512];
+                let mut len = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    proc_handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                {
+                    let full = OsString::from_wide(&path_buf[..len as usize])
+                        .to_string_lossy()
+                        .into_owned();
+                    exe = Path::new(&full)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&full)
+                        .to_string();
+                }
+                let _ = CloseHandle(proc_handle);
+            }
+        }
+        (exe, title)
+    }
+}
+
+/// Win32 `WindowFromPoint` occlusion hit-test for a single screen point.
+///
+/// The clear hot path only calls `WindowFromPoint`, `GetAncestor`,
+/// `GetWindow`, and `GetWindowThreadProcessId`; process/title resolution is
+/// deferred until the point is actually occluded by a foreign window.
+#[cfg(windows)]
+pub fn check_point_occlusion(
+    expected_hwnd: usize,
+    expected_pid: u32,
+    x: i32,
+    y: i32,
+) -> PointOcclusion {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindow, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT, GW_OWNER,
+    };
+
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0.is_null() {
+            return PointOcclusion::Clear;
+        }
+        let hit_root = {
+            let root = GetAncestor(hit, GA_ROOT);
+            if root.0.is_null() {
+                hit
+            } else {
+                root
+            }
+        };
+        let expected = HWND(expected_hwnd as *mut core::ffi::c_void);
+        let expected_root = if expected.0.is_null() {
+            0
+        } else {
+            let root = GetAncestor(expected, GA_ROOT);
+            if root.0.is_null() {
+                expected_hwnd
+            } else {
+                root.0 as usize
+            }
+        };
+        let hit_owner = GetWindow(hit_root, GW_OWNER)
+            .ok()
+            .map(|owner| owner.0 as usize)
+            .filter(|owner| *owner != 0)
+            .unwrap_or(0);
+        let mut hit_pid = 0u32;
+        GetWindowThreadProcessId(hit_root, Some(&mut hit_pid));
+        let mut expected_pid = expected_pid;
+        if expected_pid == 0 && expected_root != 0 {
+            GetWindowThreadProcessId(
+                HWND(expected_root as *mut core::ffi::c_void),
+                Some(&mut expected_pid),
+            );
+        }
+        if classify_point_hit(
+            expected_root,
+            expected_pid,
+            std::process::id(),
+            hit_root.0 as usize,
+            hit_owner,
+            hit_pid,
+        ) {
+            return PointOcclusion::Clear;
+        }
+        let (exe, title) = resolve_window_exe_and_title(hit_root);
+        PointOcclusion::Occluded {
+            blocker_hwnd: hit_root.0 as usize as u64,
+            blocker_pid: hit_pid,
+            blocker_exe: if exe.is_empty() {
+                "unknown".to_string()
+            } else {
+                exe
+            },
+            blocker_title: title,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn check_point_occlusion(
+    _expected_hwnd: usize,
+    _expected_pid: u32,
+    _x: i32,
+    _y: i32,
+) -> PointOcclusion {
+    PointOcclusion::Clear
+}
+
 fn is_substantial_app_window(w: &WindowSummary) -> bool {
     w.rect[2] >= 160 && w.rect[3] >= 120
 }
@@ -1000,6 +1187,39 @@ mod tests {
         assert!(foreground_matches_target(100, 200, 100));
         assert!(!foreground_matches_target(100, 200, 300));
         assert!(!foreground_matches_target(0, 0, 0));
+    }
+
+    #[test]
+    fn classify_point_hit_allows_target_owned_and_self_windows_and_flags_foreign() {
+        let expected = 0x1000usize;
+        let expected_pid = 100u32;
+        let self_pid = 4242u32;
+
+        // Same top-level root.
+        assert!(classify_point_hit(
+            expected, expected_pid, self_pid, expected, 0, expected_pid
+        ));
+        // Same app PID dropdown/menu/ribbon popup (different root, no owner).
+        assert!(classify_point_hit(
+            expected, expected_pid, self_pid, 0x2000, 0, expected_pid
+        ));
+        // Owned dialog/popup of the expected window.
+        assert!(classify_point_hit(
+            expected, expected_pid, self_pid, 0x3000, expected, 777
+        ));
+        // Freefall's own overlay/HUD/border PID never occludes.
+        assert!(classify_point_hit(
+            expected, expected_pid, self_pid, 0x4000, 0, self_pid
+        ));
+        // Unresolved/desktop hit fails open.
+        assert!(classify_point_hit(
+            expected, expected_pid, self_pid, 0, 0, 0
+        ));
+
+        // Foreign window covering the point.
+        assert!(!classify_point_hit(
+            expected, expected_pid, self_pid, 0x5000, 0x6000, 999
+        ));
     }
 
     #[test]

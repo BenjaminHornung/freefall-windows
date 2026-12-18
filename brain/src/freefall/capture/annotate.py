@@ -142,9 +142,15 @@ def format_ui_tree_compact(
             "title": el.get("title", ""),
             "box": [el.get("x", 0), el.get("y", 0), el.get("w", 0), el.get("h", 0)],
         }
-        val = el.get("value")
-        if val:
-            item["value"] = val
+        is_password = el.get("is_password") is True
+        if is_password:
+            item["is_password"] = True
+        else:
+            val = el.get("value")
+            if val:
+                item["value"] = val
+        if el.get("occluded") is True:
+            item["occluded"] = True
         desc = str(el.get("description") or "").strip()
         if desc:
             item["description"] = desc if len(desc) <= 120 else desc[:117] + "..."

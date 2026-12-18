@@ -286,6 +286,18 @@ pub fn background_unavailable_error(class_name: &str, action: &str) -> Option<St
     }
 }
 
+/// Strips any captured text for password/protected fields and records the flag.
+///
+/// Even if a producer accidentally supplies a non-empty raw value while the
+/// element is marked protected, the value is wiped before it leaves this module.
+pub fn sanitize_ax_value(raw_value: String, is_password: bool) -> (String, Option<bool>) {
+    if is_password {
+        (String::new(), Some(true))
+    } else {
+        (raw_value, None)
+    }
+}
+
 /// Maps an MSAA `ROLE_SYSTEM_*` numeric role ID to a Freefall `AxElement` role label.
 pub fn msaa_role_label(role_id: u32) -> String {
     match role_id {
@@ -1041,6 +1053,7 @@ mod win_uia {
         UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
         UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
         UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId,
         UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
         UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
         UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
@@ -1050,7 +1063,8 @@ mod win_uia {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ChildWindowFromPointEx, EnumChildWindows, GetClassNameW, GetWindow, GetWindowRect,
-        IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, CWP_SKIPDISABLED,
+        GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
+        CWP_SKIPDISABLED,
         CWP_SKIPINVISIBLE, GW_OWNER, OBJID_CLIENT, SMTO_ABORTIFHUNG, STATE_SYSTEM_CHECKED,
         STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
         STATE_SYSTEM_INDETERMINATE, STATE_SYSTEM_SELECTED, WM_CHAR, WM_GETOBJECT, WM_KEYDOWN,
@@ -1062,6 +1076,7 @@ mod win_uia {
     const STATE_SYSTEM_UNAVAILABLE: u32 = 0x0000_0001;
     const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
     const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
+    const STATE_SYSTEM_PROTECTED: u32 = 0x2000_0000;
     const MAX_ELEMENTS: usize = 768;
 
     #[derive(Clone)]
@@ -1186,6 +1201,7 @@ mod win_uia {
             UIA_ValueValuePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_IsPasswordPropertyId,
             UIA_AutomationIdPropertyId,
             UIA_HasKeyboardFocusPropertyId,
             UIA_ToggleToggleStatePropertyId,
@@ -1537,6 +1553,8 @@ mod win_uia {
         array: &IUIAutomationElementArray,
         used_cache: bool,
         rect: [i32; 4],
+        hwnd_raw: usize,
+        target_pid: u32,
         window_is_offscreen: bool,
         state: &mut WorkerState,
         elements: &mut Vec<AxElement>,
@@ -1559,6 +1577,11 @@ mod win_uia {
             if is_offscreen && !window_is_offscreen {
                 continue;
             }
+            let is_password = if used_cache {
+                el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false)
+            } else {
+                el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false)
+            };
             let rect_r = if used_cache {
                 el.CachedBoundingRectangle().unwrap_or_default()
             } else {
@@ -1585,7 +1608,9 @@ mod win_uia {
                 el.CurrentControlType().map(|c| c.0).unwrap_or(0)
             };
             let ctype = control_type_label(ctype_id);
-            let value = if used_cache {
+            // Never touch ValuePattern/Value for password fields: skip both the
+            // cached and current value reads so the secret never enters Rust memory.
+            let raw_value = if used_cache && !is_password {
                 el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .and_then(|vp| vp.CachedValue())
                     .map(|b| b.to_string())
@@ -1593,6 +1618,7 @@ mod win_uia {
             } else {
                 String::new()
             };
+            let (mut value, is_password_flag) = sanitize_ax_value(raw_value, is_password);
             let auto_id = if used_cache {
                 el.CachedAutomationId()
                     .map(|b| b.to_string())
@@ -1613,11 +1639,10 @@ mod win_uia {
                 false
             };
 
-            if name.is_empty() && auto_id.is_empty() && value.is_empty() {
+            if name.is_empty() && auto_id.is_empty() && value.is_empty() && !is_password {
                 continue;
             }
 
-            let mut value = value;
             let mut patterns = Vec::new();
             if used_cache {
                 if el
@@ -1626,9 +1651,10 @@ mod win_uia {
                 {
                     patterns.push("invoke".into());
                 }
-                if el
-                    .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .is_ok()
+                if !is_password
+                    && el
+                        .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .is_ok()
                 {
                     patterns.push("value".into());
                 }
@@ -1636,7 +1662,7 @@ mod win_uia {
                     el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 {
                     patterns.push("toggle".into());
-                    if value.is_empty() {
+                    if !is_password && value.is_empty() {
                         if let Ok(ts) = tp.CachedToggleState() {
                             if ts == ToggleState_On {
                                 value = "checked".into();
@@ -1652,7 +1678,7 @@ mod win_uia {
                     UIA_SelectionItemPatternId,
                 ) {
                     patterns.push("select".into());
-                    if value.is_empty() {
+                    if !is_password && value.is_empty() {
                         if let Ok(sel) = sp.CachedIsSelected() {
                             if sel.as_bool() {
                                 value = "selected".into();
@@ -1664,7 +1690,7 @@ mod win_uia {
                     UIA_ExpandCollapsePatternId,
                 ) {
                     patterns.push("expand".into());
-                    if value.is_empty() {
+                    if !is_password && value.is_empty() {
                         if let Ok(es) = ep.CachedExpandCollapseState() {
                             if es == ExpandCollapseState_Expanded {
                                 value = "expanded".into();
@@ -1683,6 +1709,17 @@ mod win_uia {
                     patterns.push("scroll".into());
                 }
             }
+
+            let occluded = if !window_is_offscreen && w > 0 && h > 0 {
+                let cx = rect_r.left + w / 2;
+                let cy = rect_r.top + h / 2;
+                matches!(
+                    crate::window_find::check_point_occlusion(hwnd_raw, target_pid, cx, cy),
+                    crate::window_find::PointOcclusion::Occluded { .. }
+                )
+            } else {
+                false
+            };
 
             let id = format!("e{next_id}");
             *next_id += 1;
@@ -1709,6 +1746,8 @@ mod win_uia {
                 h,
                 patterns,
                 enabled,
+                is_password: is_password_flag,
+                occluded: if occluded { Some(true) } else { None },
             });
         }
     }
@@ -1725,6 +1764,8 @@ mod win_uia {
         child_id: i32,
         depth: u8,
         rect: [i32; 4],
+        hwnd_raw: usize,
+        target_pid: u32,
         window_is_offscreen: bool,
         state: &mut WorkerState,
         elements: &mut Vec<AxElement>,
@@ -1747,6 +1788,7 @@ mod win_uia {
         if (state_flags & STATE_SYSTEM_OFFSCREEN) != 0 && !window_is_offscreen {
             return;
         }
+        let is_password = (state_flags & STATE_SYSTEM_PROTECTED) != 0;
 
         let role_id = acc
             .get_accRole(&child_var)
@@ -1771,17 +1813,22 @@ mod win_uia {
                 .get_accName(&child_var)
                 .map(|b| b.to_string())
                 .unwrap_or_default();
-            let mut value = acc
-                .get_accValue(&child_var)
-                .map(|b| b.to_string())
-                .unwrap_or_default();
+            // Protected MSAA fields must never have their value read at all.
+            let raw_value = if is_password {
+                String::new()
+            } else {
+                acc.get_accValue(&child_var)
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            };
+            let (mut value, is_password_flag) = sanitize_ax_value(raw_value, is_password);
             let description = acc
                 .get_accDescription(&child_var)
                 .map(|b| b.to_string())
                 .unwrap_or_default();
 
-            if !name.is_empty() || !value.is_empty() || !description.is_empty() {
-                if value.is_empty() {
+            if !name.is_empty() || !value.is_empty() || !description.is_empty() || is_password {
+                if !is_password && value.is_empty() {
                     if (state_flags & STATE_SYSTEM_CHECKED) != 0 {
                         value = "checked".into();
                     } else if (state_flags & STATE_SYSTEM_INDETERMINATE) != 0 {
@@ -1804,6 +1851,16 @@ mod win_uia {
                 }
                 let enabled = Some((state_flags & STATE_SYSTEM_UNAVAILABLE) == 0);
                 let has_focus = (state_flags & STATE_SYSTEM_FOCUSED) != 0;
+                let occluded = if !window_is_offscreen && w > 0 && h > 0 {
+                    let cx = x + w / 2;
+                    let cy = y + h / 2;
+                    matches!(
+                        crate::window_find::check_point_occlusion(hwnd_raw, target_pid, cx, cy),
+                        crate::window_find::PointOcclusion::Occluded { .. }
+                    )
+                } else {
+                    false
+                };
                 let id = format!("e{next_id}");
                 *next_id += 1;
 
@@ -1837,6 +1894,8 @@ mod win_uia {
                     h,
                     patterns,
                     enabled,
+                    is_password: is_password_flag,
+                    occluded: if occluded { Some(true) } else { None },
                 });
             }
         }
@@ -1859,6 +1918,8 @@ mod win_uia {
                                     0,
                                     depth + 1,
                                     rect,
+                                    hwnd_raw,
+                                    target_pid,
                                     window_is_offscreen,
                                     state,
                                     elements,
@@ -1872,6 +1933,8 @@ mod win_uia {
                                     cid,
                                     depth + 1,
                                     rect,
+                                    hwnd_raw,
+                                    target_pid,
                                     window_is_offscreen,
                                     state,
                                     elements,
@@ -1888,6 +1951,8 @@ mod win_uia {
     unsafe fn collect_msaa_elements(
         hwnd: HWND,
         rect: [i32; 4],
+        hwnd_raw: usize,
+        target_pid: u32,
         window_is_offscreen: bool,
         state: &mut WorkerState,
         elements: &mut Vec<AxElement>,
@@ -1911,6 +1976,8 @@ mod win_uia {
             0,
             0,
             rect,
+            hwnd_raw,
+            target_pid,
             window_is_offscreen,
             state,
             elements,
@@ -2010,11 +2077,16 @@ mod win_uia {
         state.elements.clear();
         state.element_order.clear();
         let mut next_id = 1usize;
+        let mut target_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        let hwnd_raw = hwnd.0 as usize;
 
         collect_uia_array_elements(
             &array,
             used_cache,
             rect,
+            hwnd_raw,
+            target_pid,
             window_is_offscreen,
             state,
             &mut elements,
@@ -2047,6 +2119,8 @@ mod win_uia {
                         &child_arr,
                         child_cached,
                         rect,
+                        hwnd_raw,
+                        target_pid,
                         window_is_offscreen,
                         state,
                         &mut elements,
@@ -2063,6 +2137,8 @@ mod win_uia {
             collect_msaa_elements(
                 hwnd,
                 rect,
+                hwnd_raw,
+                target_pid,
                 window_is_offscreen,
                 state,
                 &mut elements,
@@ -2125,6 +2201,30 @@ mod win_uia {
                     }
                     return Ok(());
                 } else {
+                    let display_details =
+                        crate::displays::cached_display_details().unwrap_or_default();
+                    let display_rects: Vec<[i32; 4]> = display_details
+                        .iter()
+                        .map(|d| [d.left, d.top, d.width_px, d.height_px])
+                        .collect();
+                    let window_is_offscreen =
+                        super::is_window_rect_offscreen(state.cached_target_rect, &display_rects);
+                    if !window_is_offscreen {
+                        let mut target_pid = 0u32;
+                        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+                        if let crate::window_find::PointOcclusion::Occluded {
+                            blocker_exe,
+                            blocker_title,
+                            ..
+                        } = crate::window_find::check_point_occlusion(
+                            state.cached_target_hwnd as usize,
+                            target_pid,
+                            cx,
+                            cy,
+                        ) {
+                            anyhow::bail!("occluded by {blocker_exe} ({blocker_title})");
+                        }
+                    }
                     post_click_child(hwnd, cx, cy, MouseButton::Left, 1);
                     return Ok(());
                 }
@@ -2512,6 +2612,8 @@ mod tests {
             h: 30,
             patterns: vec!["invoke".to_string()],
             enabled: Some(true),
+            is_password: None,
+            occluded: None,
         }
     }
 
@@ -2889,6 +2991,8 @@ mod tests {
             h,
             patterns: vec!["invoke".to_string()],
             enabled: Some(true),
+            is_password: None,
+            occluded: None,
         }
     }
 
@@ -3094,5 +3198,21 @@ mod tests {
 
         assert!(child_hwnd_priority("Chrome_RenderWidgetHostHWND") < child_hwnd_priority("Intermediate D3D Window"));
         assert!(child_hwnd_priority("Intermediate D3D Window") < child_hwnd_priority("Button"));
+    }
+
+    #[test]
+    fn sanitize_ax_value_always_wipes_password_fields_and_preserves_normal_values() {
+        assert_eq!(
+            sanitize_ax_value("hunter2".to_string(), true),
+            (String::new(), Some(true))
+        );
+        assert_eq!(
+            sanitize_ax_value(String::new(), true),
+            (String::new(), Some(true))
+        );
+        assert_eq!(
+            sanitize_ax_value("hello".to_string(), false),
+            ("hello".to_string(), None)
+        );
     }
 }

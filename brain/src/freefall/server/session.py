@@ -257,6 +257,40 @@ def _ui_target_refs(lines) -> list[tuple[str, str]]:
     return refs
 
 
+def _element_matches_target_ref(element: dict, kind: str, value: str) -> bool:
+    if kind == "ui_id":
+        candidates = (
+            element.get("id"),
+            element.get("automation_id"),
+            element.get("description"),
+        )
+        return any(str(candidate or "").strip() == value for candidate in candidates)
+    name = str(
+        element.get("title")
+        or element.get("name")
+        or element.get("label")
+        or ""
+    ).strip()
+    return name == value
+
+
+def _target_elements_for_lines(elements, lines) -> list[dict]:
+    """Every UIA element matching a semantic target referenced by act lines."""
+    target_refs = _ui_target_refs(lines)
+    if not target_refs or not elements:
+        return []
+    matched: list[dict] = []
+    for kind, value in target_refs:
+        if not value:
+            continue
+        for element in elements:
+            if isinstance(element, dict) and _element_matches_target_ref(
+                element, kind, value
+            ):
+                matched.append(element)
+    return matched
+
+
 def _selectors_for_lines(elements, lines) -> list[dict[str, str]]:
     """Capture pre-action selector dicts for UIA targets referenced by act lines."""
     target_refs = _ui_target_refs(lines)
@@ -269,29 +303,11 @@ def _selectors_for_lines(elements, lines) -> list[dict[str, str]]:
             continue
         matched = None
         for element in elements:
-            if not isinstance(element, dict):
-                continue
-            if kind == "ui_id":
-                candidates = (
-                    element.get("id"),
-                    element.get("automation_id"),
-                    element.get("description"),
-                )
-                if any(
-                    str(candidate or "").strip() == value for candidate in candidates
-                ):
-                    matched = element
-                    break
-            else:
-                name = str(
-                    element.get("title")
-                    or element.get("name")
-                    or element.get("label")
-                    or ""
-                ).strip()
-                if name == value:
-                    matched = element
-                    break
+            if isinstance(element, dict) and _element_matches_target_ref(
+                element, kind, value
+            ):
+                matched = element
+                break
         if matched is None:
             continue
         selector: dict[str, str] = {}
@@ -886,6 +902,12 @@ class Session:
             if _verify_blocked(verify_out):
                 return
             if not _act_batch_results_clean(results, len(cleaned)):
+                return
+            if uia_elements and any(
+                el.get("is_password") is True
+                for el in _target_elements_for_lines(uia_elements, cleaned)
+            ):
+                # Never auto-learn a macro that touched a password/protected field.
                 return
             if uia_elements and _ui_target_refs(cleaned) and not uia_selectors:
                 # A live UIA snapshot was available but none of the batch's UIA
