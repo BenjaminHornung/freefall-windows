@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
 Start or stop the local split-GPU Freefall model stack on Windows:
-  - RTX PRO 500 (CUDA0): dexter-server (Holo-3.1 v2 GRPO Q8_0 grounder on :8771)
-  - Intel Arc Pro 140T (Vulkan1): LiquidAI d1-2B verifier (:8782) + LFM3-1.7B Micro-Planner v4 (:8082)
+  - RTX PRO 500 (CUDA0): dexter-server (Holo-3.1 v2 GRPO Q8_0 grounder on :8771) + LFM3-1.7B Micro-Planner v4 (:8082)
+  - Intel Arc Pro 140T (Vulkan1): LiquidAI d1-2B verifier (:8782)
 #>
 [CmdletBinding()]
 param(
@@ -21,6 +21,7 @@ $PidFile = Join-Path $LogDir "local-models.pids.json"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 $LlamaVulkan = "C:\IFI_SourceCode\Utils\llama-cpp-vulkan\llama-server.exe"
+$LlamaCuda = "C:\IFI_SourceCode\Utils\llama-cpp-cuda\llama-server.exe"
 $DexterExe = Join-Path $RepoRoot "dexter-server\server\.venv\Scripts\dexter-server.exe"
 $D1Model = "C:\IFI_SourceCode\models\d1-2b\d1-2B-Q8_0.gguf"
 $D1Mmproj = "C:\IFI_SourceCode\models\d1-2b\mmproj-d1-2B-F16.gguf"
@@ -89,9 +90,10 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$VerifierPort/health")) {
 }
 
 if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
+    $useCudaMp = Test-Path $LlamaCuda
+    $mpExe = if ($useCudaMp) { $LlamaCuda } else { $LlamaVulkan }
     $mpArgs = @(
         "-m", $MpModel,
-        "--device", "Vulkan1",
         "-ngl", "99",
         "--parallel", "1",
         "-fa", "on",
@@ -102,11 +104,15 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
         "--port", "$MicroPlannerPort",
         "--no-webui"
     )
-    $p = Start-Process -FilePath $LlamaVulkan -ArgumentList $mpArgs -WindowStyle Hidden `
+    if (-not $useCudaMp) {
+        $mpArgs = @("-m", $MpModel, "--device", "Vulkan1") + $mpArgs[2..($mpArgs.Length - 1)]
+    }
+    $mpDeviceLabel = if ($useCudaMp) { "CUDA0" } else { "Vulkan1" }
+    $p = Start-Process -FilePath $mpExe -ArgumentList $mpArgs -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $LogDir "microplanner-v4.out.log") `
         -RedirectStandardError (Join-Path $LogDir "microplanner-v4.err.log") -PassThru
     $pids["microplanner_v4"] = $p.Id
-    Write-Host "Started Micro-Planner v4 SFT on Vulkan1 :$MicroPlannerPort (PID $($p.Id))"
+    Write-Host "Started Micro-Planner v4 SFT on $mpDeviceLabel :$MicroPlannerPort (PID $($p.Id))"
 } else {
     Write-Host "Micro-Planner v4 already healthy on :$MicroPlannerPort"
 }

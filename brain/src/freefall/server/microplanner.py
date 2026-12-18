@@ -66,8 +66,35 @@ _QUOTED_LABEL_RE = re.compile(r"""'[^']*'|"[^"]*""" + '"')
 _QUOTED_TITLE_RE = re.compile(r"'(?P<sq>[^']*)'|\"(?P<dq>[^\"]*)\"")
 _A11Y_ID_RE = re.compile(r"#([a-zA-Z0-9_-]+)")
 _DSL_UI_REF_RE = re.compile(r"\bui#([a-zA-Z0-9_-]+)")
+_RISKY_GOAL_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:delete|remove|erase|wipe|format|destroy|uninstall|drop\s+table|rm\s+-rf|"
+    r"loeschen|löschen|entfernen|formatieren|deinstallieren|"
+    r"email|e-mail|mail|send|senden|publish|veroeffentlichen|veröffentlichen|"
+    r"submit|abschicken|absenden|"
+    r"invoice|invoices|rechnung|rechnungen|pay|payment|bezahlen|ueberweisen|überweisen|"
+    r"purchase|kaufen|checkout|bestellen|"
+    r"password|passwort|credential|credentials|secret|token|sudo|regedit)\b"
+    r")"
+)
 MAX_PROMPT_TREE_CHARS = 3200
 MAX_PROMPT_TITLE_CHARS = 60
+
+
+def check_risky_goal_for_microplanner(task_goal: str) -> str | None:
+    """Return a non-empty matched token when a goal must escalate to cloud before local planning.
+
+    Small local micro-planners (1.7B) can be overconfident on destructive,
+    financial, credential, or external-communication intents. Escalating
+    deterministically before HTTP inference keeps local fast-loops fail-closed.
+    """
+    text = str(task_goal or "").strip()
+    if not text:
+        return None
+    match = _RISKY_GOAL_RE.search(text)
+    if match is None:
+        return None
+    return match.group(0).lower()
 
 
 @dataclass(frozen=True)
@@ -368,6 +395,21 @@ class MicroPlannerClient:
     ) -> MicroPlanResult:
         """Request a grounded DSL batch or cloud escalation from the local micro-planner."""
         started = time.perf_counter()
+
+        def _elapsed_ms() -> float:
+            return round((time.perf_counter() - started) * 1000.0, 1)
+
+        risky_token = check_risky_goal_for_microplanner(task_goal)
+        if risky_token is not None:
+            return MicroPlanResult(
+                action="escalate_cloud",
+                lines=[],
+                confidence=0.0,
+                reason=f"risky_goal:{risky_token}",
+                available=True,
+                ms=_elapsed_ms(),
+            )
+
         compacted_tree = compact_a11y_for_planner(a11y_tree)
         user_prompt = format_microplanner_prompt(active_window, ui_epoch, compacted_tree, task_goal)
         chat_payload = {
@@ -380,9 +422,6 @@ class MicroPlannerClient:
             "max_tokens": self.max_tokens,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-
-        def _elapsed_ms() -> float:
-            return round((time.perf_counter() - started) * 1000.0, 1)
 
         try:
             resp = await self._http().post(

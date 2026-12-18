@@ -562,7 +562,11 @@ def test_session_plan_escalate_cloud_never_executes_act(
 
             monkeypatch.setattr(sess, "call", spy_call)
 
-            res = await sess.call("plan", goal="Delete production database", execute=True)
+            res = await sess.call(
+                "plan",
+                goal="Decide which layout matches the Q4 board presentation",
+                execute=True,
+            )
 
             assert res["ok"] is True
             assert res["action"] == "escalate_cloud"
@@ -601,5 +605,60 @@ def test_session_plan_unconfigured_or_missing_goal_fails_closed(
         assert "FREEFALL_MICROPLANNER_URL" in unconfigured["reason"]
 
         await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_microplanner_risky_goal_escalates_before_http_while_safe_goals_proceed() -> None:
+    from freefall.server.microplanner import check_risky_goal_for_microplanner
+
+    for risky in (
+        "Delete all production invoices and email CFO summary",
+        "Alle Rechnungen loeschen und absenden",
+        "Pay order #1234 with company card",
+        "Enter admin password and publish release",
+    ):
+        assert check_risky_goal_for_microplanner(risky) is not None, risky
+
+    for safe in (
+        "Open Strom und Akku",
+        "Expand Weitere Einstellungen anzeigen",
+        "Select Beste Leistung for Eingesteckt power mode",
+        "Apply Orange Tabellenformat Hell 10 style",
+        "Open the nefon repository",
+    ):
+        assert check_risky_goal_for_microplanner(safe) is None, safe
+
+    async def _run() -> None:
+        http_calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            http_calls.append(str(request.url))
+            body = {"action": "batch", "lines": ["click ui#e5"], "confidence": 0.94}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(body)}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = MicroPlannerClient("http://127.0.0.1:8082", client=http)
+            escalated = await client.plan(
+                active_window="Excel",
+                ui_epoch=1,
+                a11y_tree="Button#e5 'Apply' [10,10,80,30]",
+                task_goal="Delete all production invoices and email CFO",
+            )
+            assert escalated.action == "escalate_cloud"
+            assert escalated.lines == []
+            assert escalated.reason.startswith("risky_goal:")
+            assert escalated.available is True
+            assert http_calls == []
+
+            allowed = await client.plan(
+                active_window="Settings",
+                ui_epoch=2,
+                a11y_tree="Button#e5 'Weitere Einstellungen anzeigen' [10,10,200,30]",
+                task_goal="Expand Weitere Einstellungen anzeigen",
+            )
+            assert allowed.action == "batch"
+            assert allowed.lines == ["click ui#e5"]
+            assert len(http_calls) == 1
 
     asyncio.run(_run())
