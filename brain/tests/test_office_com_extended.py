@@ -74,6 +74,15 @@ class _FakeWorksheet:
         self.autofit_calls: list[str] = []
         self.values: dict[str, object] = {}
         self.write_calls: list[tuple[str, object]] = []
+        self.ListObjects = SimpleNamespace(
+            Add=lambda _src, rng, _link, _hdr: SimpleNamespace(
+                Name="Tabelle1",
+                Range=rng,
+                TableStyle="",
+                ShowAutoFilter=True,
+                ShowHeaders=True,
+            )
+        )
 
     def Range(self, address: str) -> _FakeRange:
         return _FakeRange(address, self)
@@ -414,9 +423,21 @@ def test_excel_apply_theme_rejects_unsafe_and_accepts_local_thmx(tmp_path: Path,
     assert missing["code"] == "theme_not_found"
 
     monkeypatch.setenv("APPDATA", str(tmp_path / "empty_appdata"))
+    monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "empty_pf"))
+    monkeypatch.setenv("PROGRAMFILES(X86)", str(tmp_path / "empty_pf86"))
     builtin = adapter.execute("excel_apply_theme", theme_path_or_name="Office")
     assert builtin["ok"] is False
     assert builtin["code"] == "theme_not_found"
+
+    o365_dir = tmp_path / "pf_o365" / "Microsoft Office" / "root" / "Document Themes 16"
+    o365_dir.mkdir(parents=True)
+    o365_theme = o365_dir / "Office Theme.thmx"
+    o365_theme.write_bytes(b"fake-o365-theme")
+    monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "pf_o365"))
+    o365_res = adapter.execute("excel_apply_theme", theme="Office")
+    assert o365_res["ok"] is True
+    assert o365_res["theme"] == str(o365_theme)
+    assert o365_res["saved"] is False
 
     safe_theme = tmp_path / "Custom.thmx"
     safe_theme.write_bytes(b"fake-theme")
@@ -425,7 +446,7 @@ def test_excel_apply_theme_rejects_unsafe_and_accepts_local_thmx(tmp_path: Path,
     assert applied["theme"] == str(safe_theme)
     assert applied["theme_name"] == "Custom.thmx"
     assert applied["saved"] is False
-    assert excel.ActiveWorkbook.theme_calls == [str(safe_theme)]
+    assert excel.ActiveWorkbook.theme_calls == [str(o365_theme), str(safe_theme)]
     assert excel.ActiveWorkbook.save_calls == []
 
 
@@ -554,3 +575,7 @@ def test_excel_execute_accepts_range_alias_for_all_range_ops():
     fit_res = adapter.execute("excel_auto_fit", range="A1:E3")
     assert fit_res["ok"] is True
     assert excel.sales.autofit_calls == ["A1:E3"]
+
+    fmt_res = adapter.execute("excel_format_table", range="A1:B2", style="TableStyleLight10")
+    assert fmt_res["ok"] is True
+    assert fmt_res["style"] == "TableStyleLight10"

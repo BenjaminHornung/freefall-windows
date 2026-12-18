@@ -459,6 +459,18 @@ def _office_themes_dir() -> Path:
     return base / "Microsoft" / "Templates" / "Document Themes"
 
 
+def _office_theme_dirs() -> list[Path]:
+    dirs: list[Path] = [_office_themes_dir()]
+    for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        root = os.environ.get(env_key)
+        if not root:
+            continue
+        office_root = Path(root) / "Microsoft Office"
+        dirs.append(office_root / "root" / "Document Themes 16")
+        dirs.append(office_root / "Document Themes 16")
+    return dirs
+
+
 def _resolve_theme_path(theme_path_or_name: Any) -> tuple[Path | None, dict[str, Any] | None]:
     if not isinstance(theme_path_or_name, str):
         return None, _error("invalid_theme", "theme must be a string")
@@ -481,13 +493,14 @@ def _resolve_theme_path(theme_path_or_name: Any) -> tuple[Path | None, dict[str,
 
     builtin = _BUILTIN_THEME_FILENAMES.get(raw.casefold())
     if builtin is not None:
-        path = _office_themes_dir() / builtin
-        if not path.is_file():
-            return None, _error(
-                "theme_not_found",
-                f"Built-in Office theme file is not available on this host: {path}",
-            )
-        return path, None
+        searched = [d / builtin for d in _office_theme_dirs()]
+        for candidate in searched:
+            if candidate.is_file():
+                return candidate, None
+        return None, _error(
+            "theme_not_found",
+            f"Built-in Office theme file is not available on this host: {searched[0]}",
+        )
 
     if any(part == ".." for part in Path(raw).parts):
         return None, _error("invalid_theme", "theme path traversal is not allowed")
@@ -535,13 +548,17 @@ class OfficeComAdapter:
             )
         call_kwargs = dict(kwargs)
         if "range" in call_kwargs:
-            if op in {"excel_read_range", "excel_auto_fit"} and "cell_range" not in call_kwargs:
+            if op in {"excel_read_range", "excel_auto_fit", "excel_format_table"} and "cell_range" not in call_kwargs:
                 call_kwargs["cell_range"] = call_kwargs.pop("range")
             elif op == "excel_add_formula" and "cell_ref" not in call_kwargs:
                 call_kwargs["cell_ref"] = call_kwargs.pop("range")
             elif op == "excel_write_range" and "start_cell" not in call_kwargs:
                 raw_range = str(call_kwargs.pop("range") or "").strip()
                 call_kwargs["start_cell"] = raw_range.split(":", 1)[0]
+        if op == "excel_format_table" and "style" in call_kwargs and "style_name" not in call_kwargs:
+            call_kwargs["style_name"] = call_kwargs.pop("style")
+        if op == "excel_apply_theme" and "theme" in call_kwargs and "theme_path_or_name" not in call_kwargs:
+            call_kwargs["theme_path_or_name"] = call_kwargs.pop("theme")
         handler = getattr(self, op)
         try:
             return handler(**call_kwargs)
