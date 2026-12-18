@@ -129,10 +129,13 @@ def draw_set_of_mark(
     return out.getvalue()
 
 
-def format_ui_tree_compact(elements: list[dict], max_items: int = 120) -> list[dict]:
+def format_ui_tree_compact(
+    elements: list[dict], max_items: int | None = 120
+) -> list[dict]:
     """Trim UIA element dicts to minimal high-signal JSON for MCP agents."""
     out: list[dict] = []
-    for idx, el in enumerate(elements[:max_items]):
+    items = elements if max_items is None else elements[:max_items]
+    for idx, el in enumerate(items):
         item: dict = {
             "id": el.get("id") or f"e{idx + 1}",
             "role": el.get("role", ""),
@@ -142,6 +145,9 @@ def format_ui_tree_compact(elements: list[dict], max_items: int = 120) -> list[d
         val = el.get("value")
         if val:
             item["value"] = val
+        desc = str(el.get("description") or "").strip()
+        if desc:
+            item["description"] = desc if len(desc) <= 120 else desc[:117] + "..."
         pats = el.get("patterns")
         if pats:
             item["patterns"] = pats

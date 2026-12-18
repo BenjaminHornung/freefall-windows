@@ -54,6 +54,9 @@ OBSERVE_DETAILS = ("brief", "normal", "full")
 BRIEF_UI_LIMIT = 8
 BRIEF_OCR_LIMIT = 12
 BRIEF_WINDOW_LIMIT = 3
+NORMAL_OCR_LIMIT = 60
+FULL_OCR_LIMIT = 200
+VALUE_STRING_LIMIT = 160
 DETAIL_MAX_EDGE = {"brief": 960, "normal": 1280, "full": 1600}
 STARTUP_FACTS_TIMEOUT_S = 0.25
 _HARD_STOP_STEER = re.compile(
@@ -501,6 +504,12 @@ def _compact_value(value):
         for key, item in value.items():
             if item is None:
                 continue
+            if (
+                key == "value"
+                and isinstance(item, str)
+                and len(item) > VALUE_STRING_LIMIT
+            ):
+                item = item[: VALUE_STRING_LIMIT - 3] + "..."
             compact = _compact_value(item)
             if compact is None:
                 continue
@@ -3223,7 +3232,11 @@ class Session:
                     should_compress = (
                         bool(want_compress)
                         if want_compress is not None
-                        else (detail == "brief" and not include_ui_tree and len(compact) > 20)
+                        else (
+                            detail in ("brief", "normal")
+                            and not include_ui_tree
+                            and len(compact) > 20
+                        )
                     )
                     if compact and should_compress:
                         from .a11y_compressor import compress_a11y_tree
@@ -3237,7 +3250,7 @@ class Session:
                             frame_w=None,
                             frame_h=None,
                             windows=windows,
-                            max_elements=80,
+                            max_elements=80 if detail == "brief" else 100,
                         )
                         a11y_compression_stats = {
                             "raw_count": compressed.stats.raw_count,
@@ -3256,17 +3269,40 @@ class Session:
                     self._last_ocr_lines = list(ocr_lines)
                     text_summary = _text_summary(summary, windows, ocr_lines)
                     ocr_compact = [_compact_ocr_line(line) for line in ocr_lines]
+                    ocr_truncated = False
                     if detail == "brief":
-                        shipped_ocr_raw = ocr_lines[:BRIEF_OCR_LIMIT]
-                        shipped_ocr = ocr_compact[:BRIEF_OCR_LIMIT]
+                        ocr_limit = BRIEF_OCR_LIMIT
                         shipped_windows = [_compact_window(w) for w in windows[:BRIEF_WINDOW_LIMIT]]
-                    else:
-                        shipped_ocr_raw = ocr_lines
-                        shipped_ocr = ocr_compact
+                    elif detail == "full" or include_ocr:
+                        ocr_limit = FULL_OCR_LIMIT
                         shipped_windows = [_compact_window(w) for w in windows]
+                    else:
+                        ocr_limit = NORMAL_OCR_LIMIT
+                        shipped_windows = [_compact_window(w) for w in windows]
+                    shipped_ocr_raw = ocr_lines[:ocr_limit]
+                    shipped_ocr = ocr_compact[:ocr_limit]
+                    if len(ocr_lines) > ocr_limit:
+                        ocr_truncated = True
                     focus = ""
-                    if windows:
-                        focus = str(windows[0].get("title") or windows[0].get("exe") or "")
+                    for win in windows:
+                        if isinstance(win, dict) and win.get("focused") is True:
+                            focus = str(win.get("title") or win.get("exe") or "").strip()
+                            if focus:
+                                break
+                    if not focus:
+                        focus = str(
+                            getattr(self._epoch_tracker, "foreground_title", "") or ""
+                        ).strip()
+                    if not focus:
+                        focus = str(
+                            getattr(self._epoch_tracker, "foreground_exe", "") or ""
+                        ).strip()
+                    if not focus and windows:
+                        first = windows[0]
+                        if isinstance(first, dict):
+                            focus = str(
+                                first.get("title") or first.get("exe") or ""
+                            ).strip()
                     if not focus:
                         focus = str(self.target_app or "")
                     summary_payload = (
@@ -3307,6 +3343,8 @@ class Session:
                     )
                     if focus:
                         out["focus"] = focus
+                    if ocr_truncated:
+                        out["ocr_truncated"] = True
                     if a11y_ctx_header:
                         out["modal_context"] = a11y_ctx_header
                     if a11y_compression_stats is not None:
@@ -3799,19 +3837,36 @@ class Session:
                 if sub == "tree":
                     t_ax = self.clock.now()
                     elements = await self.ax_query(fresh=bool(args.get("fresh", False)))
-                    compact_elements = format_ui_tree_compact(elements or [])
-                    total_elements = len(compact_elements)
-                    query = str(args.get("query") or "").strip().lower()
+                    raw_elements = [
+                        el for el in (elements or []) if isinstance(el, dict)
+                    ]
+                    total_elements = len(raw_elements)
+                    query_raw = str(args.get("query") or "").strip()
+                    query = query_raw.lower()
+                    matched_count = None
                     if query:
-                        compact_elements = [
-                            el
-                            for el in compact_elements
-                            if query
-                            in " ".join(
+                        tokens = query.split()
+                        matched = []
+                        for el in raw_elements:
+                            haystack = " ".join(
                                 str(el.get(k) or "")
-                                for k in ("title", "role", "value", "id", "automation_id")
+                                for k in (
+                                    "title",
+                                    "role",
+                                    "value",
+                                    "id",
+                                    "automation_id",
+                                    "description",
+                                )
                             ).lower()
-                        ]
+                            if all(token in haystack for token in tokens):
+                                matched.append(el)
+                        matched_count = len(matched)
+                        compact_elements = format_ui_tree_compact(
+                            matched, max_items=120
+                        )
+                    else:
+                        compact_elements = format_ui_tree_compact(raw_elements)
                     timings = {
                         "ax_ms": self._elapsed_ms(t_ax),
                         "total_ms": self._elapsed_ms(t_total),
@@ -3824,7 +3879,8 @@ class Session:
                     )
                     if query:
                         out["total_elements"] = total_elements
-                        out["query"] = str(args.get("query") or "").strip()
+                        out["matched_count"] = matched_count
+                        out["query"] = query_raw
                     return out
                 if sub == "act":
                     el_id = args.get("id")
