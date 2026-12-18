@@ -725,6 +725,27 @@ fn follow_active_display_for_window(
     (active_display.id, true)
 }
 
+/// Pure planning step for `window.op="set_target"`: find the visible window
+/// matching `target` (never moving or resizing it) and decide whether its
+/// monitor differs from the active display. The caller executes the actual
+/// switch with [`follow_active_display_for_window`].
+fn plan_set_target_auto_follow(
+    target: &str,
+    windows: &[WindowSummary],
+    displays: &[DisplayInfo],
+    active_display: &DisplayInfo,
+) -> Option<([i32; 4], u32, bool)> {
+    let matched = match_target_window_preferring_display(
+        windows,
+        target,
+        Some(display_physical_rect(active_display)),
+    )?;
+    match auto_follow_display_id(matched.rect, displays, active_display.id) {
+        Some(id) => Some((matched.rect, id, true)),
+        None => Some((matched.rect, active_display.id, false)),
+    }
+}
+
 fn focused_window_json(
     window: &WindowSummary,
     display_id: u32,
@@ -3687,7 +3708,37 @@ pub async fn run_client_session_with_drive_options(
                                     if let Ok(bg) = bg_act.lock() {
                                         bg.invalidate_cache();
                                     }
-                                    Ok(json!({ "target_app": next }))
+                                    let (display_id, display_switched) = match next.as_deref() {
+                                        Some(needle) => {
+                                            let matched_rect = list_visible_windows().ok().and_then(
+                                                |windows| {
+                                                    plan_set_target_auto_follow(
+                                                        needle,
+                                                        &windows,
+                                                        &displays,
+                                                        &active_display,
+                                                    )
+                                                    .map(|(rect, _, _)| rect)
+                                                },
+                                            );
+                                            match matched_rect {
+                                                Some(rect) => follow_active_display_for_window(
+                                                    rect,
+                                                    &displays,
+                                                    &mut active_display,
+                                                    &shared_cap,
+                                                    &bg_act,
+                                                ),
+                                                None => (active_display.id, false),
+                                            }
+                                        }
+                                        None => (active_display.id, false),
+                                    };
+                                    Ok(json!({
+                                        "target_app": next,
+                                        "display_id": display_id,
+                                        "display_switched": display_switched,
+                                    }))
                                 }
                                 "set_display" => {
                                     let did = display_id.unwrap_or(1);
@@ -4850,6 +4901,62 @@ mod settle_sampling_tests {
         assert_eq!(
             auto_follow_display_id([100, 100, 1200, 800], &displays, 1),
             None
+        );
+    }
+
+    #[test]
+    fn set_target_auto_follow_switches_to_target_window_display_only_when_different() {
+        let displays = vec![
+            DisplayInfo {
+                id: 1,
+                width_pt: 2560.0,
+                height_pt: 1440.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            },
+            DisplayInfo {
+                id: 2,
+                width_pt: 2160.0,
+                height_pt: 3768.0,
+                scale: 1.0,
+                origin: [-4720.0, -2264.0],
+            },
+        ];
+        let active = &displays[0];
+        let settings_on_display2 = WindowSummary {
+            id: 10,
+            pid: 100,
+            exe: "SystemSettings.exe".into(),
+            title: "Einstellungen".into(),
+            rect: [-4720, -2264, 2160, 3768],
+        };
+        let (rect, display_id, display_switched) =
+            plan_set_target_auto_follow("Einstellungen", &[settings_on_display2], &displays, active)
+                .expect("target window must match");
+        assert_eq!(rect, [-4720, -2264, 2160, 3768]);
+        assert_eq!(display_id, 2);
+        assert!(display_switched, "target on Display 2 must switch capture");
+
+        let notepad_on_display1 = WindowSummary {
+            id: 11,
+            pid: 101,
+            exe: "notepad.exe".into(),
+            title: "Notes".into(),
+            rect: [100, 100, 1200, 800],
+        };
+        let (_, display_id, display_switched) = plan_set_target_auto_follow(
+            "notepad.exe",
+            &[notepad_on_display1],
+            &displays,
+            active,
+        )
+        .expect("target window must match");
+        assert_eq!(display_id, 1);
+        assert!(!display_switched, "target on active Display 1 must not switch");
+
+        assert!(
+            plan_set_target_auto_follow("missing-app", &[], &displays, active).is_none(),
+            "unmatched target must leave display untouched"
         );
     }
 
