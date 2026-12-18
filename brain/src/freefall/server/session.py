@@ -225,19 +225,38 @@ def _verify_blocked(verify_out) -> bool:
     return False
 
 
-_UI_ID_REF_RE = re.compile(r"\bui#([A-Za-z0-9_.\-]+)")
-_UI_NAME_REF_RE = re.compile(r'\bui:"((?:[^"\\]|\\.)*)"')
+def _ui_target_refs(lines) -> list[tuple[str, str]]:
+    """Extract semantic UIA targets from act lines via the shared command parser."""
+    from ..commands import Command, Target, parse_line
+
+    refs: list[tuple[str, str]] = []
+    for line in lines or []:
+        text = str(line or "")
+        if not text.strip():
+            continue
+        try:
+            parsed = parse_line(text)
+        except Exception:
+            continue
+        if not isinstance(parsed, Command):
+            continue
+        target = parsed.args.get("target")
+        if not isinstance(target, Target):
+            continue
+        if target.kind == "ui_id":
+            value = str(target.value or "").strip()
+            if value:
+                refs.append(("ui_id", value))
+        elif target.kind == "ui":
+            value = str(target.value or "").strip()
+            if value:
+                refs.append(("name", value))
+    return refs
 
 
 def _selectors_for_lines(elements, lines) -> list[dict[str, str]]:
     """Capture pre-action selector dicts for UIA targets referenced by act lines."""
-    target_refs: list[tuple[str, str]] = []
-    for line in lines or []:
-        text = str(line or "")
-        for match in _UI_ID_REF_RE.finditer(text):
-            target_refs.append(("automation_id", match.group(1).strip()))
-        for match in _UI_NAME_REF_RE.finditer(text):
-            target_refs.append(("name", match.group(1).strip()))
+    target_refs = _ui_target_refs(lines)
     if not target_refs or not elements:
         return []
     selectors: list[dict[str, str]] = []
@@ -249,14 +268,21 @@ def _selectors_for_lines(elements, lines) -> list[dict[str, str]]:
         for element in elements:
             if not isinstance(element, dict):
                 continue
-            if kind == "automation_id":
-                if str(element.get("automation_id") or "").strip() == value:
+            if kind == "ui_id":
+                candidates = (
+                    element.get("id"),
+                    element.get("automation_id"),
+                    element.get("description"),
+                )
+                if any(
+                    str(candidate or "").strip() == value for candidate in candidates
+                ):
                     matched = element
                     break
             else:
                 name = str(
-                    element.get("name")
-                    or element.get("title")
+                    element.get("title")
+                    or element.get("name")
                     or element.get("label")
                     or ""
                 ).strip()
@@ -266,16 +292,20 @@ def _selectors_for_lines(elements, lines) -> list[dict[str, str]]:
         if matched is None:
             continue
         selector: dict[str, str] = {}
-        for key in ("role",):
-            raw = str(matched.get(key) or "").strip()
-            if raw:
-                selector[key] = raw
+        role = str(matched.get("role") or "").strip()
+        if role:
+            selector["role"] = role
         name = str(
-            matched.get("name") or matched.get("title") or matched.get("label") or ""
+            matched.get("title")
+            or matched.get("name")
+            or matched.get("label")
+            or ""
         ).strip()
         if name:
             selector["name"] = name
-        aid = str(matched.get("automation_id") or "").strip()
+        aid = str(matched.get("automation_id") or matched.get("description") or "").strip()
+        if not aid:
+            aid = str(matched.get("id") or "").strip()
         if aid:
             selector["automation_id"] = aid
         if not selector:
@@ -829,6 +859,7 @@ class Session:
         pre_process_name: str = "",
         pre_window_title: str = "",
         uia_selectors: list | None = None,
+        uia_elements: list | None = None,
         post_process_name: str = "",
     ) -> None:
         """Learn clean verified multi-step act batches without affecting act."""
@@ -846,6 +877,10 @@ class Session:
             if _verify_blocked(verify_out):
                 return
             if not _act_batch_results_clean(results, len(cleaned)):
+                return
+            if uia_elements and _ui_target_refs(cleaned) and not uia_selectors:
+                # A live UIA snapshot was available but none of the batch's UIA
+                # targets resolved: fail closed instead of storing an unguarded macro.
                 return
             process_name = str(pre_process_name or "").strip()
             if not process_name:
@@ -3631,6 +3666,7 @@ class Session:
                 pre_process_name = ""
                 pre_window_title = ""
                 pre_uia_selectors: list[dict[str, str]] = []
+                pre_elements: list[dict] = []
                 if learn_batch:
                     pre_process_name = str(
                         getattr(self._epoch_tracker, "foreground_exe", "") or ""
@@ -3680,6 +3716,7 @@ class Session:
                         pre_process_name=pre_process_name,
                         pre_window_title=pre_window_title,
                         uia_selectors=pre_uia_selectors,
+                        uia_elements=pre_elements,
                         post_process_name=post_process_name,
                     )
                     if steering:
@@ -3750,6 +3787,7 @@ class Session:
                     pre_process_name=pre_process_name,
                     pre_window_title=pre_window_title,
                     uia_selectors=pre_uia_selectors,
+                    uia_elements=pre_elements,
                     post_process_name=post_process_name,
                 )
                 timings["total_ms"] = self._elapsed_ms(t_total)
@@ -4073,10 +4111,22 @@ class Session:
                         _skip_echopath_record=True,
                     )
                     results = act_res.get("results") if isinstance(act_res, dict) else act_res
-                    ok = not any(
-                        "error" in str(r).lower() or "denied" in str(r).lower()
-                        for r in (results or [])
+                    aborted = isinstance(act_res, dict) and (
+                        bool(act_res.get("aborted")) or act_res.get("ok") is False
                     )
+                    if len(lines) >= 2:
+                        steps_ok = _act_batch_results_clean(results, len(lines))
+                    else:
+                        relevant = (
+                            list(results)[-len(lines) :]
+                            if isinstance(results, (list, tuple))
+                            else []
+                        )
+                        steps_ok = len(relevant) >= len(lines) and all(
+                            _act_step_ok(item) for item in relevant
+                        )
+                    verify = act_res.get("verify") if isinstance(act_res, dict) else None
+                    ok = not aborted and steps_ok and not _verify_blocked(verify)
                     updated = store.record_outcome(macro_id, ok)
                     return {
                         "ok": ok,
@@ -4108,7 +4158,7 @@ class Session:
                         if not isinstance(element, dict):
                             continue
                         available_elements.append(element)
-                        for key in ("automation_id", "id"):
+                        for key in ("automation_id", "description", "id"):
                             value = str(element.get(key) or "").strip()
                             if value:
                                 available_ui_ids.add(value)

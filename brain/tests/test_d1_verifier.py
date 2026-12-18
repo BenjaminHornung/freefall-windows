@@ -315,6 +315,42 @@ def _frame_with_box(
     return buf.getvalue()
 
 
+def test_verify_transition_corrupt_jpeg_returns_structured_abstain():
+    async def _run():
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json={"answers": {"transition": {"PASS": 1.0}}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            verifier = D1VisualVerifier("http://127.0.0.1:8782", client=client)
+            valid = _frame_with_box()
+            for before, after in (
+                (b"not-a-jpeg", valid),
+                (valid, b"not-a-jpeg"),
+                (b"bad", b"worse"),
+            ):
+                res = await verifier.verify_transition(before, after, "Dialog appeared")
+                assert set(res) == {
+                    "verdict",
+                    "available",
+                    "probs",
+                    "ms",
+                    "changed_ratio",
+                    "changed_box",
+                }
+                assert res["verdict"] == "ABSTAIN"
+                assert res["available"] is False
+                assert res["probs"] == {}
+                assert res["changed_ratio"] == 0.0
+                assert res["changed_box"] is None
+                assert res["ms"] >= 0.0
+        assert calls == []
+
+    asyncio.run(_run())
+
+
 def test_verify_transition_pass_veto_abstain_and_offline():
     async def _run():
         before = _frame_with_box()

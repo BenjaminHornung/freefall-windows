@@ -356,6 +356,62 @@ def test_ground_probe_from_raw_rejects_malformed_fields():
     assert meta.pace_entropy is None
 
 
+def test_ground_probe_rejects_confidence_overflow_and_out_of_range():
+    for raw_conf in (2.0, -0.1, 10**400, 1.0001):
+        probe = GroundProbe.from_raw(
+            {"found": True, "x": 10, "y": 20, "confidence": raw_conf}
+        )
+        assert probe.found is False, raw_conf
+        assert (probe.x, probe.y) == (None, None)
+        assert probe.reason == "invalid_confidence"
+        assert probe.confidence == 0.0
+    for raw_conf in (0.0, 1.0):
+        probe = GroundProbe.from_raw(
+            {"found": True, "x": 10, "y": 20, "confidence": raw_conf}
+        )
+        assert probe.found is True
+        assert probe.confidence == raw_conf
+
+
+def test_cascade_rejects_out_of_range_and_overflow_confidence_from_grounders():
+    for bad_conf in (2.0, 10**400, -0.1):
+        def primary(instr: str, img: bytes, _conf=bad_conf) -> GroundProbe:
+            return GroundProbe(found=True, x=10, y=20, confidence=_conf)
+
+        cascade = GroundCascade(primary)
+        sanitized = cascade._sanitize_probe(
+            GroundProbe(found=True, x=10, y=20, confidence=bad_conf), 1000, 800
+        )
+        assert sanitized.found is False
+        assert (sanitized.x, sanitized.y) == (None, None)
+        assert sanitized.reason == "invalid_confidence"
+        res = asyncio.run(
+            cascade.ground("click OK", _jpeg_bytes(), width=1000, height=800)
+        )
+        assert res.found is False
+        assert res.stage == "refused"
+        assert res.reason == "invalid_confidence"
+
+
+def test_cascade_rejects_corrupt_jpeg_upfront_even_with_supplied_dimensions():
+    calls = 0
+
+    def primary(instr: str, img: bytes) -> dict:
+        nonlocal calls
+        calls += 1
+        return {"found": True, "x": 10, "y": 10, "confidence": 0.9}
+
+    cascade = GroundCascade(primary)
+    res = asyncio.run(
+        cascade.ground("click OK", b"not-a-jpeg", width=1000, height=800)
+    )
+    assert res.found is False
+    assert res.stage == "refused"
+    assert res.reason == "invalid_image"
+    assert res.probes == 0
+    assert calls == 0
+
+
 def test_cascade_rejects_out_of_bounds_and_non_finite_primary_coords():
     invalid_points = [
         (float("nan"), 10),

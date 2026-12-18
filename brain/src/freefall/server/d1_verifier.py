@@ -469,31 +469,32 @@ class D1VisualVerifier:
             }
 
         started = time.perf_counter()
-        crop_jpeg, dim_stats = build_dimmed_transition_crop(
-            before_jpeg,
-            after_jpeg,
-            uia_diff_lines=uia_diff_lines,
-        )
-        uri = _frame_to_data_uri(crop_jpeg, max_edge=self.max_edge)
-        payload = {
-            "state": f"Verify UI transition: {goal}",
-            "files": [uri],
-            "questions": {
-                "transition": {
-                    "type": "choice",
-                    "instructions": (
-                        f"Expected UI change: {goal}. "
-                        "Unchanged background is dimmed; changed regions are bright."
-                    ),
-                    "criteria": {
-                        "PASS": "The expected UI change clearly occurred with no blocking dialog or error.",
-                        "VETO": "The expected change clearly failed or an unexpected blocking popup or error appeared.",
-                        "ABSTAIN": "Visual and UI evidence is ambiguous or insufficient to decide.",
-                    },
-                }
-            },
-        }
+        dim_stats: dict[str, Any] = {"changed_ratio": 0.0, "changed_box": None}
         try:
+            crop_jpeg, dim_stats = build_dimmed_transition_crop(
+                before_jpeg,
+                after_jpeg,
+                uia_diff_lines=uia_diff_lines,
+            )
+            uri = _frame_to_data_uri(crop_jpeg, max_edge=self.max_edge)
+            payload = {
+                "state": f"Verify UI transition: {goal}",
+                "files": [uri],
+                "questions": {
+                    "transition": {
+                        "type": "choice",
+                        "instructions": (
+                            f"Expected UI change: {goal}. "
+                            "Unchanged background is dimmed; changed regions are bright."
+                        ),
+                        "criteria": {
+                            "PASS": "The expected UI change clearly occurred with no blocking dialog or error.",
+                            "VETO": "The expected change clearly failed or an unexpected blocking popup or error appeared.",
+                            "ABSTAIN": "Visual and UI evidence is ambiguous or insufficient to decide.",
+                        },
+                    }
+                },
+            }
             resp = await self._http().post(
                 f"{self.url}/v1/systemone",
                 json=payload,
@@ -518,8 +519,8 @@ class D1VisualVerifier:
                 "available": False,
                 "probs": {},
                 "ms": round((time.perf_counter() - started) * 1000.0, 1),
-                "changed_ratio": dim_stats["changed_ratio"],
-                "changed_box": dim_stats["changed_box"],
+                "changed_ratio": dim_stats.get("changed_ratio", 0.0),
+                "changed_box": dim_stats.get("changed_box"),
             }
 
         root = body.get("answers") if isinstance(body, dict) and isinstance(body.get("answers"), dict) else body

@@ -50,6 +50,22 @@ def _parse_coord(value: Any) -> int | None:
     return int(round(num))
 
 
+def _parse_confidence(value: Any) -> tuple[float, bool]:
+    """Return ``(confidence, invalid)`` with the valid range ``[0.0, 1.0]``."""
+    if value is None:
+        return 0.0, False
+    num = _finite_number(value)
+    if num is None:
+        return 0.0, True
+    try:
+        confidence = float(num)
+    except OverflowError:
+        return 0.0, True
+    if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+        return 0.0, True
+    return confidence, False
+
+
 def _normalize_crop_box(crop_box: Sequence[int]) -> tuple[int, int, int, int]:
     try:
         raw = tuple(crop_box)
@@ -217,6 +233,29 @@ class GroundProbe:
     @classmethod
     def from_raw(cls, raw: "GroundProbe | dict[str, Any]") -> "GroundProbe":
         if isinstance(raw, GroundProbe):
+            confidence, bad_conf = _parse_confidence(raw.confidence)
+            if bad_conf:
+                return cls(
+                    found=False,
+                    x=None,
+                    y=None,
+                    confidence=0.0,
+                    reason="invalid_confidence",
+                    pace_decision=raw.pace_decision,
+                    pace_entropy=raw.pace_entropy,
+                    model=raw.model,
+                )
+            if raw.found and (raw.x is None or raw.y is None):
+                return cls(
+                    found=False,
+                    x=None,
+                    y=None,
+                    confidence=confidence,
+                    reason=raw.reason or "invalid_coordinates",
+                    pace_decision=raw.pace_decision,
+                    pace_entropy=raw.pace_entropy,
+                    model=raw.model,
+                )
             return raw
         if not isinstance(raw, dict):
             return cls(found=False, reason="invalid_response")
@@ -243,34 +282,20 @@ class GroundProbe:
 
         x = _parse_coord(raw.get("x"))
         y = _parse_coord(raw.get("y"))
-        raw_conf = raw.get("confidence", 0.0)
-        if raw_conf is None:
-            conf_num: int | float | None = 0.0
-        else:
-            conf_num = _finite_number(raw_conf)
-        if conf_num is None:
-            confidence = 0.0
-        else:
-            try:
-                confidence = float(conf_num)
-            except OverflowError:
-                confidence = 0.0
-            if not math.isfinite(confidence):
-                confidence = 0.0
-                conf_num = None
+        confidence, bad_conf = _parse_confidence(raw.get("confidence", 0.0))
 
         found = raw_found
-        if found:
+        if bad_conf:
+            found = False
+            x = None
+            y = None
+            reason = "invalid_confidence"
+        elif found:
             if x is None or y is None:
                 found = False
                 x = None
                 y = None
                 reason = reason or "invalid_coordinates"
-            elif conf_num is None:
-                found = False
-                x = None
-                y = None
-                reason = reason or "invalid_confidence"
         return cls(
             found=found,
             x=x,
@@ -365,8 +390,8 @@ class GroundCascade:
         return 0 <= x_num < width and 0 <= y_num < height
 
     def _sanitize_probe(self, probe: GroundProbe, width: int, height: int) -> GroundProbe:
-        conf = _finite_number(probe.confidence)
-        if conf is None:
+        _, bad_conf = _parse_confidence(probe.confidence)
+        if bad_conf:
             return replace(
                 probe,
                 found=False,
@@ -446,7 +471,7 @@ class GroundCascade:
         """Run Stage 1 -> UI-Zoomer 50% crop -> optional Stage 2 escalation."""
         if width is None or height is None:
             try:
-                width, height = _image_size(image_jpeg)
+                width, height = _decodable_image_size(image_jpeg)
             except Exception:
                 return CascadeResult(
                     found=False,
@@ -472,6 +497,18 @@ class GroundCascade:
                 )
             width = int(w_num)
             height = int(h_num)
+            try:
+                _decodable_image_size(image_jpeg)
+            except Exception:
+                return CascadeResult(
+                    found=False,
+                    x=None,
+                    y=None,
+                    confidence=0.0,
+                    stage="refused",
+                    reason="invalid_image",
+                    probes=0,
+                )
 
         p1 = self._sanitize_probe(
             await _call_grounder(self.primary_grounder, instruction, image_jpeg),

@@ -733,6 +733,9 @@ def serve(
                 None, vram_cap_mb, accept_vram_risk=i_accept_vram_risk
             )
             quantize = resolve_quantize(device, quantize, budget.total_mb)
+            validate_lane_budget(
+                GROUND_LANE, resolved_ground, ground_quantize, budget.cap_mb
+            )
         except VramBudgetError as error:
             raise click.ClickException(str(error)) from error
     else:

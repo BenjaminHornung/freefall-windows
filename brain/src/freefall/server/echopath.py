@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from freefall.commands import VERB_ALIASES, Command, Rejected, _clean, parse_line
 from freefall.server.trace_export import redact_secrets
 
 LifecycleState = Literal["candidate", "verified", "quarantined"]
@@ -32,7 +33,7 @@ _RAW_COORD_ACTION_RE = re.compile(
 _EXTRA_SECRET_RE = re.compile(
     r"(?i)(?:\bBearer\s+|\bsk-[A-Za-z0-9_\-]{6,}|\bpassword\s*=)"
 )
-_LITERAL_INPUT_ACTION_RE = re.compile(r"^(?:type|clipboard)\b", re.IGNORECASE)
+_LITERAL_INPUT_VERBS: frozenset[str] = frozenset({"type", "clipboard", "write"})
 _GOAL_STOPWORDS: frozenset[str] = frozenset(
     {"a", "an", "and", "for", "in", "of", "on", "or", "please", "the", "then", "to", "with"}
 )
@@ -81,7 +82,21 @@ class WorkflowMacro:
 
 def _element_name(element: Mapping[str, Any]) -> str:
     return str(
-        element.get("name") or element.get("title") or element.get("label") or ""
+        element.get("title") or element.get("name") or element.get("label") or ""
+    ).strip()
+
+
+def _element_automation_id(element: Mapping[str, Any]) -> str:
+    """Resolve the AutomationId across live Rust AxElement and legacy shapes.
+
+    Live Rust `AxElement` carries `description` (the real UIA AutomationId) and
+    has no `automation_id` field, while older fixtures may use either.
+    """
+    return str(
+        element.get("automation_id")
+        or element.get("description")
+        or element.get("id")
+        or ""
     ).strip()
 
 
@@ -95,7 +110,7 @@ def _selector_matches(required: Mapping[str, Any], element: Mapping[str, Any]) -
         return False
     if req_name and _element_name(element) != req_name:
         return False
-    if req_aid and str(element.get("automation_id") or "").strip() != req_aid:
+    if req_aid and _element_automation_id(element).casefold() != req_aid.casefold():
         return False
     return bool(req_role or req_name or req_aid)
 
@@ -503,7 +518,29 @@ class EchoPathStore:
 
     @staticmethod
     def _is_literal_input_step(line: str) -> bool:
-        return bool(_LITERAL_INPUT_ACTION_RE.match(str(line or "").strip()))
+        raw = str(line or "").strip()
+        if not raw:
+            return False
+        try:
+            parsed = parse_line(raw)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, Command):
+            return str(parsed.verb or "").strip().lower() in _LITERAL_INPUT_VERBS
+        if isinstance(parsed, Rejected):
+            tokens = str(parsed.raw or "").strip().split(None, 1)
+            if tokens:
+                verb = tokens[0].lower()
+                return VERB_ALIASES.get(verb, verb) in _LITERAL_INPUT_VERBS
+            return False
+        # Fallback for malformed lines the parser ignores: inspect the cleaned
+        # leading verb so a prefixed or aliased literal input cannot slip past.
+        cleaned = _clean(raw)
+        match = re.match(r"([A-Za-z_]+)\b", cleaned)
+        if match:
+            verb = match.group(1).lower()
+            return VERB_ALIASES.get(verb, verb) in _LITERAL_INPUT_VERBS
+        return False
 
     @staticmethod
     def _parse_selector_tag(raw: str | Mapping[str, Any]) -> dict[str, str] | None:

@@ -201,6 +201,9 @@ def test_auto_learning_refuses_literal_type_and_clipboard_and_redacts_metadata(
     async def _run():
         for name, lines in (
             ("type_payload", ['click ui:"Editor"', 'type "hunter2"']),
+            ("write_alias_payload", ['click ui:"Editor"', 'write "hunter2"']),
+            ("prefixed_type_payload", ['click ui:"Editor"', '- type "hunter2"']),
+            ("numbered_clipboard_payload", ['click ui:"Editor"', '1. clipboard "secret"']),
             ("clipboard_payload", ['click ui:"Editor"', 'clipboard "secret clipboard"']),
         ):
             store_path = tmp_path / f"{name}.json"
@@ -226,6 +229,136 @@ def test_auto_learning_refuses_literal_type_and_clipboard_and_redacts_metadata(
             "window_title_substring", ""
         )
         assert "sk-proj-secret1234567890" not in macro.name
+
+    asyncio.run(_run())
+
+
+def test_live_rust_ax_element_description_and_title_selectors_capture_and_match(
+    tmp_path: Path,
+):
+    rust_elements = [
+        {
+            "id": "e1",
+            "role": "Edit",
+            "title": "Search",
+            "description": "SearchBox",
+            "value": "",
+            "x": 10,
+            "y": 10,
+            "w": 120,
+            "h": 24,
+        },
+        {
+            "id": "e2",
+            "role": "Button",
+            "title": "Save",
+            "description": "btnSave",
+            "value": "",
+            "x": 140,
+            "y": 10,
+            "w": 80,
+            "h": 24,
+        },
+    ]
+
+    async def _run():
+        store_path = tmp_path / "macros.json"
+        sess = _FakeSession(store_path, ui_elements=rust_elements)
+        _prepare(sess)
+        lines = ['click ui:"Search"', "click ui#e2", "click ui#btnSave"]
+
+        results = await sess.call("act", lines=lines, goal_tag="Save Invoice")
+        assert isinstance(results, list) and len(results) == 3
+        macros = sess._echopath.list_macros()
+        assert len(macros) == 1
+        macro = macros[0]
+        assert macro.preconditions.get("required_selectors") == [
+            {"role": "Edit", "name": "Search", "automation_id": "SearchBox"},
+            {"role": "Button", "name": "Save", "automation_id": "btnSave"},
+        ]
+        assert sess._echopath.match(
+            "EXCEL.EXE", "Invoices_2026.xlsx - Excel", rust_elements
+        )
+
+        macro.lifecycle = "verified"
+        macro.success_count = 2
+        sess._echopath.upsert(macro)
+        matched = sess._echopath.find_verified_match(
+            process_name="EXCEL.EXE",
+            window_title="Invoices_2026.xlsx - Excel",
+            goal="Save Invoice",
+            available_elements=rust_elements,
+        )
+        assert matched is not None and matched.macro_id == macro.macro_id
+
+    asyncio.run(_run())
+
+
+def test_auto_learning_fails_closed_when_uia_targets_match_no_live_element(
+    tmp_path: Path,
+):
+    async def _run():
+        store_path = tmp_path / "macros.json"
+        sess = _FakeSession(
+            store_path,
+            ui_elements=[
+                {"id": "e1", "role": "Button", "title": "Other", "description": "otherId"}
+            ],
+        )
+        _prepare(sess)
+        await sess.call(
+            "act",
+            lines=['click ui:"Missing"', "click ui#MissingId"],
+            goal_tag="Missing Targets",
+        )
+        assert sess._echopath.list_macros() == []
+        assert not store_path.exists()
+
+    asyncio.run(_run())
+
+
+def test_macro_replay_does_not_record_success_when_aborted_or_vetoed(tmp_path: Path):
+    async def _run():
+        scenarios = [
+            (
+                "aborted",
+                {"ok": False, "aborted": "epoch_mismatch", "results": []},
+            ),
+            (
+                "vetoed",
+                {
+                    "ok": True,
+                    "results": [
+                        {"ok": True, "line": 'click ui:"Search"'},
+                        {"ok": True, "line": "click ui#ApplyBtn"},
+                    ],
+                    "verify": {"visual_transition": {"verdict": "VETO"}},
+                },
+            ),
+        ]
+        for name, act_res in scenarios:
+            store_path = tmp_path / f"{name}.json"
+            sess = _FakeSession(store_path, ui_elements=_invoice_elements())
+            _prepare(sess)
+            macro = _verified_invoice_macro("candidate")
+            macro.success_count = 0
+            macro.failure_count = 0
+            macro.consecutive_failures = 0
+            macro = sess._echopath.upsert(macro)
+            original_call = sess._call
+
+            async def fake_call(op, _act_res=act_res, _original=original_call, **kwargs):
+                if op == "act":
+                    return _act_res
+                return await _original(op, **kwargs)
+
+            sess._call = fake_call
+            res = await sess.call("macro", subop="replay", macro_id=macro.macro_id)
+            assert res["ok"] is False, name
+            updated = sess._echopath.get(macro.macro_id)
+            assert updated is not None
+            assert updated.success_count == 0, name
+            assert updated.failure_count == 1, name
 
     asyncio.run(_run())
 
