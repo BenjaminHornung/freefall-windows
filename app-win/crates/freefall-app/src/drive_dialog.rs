@@ -8,11 +8,15 @@
 use crate::theme::{colors, paint_button_body, scale_px, scale_rect, ButtonColors, Canvas, BASE_DPI};
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
 
 /// HWND of the currently active modal pre-Drive confirmation dialog, or 0.
+///
+/// Guarded by a mutex so the owning dialog thread can clear and destroy the
+/// window while holding the lock, preventing `PostMessageW` in
+/// `close_active_dialog` from dispatching to a destroyed or recycled HWND.
 #[cfg(windows)]
-static ACTIVE_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_DIALOG_HWND: Mutex<isize> = Mutex::new(0);
 
 /// Requests the active pre-Drive confirmation dialog (if any) to close by
 /// posting `WM_CLOSE`, so a Ctrl+C shutdown can exit promptly while the modal
@@ -602,10 +606,30 @@ mod platform {
         let _ = EndPaint(hwnd, &ps);
     }
 
+    fn clear_active_dialog_hwnd(hwnd: HWND) {
+        let mut active = super::ACTIVE_DIALOG_HWND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *active == hwnd.0 as isize {
+            *active = 0;
+        }
+    }
+
+    fn publish_active_dialog_hwnd(hwnd: HWND) {
+        let mut active = super::ACTIVE_DIALOG_HWND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = hwnd.0 as isize;
+    }
+
     unsafe fn finish_dialog(hwnd: HWND, ptr: *mut DialogWindowState, approved: bool) {
         if (*ptr).decision.is_none() {
             (*ptr).decision = Some(approved);
         }
+        // Clear the published HWND before DestroyWindow (under the same mutex
+        // close_active_dialog holds across PostMessageW) so the HWND cannot be
+        // freed while a concurrent PostMessageW is targeted at it.
+        clear_active_dialog_hwnd(hwnd);
         // ReleaseCapture / DestroyWindow synchronously re-enter dialog_wnd_proc
         // (WM_CAPTURECHANGED / WM_DESTROY), so hold no `&mut` borrow across them.
         let _ = ReleaseCapture();
@@ -755,7 +779,12 @@ mod platform {
     }
 
     pub fn close_active_dialog() {
-        let raw = super::ACTIVE_DIALOG_HWND.load(super::Ordering::SeqCst);
+        // Hold the mutex across PostMessageW so the dialog thread cannot clear
+        // and DestroyWindow (freeing/recycling the HWND) mid-dispatch.
+        let active = super::ACTIVE_DIALOG_HWND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let raw = *active;
         if raw == 0 {
             return;
         }
@@ -816,7 +845,7 @@ mod platform {
             let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(hwnd);
 
-            super::ACTIVE_DIALOG_HWND.store(hwnd.0 as isize, super::Ordering::SeqCst);
+            publish_active_dialog_hwnd(hwnd);
 
             let mut msg = MSG::default();
             loop {
@@ -828,7 +857,9 @@ mod platform {
                 DispatchMessageW(&msg);
             }
 
-            super::ACTIVE_DIALOG_HWND.store(0, super::Ordering::SeqCst);
+            // Clear under the mutex BEFORE the post-loop DestroyWindow so a
+            // concurrent close_active_dialog() cannot post to a stale HWND.
+            clear_active_dialog_hwnd(hwnd);
 
             // If the message loop exited without WM_DESTROY (for example a
             // WM_QUIT posted from another source), destroy the window while
