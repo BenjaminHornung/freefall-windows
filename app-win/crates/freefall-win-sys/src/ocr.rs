@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::Result;
-use freefall_core::ocr_index::OcrIndex;
+use freefall_core::ocr_index::{scale_ocr_lines_to_space, OcrIndex};
 use freefall_core::protocol::{OcrLine, OcrWord};
 
 #[derive(Debug, Clone)]
@@ -79,6 +79,12 @@ impl OcrWorker {
 
     pub fn index(&self) -> Arc<Mutex<OcrIndex>> {
         Arc::clone(&self.index)
+    }
+
+    /// Pixel dimensions of the frame currently indexed by OCR, if any.
+    pub fn frame_size(&self) -> Option<[i32; 2]> {
+        let idx = self.index.lock().unwrap();
+        (idx.frame_size[0] > 0 && idx.frame_size[1] > 0).then_some(idx.frame_size)
     }
 
     /// Submit a full-frame or dirty-rect OCR update without blocking the capture thread.
@@ -273,6 +279,83 @@ fn with_ocr_engine<T>(
     })
 }
 
+/// Windows OCR is noticeably more accurate on downscaled frames
+/// (for example 1366x854 or 960x600) when small UI text is upscaled first.
+/// Frames below this long edge get a clean 1.5x-2x bilinear upscale for
+/// recognition, with boxes scaled back to the submitted pixel space.
+const OCR_SMALL_LONG_EDGE: u32 = 1600;
+/// Stay safely below `OcrEngine::MaxImageDimension()` (2600).
+const OCR_UPSCALE_MAX_LONG_EDGE: u32 = 2400;
+
+fn ocr_upscale_dims(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let long = width.max(height);
+    if long >= OCR_SMALL_LONG_EDGE {
+        return (width, height);
+    }
+    let factor = if long <= 1000 { 2.0 } else { 1.5 };
+    let nw = ((width as f64 * factor).round() as u32).max(width + 1);
+    let nh = ((height as f64 * factor).round() as u32).max(height + 1);
+    if nw.max(nh) > OCR_UPSCALE_MAX_LONG_EDGE {
+        return (width, height);
+    }
+    (nw, nh)
+}
+
+fn bilinear_coord(dst_idx: usize, src_len: usize, dst_len: usize) -> u64 {
+    if dst_len <= 1 || src_len <= 1 {
+        return 0;
+    }
+    let num = (2 * dst_idx as u64 + 1) * src_len as u64 * 65536;
+    let den = 2 * dst_len as u64;
+    let pos = num / den;
+    pos.saturating_sub(32768)
+        .min(((src_len as u64) - 1) << 16)
+}
+
+fn upscale_4ch_bilinear(
+    pixels: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let fy = bilinear_coord(y, sh, dh);
+        let y0 = (fy >> 16) as usize;
+        let y1 = (y0 + 1).min(sh.saturating_sub(1));
+        let ty = (fy & 0xffff) as u64;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let dst_row = y * dw * 4;
+        for x in 0..dw {
+            let fx = bilinear_coord(x, sw, dw);
+            let x0 = (fx >> 16) as usize;
+            let x1 = (x0 + 1).min(sw.saturating_sub(1));
+            let tx = (fx & 0xffff) as u64;
+            let i00 = row0 + x0 * 4;
+            let i01 = row0 + x1 * 4;
+            let i10 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+            let o = dst_row + x * 4;
+            for c in 0..4 {
+                let top = pixels[i00 + c] as u64 * (65536 - tx) + pixels[i01 + c] as u64 * tx;
+                let bottom = pixels[i10 + c] as u64 * (65536 - tx) + pixels[i11 + c] as u64 * tx;
+                let value = (top * (65536 - ty) + bottom * ty) >> 32;
+                out[o + c] = value.min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Native Windows Offline OCR via `Windows.Media.Ocr.OcrEngine`.
 #[cfg(windows)]
 pub fn recognize_pixels(
@@ -290,6 +373,24 @@ pub fn recognize_pixels(
         "invalid OCR buffer size"
     );
 
+    let (work_w, work_h) = ocr_upscale_dims(width, height);
+    let upscaled = if (work_w, work_h) != (width, height) {
+        Some(upscale_4ch_bilinear(
+            &pixels[..expected],
+            width,
+            height,
+            work_w,
+            work_h,
+        ))
+    } else {
+        None
+    };
+    let (ocr_pixels, ocr_w, ocr_h): (&[u8], u32, u32) = match upscaled.as_deref() {
+        Some(buf) => (buf, work_w, work_h),
+        None => (&pixels[..expected], width, height),
+    };
+    let ocr_expected = (ocr_w as usize) * (ocr_h as usize) * 4;
+
     let fmt = if is_bgra {
         BitmapPixelFormat::Bgra8
     } else {
@@ -297,9 +398,10 @@ pub fn recognize_pixels(
     };
     let stream = InMemoryRandomAccessStream::new()?;
     let writer = DataWriter::CreateDataWriter(&stream)?;
-    writer.WriteBytes(&pixels[..expected])?;
+    writer.WriteBytes(&ocr_pixels[..ocr_expected])?;
     let buf = writer.DetachBuffer()?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buf, fmt, width as i32, height as i32)?;
+    let bitmap =
+        SoftwareBitmap::CreateCopyFromBuffer(&buf, fmt, ocr_w as i32, ocr_h as i32)?;
 
     let result = with_ocr_engine(|engine| Ok(engine.RecognizeAsync(&bitmap)?.get()?))?;
     let win_lines = result.Lines()?;
@@ -348,6 +450,9 @@ pub fn recognize_pixels(
             });
         }
     }
+    if (ocr_w, ocr_h) != (width, height) {
+        out = scale_ocr_lines_to_space(out, ocr_w, ocr_h, width, height);
+    }
     Ok(out)
 }
 
@@ -359,4 +464,28 @@ pub fn recognize_pixels(
     _is_bgra: bool,
 ) -> Result<Vec<OcrLine>> {
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_upscales_only_small_frames_within_engine_limit() {
+        assert_eq!(ocr_upscale_dims(1366, 854), (2049, 1281));
+        assert_eq!(ocr_upscale_dims(960, 600), (1920, 1200));
+        assert_eq!(ocr_upscale_dims(1920, 1200), (1920, 1200));
+        assert_eq!(ocr_upscale_dims(2560, 1440), (2560, 1440));
+        assert_eq!(ocr_upscale_dims(0, 0), (0, 0));
+    }
+
+    #[test]
+    fn bilinear_upscale_preserves_solid_color_and_dimensions() {
+        let src = vec![17u8, 34, 51, 255].repeat(4);
+        let out = upscale_4ch_bilinear(&src, 2, 2, 4, 4);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        for px in out.chunks_exact(4) {
+            assert_eq!(px, [17u8, 34, 51, 255]);
+        }
+    }
 }

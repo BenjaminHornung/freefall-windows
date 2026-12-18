@@ -501,6 +501,69 @@ pub fn launch_app_with_options(
     }
 }
 
+/// Windows can take 10-40 ms to switch foreground across processes (Firefox,
+/// Electron), so a single `GetForegroundWindow()` check right after
+/// `SetForegroundWindow` reports false too early.
+const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(60);
+const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+fn wait_for_condition(
+    mut done: impl FnMut() -> bool,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        std::thread::sleep(poll_interval.min(timeout.saturating_sub(elapsed)));
+    }
+}
+
+fn foreground_matches_target(target: usize, fg: usize, fg_root: usize) -> bool {
+    target != 0 && (fg == target || fg_root == target)
+}
+
+#[cfg(windows)]
+pub fn is_hwnd_foreground(hwnd_raw: usize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        foreground_matches_target(hwnd_raw, fg.0 as usize, root.0 as usize)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_hwnd_foreground(_hwnd_raw: usize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn wait_for_foreground(target_raw: usize, timeout: Duration) -> bool {
+    wait_for_condition(
+        || is_hwnd_foreground(target_raw),
+        timeout,
+        FOREGROUND_POLL_INTERVAL,
+    )
+}
+
+#[cfg(not(windows))]
+fn wait_for_foreground(_target_raw: usize, _timeout: Duration) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
     use windows::Win32::Foundation::HWND;
@@ -510,10 +573,10 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
         KEYEVENTF_KEYUP, VK_MENU,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetForegroundWindow,
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
         GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow, SetWindowPos,
-        ShowWindow, ASFW_ANY, GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_RESTORE,
+        ShowWindow, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     };
 
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
@@ -521,18 +584,17 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
         if !IsWindow(hwnd).as_bool() {
             return false;
         }
-        let is_fg = |target: HWND| -> bool {
-            let fg = GetForegroundWindow();
-            fg == target || (!fg.0.is_null() && GetAncestor(fg, GA_ROOT) == target)
-        };
 
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        if is_fg(hwnd) {
+        if wait_for_foreground(hwnd_raw, FOREGROUND_SETTLE_TIMEOUT) {
+            invalidate_visible_windows_cache();
             return true;
         }
 
@@ -580,7 +642,8 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
         if attached_fg {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
-        if is_fg(hwnd) {
+        if wait_for_foreground(hwnd_raw, FOREGROUND_SETTLE_TIMEOUT) {
+            invalidate_visible_windows_cache();
             return true;
         }
 
@@ -615,7 +678,11 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
         let _ = SendInput(&inputs, core::mem::size_of::<INPUT>() as i32);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        is_fg(hwnd)
+        let focused = wait_for_foreground(hwnd_raw, FOREGROUND_SETTLE_TIMEOUT);
+        if focused {
+            invalidate_visible_windows_cache();
+        }
+        focused
     }
 }
 
@@ -631,7 +698,11 @@ pub fn focus_window(target: &str) -> Result<WindowSummary> {
         .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
     #[cfg(windows)]
     {
-        if !bring_hwnd_to_foreground(win.id as usize) {
+        let focused = bring_hwnd_to_foreground(win.id as usize);
+        // The next observe/UIA query must see the new foreground window, not
+        // a cached list with the previous app still marked focused.
+        invalidate_visible_windows_cache();
+        if !focused {
             anyhow::bail!(
                 "failed to bring window {:?} (hwnd={}) to foreground; another window holds foreground lock",
                 win.title,
@@ -921,6 +992,44 @@ mod tests {
         assert_eq!(match_target_window(&wins, "Paint").unwrap().id, 2);
         assert_eq!(match_target_window(&wins, "mspaint").unwrap().id, 2);
     }
+
+    #[test]
+    fn foreground_matches_direct_or_root_foreground_hwnd() {
+        assert!(foreground_matches_target(100, 100, 100));
+        // GetForegroundWindow can return a child/popup; GA_ROOT resolves the app window.
+        assert!(foreground_matches_target(100, 200, 100));
+        assert!(!foreground_matches_target(100, 200, 300));
+        assert!(!foreground_matches_target(0, 0, 0));
+    }
+
+    #[test]
+    fn wait_for_condition_polls_until_ready_and_is_time_bounded() {
+        let mut attempts = 0;
+        assert!(wait_for_condition(
+            || {
+                attempts += 1;
+                attempts >= 3
+            },
+            Duration::from_millis(200),
+            Duration::from_millis(2),
+        ));
+        assert_eq!(attempts, 3, "must stop polling as soon as the condition is true");
+
+        let started = Instant::now();
+        let mut failed_attempts = 0;
+        assert!(!wait_for_condition(
+            || {
+                failed_attempts += 1;
+                false
+            },
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+        ));
+        assert!(failed_attempts >= 2, "must poll repeatedly before giving up");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(20), "must wait for foreground settle");
+        assert!(elapsed < Duration::from_millis(1000), "wait must remain bounded");
+    }
 }
 
 #[cfg(test)]
@@ -992,6 +1101,35 @@ mod window_cache_tests {
             .expect("after invalidation");
         assert_eq!(calls, 2);
         assert_eq!(list[0].id, 2);
+    }
+
+    #[test]
+    fn focus_invalidation_clears_cached_foreground_state_immediately() {
+        let ttl = Duration::from_millis(VISIBLE_WINDOWS_TTL_MS);
+        let start = Instant::now();
+        let mut cache = VisibleWindowCache::new();
+        let mut calls = 0;
+
+        // A cached observe still lists explorer.exe as the foreground window.
+        let before = cache
+            .get_or_enumerate_at(start, ttl, || {
+                calls += 1;
+                Ok(vec![window(1)])
+            })
+            .expect("before focus");
+        assert_eq!(before[0].id, 1);
+
+        // focus_window invalidates after activation: the very next read inside the
+        // TTL must enumerate fresh windows instead of returning the stale list.
+        cache.invalidate();
+        let after = cache
+            .get_or_enumerate_at(start + Duration::from_millis(5), ttl, || {
+                calls += 1;
+                Ok(vec![window(2)])
+            })
+            .expect("after focus");
+        assert_eq!(calls, 2);
+        assert_eq!(after[0].id, 2);
     }
 
     #[test]

@@ -81,6 +81,71 @@ pub fn match_word_span(line: &OcrLine, needle: &str) -> Option<(usize, usize, [i
     None
 }
 
+/// Scales an `[x, y, w, h]` rectangle from a `src_w x src_h` frame into a
+/// `dst_w x dst_h` frame. Identity when either frame is empty or dimensions match.
+pub fn scale_ocr_rect_to_space(
+    rect: [i32; 4],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> [i32; 4] {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || (src_w, src_h) == (dst_w, dst_h) {
+        return rect;
+    }
+    let sx = dst_w as f64 / src_w as f64;
+    let sy = dst_h as f64 / src_h as f64;
+    let [x, y, w, h] = rect;
+    let x1 = (x as f64 * sx).floor() as i32;
+    let y1 = (y as f64 * sy).floor() as i32;
+    let x2 = (x.saturating_add(w) as f64 * sx).ceil() as i32;
+    let y2 = (y.saturating_add(h) as f64 * sy).ceil() as i32;
+    [x1, y1, (x2 - x1).max(1), (y2 - y1).max(1)]
+}
+
+/// Scales OCR line and per-word boxes from `src_w x src_h` into `dst_w x dst_h`.
+/// Both dimensions are treated as the same coordinate space, so callers can
+/// submit native-resolution frames to OCR and return boxes in the downscaled
+/// frame Brain clicks against.
+pub fn scale_ocr_lines_to_space(
+    mut lines: Vec<OcrLine>,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<OcrLine> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || (src_w, src_h) == (dst_w, dst_h) {
+        return lines;
+    }
+    for line in &mut lines {
+        let [x, y, w, h] = scale_ocr_rect_to_space(
+            [line.x, line.y, line.w, line.h],
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+        );
+        line.x = x;
+        line.y = y;
+        line.w = w;
+        line.h = h;
+        for word in &mut line.words {
+            let [wx, wy, ww, wh] = scale_ocr_rect_to_space(
+                [word.x, word.y, word.w, word.h],
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+            );
+            word.x = wx;
+            word.y = wy;
+            word.w = ww;
+            word.h = wh;
+        }
+    }
+    lines
+}
+
 /// A word-aware match inside an indexed OCR line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrWordHit {
@@ -455,5 +520,96 @@ mod tests {
 
         let all_punct = ocr_tokens("„Datei“ ‚x‘ ¿y? ¡z! • · ‹a› «b» — – …");
         assert_eq!(all_punct, vec!["datei", "x", "y", "z", "a", "b"]);
+    }
+
+    #[test]
+    fn scale_ocr_lines_scales_line_and_word_boxes_from_native_to_output_space() {
+        use crate::protocol::OcrWord;
+
+        let lines = vec![OcrLine {
+            text: "File Edit View".into(),
+            x: 100,
+            y: 200,
+            w: 400,
+            h: 60,
+            words: vec![
+                OcrWord {
+                    text: "File".into(),
+                    x: 100,
+                    y: 200,
+                    w: 120,
+                    h: 40,
+                },
+                OcrWord {
+                    text: "Edit".into(),
+                    x: 240,
+                    y: 200,
+                    w: 160,
+                    h: 40,
+                },
+            ],
+        }];
+
+        let scaled = scale_ocr_lines_to_space(lines, 1920, 1200, 1366, 854);
+        assert_eq!(scaled.len(), 1);
+        assert_eq!(
+            [scaled[0].x, scaled[0].y, scaled[0].w, scaled[0].h],
+            [71, 142, 285, 44],
+            "line box must scale from 1920x1200 into 1366x854"
+        );
+        assert_eq!(scaled[0].words.len(), 2);
+        assert_eq!(
+            [
+                scaled[0].words[0].x,
+                scaled[0].words[0].y,
+                scaled[0].words[0].w,
+                scaled[0].words[0].h
+            ],
+            [71, 142, 86, 29],
+            "first word box must scale with the line"
+        );
+        assert_eq!(
+            [
+                scaled[0].words[1].x,
+                scaled[0].words[1].y,
+                scaled[0].words[1].w,
+                scaled[0].words[1].h
+            ],
+            [170, 142, 115, 29],
+            "second word box must scale with the line"
+        );
+    }
+
+    #[test]
+    fn scale_ocr_lines_is_identity_when_dimensions_match() {
+        use crate::protocol::OcrWord;
+
+        let lines = vec![OcrLine {
+            text: "Firefox".into(),
+            x: 10,
+            y: 20,
+            w: 90,
+            h: 24,
+            words: vec![OcrWord {
+                text: "Firefox".into(),
+                x: 10,
+                y: 20,
+                w: 90,
+                h: 24,
+            }],
+        }];
+        assert_eq!(
+            scale_ocr_lines_to_space(lines.clone(), 1366, 854, 1366, 854),
+            lines
+        );
+    }
+
+    #[test]
+    fn scale_ocr_lines_handles_inverse_rect_scaling() {
+        // A Brain query rect in output space maps back to native OCR space.
+        assert_eq!(
+            scale_ocr_rect_to_space([71, 142, 285, 44], 1366, 854, 1920, 1200),
+            [99, 199, 402, 63]
+        );
     }
 }
