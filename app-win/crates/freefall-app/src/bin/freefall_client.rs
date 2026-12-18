@@ -1,7 +1,7 @@
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -408,16 +408,29 @@ fn classify_reconnect_error(err: &anyhow::Error) -> ReconnectErrorKind {
     }
 }
 
-fn reconnect_should_reset_backoff(was_connected: bool, session_duration: Duration) -> bool {
-    was_connected && session_duration >= Duration::from_secs(RECONNECT_STABLE_SESSION_SECS)
+fn reconnect_should_reset_backoff(connected_elapsed: Option<Duration>) -> bool {
+    matches!(
+        connected_elapsed,
+        Some(elapsed) if elapsed >= Duration::from_secs(RECONNECT_STABLE_SESSION_SECS)
+    )
+}
+
+/// Measures how long the current session has been *connected* (since the
+/// `UiBridgeEvent::Connected` event), or `None` if it never connected.
+fn connected_uptime(connected_at: &Mutex<Option<Instant>>) -> Option<Duration> {
+    connected_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .map(|connected_at| connected_at.elapsed())
 }
 
 /// Pure exponential-backoff state machine for automatic reconnect.
 ///
 /// The first consecutive failure waits `base_ms`; each later failure doubles
-/// the delay until it is capped at `max_ms`. A healthy connection (successful
-/// handshake) calls [`reset`](Self::reset) so the next failure starts at
-/// `base_ms` again.
+/// the delay until it is capped at `max_ms`. A healthy connection that stayed
+/// connected for the stability window calls [`reset`](Self::reset) so the next
+/// failure starts at `base_ms` again. `base_ms` is clamped to `max_ms` so a
+/// user-supplied cap below the default base is always honored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReconnectBackoff {
     base_ms: u64,
@@ -427,10 +440,11 @@ struct ReconnectBackoff {
 
 impl ReconnectBackoff {
     fn new(base_ms: u64, max_ms: u64) -> Self {
-        let base_ms = base_ms.max(1);
+        let max_ms = max_ms.max(1);
+        let base_ms = base_ms.max(1).min(max_ms);
         Self {
             base_ms,
-            max_ms: max_ms.max(base_ms),
+            max_ms,
             current_ms: base_ms,
         }
     }
@@ -656,7 +670,7 @@ fn spawn_ui_logger(
     overlay: Option<OverlayManager>,
     mut ui_rx: mpsc::UnboundedReceiver<UiBridgeEvent>,
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
-    connected: Arc<AtomicBool>,
+    connected_at: Arc<Mutex<Option<Instant>>>,
 ) -> tokio::task::JoinHandle<Option<OverlayManager>> {
     let drive_consent = cli_cfg.drive_consent;
     let prompt_before_drive = cli_cfg.drive_prompt_enabled();
@@ -681,7 +695,10 @@ fn spawn_ui_logger(
         while let Some(ev) = ui_rx.recv().await {
             match ev {
                 UiBridgeEvent::Connected { session_id, provider } => {
-                    connected.store(true, Ordering::SeqCst);
+                    *connected_at
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Instant::now());
                     if let Some(ov) = overlay.as_ref() {
                         ov.set_status("Listening", OverlayBuddyState::Listening);
                     }
@@ -785,7 +802,7 @@ fn spawn_ui_logger(
 async fn run_one_session(
     cli_cfg: &ConnectCliConfig,
     overlay: Option<OverlayManager>,
-    connected: Arc<AtomicBool>,
+    connected_at: Arc<Mutex<Option<Instant>>>,
 ) -> (Option<OverlayManager>, Result<()>) {
     let drive_opts = SessionDriveOptions {
         prompt_before_drive: cli_cfg.drive_prompt_enabled(),
@@ -794,7 +811,7 @@ async fn run_one_session(
     let cfg = session_run_config(cli_cfg);
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let logger = spawn_ui_logger(cli_cfg, overlay, ui_rx, cmd_tx, connected);
+    let logger = spawn_ui_logger(cli_cfg, overlay, ui_rx, cmd_tx, connected_at);
     let session_res = run_client_session_with_drive_options(cfg, drive_opts, ui_tx, cmd_rx).await;
     let overlay = logger.await.unwrap_or(None);
     (overlay, session_res)
@@ -802,8 +819,8 @@ async fn run_one_session(
 
 async fn run_connect_once(cli_cfg: &ConnectCliConfig) -> Result<()> {
     let overlay = create_drive_overlay(cli_cfg);
-    let connected = Arc::new(AtomicBool::new(false));
-    let (overlay, session_res) = run_one_session(cli_cfg, overlay, connected).await;
+    let connected_at = Arc::new(Mutex::new(None));
+    let (overlay, session_res) = run_one_session(cli_cfg, overlay, connected_at).await;
     drop(overlay);
     session_res
 }
@@ -831,9 +848,8 @@ async fn run_connect_reconnecting(cli_cfg: &ConnectCliConfig) -> Result<()> {
             return Ok(());
         }
 
-        let connected = Arc::new(AtomicBool::new(false));
-        let session_started = Instant::now();
-        let session = run_one_session(cli_cfg, overlay.take(), Arc::clone(&connected));
+        let connected_at = Arc::new(Mutex::new(None));
+        let session = run_one_session(cli_cfg, overlay.take(), Arc::clone(&connected_at));
         tokio::pin!(session);
         let outcome = loop {
             tokio::select! {
@@ -874,10 +890,7 @@ async fn run_connect_reconnecting(cli_cfg: &ConnectCliConfig) -> Result<()> {
             }
         }
 
-        if reconnect_should_reset_backoff(
-            connected.load(Ordering::SeqCst),
-            session_started.elapsed(),
-        ) {
+        if reconnect_should_reset_backoff(connected_uptime(&connected_at)) {
             backoff.reset();
             failure_count = 0;
         }
@@ -1091,17 +1104,17 @@ mod tests {
     #[test]
     fn reconnect_backoff_resets_only_after_a_stable_connected_session() {
         assert_eq!(RECONNECT_STABLE_SESSION_SECS, 5);
-        assert!(!reconnect_should_reset_backoff(false, Duration::from_secs(60)));
-        assert!(!reconnect_should_reset_backoff(true, Duration::from_millis(10)));
-        assert!(!reconnect_should_reset_backoff(true, Duration::from_secs(4)));
-        assert!(reconnect_should_reset_backoff(true, Duration::from_secs(5)));
+        assert!(!reconnect_should_reset_backoff(None));
+        assert!(!reconnect_should_reset_backoff(Some(Duration::from_millis(10))));
+        assert!(!reconnect_should_reset_backoff(Some(Duration::from_secs(4))));
+        assert!(reconnect_should_reset_backoff(Some(Duration::from_secs(5))));
 
         // Flapping connect-then-drop must keep growing the backoff.
         let mut backoff =
             ReconnectBackoff::new(DEFAULT_RECONNECT_BASE_MS, DEFAULT_RECONNECT_MAX_DELAY_MS);
         let mut failure_count = 0u64;
         for _ in 0..3 {
-            if reconnect_should_reset_backoff(true, Duration::from_millis(5)) {
+            if reconnect_should_reset_backoff(Some(Duration::from_millis(5))) {
                 backoff.reset();
                 failure_count = 0;
             }
@@ -1112,15 +1125,63 @@ mod tests {
         assert_eq!(backoff.current_ms, 4_000);
 
         // A session that stayed healthy for the stability window resets the state.
-        if reconnect_should_reset_backoff(
-            true,
-            Duration::from_secs(RECONNECT_STABLE_SESSION_SECS),
-        ) {
+        if reconnect_should_reset_backoff(Some(Duration::from_secs(
+            RECONNECT_STABLE_SESSION_SECS,
+        ))) {
             backoff.reset();
             failure_count = 0;
         }
         assert_eq!(failure_count, 0);
         assert_eq!(backoff.current_ms, DEFAULT_RECONNECT_BASE_MS);
+    }
+
+    #[test]
+    fn reconnect_stability_measures_connected_uptime_not_total_attempt_duration() {
+        // A slow handshake can take a long time before `Connected`; once
+        // connected for only <5s the backoff must not reset.
+        let attempt_started = Instant::now() - Duration::from_secs(120);
+        assert!(attempt_started.elapsed() >= Duration::from_secs(120));
+        let recently_connected = Mutex::new(Some(Instant::now()));
+        let connected_elapsed = connected_uptime(&recently_connected);
+        assert!(connected_elapsed.is_some_and(|d| d < Duration::from_secs(5)));
+        assert!(!reconnect_should_reset_backoff(connected_elapsed));
+
+        // Never reaching Connected also never resets.
+        assert!(!reconnect_should_reset_backoff(connected_uptime(&Mutex::new(
+            None
+        ))));
+
+        // Genuine connected uptime of >=5s resets.
+        let stable_connection = Mutex::new(Some(Instant::now() - Duration::from_secs(5)));
+        let stable_elapsed = connected_uptime(&stable_connection);
+        assert!(stable_elapsed.is_some_and(|d| d >= Duration::from_secs(5)));
+        assert!(reconnect_should_reset_backoff(stable_elapsed));
+    }
+
+    #[test]
+    fn reconnect_backoff_honors_max_delay_below_default_base() {
+        let mut backoff = ReconnectBackoff::new(DEFAULT_RECONNECT_BASE_MS, 100);
+        assert_eq!(backoff.base_ms, 100);
+        assert_eq!(backoff.max_ms, 100);
+        for _ in 0..6 {
+            let delay = backoff.register_failure();
+            assert!(
+                delay <= Duration::from_millis(100),
+                "delay {delay:?} exceeded --reconnect-max-delay-ms 100"
+            );
+        }
+        assert_eq!(backoff.register_failure(), Duration::from_millis(100));
+        backoff.reset();
+        assert_eq!(backoff.current_ms, 100);
+        assert_eq!(backoff.register_failure(), Duration::from_millis(100));
+
+        // CLI accepts a cap below the default base; 0 remains rejected.
+        let cfg = parse_connect_args(
+            &to_args(&["--reconnect", "--reconnect-max-delay-ms", "100"]),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(cfg.reconnect_max_delay_ms, 100);
     }
 
     #[test]

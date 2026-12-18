@@ -1,8 +1,27 @@
 use crate::protocol::OcrLine;
 
 fn is_trim_punctuation(c: char) -> bool {
+    // ASCII punctuation plus common Unicode punctuation (Spanish marks, German
+    // and French quotes, bullets, dashes, ellipses, fullwidth/CJK brackets).
+    // Combining marks (`Mn`, e.g. U+0301) are intentionally excluded so
+    // decomposed diacritics like `e\u{0301}` are preserved.
     c.is_ascii_punctuation()
-        || matches!(c, '“' | '”' | '‘' | '’' | '«' | '»' | '—' | '–' | '…')
+        || matches!(
+            c,
+            '¡'
+                | '¿'
+                | '«'
+                | '»'
+                | '·'
+                | '\u{2010}'..='\u{2027}'
+                | '\u{2030}'..='\u{205E}'
+                | '\u{3001}'..='\u{3003}'
+                | '\u{3008}'..='\u{301F}'
+                | '\u{FF01}'..='\u{FF0F}'
+                | '\u{FF1A}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF65}'
+        )
 }
 
 fn ocr_tokens(text: &str) -> Vec<String> {
@@ -368,5 +387,73 @@ mod tests {
         );
         // Missing words do not match.
         assert_eq!(match_word_span(&line, "Apply Menu"), None);
+    }
+
+    #[test]
+    fn ocr_word_matching_trims_unicode_punctuation_and_preserves_combining_marks() {
+        use crate::protocol::OcrWord;
+
+        let line = OcrLine {
+            text: "„Datei“ ¿Seguro? ¡Hola! • · ‹x› «y» — – …".into(),
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 20,
+            words: vec![
+                OcrWord {
+                    text: "„Datei“".into(),
+                    x: 0,
+                    y: 0,
+                    w: 60,
+                    h: 20,
+                },
+                OcrWord {
+                    text: "¿Seguro?".into(),
+                    x: 70,
+                    y: 0,
+                    w: 60,
+                    h: 20,
+                },
+                OcrWord {
+                    text: "¡Hola!".into(),
+                    x: 140,
+                    y: 0,
+                    w: 50,
+                    h: 20,
+                },
+                OcrWord {
+                    text: "•E\u{0301}lan·".into(),
+                    x: 200,
+                    y: 0,
+                    w: 60,
+                    h: 20,
+                },
+            ],
+        };
+
+        assert_eq!(match_word_span(&line, "datei"), Some((0, 1, [0, 0, 60, 20])));
+        assert_eq!(
+            match_word_span(&line, "¿Seguro?"),
+            Some((1, 2, [70, 0, 60, 20]))
+        );
+        assert_eq!(match_word_span(&line, "Seguro"), Some((1, 2, [70, 0, 60, 20])));
+        assert_eq!(
+            match_word_span(&line, "¡Hola!"),
+            Some((2, 3, [140, 0, 50, 20]))
+        );
+        assert_eq!(match_word_span(&line, "Hola"), Some((2, 3, [140, 0, 50, 20])));
+        // Bullets/punctuation around a decomposed combining acute (U+0301) are
+        // trimmed while the combining mark itself survives.
+        assert_eq!(
+            match_word_span(&line, "e\u{0301}lan"),
+            Some((3, 4, [200, 0, 60, 20]))
+        );
+        assert_eq!(
+            match_word_span(&line, "•e\u{0301}lan·"),
+            Some((3, 4, [200, 0, 60, 20]))
+        );
+
+        let all_punct = ocr_tokens("„Datei“ ‚x‘ ¿y? ¡z! • · ‹a› «b» — – …");
+        assert_eq!(all_punct, vec!["datei", "x", "y", "z", "a", "b"]);
     }
 }
