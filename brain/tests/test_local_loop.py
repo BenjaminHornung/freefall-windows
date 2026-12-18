@@ -848,3 +848,241 @@ def test_compact_a11y_for_planner_preserves_ids_trims_titles_and_bounds_tree() -
         assert line.startswith("button#e")
         assert line.endswith("]")
 
+
+def test_local_loop_fast_router_tier1_zero_llm_and_done_visual_guard() -> None:
+    async def _run() -> None:
+        snap = LoopUiSnapshot(
+            ui_epoch=4,
+            active_window="Desktop",
+            a11y_tree="button#e1 'System'",
+            a11y_digest="d4",
+        )
+        plan_calls = 0
+        act_calls: list[dict] = []
+        visual_calls: list[str] = []
+        visual_ok = True
+
+        async def plan_fn(**_kwargs) -> MicroPlanResult:
+            nonlocal plan_calls
+            plan_calls += 1
+            return MicroPlanResult(action="batch", lines=["click ui#e1"], confidence=0.9)
+
+        async def act_fn(
+            *, lines: list[str], base_epoch: int, verify_inline: bool, return_frame: bool
+        ):
+            act_calls.append(
+                {
+                    "lines": lines,
+                    "base_epoch": base_epoch,
+                    "verify_inline": verify_inline,
+                    "return_frame": return_frame,
+                }
+            )
+            return [f"{line} (ok)" for line in lines]
+
+        async def verify_visual_fn(assertion: str) -> dict:
+            visual_calls.append(assertion)
+            return {
+                "ok": visual_ok,
+                "verdict": "PASS" if visual_ok else "FAIL",
+                "available": True,
+            }
+
+        res = await run_local_microplanner_loop(
+            None,
+            "scroll down 600",
+            max_steps=4,
+            done_visual="content scrolled into view",
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            act_fn=act_fn,
+            verify_visual_fn=verify_visual_fn,
+        )
+        assert res["ok"] is True
+        assert res["status"] == "done"
+        assert res["action"] == "done"
+        assert res["via"] == "fast_router"
+        assert res["llm_calls"] == 0
+        assert res["steps_executed"] == 1
+        assert res["done_verified"] is True
+        assert plan_calls == 0
+        assert len(act_calls) == 1
+        assert act_calls[0]["lines"] == ["scroll down 600"]
+        assert res["steps"][0]["action"] == "fast_route"
+        assert res["steps"][0]["via"] == "fast_router"
+        assert res["steps"][0]["lines"] == ["scroll down 600"]
+        assert visual_calls == ["content scrolled into view"]
+
+        # Never claim done_verified=True when done_visual fails.
+        visual_ok = False
+        visual_calls.clear()
+        failed = await run_local_microplanner_loop(
+            None,
+            "scroll down 600",
+            max_steps=4,
+            done_visual="content scrolled into view",
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            act_fn=act_fn,
+            verify_visual_fn=verify_visual_fn,
+        )
+        assert failed["status"] == "escalated"
+        assert failed["action"] == "escalate_cloud"
+        assert failed["via"] == "fast_router"
+        assert failed["llm_calls"] == 0
+        assert failed["steps_executed"] == 1
+        assert failed["done_verified"] is False
+        assert failed["reason"] == "done_visual_unverified"
+        assert failed["steps"][0]["done_check"]["ok"] is False
+        assert visual_calls == ["content scrolled into view"]
+        assert plan_calls == 0
+
+    asyncio.run(_run())
+
+
+def test_local_loop_fast_router_click_uses_unique_session_element() -> None:
+    class _ElementSession:
+        def __init__(self) -> None:
+            self.ax_queries = 0
+
+        async def _cached_ax_elements(self) -> list[dict]:
+            return []
+
+        async def ax_query(self, fresh: bool = False) -> list[dict]:
+            self.ax_queries += 1
+            return [
+                {"id": "e5", "title": "System", "role": "Button", "enabled": True},
+                {"id": "e6", "title": "Bluetooth & devices", "role": "Button"},
+            ]
+
+    async def _run() -> None:
+        sess = _ElementSession()
+        snap = LoopUiSnapshot(
+            ui_epoch=2,
+            active_window="Settings",
+            a11y_tree="button#e5 'System'",
+            a11y_digest="d2",
+        )
+        acts: list[list[str]] = []
+
+        async def act_fn(*, lines: list[str], **_kwargs):
+            acts.append(lines)
+            return {"results": [f"{line} (ok)" for line in lines]}
+
+        async def plan_fn(**_kwargs):
+            raise AssertionError("fast router click must not call the micro-planner")
+
+        res = await run_local_microplanner_loop(
+            sess,
+            "click System",
+            max_steps=3,
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            plan_fn=plan_fn,
+            act_fn=act_fn,
+        )
+        assert res["status"] == "done"
+        assert res["via"] == "fast_router"
+        assert res["llm_calls"] == 0
+        assert res["steps_executed"] == 1
+        assert res["done_verified"] is True
+        assert acts == [["click ui#e5"]]
+        assert sess.ax_queries == 1
+
+    asyncio.run(_run())
+
+
+def test_local_loop_smart_verify_skips_inline_verify_on_uia_progress_and_re_enables_on_stagnation() -> None:
+    async def _run() -> None:
+        snapshots = [
+            LoopUiSnapshot(
+                ui_epoch=i,
+                active_window=f"Wizard Step {i}",
+                a11y_tree=f"button#e{i} 'Next'",
+                a11y_digest=f"digest-{i}",
+            )
+            for i in range(1, 4)
+        ]
+        snap_idx = 0
+
+        async def advancing_state(*, fresh: bool = True) -> LoopUiSnapshot:
+            nonlocal snap_idx
+            snap = snapshots[min(snap_idx, len(snapshots) - 1)]
+            snap_idx += 1
+            return snap
+
+        async def plan_fn(*, ui_epoch: int, **_kwargs) -> MicroPlanResult:
+            return MicroPlanResult(
+                action="batch", lines=[f"click ui#e{ui_epoch}"], confidence=0.9
+            )
+
+        progress_acts: list[bool] = []
+
+        async def progress_act(*, lines: list[str], verify_inline: bool, **_kwargs):
+            progress_acts.append(verify_inline)
+            return [f"{lines[0]} (ok)"]
+
+        progressed = await run_local_microplanner_loop(
+            None,
+            "Advance two wizard pages",
+            max_steps=2,
+            smart_verify=True,
+            read_state=advancing_state,
+            plan_fn=plan_fn,
+            act_fn=progress_act,
+        )
+        assert progressed["status"] == "completed_steps"
+        assert progressed["steps_executed"] == 2
+        assert progress_acts == [False, False]
+        assert progressed["verify_skipped_uia_progressed"] == 2
+        assert all(step["smart_verify_skipped"] for step in progressed["steps"])
+        assert all(step["uia_progressed"] for step in progressed["steps"])
+
+        # Stagnating UIA: first step skips inline verify, detects no progress,
+        # then the next step must re-enable inline verify (and CANDID still blocks).
+        frozen = LoopUiSnapshot(
+            ui_epoch=1,
+            active_window="Frozen App",
+            a11y_tree="button#e1 'Apply'",
+            a11y_digest="static",
+        )
+        stagnating_acts: list[bool] = []
+
+        async def stagnating_act(*, lines: list[str], verify_inline: bool, **_kwargs):
+            stagnating_acts.append(verify_inline)
+            return [f"{lines[0]} (ok)"]
+
+        stagnant = await run_local_microplanner_loop(
+            None,
+            "Click Apply twice",
+            max_steps=2,
+            stagnation_limit=3,
+            smart_verify=True,
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=frozen),
+            plan_fn=plan_fn,
+            act_fn=stagnating_act,
+        )
+        assert stagnant["status"] == "completed_steps"
+        assert stagnant["steps_executed"] == 2
+        assert stagnating_acts == [False, True]
+        assert stagnant["verify_skipped_uia_progressed"] == 0
+        assert stagnant["steps"][0].get("smart_verify_re_enabled") is True
+
+        # CANDID stagnation still blocks repeated no-ops with smart_verify on.
+        stagnating_acts.clear()
+        blocked = await run_local_microplanner_loop(
+            None,
+            "Click Apply twice",
+            max_steps=3,
+            stagnation_limit=2,
+            smart_verify=True,
+            read_state=lambda *, fresh=True: asyncio.sleep(0, result=frozen),
+            plan_fn=plan_fn,
+            act_fn=stagnating_act,
+        )
+        assert blocked["status"] == "stagnated"
+        assert blocked["reason"] == "candid_stagnation"
+        assert blocked["steps_executed"] == 2
+        assert stagnating_acts == [False, True]
+
+    asyncio.run(_run())
+

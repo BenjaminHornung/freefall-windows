@@ -297,6 +297,34 @@ def _match_ui_detailed(
     return None, "not_found", f"no UIA element matches {needle!r}"
 
 
+def smart_uia_action_for_element(el: dict) -> str:
+    """Pick the native UIA pattern action for a click on one matched element.
+
+    Pure and deterministic so both the dispatcher and offline planners share
+    one policy: collapsed expanders expand, unselected selection items select,
+    checkboxes/switches toggle, invokable controls invoke, everything else
+    falls back to a coordinate click.
+    """
+    if not isinstance(el, dict):
+        return "click"
+    patterns = {str(p).strip().lower() for p in (el.get("patterns") or [])}
+    role = str(el.get("role") or "").strip().lower()
+    val = str(el.get("value") or "").strip().lower()
+    if "expand" in patterns and val in {"collapsed", "partially_expanded"}:
+        return "expand"
+    if (
+        "select" in patterns
+        and role in {"listitem", "tabitem", "treeitem", "menuitem", "radiobutton"}
+        and val != "selected"
+    ):
+        return "select"
+    if "toggle" in patterns and role in {"checkbox", "switch"}:
+        return "toggle"
+    if "invoke" in patterns:
+        return "invoke"
+    return "click"
+
+
 @dataclass
 class SemanticLookup:
     point: tuple[int, int] | None
@@ -305,6 +333,8 @@ class SemanticLookup:
     hint: str | None = None
     ui_snapshot: object | None = None
     already_selected: bool = False
+    element: dict | None = None
+    uia_action: str | None = None
 
     def failure(self, strategy: str) -> ActionFailure:
         detail = self.detail or f"{strategy} could not resolve the target"
@@ -575,6 +605,8 @@ def _uia_lookup_from_elements(
         point,
         ui_snapshot=_ui_snapshot_of(elements),
         already_selected=already_selected,
+        element=el,
+        uia_action=smart_uia_action_for_element(el),
     )
 
 
@@ -1049,6 +1081,53 @@ class WireSink(Executor):
     async def _semantic_local(self, cmd: Command, frame) -> ExecResult:
         return await self._execute_semantic(cmd, frame, local=True)
 
+    async def _try_smart_uia_action(
+        self, cmd: Command, lookup: SemanticLookup
+    ) -> ExecResult | None:
+        """Use native UIA expand/select/toggle when a click targets such a control."""
+        s = self.s
+        el = lookup.element
+        if not isinstance(el, dict) or cmd.verb != "click":
+            return None
+        action = lookup.uia_action or smart_uia_action_for_element(el)
+        if action not in {"expand", "select", "toggle"}:
+            return None
+        el_id = str(el.get("id") or "").strip()
+        if not el_id or s.mode == "dry-run" or self.scripted:
+            return None
+        if "ax.act" not in set(getattr(s, "capabilities", set()) or set()):
+            return None
+        ax_act = getattr(s, "ax_act", None)
+        if not callable(ax_act):
+            return None
+        try:
+            res = await ax_act(el_id, action)
+        except Exception:
+            return None
+        if not isinstance(res, dict) or res.get("ok") is not True:
+            return None
+        attempts = [
+            {
+                "strategy": "uia",
+                "status": "verified",
+                "verify_method": f"uia_{action}",
+                "detail": f"native UIA {action} on {el_id}",
+            }
+        ]
+        if cmd.verb in MUTATING:
+            acted = getattr(s, "acted", None)
+            if isinstance(acted, list):
+                acted.append((s.clock.now(), cmd.verb, cmd.raw))
+        final = ExecResult(
+            cmd,
+            posted_t=s.clock.now(),
+            strategy="uia",
+            verify_method=f"uia_{action}",
+            attempts=attempts,
+        )
+        final.command = cmd
+        return final
+
     @staticmethod
     def _failure_result(
         cmd: Command,
@@ -1117,6 +1196,9 @@ class WireSink(Executor):
                 )
                 continue
             resolved_any = True
+            native_result = await self._try_smart_uia_action(cmd, lookup)
+            if native_result is not None:
+                return native_result
             x, y = lookup.point
             click_cmd = Command(
                 "click",

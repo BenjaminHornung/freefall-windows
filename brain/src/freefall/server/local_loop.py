@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .candid_control import ActionStateTracker, LocalLstcState
+from .local_fast_router import click_goal_label, try_fast_route
 
 MIN_LOOP_STEPS = 1
 MAX_LOOP_STEPS = 10
@@ -412,6 +413,35 @@ async def _default_verify_visual(session: Any, assertion: str) -> dict[str, Any]
     return await verifier.verify_assertion(frame.jpeg, assertion)
 
 
+async def _fast_route_elements(session: Any) -> list[dict] | None:
+    """Collect explicit UIA elements for a click route without disturbing state snapshots."""
+    if session is None:
+        return None
+    cached_fn = getattr(session, "_cached_ax_elements", None)
+    if callable(cached_fn):
+        try:
+            cached = cached_fn()
+            if inspect.isawaitable(cached):
+                cached = await cached
+        except Exception:
+            cached = None
+        if isinstance(cached, list) and cached:
+            elements = [el for el in cached if isinstance(el, dict)]
+            if elements:
+                return elements
+    ax_query = getattr(session, "ax_query", None)
+    if callable(ax_query):
+        try:
+            queried = await ax_query()
+        except Exception:
+            queried = None
+        if isinstance(queried, list) and queried:
+            elements = [el for el in queried if isinstance(el, dict)]
+            if elements:
+                return elements
+    return None
+
+
 async def run_local_microplanner_loop(
     session: Any,
     goal: str,
@@ -430,6 +460,9 @@ async def run_local_microplanner_loop(
     is_paused_fn: Callable[[], bool] | None = None,
     auto_replay_fn: Callable[..., Awaitable[Any]] | None = None,
     use_echopath: bool = True,
+    use_fast_router: bool = True,
+    # Opt-in so existing callers/tests that assert verify_inline=True keep it.
+    smart_verify: bool = False,
 ) -> dict[str, Any]:
     """Execute a multi-step local micro-planner loop with CANDID and LocalLSTC guards."""
     t_start = time.perf_counter()
@@ -449,6 +482,8 @@ async def run_local_microplanner_loop(
     verify_ms_total = 0.0
     prompt_chars_total = 0
     plan_calls = 0
+    verify_skipped_uia_progressed = 0
+    stagnant_prev = False
     echopath_error: str | None = None
 
     def _finish(
@@ -486,6 +521,7 @@ async def run_local_microplanner_loop(
             "plan_ms_total": round(plan_ms_total, 1),
             "act_ms_total": round(act_ms_total, 1),
             "verify_ms_total": round(verify_ms_total, 1),
+            "verify_skipped_uia_progressed": verify_skipped_uia_progressed,
             "prompt_chars_avg": (
                 round(prompt_chars_total / plan_calls, 1) if plan_calls else 0.0
             ),
@@ -522,19 +558,29 @@ async def run_local_microplanner_loop(
             return _coerce_snapshot(await read_state(fresh=fresh_tree))
         return await _default_read_state(session, fresh=fresh_tree, max_elements=max_elements)
 
-    async def _run_act(lines: list[str], ui_epoch: int) -> Any:
+    async def _run_act(
+        lines: list[str],
+        ui_epoch: int,
+        *,
+        verify_inline_override: bool | None = None,
+    ) -> Any:
+        use_verify_inline = (
+            verify_inline
+            if verify_inline_override is None
+            else bool(verify_inline_override)
+        )
         if act_fn is not None:
             return await act_fn(
                 lines=lines,
                 base_epoch=ui_epoch,
-                verify_inline=verify_inline,
+                verify_inline=use_verify_inline,
                 return_frame=False,
             )
         return await session.call(
             "act",
             lines=lines,
             base_epoch=ui_epoch,
-            verify_inline=verify_inline,
+            verify_inline=use_verify_inline,
             return_frame=False,
             goal_tag=cleaned_goal,
         )
@@ -668,6 +714,186 @@ async def run_local_microplanner_loop(
                 cached_snap = None
             else:
                 cached_snap = replay_snap
+
+    # Tier 1: 0-LLM deterministic fast-command router (scroll, safe shortcuts,
+    # exact unambiguous UIA click) ahead of the 1.7B micro-planner.
+    if use_fast_router:
+        fast_match = try_fast_route(cleaned_goal, None)
+        if fast_match is None and click_goal_label(cleaned_goal) is not None:
+            fast_elements = await _fast_route_elements(session)
+            fast_match = try_fast_route(cleaned_goal, fast_elements)
+        if fast_match is not None:
+            if cached_snap is not None:
+                fast_snap = cached_snap
+                cached_snap = None
+            else:
+                fast_snap = await _get_snapshot()
+            last_ui_epoch = fast_snap.ui_epoch
+            last_active_window = fast_snap.active_window
+            t_act = time.perf_counter()
+            try:
+                act_res = await _run_act(fast_match.lines, fast_snap.ui_epoch)
+            except Exception as exc:
+                act_ms = round((time.perf_counter() - t_act) * 1000.0, 1)
+                act_ms_total += act_ms
+                msg = str(exc or "").strip()
+                msg_low = msg.lower()
+                if (
+                    _is_session_paused(session, is_paused_fn)
+                    or "paused" in msg_low
+                    or "interrupted" in msg_low
+                ):
+                    halt_status = "aborted"
+                    halt_reason = (
+                        "paused"
+                        if ("paused" in msg_low or _is_session_paused(session, is_paused_fn))
+                        else "interrupted"
+                    )
+                elif _line_is_denied(msg):
+                    halt_status = "escalated"
+                    halt_reason = f"safety_denied:{msg[:160]}"
+                else:
+                    halt_status = "escalated"
+                    halt_reason = (
+                        f"act_error:{type(exc).__name__}:{msg[:120]}"
+                        if msg
+                        else f"act_error:{type(exc).__name__}"
+                    )
+                fast_fail_entry = {
+                    "step": 1,
+                    "ui_epoch": fast_snap.ui_epoch,
+                    "active_window": fast_snap.active_window,
+                    "action": "fast_route",
+                    "lines": list(fast_match.lines),
+                    "via": "fast_router",
+                    "reason": halt_reason,
+                    "confidence": fast_match.confidence,
+                    "plan_ms": 0.0,
+                    "act_ms": act_ms,
+                    "prompt_chars": 0,
+                    "executed": False,
+                }
+                lstc.add_failed_path(f"step 1 {halt_reason}: {' '.join(fast_match.lines)}")
+                return _finish(
+                    ok=True,
+                    status=halt_status,
+                    action="escalate_cloud",
+                    reason=halt_reason,
+                    steps=[fast_fail_entry],
+                    steps_executed=0,
+                    done_verified=False,
+                    ui_epoch=fast_snap.ui_epoch,
+                    active_window=fast_snap.active_window,
+                    available=True,
+                    steering=all_steering or None,
+                    via="fast_router",
+                )
+            act_ms = round((time.perf_counter() - t_act) * 1000.0, 1)
+            act_ms_total += act_ms
+            outcome = _inspect_act_result(
+                act_res, session_paused=_is_session_paused(session, is_paused_fn)
+            )
+            if outcome["steering"]:
+                all_steering.extend(outcome["steering"])
+            fast_entry: dict[str, Any] = {
+                "step": 1,
+                "ui_epoch": fast_snap.ui_epoch,
+                "active_window": fast_snap.active_window,
+                "action": "fast_route",
+                "lines": list(fast_match.lines),
+                "via": "fast_router",
+                "reason": fast_match.reason,
+                "confidence": fast_match.confidence,
+                "plan_ms": 0.0,
+                "act_ms": act_ms,
+                "prompt_chars": 0,
+                "executed": True,
+                "results": outcome["results"][:6],
+            }
+            if outcome["halt_status"] is not None:
+                halt_status = outcome["halt_status"]
+                halt_reason = outcome["reason"]
+                fast_entry["executed"] = False
+                fast_entry["reason"] = halt_reason
+                lstc.add_failed_path(f"step 1 {halt_reason}: {' '.join(fast_match.lines)}")
+                return _finish(
+                    ok=True,
+                    status=halt_status,
+                    action="escalate_cloud",
+                    reason=halt_reason,
+                    steps=[fast_entry],
+                    steps_executed=0,
+                    done_verified=False,
+                    ui_epoch=fast_snap.ui_epoch,
+                    active_window=fast_snap.active_window,
+                    available=True,
+                    steering=all_steering or None,
+                    via="fast_router",
+                )
+            if outcome.get("visual_veto") or outcome.get("step_error"):
+                fail_reason = (
+                    "visual_veto" if outcome.get("visual_veto") else "fast_route_error"
+                )
+                fast_entry["reason"] = fail_reason
+                lstc.add_failed_path(f"step 1 {fail_reason}: {' '.join(fast_match.lines)}")
+                return _finish(
+                    ok=True,
+                    status="escalated",
+                    action="escalate_cloud",
+                    reason=fail_reason,
+                    steps=[fast_entry],
+                    steps_executed=1,
+                    done_verified=False,
+                    ui_epoch=fast_snap.ui_epoch,
+                    active_window=fast_snap.active_window,
+                    available=True,
+                    steering=all_steering or None,
+                    via="fast_router",
+                )
+            lstc.add_verified_fact(f"step 1: {' '.join(fast_match.lines)}")
+            lstc.set_last_transition(
+                {
+                    "step": 1,
+                    "action": " ".join(fast_match.lines)[:80],
+                    "verdict": "OK",
+                }
+            )
+            if cleaned_done_visual is not None:
+                t_verify = time.perf_counter()
+                vis_res = await _check_done_visual(cleaned_done_visual)
+                verify_ms = round((time.perf_counter() - t_verify) * 1000.0, 1)
+                verify_ms_total += verify_ms
+                fast_entry["verify_ms"] = verify_ms
+                fast_entry["done_check"] = vis_res
+                if not _visual_check_passed(vis_res):
+                    return _finish(
+                        ok=True,
+                        status="escalated",
+                        action="escalate_cloud",
+                        reason="done_visual_unverified",
+                        steps=[fast_entry],
+                        steps_executed=1,
+                        done_verified=False,
+                        ui_epoch=fast_snap.ui_epoch,
+                        active_window=fast_snap.active_window,
+                        available=True,
+                        steering=all_steering or None,
+                        via="fast_router",
+                    )
+            return _finish(
+                ok=True,
+                status="done",
+                action="done",
+                reason="",
+                steps=[fast_entry],
+                steps_executed=1,
+                done_verified=True,
+                ui_epoch=fast_snap.ui_epoch,
+                active_window=fast_snap.active_window,
+                available=True,
+                steering=all_steering or None,
+                via="fast_router",
+            )
 
     if plan_fn is None:
         mp = session.microplanner() if session is not None and hasattr(session, "microplanner") else None
@@ -853,8 +1079,15 @@ async def run_local_microplanner_loop(
             )
 
         t_act = time.perf_counter()
+        use_smart_skip = bool(smart_verify and verify_inline and not stagnant_prev)
         try:
-            act_res = await _run_act(plan_lines, snap.ui_epoch)
+            if use_smart_skip:
+                # Skip the ~400 ms d1-2B inline verify and check UIA progression instead.
+                act_res = await _run_act(
+                    plan_lines, snap.ui_epoch, verify_inline_override=False
+                )
+            else:
+                act_res = await _run_act(plan_lines, snap.ui_epoch)
         except Exception as exc:
             act_ms = round((time.perf_counter() - t_act) * 1000.0, 1)
             act_ms_total += act_ms
@@ -963,6 +1196,25 @@ async def run_local_microplanner_loop(
             lstc.add_verified_fact(f"step {step}: {batch_sig}")
             lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "OK"})
 
+        smart_after_snap: LoopUiSnapshot | None = None
+        if use_smart_skip:
+            smart_after_snap = await _get_snapshot()
+            uia_progressed = (
+                smart_after_snap.ui_epoch > snap.ui_epoch
+                or smart_after_snap.a11y_tree != snap.a11y_tree
+                or smart_after_snap.a11y_digest != snap.a11y_digest
+                or smart_after_snap.active_window != snap.active_window
+            )
+            step_entry["smart_verify_skipped"] = True
+            step_entry["uia_progressed"] = bool(uia_progressed)
+            if uia_progressed:
+                verify_skipped_uia_progressed += 1
+                stagnant_prev = False
+            else:
+                # UIA saw no progress (e.g. canvas/occluded): force inline verify next.
+                stagnant_prev = True
+                step_entry["smart_verify_re_enabled"] = True
+
         if cleaned_done_visual is not None and not step_failed:
             t_verify = time.perf_counter()
             vis_res = await _check_done_visual(cleaned_done_visual)
@@ -1007,7 +1259,11 @@ async def run_local_microplanner_loop(
                 candid_blocked=cb,
             )
 
-        after_snap = await _get_snapshot()
+        after_snap = (
+            smart_after_snap
+            if smart_after_snap is not None
+            else await _get_snapshot()
+        )
         last_ui_epoch = after_snap.ui_epoch
         last_active_window = after_snap.active_window
         candid_res = tracker.record_transition(
@@ -1016,6 +1272,8 @@ async def run_local_microplanner_loop(
             after_state=after_snap.state_tuple(),
         )
         step_entry["state_changed"] = bool(candid_res.get("state_changed", False))
+        if not use_smart_skip and verify_inline:
+            stagnant_prev = bool(step_failed) or not step_entry["state_changed"]
         if candid_res.get("blocked"):
             step_entry["candid_blocked"] = candid_res
             lstc.add_failed_path(f"step {step} stagnated: {batch_sig}")
