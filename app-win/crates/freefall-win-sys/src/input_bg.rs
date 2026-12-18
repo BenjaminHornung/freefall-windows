@@ -1062,7 +1062,7 @@ mod win_uia {
     const STATE_SYSTEM_UNAVAILABLE: u32 = 0x0000_0001;
     const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
     const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
-    const MAX_ELEMENTS: usize = 512;
+    const MAX_ELEMENTS: usize = 768;
 
     #[derive(Clone)]
     enum CachedTarget {
@@ -1730,7 +1730,7 @@ mod win_uia {
         elements: &mut Vec<AxElement>,
         next_id: &mut usize,
     ) {
-        if elements.len() >= MAX_ELEMENTS || depth > 8 {
+        if elements.len() >= MAX_ELEMENTS || depth > 12 {
             return;
         }
         let child_var = VARIANT::from(child_id);

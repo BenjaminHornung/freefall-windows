@@ -15,6 +15,7 @@ use freefall_core::commands::{
 use freefall_core::frame_gate::{local_region_mad_bgra, FrameGate};
 use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
+use freefall_core::ocr_index::{scale_ocr_lines_to_space, scale_ocr_rect_to_space};
 use freefall_core::protocol::{
     AxActResultData, AxElement, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem,
     DisplayInfo, MediaFrameMetaData, OcrResultData, RemoteCommand, SessionCreateData,
@@ -39,10 +40,10 @@ use freefall_win_sys::session::is_session_locked;
 use freefall_win_sys::thread_priority::boost_capture_thread;
 use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor, WinEventNotice};
 use freefall_win_sys::window_find::{
-    focus_window, invalidate_visible_windows_cache, launch_app, launch_app_with_options,
-    list_visible_windows, list_visible_windows_cached, match_target_window,
-    normalize_window_onto_work_area, wait_and_normalize_launched_window_with_options,
-    VISIBLE_WINDOWS_TTL_MS,
+    focus_window, invalidate_visible_windows_cache, is_hwnd_foreground, launch_app,
+    launch_app_with_options, list_visible_windows, list_visible_windows_cached,
+    match_target_window, normalize_window_onto_work_area,
+    wait_and_normalize_launched_window_with_options, VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
@@ -1618,10 +1619,11 @@ async fn send_initial_frame(
     };
     *last_shot = (send_w, send_h);
     if ocr_bg_enabled {
+        // OCR runs on the native capture, not the downscaled wire frame.
         ocr_worker.submit_frame(
-            send_pixels,
-            send_w,
-            send_h,
+            &raw.pixels,
+            raw.width,
+            raw.height,
             raw.format == PixelFormat::Bgra,
             None,
         );
@@ -1975,14 +1977,16 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                     let is_bgra = raw.format == PixelFormat::Bgra;
                     if gate_rect.is_some() {
                         if ocr_bg_enabled {
-                            ocr.submit_frame(send_pixels, send_w, send_h, is_bgra, scaled_changed);
+                            // Keep OCR in the native capture space; gate_rect is
+                            // already expressed in raw.width x raw.height coords.
+                            ocr.submit_frame(&raw.pixels, raw.width, raw.height, is_bgra, gate_rect);
                         }
                         {
                             let mut slot = shared.latest_raw_for_ocr.lock().unwrap();
                             *slot = Some(LastFrameForOcr {
-                                pixels: send_pixels.to_vec(),
-                                width: send_w,
-                                height: send_h,
+                                pixels: raw.pixels.clone(),
+                                width: raw.width,
+                                height: raw.height,
                                 is_bgra,
                                 screen_rect: raw.region,
                             });
@@ -2746,18 +2750,37 @@ pub async fn run_client_session_with_drive_options(
                                                 let resolved: Result<(i32, i32, Option<[i32; 4]>, Option<String>)> =
                                                     match target {
                                                         SemanticTarget::OcrText(pat) => {
-                                                            let hits = ocr_worker
-                                                                .index()
-                                                                .lock()
-                                                                .unwrap()
-                                                                .find(pat);
+                                                            let (frame_size, hits) = {
+                                                                let ocr_index = ocr_worker.index();
+                                                                let index = ocr_index.lock().unwrap();
+                                                                (index.frame_size, index.find(pat))
+                                                            };
                                                             if let Some(hit) = hits.first() {
-                                                                let cx = hit.x + hit.w / 2;
-                                                                let cy = hit.y + hit.h / 2;
+                                                                let rect = if frame_size[0] > 0
+                                                                    && frame_size[1] > 0
+                                                                    && last_shot.0 > 0
+                                                                    && last_shot.1 > 0
+                                                                    && (
+                                                                        frame_size[0] as u32,
+                                                                        frame_size[1] as u32,
+                                                                    ) != last_shot
+                                                                {
+                                                                    scale_ocr_rect_to_space(
+                                                                        [hit.x, hit.y, hit.w, hit.h],
+                                                                        frame_size[0] as u32,
+                                                                        frame_size[1] as u32,
+                                                                        last_shot.0,
+                                                                        last_shot.1,
+                                                                    )
+                                                                } else {
+                                                                    [hit.x, hit.y, hit.w, hit.h]
+                                                                };
+                                                                let cx = rect[0] + rect[2] / 2;
+                                                                let cy = rect[1] + rect[3] / 2;
                                                                 Ok((
                                                                     cx,
                                                                     cy,
-                                                                    Some([hit.x, hit.y, hit.w, hit.h]),
+                                                                    Some(rect),
                                                                     None,
                                                                 ))
                                                             } else {
@@ -3196,13 +3219,43 @@ pub async fn run_client_session_with_drive_options(
                             // frame lock (and the runtime worker) for its duration.
                             let fallback =
                                 shared_cap.latest_raw_for_ocr.lock().unwrap().clone();
+                            let destination = last_shot;
+                            let ocr_space = if rect.is_some() {
+                                fallback
+                                    .as_ref()
+                                    .map(|f| (f.width, f.height))
+                                    .or_else(|| {
+                                        ocr_worker.frame_size().map(|[w, h]| {
+                                            (w.max(0) as u32, h.max(0) as u32)
+                                        })
+                                    })
+                            } else {
+                                ocr_worker
+                                    .frame_size()
+                                    .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
+                                    .or_else(|| fallback.as_ref().map(|f| (f.width, f.height)))
+                            };
+                            let worker_rect = match (rect, ocr_space) {
+                                (Some(r), Some((ocr_w, ocr_h)))
+                                    if destination.0 > 0 && destination.1 > 0 =>
+                                {
+                                    Some(scale_ocr_rect_to_space(
+                                        r,
+                                        destination.0,
+                                        destination.1,
+                                        ocr_w,
+                                        ocr_h,
+                                    ))
+                                }
+                                (r, _) => r,
+                            };
                             let worker = Arc::clone(&ocr_worker);
-                            let (frame, lines, elapsed_ms) =
+                            let (mut frame, mut lines, elapsed_ms) =
                                 match tokio::task::spawn_blocking(move || {
                                     let fallback_ref = fallback.as_ref().map(|f| {
                                         (f.pixels.as_slice(), f.width, f.height, f.is_bgra)
                                     });
-                                    worker.query(query.as_deref(), rect, fallback_ref)
+                                    worker.query(query.as_deref(), worker_rect, fallback_ref)
                                 })
                                 .await
                                 {
@@ -3210,6 +3263,26 @@ pub async fn run_client_session_with_drive_options(
                                     Ok(Err(_)) => (None, Vec::new(), 0.0),
                                     Err(_) => (None, Vec::new(), 0.0),
                                 };
+                            let source_space = frame
+                                .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
+                                .or(ocr_space);
+                            if let Some((src_w, src_h)) = source_space {
+                                if src_w > 0
+                                    && src_h > 0
+                                    && destination.0 > 0
+                                    && destination.1 > 0
+                                    && (src_w, src_h) != destination
+                                {
+                                    lines = scale_ocr_lines_to_space(
+                                        lines,
+                                        src_w,
+                                        src_h,
+                                        destination.0,
+                                        destination.1,
+                                    );
+                                    frame = Some([destination.0 as i32, destination.1 as i32]);
+                                }
+                            }
                             handle
                                 .send_ocr_result(OcrResultData {
                                     query_id,
@@ -3282,6 +3355,7 @@ pub async fn run_client_session_with_drive_options(
                                             "exe": w.exe,
                                             "title": w.title,
                                             "rect": w.rect,
+                                            "focused": is_hwnd_foreground(w.id as usize),
                                         })).collect::<Vec<_>>()
                                     })
                                 }),
@@ -3355,7 +3429,7 @@ pub async fn run_client_session_with_drive_options(
                                                         "exe": w.exe,
                                                         "title": w.title,
                                                         "rect": w.rect,
-                                                        "focused": true,
+                                                        "focused": is_hwnd_foreground(w.id as usize),
                                                         "maximized": maximize_launch,
                                                         "target_app": pinned_target,
                                                     }))
@@ -3401,17 +3475,17 @@ pub async fn run_client_session_with_drive_options(
                                                     }))
                                                 } else {
                                                     focus_window(t).map(|w| json!({
-                                                        "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                                        "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
                                                     }))
                                                 }
                                             } else {
                                                 focus_window(t).map(|w| json!({
-                                                    "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                                    "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
                                                 }))
                                             }
                                         } else {
                                             focus_window(t).map(|w| json!({
-                                                "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                                "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
                                             }))
                                         }
                                     } else {
@@ -3435,7 +3509,7 @@ pub async fn run_client_session_with_drive_options(
                                             }
                                         }
                                         focus_window(t).map(|w| json!({
-                                            "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": true
+                                            "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
                                         }))
                                     }
                                 }
