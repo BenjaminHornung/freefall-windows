@@ -2,6 +2,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use freefall_core::protocol::DisplayInfo;
 use freefall_core::traits::{WindowFinder, WindowSummary};
 
 /// How long a window enumeration is reused. Long enough to share one walk
@@ -205,18 +206,140 @@ fn is_substantial_app_window(w: &WindowSummary) -> bool {
     w.rect[2] >= 160 && w.rect[3] >= 120
 }
 
-fn best_window_match<'a>(candidates: Vec<&'a WindowSummary>) -> Option<&'a WindowSummary> {
+fn rect_overlap_area(a: [i32; 4], b: [i32; 4]) -> i64 {
+    let ax1 = i64::from(a[0]);
+    let ay1 = i64::from(a[1]);
+    let ax2 = ax1 + i64::from(a[2].max(0));
+    let ay2 = ay1 + i64::from(a[3].max(0));
+    let bx1 = i64::from(b[0]);
+    let by1 = i64::from(b[1]);
+    let bx2 = bx1 + i64::from(b[2].max(0));
+    let by2 = by1 + i64::from(b[3].max(0));
+    let overlap_w = (ax2.min(bx2) - ax1.max(bx1)).max(0);
+    let overlap_h = (ay2.min(by2) - ay1.max(by1)).max(0);
+    overlap_w * overlap_h
+}
+
+/// Physical virtual-desktop bounds of a display.
+///
+/// `DisplayInfo` stores `origin` and sizes in DPI-scaled points derived from
+/// `DisplayDetail` physical pixels (`origin = left / scale`,
+/// `width_pt = round(width_px / scale)`), so the exact physical rectangle is
+/// recovered by multiplying back by `scale`.
+pub fn display_physical_rect(display: &DisplayInfo) -> [i32; 4] {
+    let scale = if display.scale.is_finite() && display.scale > 0.0 {
+        display.scale
+    } else {
+        1.0
+    };
+    let left = (display.origin[0] * scale).round() as i32;
+    let top = (display.origin[1] * scale).round() as i32;
+    let width = (display.width_pt * scale).round().max(1.0) as i32;
+    let height = (display.height_pt * scale).round().max(1.0) as i32;
+    [left, top, width, height]
+}
+
+/// Picks the display containing the largest overlapping area of `rect`
+/// (`[x, y, width, height]` in physical virtual-desktop pixels). Falls back to
+/// the display whose center is closest to `rect`'s center when there is no
+/// overlap at all.
+pub fn display_for_window_rect<'a>(
+    rect: [i32; 4],
+    displays: &'a [DisplayInfo],
+) -> Option<&'a DisplayInfo> {
+    let mut best: Option<(&DisplayInfo, i64, i64)> = None;
+    let rect_cx2 = i64::from(rect[0]) * 2 + i64::from(rect[2].max(0));
+    let rect_cy2 = i64::from(rect[1]) * 2 + i64::from(rect[3].max(0));
+    for display in displays {
+        let display_rect = display_physical_rect(display);
+        let overlap = rect_overlap_area(rect, display_rect);
+        let display_cx2 = i64::from(display_rect[0]) * 2 + i64::from(display_rect[2]);
+        let display_cy2 = i64::from(display_rect[1]) * 2 + i64::from(display_rect[3]);
+        let dx = rect_cx2 - display_cx2;
+        let dy = rect_cy2 - display_cy2;
+        let dist_sq = dx
+            .saturating_mul(dx)
+            .saturating_add(dy.saturating_mul(dy));
+        let better = match best {
+            None => true,
+            Some((_, best_overlap, best_dist)) => match (overlap > 0, best_overlap > 0) {
+                (true, true) => overlap > best_overlap,
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => dist_sq < best_dist,
+            },
+        };
+        if better {
+            best = Some((display, overlap, dist_sq));
+        }
+    }
+    best.map(|(display, _, _)| display)
+}
+
+fn focused_candidate_id(windows: &[WindowSummary]) -> Option<u64> {
+    windows
+        .iter()
+        .find(|w| is_hwnd_foreground(w.id as usize))
+        .map(|w| w.id)
+}
+
+fn best_window_match<'a>(
+    candidates: Vec<&'a WindowSummary>,
+    focused_id: Option<u64>,
+    active_display_rect: Option<[i32; 4]>,
+) -> Option<&'a WindowSummary> {
     candidates.into_iter().max_by_key(|w| {
         let substantial = is_substantial_app_window(w);
         let has_title = !w.title.trim().is_empty();
+        let is_focused = focused_id.is_some_and(|id| id == w.id);
+        let on_active_display = active_display_rect
+            .is_some_and(|display_rect| rect_overlap_area(w.rect, display_rect) > 0);
         let area = (w.rect[2].max(0) as i64) * (w.rect[3].max(0) as i64);
-        (substantial, has_title, area)
+        (
+            substantial,
+            has_title,
+            is_focused,
+            on_active_display,
+            area,
+        )
     })
 }
 
 pub fn match_target_window<'a>(
     windows: &'a [WindowSummary],
     target_app: &str,
+) -> Option<&'a WindowSummary> {
+    match_target_window_ranked(windows, target_app, None, None)
+}
+
+/// Multi-monitor aware target match: among equivalent matches, prefers the
+/// focused window and windows overlapping the active display before falling
+/// back to the largest area. Keeps [`match_target_window`] backward compatible.
+pub fn match_target_window_preferring_display<'a>(
+    windows: &'a [WindowSummary],
+    target_app: &str,
+    active_display_rect: Option<[i32; 4]>,
+) -> Option<&'a WindowSummary> {
+    let focused_id = focused_candidate_id(windows);
+    match_target_window_ranked(windows, target_app, active_display_rect, focused_id)
+}
+
+/// Pure, deterministic variant of [`match_target_window_preferring_display`]
+/// with an explicit focused window id.
+pub fn match_target_window_preferring_display_with_focus<'a>(
+    windows: &'a [WindowSummary],
+    target_app: &str,
+    active_display_rect: Option<[i32; 4]>,
+    focused_id: Option<u64>,
+) -> Option<&'a WindowSummary> {
+    match_target_window_ranked(windows, target_app, active_display_rect, focused_id)
+}
+
+fn match_target_window_ranked<'a>(
+    windows: &'a [WindowSummary],
+    target_app: &str,
+    active_display_rect: Option<[i32; 4]>,
+    focused_id: Option<u64>,
 ) -> Option<&'a WindowSummary> {
     let needle = target_app.trim().to_ascii_lowercase();
     if needle.is_empty() {
@@ -240,7 +363,7 @@ pub fn match_target_window<'a>(
             exe_low == needle || exe_stem == needle_stem
         })
         .collect();
-    if let Some(best) = best_window_match(exact_matches) {
+    if let Some(best) = best_window_match(exact_matches, focused_id, active_display_rect) {
         return Some(best);
     }
     let partial_matches: Vec<&'a WindowSummary> = windows
@@ -254,7 +377,7 @@ pub fn match_target_window<'a>(
             exe_low.contains(&needle) || title_low.contains(&needle)
         })
         .collect();
-    best_window_match(partial_matches)
+    best_window_match(partial_matches, focused_id, active_display_rect)
 }
 
 
@@ -878,11 +1001,7 @@ pub fn bring_hwnd_to_foreground(_hwnd_raw: usize) -> bool {
     false
 }
 
-pub fn focus_window(target: &str) -> Result<WindowSummary> {
-    let wins = list_visible_windows()?;
-    let win = match_target_window(&wins, target)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
+fn activate_window(win: WindowSummary) -> Result<WindowSummary> {
     #[cfg(windows)]
     {
         let focused = bring_hwnd_to_foreground(win.id as usize);
@@ -898,6 +1017,29 @@ pub fn focus_window(target: &str) -> Result<WindowSummary> {
         }
     }
     Ok(win)
+}
+
+pub fn focus_window(target: &str) -> Result<WindowSummary> {
+    let wins = list_visible_windows()?;
+    let win = match_target_window(&wins, target)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
+    activate_window(win)
+}
+
+/// Multi-monitor aware variant of [`focus_window`]: resolves the target with
+/// [`match_target_window_preferring_display`] so focusing a generic app name
+/// selects the focused / active-display window instead of a larger window on
+/// another monitor.
+pub fn focus_window_preferring_display(
+    target: &str,
+    active_display_rect: Option<[i32; 4]>,
+) -> Result<WindowSummary> {
+    let wins = list_visible_windows()?;
+    let win = match_target_window_preferring_display(&wins, target, active_display_rect)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
+    activate_window(win)
 }
 
 /// Computes a clean visible landscape rect inside `work = (left, top, right, bottom)`
@@ -1045,9 +1187,43 @@ pub fn wait_and_normalize_launched_window(
     wait_and_normalize_launched_window_with_options(pid, exe, before_ids, work, max_wait, true)
 }
 
+fn work_area_for_display(display_id: u32, fallback: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    if let Ok(details) = crate::displays::cached_display_details() {
+        if let Some(detail) = details.iter().find(|detail| detail.id == display_id) {
+            if detail.primary {
+                return crate::displays::primary_work_area();
+            }
+            return (
+                detail.left,
+                detail.top,
+                detail.left.saturating_add(detail.width_px),
+                detail.top.saturating_add(detail.height_px),
+            );
+        }
+    }
+    fallback
+}
+
+/// Work area of the monitor a newly launched window actually landed on, so a
+/// window that opened on another monitor is never dragged onto the caller's
+/// `requested_work` display. Off-screen windows with no matching display fall
+/// back to `requested_work`.
+fn effective_launch_work_area(
+    win_rect: [i32; 4],
+    requested_work: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    if let Ok(displays) = crate::displays::cached_displays() {
+        if let Some(display) = display_for_window_rect(win_rect, &displays) {
+            return work_area_for_display(display.id, requested_work);
+        }
+    }
+    requested_work
+}
+
 /// After a visible `launch_app`, waits briefly for the new top-level window to appear,
-/// normalizes it onto `work` if it opened off-screen or oversized, optionally maximizes it
-/// (`ShowWindow(hwnd, SW_MAXIMIZE)`) before focusing, and brings it to the foreground.
+/// normalizes it onto its own monitor's work area only if it opened off-screen or
+/// oversized, optionally maximizes it (`ShowWindow(hwnd, SW_MAXIMIZE)`) before focusing,
+/// and brings it to the foreground. Pre-existing windows (`before_ids`) are never touched.
 pub fn wait_and_normalize_launched_window_with_options(
     pid: u32,
     exe: &str,
@@ -1064,16 +1240,18 @@ pub fn wait_and_normalize_launched_window_with_options(
             let found = wins
                 .iter()
                 .find(|w| {
-                    !is_freefall_pip_window(w)
+                    !before_ids.contains(&w.id)
+                        && !is_freefall_pip_window(w)
                         && is_substantial_app_window(w)
                         && (w.pid == pid
-                            || (!before_ids.contains(&w.id)
-                                && !wanted_stem.is_empty()
+                            || (!wanted_stem.is_empty()
                                 && exe_stem_lower(&w.exe) == wanted_stem))
                 })
                 .cloned();
             if let Some(mut win) = found {
-                if let Some(next_rect) = normalize_window_onto_work_area(win.id as usize, work) {
+                let land_work = effective_launch_work_area(win.rect, work);
+                if let Some(next_rect) = normalize_window_onto_work_area(win.id as usize, land_work)
+                {
                     win.rect = next_rect;
                 }
                 if maximize {
@@ -1418,5 +1596,157 @@ mod window_cache_tests {
             resolve_launch_show_window(true, false, false),
             LaunchShowWindow::NoActivate
         );
+    }
+
+    fn three_monitor_layout() -> Vec<DisplayInfo> {
+        vec![
+            // Display 1: 1920x1200 @ 1.25 -> physical [0, 0, 1920, 1200]
+            DisplayInfo {
+                id: 1,
+                width_pt: 1536.0,
+                height_pt: 960.0,
+                scale: 1.25,
+                origin: [0.0, 0.0],
+            },
+            // Display 2: 2160x3840 @ 1.5 -> physical [-4720, -2264, 2160, 3840]
+            DisplayInfo {
+                id: 2,
+                width_pt: 1440.0,
+                height_pt: 2560.0,
+                scale: 1.5,
+                origin: [-3146.666_666_666_666_5, -1509.333_333_333_333_3],
+            },
+            // Display 3: 2560x1440 @ 1.0 -> physical [-2560, -949, 2560, 1440]
+            DisplayInfo {
+                id: 3,
+                width_pt: 2560.0,
+                height_pt: 1440.0,
+                scale: 1.0,
+                origin: [-2560.0, -949.0],
+            },
+        ]
+    }
+
+    #[test]
+    fn display_physical_rect_recovers_mixed_dpi_physical_bounds() {
+        let displays = three_monitor_layout();
+        assert_eq!(display_physical_rect(&displays[0]), [0, 0, 1920, 1200]);
+        assert_eq!(display_physical_rect(&displays[1]), [-4720, -2264, 2160, 3840]);
+        assert_eq!(display_physical_rect(&displays[2]), [-2560, -949, 2560, 1440]);
+    }
+
+    #[test]
+    fn display_for_window_rect_resolves_negative_origin_and_straddling_windows() {
+        let displays = three_monitor_layout();
+        // Exact Display 3 window (negative virtual-desktop coordinates).
+        assert_eq!(
+            display_for_window_rect([-2560, -949, 2560, 1440], &displays).map(|d| d.id),
+            Some(3)
+        );
+        // Window on Display 1 (positive coordinates).
+        assert_eq!(
+            display_for_window_rect([100, 100, 1200, 800], &displays).map(|d| d.id),
+            Some(1)
+        );
+        // Window on portrait Display 2 (negative mixed-DPI origin).
+        assert_eq!(
+            display_for_window_rect([-4500, -2000, 1200, 2000], &displays).map(|d| d.id),
+            Some(2)
+        );
+
+        // Straddling Display 3 / Display 1, more overlap on Display 1.
+        assert_eq!(
+            display_for_window_rect([-300, 200, 1000, 800], &displays).map(|d| d.id),
+            Some(1)
+        );
+        // Straddling Display 3 / Display 1, more overlap on Display 3.
+        assert_eq!(
+            display_for_window_rect([-1200, 0, 1400, 1000], &displays).map(|d| d.id),
+            Some(3)
+        );
+
+        // No overlap: closest display center wins.
+        assert_eq!(
+            display_for_window_rect([-6000, -6000, 100, 100], &displays).map(|d| d.id),
+            Some(2)
+        );
+        assert!(display_for_window_rect([0, 0, 100, 100], &[]).is_none());
+    }
+
+    #[test]
+    fn match_target_window_preferring_display_prefers_focused_or_active_display_window() {
+        let windows = vec![
+            WindowSummary {
+                id: 0x00AA_0001,
+                pid: 10,
+                exe: "firefox.exe".into(),
+                title: "Docs - Firefox".into(),
+                rect: [-2000, -500, 900, 700],
+            },
+            WindowSummary {
+                id: 0x00AA_0002,
+                pid: 11,
+                exe: "firefox.exe".into(),
+                title: "Inbox - Firefox".into(),
+                rect: [0, 0, 1920, 1200],
+            },
+        ];
+        let active_display_rect = [-2560, -949, 2560, 1440];
+
+        // Backward-compatible match still ranks purely by area.
+        assert_eq!(
+            match_target_window(&windows, "firefox").unwrap().id,
+            0x00AA_0002
+        );
+        // On the active Display 3, the smaller window there wins over the larger display-1 window.
+        assert_eq!(
+            match_target_window_preferring_display_with_focus(
+                &windows,
+                "firefox",
+                Some(active_display_rect),
+                None,
+            )
+            .unwrap()
+            .id,
+            0x00AA_0001
+        );
+        // Focused window wins even when the active display is elsewhere.
+        assert_eq!(
+            match_target_window_preferring_display_with_focus(
+                &windows,
+                "firefox.exe",
+                Some([0, 0, 1920, 1200]),
+                Some(0x00AA_0001),
+            )
+            .unwrap()
+            .id,
+            0x00AA_0001
+        );
+        // Public wrapper prefers the active-display window with no explicit focus hint.
+        assert_eq!(
+            match_target_window_preferring_display(
+                &windows,
+                "firefox",
+                Some(active_display_rect),
+            )
+            .unwrap()
+            .id,
+            0x00AA_0001
+        );
+    }
+
+    #[test]
+    fn visible_drive_rect_preserves_fullscreen_window_on_negative_secondary_monitor() {
+        let display3_work = (-2560, -949, 0, 491);
+        assert_eq!(
+            compute_visible_drive_rect([-2560, -949, 2560, 1440], display3_work),
+            None
+        );
+        // Using the wrong primary work area would treat that window as oversized and yank it.
+        assert!(compute_visible_drive_rect(
+            [-2560, -949, 2560, 1440],
+            (0, 0, 1920, 1152)
+        )
+        .is_some());
     }
 }

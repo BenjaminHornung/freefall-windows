@@ -40,10 +40,11 @@ use freefall_win_sys::session::is_session_locked;
 use freefall_win_sys::thread_priority::boost_capture_thread;
 use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor, WinEventNotice};
 use freefall_win_sys::window_find::{
-    focus_window, invalidate_visible_windows_cache, is_hwnd_foreground, launch_app,
-    launch_app_with_options, list_visible_windows, list_visible_windows_cached,
-    match_target_window, normalize_window_onto_work_area,
-    wait_and_normalize_launched_window_with_options, VISIBLE_WINDOWS_TTL_MS,
+    display_for_window_rect, display_physical_rect, focus_window_preferring_display,
+    invalidate_visible_windows_cache, is_hwnd_foreground, launch_app, launch_app_with_options,
+    list_visible_windows, list_visible_windows_cached, match_target_window_preferring_display,
+    normalize_window_onto_work_area, wait_and_normalize_launched_window_with_options,
+    VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
@@ -672,6 +673,92 @@ fn scale_ax_elements_to_frame(
         el.w = fw;
         el.h = fh;
     }
+}
+
+/// Existing visible user windows must never be moved or resized by `focus`.
+/// Only a window Freefall itself parked off-screen is corrected after unpark.
+fn should_normalize_on_focus(was_parked: bool) -> bool {
+    was_parked
+}
+
+/// Returns the display id that active capture/OCR/UIA should switch to for a
+/// focused or launched window rect, or `None` when it is already on the active
+/// display.
+fn auto_follow_display_id(
+    rect: [i32; 4],
+    displays: &[DisplayInfo],
+    active_display_id: u32,
+) -> Option<u32> {
+    display_for_window_rect(rect, displays)
+        .map(|display| display.id)
+        .filter(|id| *id != active_display_id)
+}
+
+/// Switches active capture/OCR/UIA to the display containing `rect` when it
+/// differs from the active display. Invalidates the UIA cache and triggers an
+/// immediate capture so DXGI, OCR and UIA follow the focused/launched window.
+fn follow_active_display_for_window(
+    rect: [i32; 4],
+    fallback_displays: &[DisplayInfo],
+    active_display: &mut DisplayInfo,
+    shared_cap: &SharedCapture,
+    bg_act: &SharedBgActuator,
+) -> (u32, bool) {
+    let current_displays = freefall_win_sys::displays::cached_displays()
+        .unwrap_or_else(|_| fallback_displays.to_vec());
+    let Some(target_id) = auto_follow_display_id(rect, &current_displays, active_display.id) else {
+        return (active_display.id, false);
+    };
+    let Some(target) = current_displays
+        .iter()
+        .find(|display| display.id == target_id)
+        .cloned()
+    else {
+        return (active_display.id, false);
+    };
+    *active_display = target;
+    shared_cap.set_display_id(target_id);
+    if let Ok(bg) = bg_act.lock() {
+        bg.invalidate_cache();
+    }
+    shared_cap.trigger_now();
+    (active_display.id, true)
+}
+
+fn focused_window_json(
+    window: &WindowSummary,
+    display_id: u32,
+    display_switched: bool,
+) -> serde_json::Value {
+    json!({
+        "id": window.id,
+        "pid": window.pid,
+        "exe": window.exe,
+        "title": window.title,
+        "rect": window.rect,
+        "focused": is_hwnd_foreground(window.id as usize),
+        "display_id": display_id,
+        "display_switched": display_switched,
+    })
+}
+
+fn focus_target_window(
+    target: &str,
+    active_display_rect: Option<[i32; 4]>,
+    fallback_displays: &[DisplayInfo],
+    active_display: &mut DisplayInfo,
+    shared_cap: &SharedCapture,
+    bg_act: &SharedBgActuator,
+) -> Result<serde_json::Value> {
+    let window = focus_window_preferring_display(target, active_display_rect)?;
+    let (display_id, display_switched) = follow_active_display_for_window(
+        window.rect,
+        fallback_displays,
+        active_display,
+        shared_cap,
+        bg_act,
+    );
+    Ok(focused_window_json(&window, display_id, display_switched))
 }
 
 fn display_work_area(display_id: Option<u32>, active_display_id: u32) -> (i32, i32, i32, i32) {
@@ -3423,6 +3510,14 @@ pub async fn run_client_session_with_drive_options(
                                                     None
                                                 };
                                                 if let Some(w) = settled {
+                                                    let (display_id_now, display_switched) =
+                                                        follow_active_display_for_window(
+                                                            w.rect,
+                                                            &displays,
+                                                            &mut active_display,
+                                                            &shared_cap,
+                                                            &bg_act,
+                                                        );
                                                     Ok(json!({
                                                         "pid": pid,
                                                         "id": w.id,
@@ -3432,27 +3527,44 @@ pub async fn run_client_session_with_drive_options(
                                                         "focused": is_hwnd_foreground(w.id as usize),
                                                         "maximized": maximize_launch,
                                                         "target_app": pinned_target,
+                                                        "display_id": display_id_now,
+                                                        "display_switched": display_switched,
                                                     }))
                                                 } else {
                                                     Ok(json!({
                                                         "pid": pid,
                                                         "target_app": pinned_target,
+                                                        "display_id": active_display.id,
+                                                        "display_switched": false,
                                                     }))
                                                 }
                                             }
                                             Err(err) => Err(err),
                                         }
                                     } else {
-                                        launch_app(&exe_str, &launch_args, true)
-                                            .map(|pid| json!({ "pid": pid }))
+                                        launch_app(&exe_str, &launch_args, true).map(|pid| {
+                                            json!({
+                                                "pid": pid,
+                                                "display_id": active_display.id,
+                                                "display_switched": false,
+                                            })
+                                        })
                                     }
                                 }
                                 "focus" => {
                                     let t = target.as_deref().unwrap_or_default();
                                     let is_background = config.mode == "background";
+                                    let active_display_rect =
+                                        display_physical_rect(&active_display);
                                     if is_background {
                                         if let Ok(windows) = list_visible_windows() {
-                                            if let Some(matched) = match_target_window(&windows, t) {
+                                            if let Some(matched) =
+                                                match_target_window_preferring_display(
+                                                    &windows,
+                                                    t,
+                                                    Some(active_display_rect),
+                                                )
+                                            {
                                                 if freefall_win_sys::workspace::is_window_parked(
                                                     matched.id as isize,
                                                 ) {
@@ -3471,46 +3583,94 @@ pub async fn run_client_session_with_drive_options(
                                                         "rect": matched.rect,
                                                         "focused": false,
                                                         "parked_offscreen": true,
+                                                        "display_id": active_display.id,
+                                                        "display_switched": false,
                                                         "note": "window is parked off-screen; kept keyboard focus untouched in background mode (switch to Drive or unpark to focus)"
                                                     }))
                                                 } else {
-                                                    focus_window(t).map(|w| json!({
-                                                        "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
-                                                    }))
+                                                    focus_target_window(
+                                                        t,
+                                                        Some(active_display_rect),
+                                                        &displays,
+                                                        &mut active_display,
+                                                        &shared_cap,
+                                                        &bg_act,
+                                                    )
                                                 }
                                             } else {
-                                                focus_window(t).map(|w| json!({
-                                                    "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
-                                                }))
+                                                focus_target_window(
+                                                    t,
+                                                    Some(active_display_rect),
+                                                    &displays,
+                                                    &mut active_display,
+                                                    &shared_cap,
+                                                    &bg_act,
+                                                )
                                             }
                                         } else {
-                                            focus_window(t).map(|w| json!({
-                                                "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
-                                            }))
+                                            focus_target_window(
+                                                t,
+                                                Some(active_display_rect),
+                                                &displays,
+                                                &mut active_display,
+                                                &shared_cap,
+                                                &bg_act,
+                                            )
                                         }
                                     } else {
-                                        // In Drive mode, auto-unpark any off-screen target window first and
-                                        // clamp oversized/off-screen rects onto the visible monitor so real
-                                        // Drive mouse clicks land cleanly on-screen.
-                                        let work = display_work_area(None, active_display.id);
+                                        // Drive mode: auto-unpark a parked off-screen target window only.
+                                        // Existing visible user windows are NEVER moved or resized by focus;
+                                        // normalize only the window that was parked and just restored.
                                         if let Ok(windows) = list_visible_windows() {
-                                            if let Some(matched) = match_target_window(&windows, t) {
-                                                if freefall_win_sys::workspace::is_window_parked(
-                                                    matched.id as isize,
-                                                ) {
-                                                    let _ = freefall_win_sys::workspace::unpark_window(
+                                            if let Some(matched) =
+                                                match_target_window_preferring_display(
+                                                    &windows,
+                                                    t,
+                                                    Some(active_display_rect),
+                                                )
+                                            {
+                                                let was_parked =
+                                                    freefall_win_sys::workspace::is_window_parked(
                                                         matched.id as isize,
                                                     );
+                                                if should_normalize_on_focus(was_parked) {
+                                                    if let Ok(restored) =
+                                                        freefall_win_sys::workspace::unpark_window(
+                                                            matched.id as isize,
+                                                        )
+                                                    {
+                                                        let restored_rect =
+                                                            restored.unwrap_or(matched.rect);
+                                                        let current_displays =
+                                                            freefall_win_sys::displays::cached_displays()
+                                                                .unwrap_or_else(|_| displays.clone());
+                                                        let work_display_id =
+                                                            display_for_window_rect(
+                                                                restored_rect,
+                                                                &current_displays,
+                                                            )
+                                                            .map(|display| display.id)
+                                                            .unwrap_or(active_display.id);
+                                                        let work = display_work_area(
+                                                            Some(work_display_id),
+                                                            active_display.id,
+                                                        );
+                                                        let _ = normalize_window_onto_work_area(
+                                                            matched.id as usize,
+                                                            work,
+                                                        );
+                                                    }
                                                 }
-                                                let _ = normalize_window_onto_work_area(
-                                                    matched.id as usize,
-                                                    work,
-                                                );
                                             }
                                         }
-                                        focus_window(t).map(|w| json!({
-                                            "id": w.id, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": w.rect, "focused": is_hwnd_foreground(w.id as usize)
-                                        }))
+                                        focus_target_window(
+                                            t,
+                                            Some(active_display_rect),
+                                            &displays,
+                                            &mut active_display,
+                                            &shared_cap,
+                                            &bg_act,
+                                        )
                                     }
                                 }
                                 "set_target" => {
@@ -4646,6 +4806,131 @@ mod settle_sampling_tests {
         assert_eq!(
             capture_target_for_mode("dry-run", Some("notepad.exe")),
             Some("notepad.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn should_normalize_on_focus_never_touches_existing_visible_windows() {
+        assert!(
+            !should_normalize_on_focus(false),
+            "focus must NEVER move or resize an existing visible user window"
+        );
+        assert!(
+            should_normalize_on_focus(true),
+            "only a window Freefall parked off-screen may be normalized on focus"
+        );
+    }
+
+    #[test]
+    fn auto_follow_display_id_switches_only_when_window_is_on_another_monitor() {
+        let displays = vec![
+            DisplayInfo {
+                id: 1,
+                width_pt: 1536.0,
+                height_pt: 960.0,
+                scale: 1.25,
+                origin: [0.0, 0.0],
+            },
+            DisplayInfo {
+                id: 3,
+                width_pt: 2560.0,
+                height_pt: 1440.0,
+                scale: 1.0,
+                origin: [-2560.0, -949.0],
+            },
+        ];
+        assert_eq!(
+            auto_follow_display_id([-2560, -949, 2560, 1440], &displays, 1),
+            Some(3)
+        );
+        assert_eq!(
+            auto_follow_display_id([-2560, -949, 2560, 1440], &displays, 3),
+            None
+        );
+        assert_eq!(
+            auto_follow_display_id([100, 100, 1200, 800], &displays, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn negative_origin_display3_uia_boxes_project_cleanly_into_frame_space() {
+        let display_rect = [-2560, -949, 2560, 1440];
+        let win_rect = display_rect;
+        let (shot_w, shot_h) = (1024u32, 576u32);
+        let original = AxElement {
+            id: "e1".into(),
+            role: "Button".into(),
+            title: "Save".into(),
+            description: String::new(),
+            value: String::new(),
+            x: 914,
+            y: 134,
+            w: 60,
+            h: 48,
+            patterns: vec!["invoke".into()],
+            enabled: Some(true),
+            is_password: None,
+            occluded: None,
+        };
+        let mut el = original.clone();
+        scale_ax_elements_to_frame(
+            std::slice::from_mut(&mut el),
+            win_rect,
+            display_rect,
+            shot_w,
+            shot_h,
+        );
+        assert_eq!(el.x, 366);
+        assert_eq!(el.y, 54);
+        assert_eq!(el.w, 24);
+        assert_eq!(el.h, 19);
+        assert!(el.x >= 0 && el.y >= 0);
+        assert!(el.x + el.w <= shot_w as i32 && el.y + el.h <= shot_h as i32);
+
+        let fallback = DisplayMapping {
+            display_id: 3,
+            origin_x: -2560.0,
+            origin_y: -949.0,
+            width_pt: 2560.0,
+            height_pt: 1440.0,
+            scale: 1.0,
+            shot_w,
+            shot_h,
+        };
+        let mapping = mapping_for_captured_frame(3, Some(display_rect), fallback, shot_w, shot_h);
+        let cx = el.x + el.w / 2;
+        let cy = el.y + el.h / 2;
+        let (phys_x, phys_y) = mapping.to_physical_px(f64::from(cx), f64::from(cy));
+        let expected_x = win_rect[0] + original.x + original.w / 2;
+        let expected_y = win_rect[1] + original.y + original.h / 2;
+        assert!(
+            (phys_x - expected_x).abs() <= 3,
+            "negative-origin roundtrip x: {phys_x} vs {expected_x}"
+        );
+        assert!(
+            (phys_y - expected_y).abs() <= 3,
+            "negative-origin roundtrip y: {phys_y} vs {expected_y}"
+        );
+
+        let full_mapping = mapping_for_captured_frame(3, None, fallback, shot_w, shot_h);
+        let (full_x, full_y) = full_mapping.to_physical_px(f64::from(cx), f64::from(cy));
+        assert!(
+            (full_x - expected_x).abs() <= 3,
+            "full-display negative-origin roundtrip x: {full_x} vs {expected_x}"
+        );
+        assert!(
+            (full_y - expected_y).abs() <= 3,
+            "full-display negative-origin roundtrip y: {full_y} vs {expected_y}"
+        );
+
+        let abs_box = AxTargetBox::new(win_rect, original.x, original.y, original.w, original.h);
+        assert_eq!(
+            abs_box.center(),
+            ScreenPoint {
+                x: expected_x,
+                y: expected_y
+            }
         );
     }
 }
