@@ -17,11 +17,12 @@ def _frame(t: float, *, jpeg: bytes = b"jpeg", changed: bool = True) -> Frame:
 
 def test_push_wakes_the_waiter_without_waiting_for_a_poll_tick():
     def phase_free_push(ring: FrameRing, pushed_at: list[float], delay: float) -> None:
-        # A spinning push neither aligns with the event loop's 15.6 ms timer
-        # grid nor with asyncio.sleep's quantised wake-ups.
+        # Release the GIL with sleep(0) while waiting so the producer thread
+        # never starves the asyncio event loop, keeping phase-free timing off
+        # the 15.6 ms timer grid.
         deadline = time.perf_counter() + delay
         while time.perf_counter() < deadline:
-            pass
+            time.sleep(0)
         pushed_at.append(time.perf_counter())
         ring.push(_frame(1.0))
 
