@@ -74,8 +74,7 @@ def test_json_install_preserves_servers_backs_up_and_dry_run_writes_nothing(
     assert entry["args"] == ["mcp"]
     assert entry["env"] == {
         "FREEFALL_DECIDER": "local",
-        "FREEFALL_POINTER": "dexter",
-        "FREEFALL_DEXTER_URL": "ws://127.0.0.1:8770/ws",
+        "FREEFALL_POINTER": "auto",
         "FREEFALL_APPROVAL_MODE": "auto",
         "FREEFALL_MICROPLANNER_URL": "http://127.0.0.1:8082",
         "FREEFALL_GROUND_URL": "http://127.0.0.1:8771",
@@ -219,8 +218,7 @@ def test_codex_toml_update_preserves_comments_providers_and_is_idempotent(
     assert "unrelated_old_key" not in freefall
     assert freefall["env"] == {
         "FREEFALL_DECIDER": "local",
-        "FREEFALL_POINTER": "dexter",
-        "FREEFALL_DEXTER_URL": "ws://127.0.0.1:8770/ws",
+        "FREEFALL_POINTER": "auto",
         "FREEFALL_APPROVAL_MODE": "per-task",
         "FREEFALL_MICROPLANNER_URL": "http://127.0.0.1:8082",
         "FREEFALL_GROUND_URL": "http://127.0.0.1:8771",

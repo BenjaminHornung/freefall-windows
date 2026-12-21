@@ -22,8 +22,7 @@ APPROVAL_MODES = ("auto", "per-task", "per-action")
 
 _BASE_ENV: dict[str, str] = {
     "FREEFALL_DECIDER": "local",
-    "FREEFALL_POINTER": "dexter",
-    "FREEFALL_DEXTER_URL": "ws://127.0.0.1:8770/ws",
+    "FREEFALL_POINTER": "auto",
 }
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
