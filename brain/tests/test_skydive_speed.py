@@ -277,7 +277,8 @@ def test_observe_text_and_auto_modes_with_diffs_and_timings():
         res_image = await obs_fn(mode="image")
         assert len(res_image) == 2 and res_image[1].mimeType == "image/jpeg"
         meta_image = json.loads(res_image[0].text)
-        assert max(meta_image["width"], meta_image["height"]) <= 960
+        # default image observe uses normal detail: 1366px wire-frame 1:1 ceiling
+        assert max(meta_image["width"], meta_image["height"]) <= 1366
         assert meta_image["timings"]["total_ms"] >= 0
 
         # Reading text (full detail) keeps native resolution; explicit max_edge wins.

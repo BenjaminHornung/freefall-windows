@@ -189,15 +189,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         include_ocr: bool = False,
         max_edge: int | None = None,
         mode: Literal["auto", "diff", "image", "text"] = "auto",
-        detail: Literal["brief", "normal", "full"] = "brief",
+        detail: Literal["brief", "normal", "full"] | None = None,
         fresh: bool = False,
         since: int | None = None,
     ):
         """Return screen state plus unread voice_events/ledger_seq.
         Default mode='auto' is text-first (UIA/OCR diffs + windows = 0 vision tokens; attaches a compact JPEG only when UIA+OCR are empty).
         mode='text' never attaches an image; mode='diff' sends only the changed-region crop (~80% fewer vision tokens, or none if unchanged); mode='image' sends the frame.
-        detail='brief' (default) gives focus, top windows/elements/OCR; 'normal' gives the full summaries; 'full' adds the complete ui_tree and OCR for reading text.
-        Image resolution follows detail (brief<=960px, normal<=1280px, full<=1600px) unless max_edge overrides it. The first observe of a session carries one compact 'startup' lane-health line."""
+        detail='brief' gives focus, top windows/elements/OCR; 'normal' gives the full summaries; 'full' adds the complete ui_tree and OCR for reading text. When omitted, mode='image' defaults to 'normal' (1:1 with the wire frame, 1366px on the 1366x854 client); other modes default to 'brief'.
+        Image resolution follows detail (brief<=960px, normal<=1366px, full<=1600px) unless max_edge overrides it. Payloads report frame_size, image_size and either coord_space='1:1_frame_pixels' or coord_scale, so click coordinates are always frame pixels. The first observe of a session carries one compact 'startup' lane-health line."""
         nonlocal observe_cursor, startup_pending
         t0 = time.perf_counter()
         effective_mode = (
@@ -206,6 +206,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             and (annotate_ui or crop is not None or zoom > 1.01 or max_edge is not None)
             else mode
         )
+        effective_detail = detail or ("normal" if effective_mode == "image" else "brief")
         data = await bridge.call(
             "observe",
             crop=crop,
@@ -215,7 +216,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             include_ocr=include_ocr,
             max_edge=max_edge,
             mode=effective_mode,
-            detail=detail,
+            detail=effective_detail,
             startup=startup_pending,
             fresh=fresh,
         )
@@ -318,11 +319,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         say: str | None = None,
     ):
         """Run a multi-step command batch in one turn to minimize LLM roundtrips and vision quota.
-        Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 120 1500, expect window:"Word" 5000, expect visual:"Orange header && filter arrows visible" 4000, point "Click Save".
+        Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", stroke 100 120 180 150 240 120 (multi-point freehand draw/curve in Paint), wait_settle 120 1500, expect window:"Word" 5000, expect visual:"Orange header && filter arrows visible" 4000, point "Click Save".
         Semantic clicks (click ui:"..." / click text:"...") self-heal locally via UIA -> OCR -> local Deixis-0.8B (~150 ms, 0 cloud tokens), so prefer them over guessing pixel coordinates.
         Compound visual assertions separated by `&&` are verified in one single local d1-2B forward pass (0 cloud vision tokens).
         Pass base_epoch from freefall_observe to abort cleanly before destructive steps if an unexpected popup shifts the UI epoch during deliberation.
-        Keep wait_settle quiet_ms small (100-250 ms). Avoid follow-up freefall_observe calls: pass return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
+        Keep wait_settle quiet_ms small (100-250 ms). Ending a batch with wait_settle already settles, so Brain skips its redundant post-act settle. Avoid follow-up freefall_observe calls: pass return_frame="image" (exact 1:1 frame pixels, 1366px on the 1366x854 client) or return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
         Pass `say="..."` to show and (when TTS is configured) speak a short pre-batch status line in the top HUD. Without `say`, Freefall still narrates a concise HUD-only action summary.
         By default compact=True summarizes consecutive plain `(ok)` lines into `ok (N steps)` while keeping errors, strategies and steering intact.
         If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""

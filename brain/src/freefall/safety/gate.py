@@ -66,7 +66,7 @@ SAFE_COMBOS = [
     {"control", "r"}, {"control", "["}, {"control", "]"}, {"option", "tab"},
     {"cmd", "="}, {"cmd", "-"}, {"shift", "tab"}, {"cmd", "shift", "tab"}, {"control", "tab"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press"}
+CHECK_VERBS = {"click", "double", "drag", "stroke", "type", "press"}
 APPROVAL_MODES = {"auto", "per-task", "per-action"}
 CONFIRM_DENIED_HINT = (
     "hint: pass --approval-mode auto or FREEFALL_APPROVAL_MODE=auto "
@@ -181,7 +181,7 @@ class SafetyGate:
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb in {"type", "clipboard"} and DENY_TEXT.search(cmd.args["text"]):
             return Verdict("deny", "dangerous shell text")
-        if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
+        if cmd.verb in {"drag", "stroke"} or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
             return Verdict("confirm", "persistent input or drag")
         if cmd.verb == "press":
             keys = self._normalized_press_keys(cmd)
