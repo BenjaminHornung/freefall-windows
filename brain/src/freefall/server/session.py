@@ -83,6 +83,23 @@ def encode_voice_pcm24k_frame(pcm_chunk: bytes, *, ts: float, seq: int) -> bytes
     return header + bytes(pcm_chunk)
 
 
+def _split_tts_phrases(text: str, *, min_chunk: int = 12) -> list[str]:
+    """Split multi-sentence narration into short clauses for low time-to-first-audio."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned) if p.strip()]
+    if len(parts) <= 1:
+        return [cleaned]
+    merged: list[str] = []
+    for part in parts:
+        if merged and len(merged[-1]) < min_chunk:
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return merged or [cleaned]
+
+
 def _clean_hud_text(text: str, limit: int = HUD_TEXT_MAX) -> str:
     clean = " ".join(str(text or "").split())
     if limit > 0 and len(clean) > limit:
@@ -1130,31 +1147,57 @@ class Session:
         return outcome
 
     async def _stream_tts_pcm(self, adapter, text: str) -> int:
-        result = await self._call_tts_synthesize(adapter, text)
-        pcm = getattr(result, "pcm24k", None)
-        if pcm is None and isinstance(result, (bytes, bytearray, memoryview)):
-            pcm = bytes(result)
-        if not pcm:
-            return 0
-        pcm = bytes(pcm)
+        # Split multi-sentence text into short phrases so the first clause starts
+        # playing on the client speaker in ~250-500 ms instead of waiting for the
+        # entire paragraph.
+        phrases = _split_tts_phrases(text)
         ws = self.ws
         sent = 0
-        for offset in range(0, len(pcm), CHUNK_BYTES):
-            chunk = pcm[offset : offset + CHUNK_BYTES]
-            if not chunk:
+        for phrase in phrases:
+            # If a newer say_and_speak call superseded this utterance, stop early.
+            if self._tts_pending is not None:
+                break
+            result = await self._call_tts_synthesize(adapter, phrase)
+            pcm = getattr(result, "pcm24k", None)
+            if pcm is None and isinstance(result, (bytes, bytearray, memoryview)):
+                pcm = bytes(result)
+            if not pcm:
                 continue
-            self.media_seq += 1
-            frame = encode_voice_pcm24k_frame(
-                chunk, ts=self.clock.now(), seq=self.media_seq
-            )
-            if ws is not None:
-                send_bytes = getattr(ws, "send_bytes", None)
-                if callable(send_bytes):
-                    await send_bytes(frame)
-                else:
-                    await ws.send(frame)
-            sent += 1
+            pcm = bytes(pcm)
+            for offset in range(0, len(pcm), CHUNK_BYTES):
+                chunk = pcm[offset : offset + CHUNK_BYTES]
+                if not chunk:
+                    continue
+                self.media_seq += 1
+                frame = encode_voice_pcm24k_frame(
+                    chunk, ts=self.clock.now(), seq=self.media_seq
+                )
+                if ws is not None:
+                    send_bytes = getattr(ws, "send_bytes", None)
+                    if callable(send_bytes):
+                        await send_bytes(frame)
+                    else:
+                        await ws.send(frame)
+                sent += 1
         return sent
+
+    async def _warm_tts_background(self) -> None:
+        """Pre-load the configured TTS backend on connect so the first say has ~0 cold start."""
+        adapter = self._get_tts_adapter()
+        if adapter is None:
+            return
+        try:
+            warmup = getattr(adapter, "warmup", None)
+            if callable(warmup):
+                res = warmup()
+                if inspect.isawaitable(res):
+                    await res
+            else:
+                await self._call_tts_synthesize(adapter, ".")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("TTS warmup skipped: %s", exc)
 
     async def _tts_worker(self, adapter) -> None:
         try:
@@ -1467,9 +1510,12 @@ class Session:
         if self._startup_line is not None:
             return
         try:
-            self._startup_task = asyncio.get_running_loop().create_task(
-                self._collect_startup_facts()
-            )
+            loop = asyncio.get_running_loop()
+            self._startup_task = loop.create_task(self._collect_startup_facts())
+            if self._get_tts_adapter() is not None and (
+                self._tts_task is None or self._tts_task.done()
+            ):
+                loop.create_task(self._warm_tts_background())
         except RuntimeError:
             pass  # no event loop (unit tests)
 

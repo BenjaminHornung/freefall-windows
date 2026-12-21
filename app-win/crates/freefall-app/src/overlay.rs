@@ -602,17 +602,28 @@ fn place_hud_top_right(work_area: [i32; 4], width: i32, height: i32) -> [i32; 4]
     [x, y, width, height]
 }
 
+/// Scales a logical HUD pixel metric by a monitor's DPI scale factor, clamped
+/// to sane bounds so 100%, 125%, 150% and 200% monitors share one physical size.
+fn scale_hud_i32(logical: i32, scale: f32) -> i32 {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.75, 3.0)
+    } else {
+        1.0
+    };
+    (logical as f32 * clamped).round().max(1.0) as i32
+}
+
 /// Centers the floating Skydive HUD capsule near the top edge of a monitor's
 /// work area. Works with negative multi-monitor virtual-desktop origins.
-fn place_hud_top_center(work_area: [i32; 4], width: i32, height: i32) -> [i32; 4] {
-    const TOP_MARGIN: i32 = 12;
+fn place_hud_top_center(work_area: [i32; 4], width: i32, height: i32, scale: f32) -> [i32; 4] {
+    let top_margin = scale_hud_i32(12, scale);
     let [left, top, right, bottom] = work_area;
     let mon_w = right.saturating_sub(left);
     let centered_x = left.saturating_add((mon_w.saturating_sub(width)) / 2);
     let max_x = right.saturating_sub(width).max(left);
     let x = centered_x.clamp(left, max_x);
     let max_y = bottom.saturating_sub(height).max(top);
-    let y = top.saturating_add(TOP_MARGIN).min(max_y);
+    let y = top.saturating_add(top_margin).min(max_y);
     [x, y, width, height]
 }
 
@@ -1308,8 +1319,8 @@ mod platform {
         animation_phase, animation_phase_step, composite_bgra, compute_effect_bounds_with_cursor,
         cursor_sprite_origin, ink_accent_for_state, mix_rgb, place_hud_top_center,
         parse_speech_speaker, render_drop_cursor_bgra, render_ink_rect_bgra,
-        render_ripple_and_trail_bgra, resolve_effective_cursor, state_color, Canvas,
-        OverlayAnimator, OverlayBuddyState, SpeechSpeaker, CANOPY_ORANGE, CUTAWAY_RED,
+        render_ripple_and_trail_bgra, resolve_effective_cursor, scale_hud_i32, state_color,
+        Canvas, OverlayAnimator, OverlayBuddyState, SpeechSpeaker, CANOPY_ORANGE, CUTAWAY_RED,
         HUD_BACKDROP, SKY_BLUE,
     };
 
@@ -1329,7 +1340,7 @@ mod platform {
     const HUD_PILL_H: i32 = 40;
     const HUD_SPEECH_H: i32 = 48;
     const HUD_GAP: i32 = 5;
-    const HUD_CANVAS_H: i32 = HUD_MARGIN * 2 + HUD_PILL_H;
+    #[cfg(test)]
     const HUD_CANVAS_H_SPEECH: i32 = HUD_MARGIN * 2 + HUD_PILL_H + HUD_GAP + HUD_SPEECH_H;
     const HUD_BORDER: (u8, u8, u8) = (0x3A, 0x3F, 0x4D);
     const HUD_SPEECH_BACKDROP: (u8, u8, u8) = (0x23, 0x26, 0x30);
@@ -1406,6 +1417,18 @@ mod platform {
         phase_step: u8,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MonitorHudArea {
+        rect: [i32; 4],
+        scale_pct: u32,
+    }
+
+    impl MonitorHudArea {
+        fn scale(self) -> f32 {
+            (self.scale_pct as f32 / 100.0).clamp(0.75, 3.0)
+        }
+    }
+
     struct OverlayThreadUi {
         shared: Arc<OverlayShared>,
         hud_hwnd: HWND,
@@ -1421,7 +1444,7 @@ mod platform {
         effect_visible: bool,
         ink_visible: bool,
         last_hud_key: Option<HudKey>,
-        last_hud_monitors: Vec<[i32; 4]>,
+        last_hud_monitors: Vec<MonitorHudArea>,
         demo: Option<DemoState>,
     }
 
@@ -1642,8 +1665,6 @@ mod platform {
             } else {
                 key.label.clone()
             };
-            let (width, height, pixels) =
-                build_hud_pixels(&label, &key.metrics, key.state, speech.as_deref(), now_ms);
 
             let needed_extra = monitors.len().saturating_sub(1);
             if self.extra_hud_hwnds.len() > needed_extra {
@@ -1673,22 +1694,47 @@ mod platform {
                 }
             }
 
-            let primary_area = monitors.first().copied().unwrap_or_else(primary_work_area);
-            let [x, y, w, h] = place_hud_top_center(primary_area, width as i32, height as i32);
+            // Render once per distinct DPI scale across connected monitors so
+            // 100%, 125% and 150% 4K monitors all show the exact same crisp physical size.
+            let mut rendered_by_scale: std::collections::HashMap<u32, (u32, u32, Vec<u8>)> =
+                std::collections::HashMap::new();
+            for mon in &monitors {
+                rendered_by_scale.entry(mon.scale_pct).or_insert_with(|| {
+                    build_hud_pixels(
+                        &label,
+                        &key.metrics,
+                        key.state,
+                        speech.as_deref(),
+                        now_ms,
+                        mon.scale(),
+                    )
+                });
+            }
+
+            let primary_mon = monitors.first().copied().unwrap_or(MonitorHudArea {
+                rect: primary_work_area(),
+                scale_pct: 100,
+            });
+            let (pw, ph, p_pixels) = &rendered_by_scale[&primary_mon.scale_pct];
+            let [x, y, w, h] = place_hud_top_center(
+                primary_mon.rect,
+                *pw as i32,
+                *ph as i32,
+                primary_mon.scale(),
+            );
             unsafe {
-                update_layered_bgra(self.hud_hwnd, x, y, w, h, &pixels)?;
+                update_layered_bgra(self.hud_hwnd, x, y, w, h, p_pixels)?;
                 if !self.hud_visible {
                     let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
                 }
-                for (mon_area, &extra_hwnd) in
-                    monitors.iter().skip(1).zip(self.extra_hud_hwnds.iter())
-                {
+                for (mon, &extra_hwnd) in monitors.iter().skip(1).zip(self.extra_hud_hwnds.iter()) {
                     if extra_hwnd.0.is_null() {
                         continue;
                     }
+                    let (mw, mh, m_pixels) = &rendered_by_scale[&mon.scale_pct];
                     let [ex, ey, ew, eh] =
-                        place_hud_top_center(*mon_area, width as i32, height as i32);
-                    if update_layered_bgra(extra_hwnd, ex, ey, ew, eh, &pixels).is_ok() {
+                        place_hud_top_center(mon.rect, *mw as i32, *mh as i32, mon.scale());
+                    if update_layered_bgra(extra_hwnd, ex, ey, ew, eh, m_pixels).is_ok() {
                         let _ = ShowWindow(extra_hwnd, SW_SHOWNOACTIVATE);
                     }
                 }
@@ -1845,21 +1891,29 @@ mod platform {
             }
             let displays = freefall_win_sys::displays::cached_display_details()
                 .unwrap_or_default();
-            let monitors: Vec<[i32; 4]> = if displays.is_empty() {
+            let monitors: Vec<([i32; 4], f32)> = if displays.is_empty() {
                 let wa = primary_work_area();
-                vec![[wa[0], wa[1], (wa[2] - wa[0]).max(1), (wa[3] - wa[1]).max(1)]]
+                vec![(
+                    [wa[0], wa[1], (wa[2] - wa[0]).max(1), (wa[3] - wa[1]).max(1)],
+                    1.0,
+                )]
             } else {
                 displays
                     .iter()
-                    .map(|d| [d.left, d.top, d.width_px.max(1), d.height_px.max(1)])
+                    .map(|d| {
+                        (
+                            [d.left, d.top, d.width_px.max(1), d.height_px.max(1)],
+                            (d.scale as f32).clamp(0.75, 3.0),
+                        )
+                    })
                     .collect()
             };
             let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
                 Ok(m) => m.into(),
                 Err(_) => return,
             };
-            let t = DRIVE_BORDER_THICKNESS;
-            for [ml, mt, mw, mh] in monitors {
+            for ([ml, mt, mw, mh], scale) in monitors {
+                let t = scale_hud_i32(DRIVE_BORDER_THICKNESS, scale).max(6);
                 // 4 subtle inward-fading Canopy-Orange glow strips per monitor:
                 // top, bottom, left, right (0% CPU static layered windows, click-through,
                 // excluded from screen capture).
@@ -1980,43 +2034,52 @@ mod platform {
         state: OverlayBuddyState,
         speech: Option<&str>,
         now_ms: u64,
+        scale: f32,
     ) -> (u32, u32, Vec<u8>) {
+        let s = if scale.is_finite() {
+            scale.clamp(0.75, 3.0)
+        } else {
+            1.0
+        };
         let parsed_speech = speech
             .filter(|text| !text.trim().is_empty())
             .map(parse_speech_speaker);
-        let has_speech = parsed_speech.is_some();
-        let width = HUD_CANVAS_W;
-        let height = if has_speech {
-            HUD_CANVAS_H_SPEECH
+        let margin = scale_hud_i32(HUD_MARGIN, s);
+        let pill_h = scale_hud_i32(HUD_PILL_H, s);
+        let speech_h = scale_hud_i32(HUD_SPEECH_H, s);
+        let gap = scale_hud_i32(HUD_GAP, s);
+        let width = scale_hud_i32(HUD_CANVAS_W, s);
+        let height = if parsed_speech.is_some() {
+            margin * 2 + pill_h + gap + speech_h
         } else {
-            HUD_CANVAS_H
+            margin * 2 + pill_h
         };
         let mut canvas = Canvas::new(width as u32, height as u32);
         let state_rgb = state_color(state);
 
-        let pill_left = HUD_MARGIN as f32;
-        let pill_top = HUD_MARGIN as f32;
-        let pill_right = (HUD_CANVAS_W - HUD_MARGIN) as f32;
-        let pill_bottom = (HUD_MARGIN + HUD_PILL_H) as f32;
-        let pill_radius = (HUD_PILL_H / 2) as f32;
+        let pill_left = margin as f32;
+        let pill_top = margin as f32;
+        let pill_right = (width - margin) as f32;
+        let pill_bottom = (margin + pill_h) as f32;
+        let pill_radius = pill_h as f32 / 2.0;
         canvas.draw_rounded_shadow(
             pill_left,
             pill_top,
             pill_right,
             pill_bottom,
             pill_radius,
-            2.0,
-            7.5,
+            2.0 * s,
+            7.5 * s,
             0.40,
         );
         // Subtle Skydive ambient halo around the top capsule tinted with the active state color.
         canvas.stroke_rounded_rect(
-            pill_left - 1.5,
-            pill_top - 1.5,
-            pill_right + 1.5,
-            pill_bottom + 1.5,
-            pill_radius + 1.5,
-            2.5,
+            pill_left - 1.5 * s,
+            pill_top - 1.5 * s,
+            pill_right + 1.5 * s,
+            pill_bottom + 1.5 * s,
+            pill_radius + 1.5 * s,
+            2.5 * s,
             state_rgb,
             0.16,
         );
@@ -2035,13 +2098,13 @@ mod platform {
             pill_right,
             pill_bottom,
             pill_radius,
-            1.1,
+            1.1 * s,
             mix_rgb(HUD_BORDER, state_rgb, 0.35),
             0.94,
         );
 
-        let dot_x = (HUD_MARGIN + 18) as f32;
-        let dot_y = (HUD_MARGIN + HUD_PILL_H / 2) as f32;
+        let dot_x = pill_left + 18.0 * s;
+        let dot_y = pill_top + pill_h as f32 / 2.0;
         let phase = animation_phase(state, now_ms);
         let pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
         let is_thinking = state == OverlayBuddyState::Thinking;
@@ -2051,14 +2114,12 @@ mod platform {
         let transcribing_pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU * 2.0).sin();
 
         if is_transcribing {
-            // Sky-Blue shimmer sweeps inside the pill without spilling over the
-            // anti-aliased edge, paired with a brighter Sky-Blue border pulse.
             canvas.fill_rounded_rect_shimmer(
-                pill_left + 1.0,
-                pill_top + 1.0,
-                pill_right - 1.0,
-                pill_bottom - 1.0,
-                pill_radius - 1.0,
+                pill_left + s,
+                pill_top + s,
+                pill_right - s,
+                pill_bottom - s,
+                pill_radius - s,
                 phase,
                 SKY_BLUE,
                 0.30,
@@ -2069,7 +2130,7 @@ mod platform {
                 pill_right,
                 pill_bottom,
                 pill_radius,
-                1.0,
+                1.0 * s,
                 SKY_BLUE,
                 0.28 + 0.28 * pulse,
             );
@@ -2080,31 +2141,31 @@ mod platform {
                 pill_right,
                 pill_bottom,
                 pill_radius,
-                1.0,
+                1.0 * s,
                 recording_rgb,
                 0.30 + 0.40 * pulse,
             );
         }
 
         let (halo_radius, halo_alpha, halo_rgb) = if is_recording {
-            (6.4 + 2.2 * pulse, 0.15 + 0.34 * pulse, recording_rgb)
+            ((6.4 + 2.2 * pulse) * s, 0.15 + 0.34 * pulse, recording_rgb)
         } else if is_transcribing {
             (
-                6.2 + 1.6 * transcribing_pulse,
+                (6.2 + 1.6 * transcribing_pulse) * s,
                 0.16 + 0.28 * transcribing_pulse,
                 SKY_BLUE,
             )
         } else if is_thinking {
-            (6.2 + 1.7 * pulse, 0.16 + 0.30 * pulse, state_rgb)
+            ((6.2 + 1.7 * pulse) * s, 0.16 + 0.30 * pulse, state_rgb)
         } else {
-            (6.4, 0.22, state_rgb)
+            (6.4 * s, 0.22, state_rgb)
         };
         if is_recording {
             canvas.stroke_ring(
                 dot_x,
                 dot_y,
-                8.6 + 2.6 * pulse,
-                1.2,
+                (8.6 + 2.6 * pulse) * s,
+                1.2 * s,
                 recording_rgb,
                 0.30 * (1.0 - 0.55 * pulse),
             );
@@ -2112,8 +2173,8 @@ mod platform {
             canvas.stroke_ring(
                 dot_x,
                 dot_y,
-                8.2 + 1.8 * transcribing_pulse,
-                1.1,
+                (8.2 + 1.8 * transcribing_pulse) * s,
+                1.1 * s,
                 SKY_BLUE,
                 0.24 * (1.0 - 0.5 * transcribing_pulse),
             );
@@ -2122,15 +2183,15 @@ mod platform {
         if is_recording {
             draw_live_mic_glyph(&mut canvas, dot_x, dot_y, recording_rgb);
         } else {
-            canvas.fill_circle(dot_x, dot_y, 4.0, state_rgb, 1.0);
+            canvas.fill_circle(dot_x, dot_y, 4.0 * s, state_rgb, 1.0);
         }
 
         if let Some((speaker, _)) = parsed_speech {
-            let speech_left = HUD_MARGIN as f32;
-            let speech_top = (HUD_MARGIN + HUD_PILL_H + HUD_GAP) as f32;
-            let speech_right = (HUD_CANVAS_W - HUD_MARGIN) as f32;
-            let speech_bottom = speech_top + HUD_SPEECH_H as f32;
-            let speech_radius = 12.0;
+            let speech_left = margin as f32;
+            let speech_top = (margin + pill_h + gap) as f32;
+            let speech_right = (width - margin) as f32;
+            let speech_bottom = speech_top + speech_h as f32;
+            let speech_radius = 12.0 * s;
             let accent_rgb = match speaker {
                 SpeechSpeaker::User => SKY_BLUE,
                 SpeechSpeaker::Agent => CANOPY_ORANGE,
@@ -2141,8 +2202,8 @@ mod platform {
                 speech_right,
                 speech_bottom,
                 speech_radius,
-                2.0,
-                5.5,
+                2.0 * s,
+                5.5 * s,
                 0.32,
             );
             canvas.fill_rounded_rect(
@@ -2152,7 +2213,7 @@ mod platform {
                 speech_bottom,
                 speech_radius,
                 HUD_SPEECH_BACKDROP,
-                1.0,
+                0.96,
             );
             canvas.stroke_rounded_rect(
                 speech_left,
@@ -2160,32 +2221,32 @@ mod platform {
                 speech_right,
                 speech_bottom,
                 speech_radius,
-                1.0,
-                HUD_BORDER,
-                0.88,
+                1.0 * s,
+                mix_rgb(HUD_BORDER, accent_rgb, 0.25),
+                0.90,
             );
-            let bar_left = (HUD_MARGIN + 10) as f32;
-            let bar_top = speech_top + 8.0;
-            let bar_right = bar_left + 3.0;
-            let bar_bottom = speech_bottom - 8.0;
+            let bar_left = speech_left + 10.0 * s;
+            let bar_top = speech_top + 8.0 * s;
+            let bar_right = bar_left + 3.0 * s;
+            let bar_bottom = speech_bottom - 8.0 * s;
             canvas.fill_rounded_rect(
-                bar_left, bar_top, bar_right, bar_bottom, 1.5, accent_rgb, 0.95,
+                bar_left, bar_top, bar_right, bar_bottom, 1.5 * s, accent_rgb, 0.95,
             );
-            let badge_cx = speech_left + 27.0;
-            let badge_cy = speech_top + HUD_SPEECH_H as f32 / 2.0;
-            canvas.fill_circle(badge_cx, badge_cy, 9.0, accent_rgb, 1.0);
+            let badge_cx = speech_left + 27.0 * s;
+            let badge_cy = speech_top + speech_h as f32 / 2.0;
+            canvas.fill_circle(badge_cx, badge_cy, 9.0 * s, accent_rgb, 1.0);
             match speaker {
                 SpeechSpeaker::User => {
                     draw_live_mic_glyph(&mut canvas, badge_cx, badge_cy, HUD_TEXT_PRIMARY);
                 }
                 SpeechSpeaker::Agent => {
-                    canvas.fill_circle(badge_cx, badge_cy - 2.3, 2.6, HUD_TEXT_PRIMARY, 1.0);
+                    canvas.fill_circle(badge_cx, badge_cy - 2.3 * s, 2.6 * s, HUD_TEXT_PRIMARY, 1.0);
                     canvas.fill_rounded_rect(
-                        badge_cx - 4.0,
-                        badge_cy + 1.2,
-                        badge_cx + 4.0,
-                        badge_cy + 5.2,
-                        2.0,
+                        badge_cx - 4.0 * s,
+                        badge_cy + 1.2 * s,
+                        badge_cx + 4.0 * s,
+                        badge_cy + 5.2 * s,
+                        2.0 * s,
                         HUD_TEXT_PRIMARY,
                         1.0,
                     );
@@ -2195,7 +2256,7 @@ mod platform {
 
         let mut pixels = canvas.into_pixels();
         if let Err(err) =
-            unsafe { draw_hud_text(&mut pixels, width, height, label, metrics, parsed_speech) }
+            unsafe { draw_hud_text(&mut pixels, width, height, label, metrics, parsed_speech, s) }
         {
             tracing::warn!("freefall overlay HUD text rendering failed: {err:#}");
         }
@@ -2266,6 +2327,7 @@ mod platform {
         label: &str,
         metrics: &str,
         speech: Option<(SpeechSpeaker, &str)>,
+        scale: f32,
     ) -> Result<()> {
         ensure!(width > 0 && height > 0, "invalid HUD dimensions");
         let expected_len = width as usize * height as usize * 4;
@@ -2313,19 +2375,25 @@ mod platform {
         let old_bitmap = SelectObject(mem_dc, hbmp);
         ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), expected_len);
 
-        let label_font = create_hud_font(-14, FW_SEMIBOLD.0 as i32);
-        let metrics_font = create_hud_font(-11, 400);
-        let speech_font = create_hud_font(-12, 400);
+        let label_font = create_hud_font(-scale_hud_i32(14, scale), FW_SEMIBOLD.0 as i32);
+        let metrics_font = create_hud_font(-scale_hud_i32(11, scale), 400);
+        let speech_font = create_hud_font(-scale_hud_i32(12, scale), 400);
+
+        let pill_top = scale_hud_i32(HUD_MARGIN, scale);
+        let pill_bottom = pill_top + scale_hud_i32(HUD_PILL_H, scale);
+        let text_left = scale_hud_i32(42, scale);
+        let text_right = width - scale_hud_i32(22, scale);
+        let split_x = scale_hud_i32(268, scale);
 
         if !metrics.is_empty() {
             draw_gdi_text(
                 mem_dc,
                 label,
                 RECT {
-                    left: 42,
-                    top: 10,
-                    right: 268,
-                    bottom: 50,
+                    left: text_left,
+                    top: pill_top,
+                    right: split_x,
+                    bottom: pill_bottom,
                 },
                 HUD_TEXT_PRIMARY,
                 label_font,
@@ -2335,10 +2403,10 @@ mod platform {
                 mem_dc,
                 metrics,
                 RECT {
-                    left: 272,
-                    top: 10,
-                    right: 458,
-                    bottom: 50,
+                    left: split_x + scale_hud_i32(4, scale),
+                    top: pill_top,
+                    right: text_right,
+                    bottom: pill_bottom,
                 },
                 HUD_TEXT_SECONDARY,
                 metrics_font,
@@ -2349,10 +2417,10 @@ mod platform {
                 mem_dc,
                 label,
                 RECT {
-                    left: 42,
-                    top: 10,
-                    right: 458,
-                    bottom: 50,
+                    left: text_left,
+                    top: pill_top,
+                    right: text_right,
+                    bottom: pill_bottom,
                 },
                 HUD_TEXT_PRIMARY,
                 label_font,
@@ -2362,14 +2430,17 @@ mod platform {
 
         if let Some((_speaker, body)) = speech {
             if !body.is_empty() {
+                let speech_top = pill_bottom + scale_hud_i32(HUD_GAP + 6, scale);
+                let speech_bottom =
+                    pill_bottom + scale_hud_i32(HUD_GAP + HUD_SPEECH_H - 6, scale);
                 draw_gdi_wrapped_text(
                     mem_dc,
                     body,
                     RECT {
-                        left: 56,
-                        top: 61,
-                        right: 458,
-                        bottom: 97,
+                        left: scale_hud_i32(56, scale),
+                        top: speech_top,
+                        right: text_right,
+                        bottom: speech_bottom,
                     },
                     HUD_TEXT_PRIMARY,
                     speech_font,
@@ -2418,16 +2489,23 @@ mod platform {
         }
     }
 
-    fn all_monitor_work_areas() -> Vec<[i32; 4]> {
+    fn all_monitor_work_areas() -> Vec<MonitorHudArea> {
         let displays = freefall_win_sys::displays::cached_display_details().unwrap_or_default();
         if displays.is_empty() {
-            return vec![primary_work_area()];
+            return vec![MonitorHudArea {
+                rect: primary_work_area(),
+                scale_pct: 100,
+            }];
         }
         let mut areas = Vec::with_capacity(displays.len());
         for d in displays.iter() {
             let right = d.left.saturating_add(d.width_px.max(1));
             let bottom = d.top.saturating_add(d.height_px.max(1));
-            areas.push([d.left, d.top, right, bottom]);
+            let scale_pct = ((d.scale as f32).clamp(0.75, 3.0) * 100.0).round() as u32;
+            areas.push(MonitorHudArea {
+                rect: [d.left, d.top, right, bottom],
+                scale_pct,
+            });
         }
         areas
     }
@@ -3096,6 +3174,7 @@ mod platform {
                 OverlayBuddyState::Listening,
                 Some("Ready on Windows 11"),
                 0,
+                1.0,
             );
             assert_eq!(pixels.len(), width as usize * height as usize * 4);
             for (index, pixel) in pixels.chunks_exact(4).enumerate() {
@@ -3105,7 +3184,7 @@ mod platform {
                     "HUD pixel {index}: {b},{g},{r},{a}"
                 );
             }
-            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 255));
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] >= 240));
             let has_bright_label_pixel = (4..44).any(|y| {
                 (36..208).any(|x| {
                     let idx = ((y as u32 * width + x as u32) * 4) as usize;
@@ -3116,6 +3195,18 @@ mod platform {
                 has_bright_label_pixel,
                 "GDI label text should be visible in the HUD"
             );
+            // Verify 1.5x DPI scaling produces proportionally larger crisp HUD bitmap.
+            let (w150, h150, px150) = build_hud_pixels(
+                "Listening",
+                "cap 4.2ms",
+                OverlayBuddyState::Listening,
+                Some("Scaled 150%"),
+                0,
+                1.5,
+            );
+            assert_eq!(w150, 720);
+            assert!(h150 > height);
+            assert_eq!(px150.len(), w150 as usize * h150 as usize * 4);
         }
 
         #[test]
@@ -3127,6 +3218,7 @@ mod platform {
                 OverlayBuddyState::Listening,
                 Some(long_speech),
                 0,
+                1.0,
             );
             assert_eq!(width, HUD_CANVAS_W as u32);
             assert_eq!(width, 480);
@@ -3162,6 +3254,7 @@ mod platform {
                 OverlayBuddyState::Listening,
                 Some("Agent: all done"),
                 0,
+                1.0,
             );
             let agent_bar = &agent_pixels[bar_idx..bar_idx + 4];
             assert!(
@@ -3185,9 +3278,9 @@ mod platform {
                 ),
             ] {
                 let (width, height, start) =
-                    build_hud_pixels(label, "mic | 60 fps", state, None, period / 4);
+                    build_hud_pixels(label, "mic | 60 fps", state, None, period / 4, 1.0);
                 let (_, _, mid) =
-                    build_hud_pixels(label, "mic | 60 fps", state, None, period * 3 / 4);
+                    build_hud_pixels(label, "mic | 60 fps", state, None, period * 3 / 4, 1.0);
                 assert_eq!(start.len(), width as usize * height as usize * 4);
                 for (index, pixel) in start.chunks_exact(4).enumerate() {
                     let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
@@ -3751,13 +3844,17 @@ mod tests {
         let hud_primary = place_hud_top_right([0, 0, 1920, 1040], 368, 84);
         assert_eq!(hud_primary, [1544, 8, 368, 84]);
 
-        // Multi-monitor top-center Skydive HUD placement on primary and negative-origin displays.
-        let center_primary = place_hud_top_center([0, 0, 1920, 1200], 480, 113);
-        assert_eq!(center_primary, [720, 12, 480, 113]);
-        let center_left_portrait = place_hud_top_center([-4720, -2264, -2560, 1576], 480, 113);
-        assert_eq!(center_left_portrait, [-3880, -2252, 480, 113]);
-        let center_mid = place_hud_top_center([-2560, -949, 0, 491], 480, 113);
+        // Multi-monitor top-center Skydive HUD placement + per-monitor DPI scaling.
+        let center_primary = place_hud_top_center([0, 0, 1920, 1200], 600, 141, 1.25);
+        assert_eq!(center_primary, [660, 15, 600, 141]);
+        let center_left_portrait =
+            place_hud_top_center([-4720, -2264, -2560, 1576], 720, 170, 1.5);
+        assert_eq!(center_left_portrait, [-4000, -2246, 720, 170]);
+        let center_mid = place_hud_top_center([-2560, -949, 0, 491], 480, 113, 1.0);
         assert_eq!(center_mid, [-1520, -937, 480, 113]);
+        assert_eq!(scale_hud_i32(480, 1.0), 480);
+        assert_eq!(scale_hud_i32(480, 1.25), 600);
+        assert_eq!(scale_hud_i32(480, 1.5), 720);
     }
 
     #[test]
