@@ -390,7 +390,7 @@ def classify_direct_pace_decision(
     instruction: str,
     *,
     has_logprobs: bool,
-    zoom_below: float = 0.85,
+    zoom_below: float = 0.65,
     refuse_below: float = 0.25,
     width: int = 0,
     height: int = 0,
@@ -992,29 +992,35 @@ class GroundPointer:
                 or detail_x is None
                 or detail_y is None
             ):
-                return _failure_result("error", "cascade_disagreement")
-            # The answer is in pixels of the crop image. A native crop has more
-            # of them than its box has frame pixels, so scale back first.
-            rx, ry = crop_to_full(
-                detail_x * crop_box[2] / detail_w,
-                detail_y * crop_box[3] / detail_h,
-                crop_box,
-            )
-            rx, ry = min(rx, frame.width - 1), min(ry, frame.height - 1)
-            shift_px = math.hypot(rx - x, ry - y)
-            if shift_px <= DEFAULT_AGREE_PX:
-                x, y = rx, ry
-                confidence = max(confidence, detail_conf)
-                cascade_stage = zoom_stage
-            elif (
-                shift_px <= MAX_ZOOM_REFINEMENT_PX
-                and detail_conf >= max(self.min_confidence, ZOOM_REFINE_MIN_CONF)
-            ):
-                x, y = rx, ry
-                confidence = detail_conf
-                cascade_stage = f"{zoom_stage}_refined"
+                if confidence >= 0.78:
+                    cascade_stage = f"{zoom_stage}_fallback_stage1"
+                else:
+                    return _failure_result("error", "cascade_disagreement")
             else:
-                return _failure_result("error", "cascade_disagreement")
+                # The answer is in pixels of the crop image. A native crop has more
+                # of them than its box has frame pixels, so scale back first.
+                rx, ry = crop_to_full(
+                    detail_x * crop_box[2] / detail_w,
+                    detail_y * crop_box[3] / detail_h,
+                    crop_box,
+                )
+                rx, ry = min(rx, frame.width - 1), min(ry, frame.height - 1)
+                shift_px = math.hypot(rx - x, ry - y)
+                if shift_px <= DEFAULT_AGREE_PX:
+                    x, y = rx, ry
+                    confidence = max(confidence, detail_conf)
+                    cascade_stage = zoom_stage
+                elif (
+                    shift_px <= MAX_ZOOM_REFINEMENT_PX
+                    and detail_conf >= max(self.min_confidence, ZOOM_REFINE_MIN_CONF)
+                ):
+                    x, y = rx, ry
+                    confidence = detail_conf
+                    cascade_stage = f"{zoom_stage}_refined"
+                elif confidence >= 0.78:
+                    cascade_stage = f"{zoom_stage}_fallback_stage1"
+                else:
+                    return _failure_result("error", "cascade_disagreement")
             if trace is not None:
                 trace.note(cascade_stage=cascade_stage, cascade_probes=cascade_probes)
 

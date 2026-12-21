@@ -171,8 +171,9 @@ def test_confidence_helpers_and_pace_classification() -> None:
     )
 
     assert classify_direct_pace_decision(0.20, "Click Save", has_logprobs=True) == "refuse"
-    assert classify_direct_pace_decision(0.68, "Click Save", has_logprobs=True) == "zoom"
-    assert classify_direct_pace_decision(0.68, "Click Save", has_logprobs=False) == "accept"
+    assert classify_direct_pace_decision(0.58, "Click Save", has_logprobs=True) == "zoom"
+    assert classify_direct_pace_decision(0.72, "Click Save", has_logprobs=True) == "accept"
+    assert classify_direct_pace_decision(0.58, "Click Save", has_logprobs=False) == "accept"
     assert (
         classify_direct_pace_decision(
             0.95, SWATCH, has_logprobs=True, width=1000, height=800
@@ -241,7 +242,7 @@ def test_point_zooms_on_medium_logprob_confidence_and_probes_crop() -> None:
     result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
         "Click Save",
         [
-            _confident_response('{"x": 500, "y": 500}', 0.68),
+            _confident_response('{"x": 500, "y": 500}', 0.58),
             _confident_response('{"x": 500, "y": 500}', 0.92),
         ],
     )
@@ -364,7 +365,7 @@ def test_point_rejects_wild_or_low_confidence_zoom_disagreement(
     result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
         SWATCH,
         [
-            _confident_response('{"x": 500, "y": 500}', 0.95),
+            _confident_response('{"x": 500, "y": 500}', 0.60),
             _confident_response(detail_content, detail_confidence),
         ],
     )
@@ -374,6 +375,21 @@ def test_point_rejects_wild_or_low_confidence_zoom_disagreement(
     assert len(requests) == 2
     assert image_sizes == [(1000, 800), (400, 320)]
     assert cache_entries == []
+
+
+def test_point_high_confidence_stage1_falls_back_when_stage2_disagrees() -> None:
+    result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
+        SWATCH,
+        [
+            _confident_response('{"x": 500, "y": 500}', 0.95),
+            _confident_response('{"x": 875, "y": 500}', 0.92),
+        ],
+    )
+    assert result.status == "done"
+    assert dispatched == ["click 500 400"]
+    assert len(requests) == 2
+    assert image_sizes == [(1000, 800), (400, 320)]
+    assert cache_entries[0].timings["cascade_stage"] == "stage1_zoom_fallback_stage1"
 
 
 def test_ground_pointer_falls_back_to_llama_server_chat_completions_on_404() -> None:

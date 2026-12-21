@@ -2075,6 +2075,8 @@ class Session:
                 self.resolve(d["req_id"], d)
             case "ocr.result":
                 self.resolve(d["query_id"], d)
+            case "capture.crop.result":
+                self.resolve(d["id"], d)
             case "window.op.result":
                 self.resolve(d["req_id"], d)
             case "clipboard.result":
@@ -2209,7 +2211,43 @@ class Session:
             self._pointer = get_pointer(self.cfg.pointer, self.cfg, persistent=True)
             if self._pointer is not None and hasattr(self._pointer, "ui_snapshot_fn"):
                 self._pointer.ui_snapshot_fn = self._pointer_ui_snapshot
+            if self._pointer is not None:
+                for lane in (self._pointer, getattr(self._pointer, "ground", None)):
+                    if lane is not None and hasattr(lane, "native_crop_fn"):
+                        lane.native_crop_fn = self.capture_crop
         return self._pointer
+
+    async def capture_crop(
+        self,
+        crop_box: tuple[int, int, int, int],
+        *,
+        quality: int = 88,
+        max_edge: int = 0,
+    ) -> bytes | None:
+        """Fetch a native-resolution JPEG crop from the client when supported."""
+        if "capture.crop" not in self.capabilities:
+            return None
+        if getattr(self, "frame_guard", None) is not None:
+            return None
+        key = "crop_" + uuid.uuid4().hex
+        reply = await self.request(
+            key,
+            "capture.crop",
+            1.5,
+            id=key,
+            box=[int(v) for v in crop_box],
+            quality=int(quality),
+            max_edge=int(max_edge),
+        )
+        if not isinstance(reply, dict) or not reply.get("ok"):
+            return None
+        raw_b64 = reply.get("jpeg_b64")
+        if not isinstance(raw_b64, str) or not raw_b64:
+            return None
+        try:
+            return base64.b64decode(raw_b64)
+        except Exception:
+            return None
 
     def brain(self, provider=None, decider=None, planning=False, *, consume_steer: bool = True):
         """planning=True: the provider writes the lines (a task), not the owner (`act`)."""

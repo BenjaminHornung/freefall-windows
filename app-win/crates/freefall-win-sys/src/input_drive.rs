@@ -13,7 +13,7 @@ const FAST_PASTE_RESTORE_DELAY_MS: u64 = 75;
 /// Pause between two interpolated pointer moves of a stroke.
 const STROKE_STEP_MS: u64 = 2;
 /// Pause after LeftDown, so Win11 Paint starts the stroke at its first point.
-const STROKE_DOWN_SETTLE_MS: u64 = 12;
+const STROKE_DOWN_SETTLE_MS: u64 = 18;
 /// Pause on every inner corner, so Win11 Paint samples it before the turn.
 const STROKE_VERTEX_DWELL_MS: u64 = 6;
 /// Pause after LeftUp, so Win11 Paint commits the stroke before the next
