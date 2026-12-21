@@ -64,6 +64,32 @@ _HARD_STOP_STEER = re.compile(
     r"(?:^|\b)(?:stopp?|abort|abbrechen|cancel|halt|sofort\s+stoppen)(?:\b|$)",
     re.I,
 )
+VOICE_MEDIA_KIND = 3
+CHUNK_BYTES = 9600  # 200 ms @ 24 kHz mono PCM16
+HUD_TEXT_MAX = 240
+
+
+def encode_voice_pcm24k_frame(pcm_chunk: bytes, *, ts: float, seq: int) -> bytes:
+    """Encode one binary Voice media frame (kind=3, 13-byte big-endian header).
+
+    Matches `MediaKind::Voice = 3` / `HEADER_LEN = 13` in Rust
+    `app-win/crates/freefall-core/src/media.rs` (`>BdI`: u8, f64, u32).
+    """
+    if not isinstance(pcm_chunk, (bytes, bytearray, memoryview)):
+        raise TypeError("pcm_chunk must be bytes-like")
+    header = struct.pack(
+        ">BdI", VOICE_MEDIA_KIND, max(0.0, float(ts)), int(seq) & 0xFFFFFFFF
+    )
+    return header + bytes(pcm_chunk)
+
+
+def _clean_hud_text(text: str, limit: int = HUD_TEXT_MAX) -> str:
+    clean = " ".join(str(text or "").split())
+    if limit > 0 and len(clean) > limit:
+        if limit == 1:
+            return clean[:1]
+        clean = clean[: limit - 1].rstrip() + "\u2026"
+    return clean
 
 
 def _normalize_workspace_result(reply, op: str) -> dict:
@@ -150,6 +176,55 @@ def _action_lines(op: str, args: dict) -> list[str]:
     if isinstance(lines, list):
         return [str(line) for line in lines]
     return []
+
+
+def _summarize_narration(op: str, args: dict) -> str | None:
+    """Concise, non-spammy HUD line for act/ui/plan/window operations."""
+    if op == "act":
+        explicit = args.get("say")
+        if isinstance(explicit, str) and explicit.strip():
+            return _clean_hud_text(explicit, HUD_TEXT_MAX)
+        lines = args.get("lines")
+        if not isinstance(lines, (list, tuple)):
+            return None
+        cleaned = [" ".join(str(line or "").split()) for line in lines]
+        cleaned = [line for line in cleaned if line]
+        if not cleaned:
+            return None
+        first = cleaned[0]
+        if len(first) > 160:
+            first = first[:159].rstrip() + "\u2026"
+        suffix = f" (+{len(cleaned) - 1})" if len(cleaned) > 1 else ""
+        return _clean_hud_text(f"Aktion: {first}{suffix}", HUD_TEXT_MAX)
+    if op == "window":
+        sub = str(args.get("subop") or "list").strip().lower()
+        target = " ".join(str(args.get("exe") or args.get("target") or "").split())
+        if not target:
+            return None
+        if sub == "launch":
+            return _clean_hud_text(f"Oeffne {target}", HUD_TEXT_MAX)
+        if sub == "focus":
+            return _clean_hud_text(f"Fokus: {target}", HUD_TEXT_MAX)
+        return None
+    if op == "ui":
+        sub = str(args.get("subop") or "tree").strip().lower()
+        if sub == "act":
+            action = " ".join(str(args.get("action") or "invoke").split())
+            target = " ".join(str(args.get("id") or "").split())
+            return _clean_hud_text(f"UI: {action} {target}".strip(), HUD_TEXT_MAX)
+        if sub == "plan":
+            raw = args.get("goal") or args.get("query") or args.get("value")
+            goal = " ".join(str(raw or "").split())
+            if goal:
+                return _clean_hud_text(f"Plan: {goal}", HUD_TEXT_MAX)
+        return None
+    if op == "plan":
+        raw = args.get("goal") or args.get("query")
+        goal = " ".join(str(raw or "").split())
+        if goal:
+            return _clean_hud_text(f"Plan: {goal}", HUD_TEXT_MAX)
+        return None
+    return None
 
 
 def _action_ok(result) -> bool:
@@ -824,6 +899,13 @@ class Session:
         self._voice_ptt_active = False
         self._voice_reflex_brain = None
         self._voice_router = None
+        # HUD speech + pluggable TTS (V1: freefall_say / auto narration).
+        self._tts_override = None  # tests can inject an adapter here
+        self._tts_adapter = None
+        self._tts_adapter_spec: str | None = None
+        self._tts_unavailable_spec: str | None = None
+        self._tts_task: asyncio.Task | None = None
+        self._tts_pending: str | None = None
         self.recent_events = deque(maxlen=16)
         from .candid_control import ActionStateTracker, LocalLstcState
         from .epoch_guard import UiEpochTracker
@@ -989,6 +1071,190 @@ class Session:
         if self.ws is not None and payload:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
+
+    def _voice_lang(self) -> str:
+        value = getattr(self.cfg, "voice_lang", None)
+        text = str(value or "").strip()
+        return text or "de"
+
+    def _get_tts_adapter(self):
+        if self._tts_override is not None:
+            return self._tts_override
+        spec = str(getattr(self.cfg, "voice_tts", "off") or "off").strip()
+        if spec.lower() in {"", "off", "none", "false", "0", "disabled"}:
+            return None
+        if self._tts_adapter is not None and self._tts_adapter_spec == spec:
+            return self._tts_adapter
+        if self._tts_unavailable_spec == spec:
+            return None
+        try:
+            from ..audio.tts import make_tts
+        except ImportError:
+            self._tts_unavailable_spec = spec
+            logger.debug("TTS backend module unavailable; HUD-only narration")
+            return None
+        try:
+            adapter = make_tts(spec, self.cfg)
+        except Exception as exc:
+            self._tts_unavailable_spec = spec
+            logger.warning("TTS backend %r unavailable: %s", spec, exc)
+            return None
+        if adapter is None:
+            self._tts_unavailable_spec = spec
+            return None
+        self._tts_adapter = adapter
+        self._tts_adapter_spec = spec
+        self._tts_unavailable_spec = None
+        return adapter
+
+    async def _call_tts_synthesize(self, adapter, text: str):
+        language = self._voice_lang()
+        voice = getattr(self.cfg, "voice_tts_voice", None)
+        fn = adapter.synthesize
+        kwargs: dict = {"language": language, "voice": voice}
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params is not None:
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if "language" not in params and not accepts_kwargs:
+                kwargs.pop("language", None)
+            if "voice" not in params and not accepts_kwargs:
+                kwargs.pop("voice", None)
+        outcome = fn(text, **kwargs)
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+        return outcome
+
+    async def _stream_tts_pcm(self, adapter, text: str) -> int:
+        result = await self._call_tts_synthesize(adapter, text)
+        pcm = getattr(result, "pcm24k", None)
+        if pcm is None and isinstance(result, (bytes, bytearray, memoryview)):
+            pcm = bytes(result)
+        if not pcm:
+            return 0
+        pcm = bytes(pcm)
+        ws = self.ws
+        sent = 0
+        for offset in range(0, len(pcm), CHUNK_BYTES):
+            chunk = pcm[offset : offset + CHUNK_BYTES]
+            if not chunk:
+                continue
+            self.media_seq += 1
+            frame = encode_voice_pcm24k_frame(
+                chunk, ts=self.clock.now(), seq=self.media_seq
+            )
+            if ws is not None:
+                send_bytes = getattr(ws, "send_bytes", None)
+                if callable(send_bytes):
+                    await send_bytes(frame)
+                else:
+                    await ws.send(frame)
+            sent += 1
+        return sent
+
+    async def _tts_worker(self, adapter) -> None:
+        try:
+            while True:
+                text = self._tts_pending
+                self._tts_pending = None
+                if not text:
+                    break
+                try:
+                    await self._stream_tts_pcm(adapter, text)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("TTS synthesis failed for %r: %s", text[:80], exc)
+        except asyncio.CancelledError:
+            raise
+
+    def _schedule_tts(self, adapter, text: str) -> bool:
+        self._tts_pending = text
+        task = self._tts_task
+        if task is None or task.done():
+            try:
+                self._tts_task = asyncio.get_running_loop().create_task(
+                    self._tts_worker(adapter)
+                )
+            except RuntimeError:
+                return False
+        return True
+
+    async def _close_tts(self) -> None:
+        self._tts_pending = None
+        task, self._tts_task = self._tts_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        adapter, self._tts_adapter = self._tts_adapter, None
+        self._tts_adapter_spec = None
+        closer = getattr(adapter, "close", None)
+        if callable(closer):
+            try:
+                outcome = closer()
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception as exc:
+                logger.debug("TTS close failed: %s", exc)
+
+    async def say_and_speak(
+        self, text: str, *, speak: bool = True, speaker: str = "agent"
+    ) -> dict:
+        """Show a compact line in the top HUD and optionally speak it off-thread.
+
+        ``speaker="user"`` renders the Sky-Blue ``Du: ...`` HUD echo and is
+        never spoken by TTS. Synthesis and PCM24k binary streaming run in one
+        serialized background task (``self._tts_task``) so ``act``/``ui``/
+        ``observe`` never wait on the TTS backend.
+        """
+        is_user = str(speaker).strip().lower() == "user"
+        raw = "" if text is None else str(text)
+        clean = _clean_hud_text(raw, HUD_TEXT_MAX - 4 if is_user else HUD_TEXT_MAX)
+        if not clean:
+            return {"ok": False, "error": "empty text"}
+        display_text = ("Du: " + clean) if is_user else clean
+        await self.emit("say", text=display_text)
+        try:
+            self.record_activity(
+                "voice" if is_user else "mcp",
+                "utterance" if is_user else "action",
+                display_text[:HUD_TEXT_MAX],
+                detail={"op": "say", "speaker": "user" if is_user else "agent"},
+            )
+        except Exception:
+            logger.debug("say activity record failed", exc_info=True)
+        scheduled = False
+        if speak and not is_user:
+            adapter = self._get_tts_adapter()
+            if adapter is not None:
+                scheduled = self._schedule_tts(adapter, clean)
+        return {
+            "ok": True,
+            "text": display_text,
+            "speaker": "user" if is_user else "agent",
+            "speaking": scheduled,
+        }
+
+    def _summarize_narration(self, op: str, args: dict) -> str | None:
+        return _summarize_narration(op, args)
+
+    async def _emit_narration(self, op: str, args: dict) -> None:
+        text = self._summarize_narration(op, args)
+        if not text:
+            return
+        explicit = (
+            op == "act"
+            and isinstance(args.get("say"), str)
+            and bool(args["say"].strip())
+        )
+        try:
+            await self.say_and_speak(text, speak=explicit, speaker="agent")
+        except Exception:
+            logger.debug("HUD narration failed for %s", op, exc_info=True)
 
     async def label(self, value):
         if value in ("Paused", "Listening"):
@@ -1422,8 +1688,12 @@ class Session:
     async def listen(self, pcm):
         try:
             stt = await self.stt()
-            text = await stt.transcribe(pcm, 24000)
+            text = await self._transcribe_stt(stt, pcm, 24000)
             if text.strip() and not self.guard_tripped():
+                try:
+                    await self.emit("say", text=f"Du: {text.strip()[:180]}")
+                except Exception:
+                    logger.debug("user HUD say failed", exc_info=True)
                 self.record_voice_utterance(text.strip())
                 await self.start(text)
         except Exception as exc:
@@ -1431,6 +1701,36 @@ class Session:
             await self.emit(
                 "error", code="audio", message="Cannot transcribe or start task"
             )
+
+    async def _transcribe_stt(self, stt, pcm: bytes, rate: int) -> str:
+        """Call an STT adapter, forwarding the configured voice language when supported."""
+        language = self._voice_lang()
+        fn = stt.transcribe
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params is not None:
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            kwargs: dict = {}
+            if "language" in params or accepts_kwargs:
+                kwargs["language"] = language
+            if "rate" in params:
+                outcome = fn(pcm, rate, **kwargs)
+            elif "sample_rate" in params or accepts_kwargs:
+                outcome = fn(pcm, sample_rate=rate, **kwargs)
+            else:
+                outcome = fn(pcm, rate, **kwargs)
+        else:
+            try:
+                outcome = fn(pcm, rate, language=language)
+            except TypeError:
+                outcome = fn(pcm, rate)
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+        return str(outcome or "")
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -3018,7 +3318,17 @@ class Session:
             ctx = await self._build_voice_context(
                 include_screen=router.reflex_brain is not None
             )
-            result = await router.process_audio(pcm, sample_rate=16000, ctx=ctx)
+            result = await router.process_audio(
+                pcm,
+                sample_rate=16000,
+                language=self._voice_lang(),
+                ctx=ctx,
+            )
+            if result.utterance:
+                try:
+                    await self.emit("say", text=f"Du: {result.utterance[:180]}")
+                except Exception:
+                    logger.debug("user HUD say failed", exc_info=True)
             steered = False
             if result.kind == "handoff" and result.utterance:
                 try:
@@ -3076,6 +3386,7 @@ class Session:
         await self._close_workspace()
         if self.capture:
             self.capture.stop()
+        await self._close_tts()
         await self._close_stt()
         self.tasks.close()
         if self.telemetry:
@@ -3624,6 +3935,10 @@ class Session:
                     interrupt=args.get("interrupt"),
                     mode=args.get("mode"),
                 )
+            case "say":
+                return await self.say_and_speak(
+                    str(args.get("text") or ""), speak=bool(args.get("speak", True))
+                )
             case "run_task":
                 return await self.start(**args)
             case "act":
@@ -3675,6 +3990,7 @@ class Session:
                             "timings": {"total_ms": self._elapsed_ms(t_total)},
                         }
 
+                await self._emit_narration("act", args)
                 if background:
                     from ..commands import Command, normalize_batch_line, parse_line
 
@@ -3936,6 +4252,7 @@ class Session:
             case "ui":
                 t_total = self.clock.now()
                 sub = str(args.get("subop") or "tree")
+                await self._emit_narration("ui", args)
                 if sub == "tree":
                     t_ax = self.clock.now()
                     elements = await self.ax_query(fresh=bool(args.get("fresh", False)))
@@ -4042,6 +4359,7 @@ class Session:
                 raise ValueError(f"unknown ui op {sub!r}")
             case "window":
                 sub = str(args.get("subop") or "list")
+                await self._emit_narration("window", args)
                 if "window.op" in self.capabilities and not self.local:
                     key = "win_" + uuid.uuid4().hex
                     win_timeout = 60.0 if (self.mode == "drive" and sub in ("launch", "focus")) else 5.0
@@ -4441,6 +4759,7 @@ class Session:
                 raise ValueError(f"unknown macro op {sub!r}")
             case "plan":
                 goal = str(args.get("goal") or "").strip()
+                await self._emit_narration("plan", args)
                 raw_min_conf = args.get("min_confidence")
                 req_min_conf: float | None = None
                 if raw_min_conf is not None:
