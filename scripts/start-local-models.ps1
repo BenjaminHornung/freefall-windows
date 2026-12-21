@@ -1,14 +1,30 @@
 <#
 .SYNOPSIS
 Start or stop the local Freefall model stack on Windows:
-  - RTX PRO 500 (CUDA0): dexter-server (Holo-3.1 v2 GRPO Q8_0 grounder on :8771) + LFM3-1.7B Micro-Planner v5 (:8082)
-  - Intel Arc Pro 140T (Vulkan1): LiquidAI d1-2B verifier (:8782)
-Supports -MicroPlannerOnly and -MicroPlannerQuant Q4_K_M|Q6_K for portable low-VRAM laptops.
+  - Holo-3.1 v2 GRPO grounder (:8771)
+  - LFM3-1.7B Micro-Planner v5 (:8082)
+  - LiquidAI d1-2B verifier on an Intel Arc GPU (:8782)
+
+.PARAMETER Profile
+Hardware profile that decides which models stay resident:
+  cpu-only  no resident models; UIA, OCR, EchoPath and the fuzzy matcher need no GPU
+  igpu      grounder Q4_K_M on the Intel/AMD GPU through Vulkan, nothing else
+  rtx4gb    grounder Q8_0 + Micro-Planner Q4_K_M (if installed) on the NVIDIA GPU,
+            d1-2B verifier only when a separate Intel Arc GPU is present
+  auto      picks one of the above from Win32_VideoController (default)
+Explicit -GrounderQuant, -GrounderDevice, -MicroPlannerQuant, -MicroPlannerDevice and
+-MicroPlannerOnly always win over the profile.
+
+.EXAMPLE
+.\start-local-models.ps1 -Profile cpu-only -GrounderDevice cpu -GrounderQuant Q4_K_M
+Runs only the grounder, on the CPU.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet("start", "stop", "status")]
     [string]$Action = "start",
+    [ValidateSet("auto", "cpu-only", "igpu", "rtx4gb")]
+    [string]$Profile = "auto",
     [int]$DexterWsPort = 8770,
     [int]$DexterPort = 8771,
     [int]$VerifierPort = 8782,
@@ -56,8 +72,6 @@ function Resolve-MicroPlannerModel([string]$ExplicitPath, [string]$Quant) {
     return $candidates[0]
 }
 
-$MpModel = Resolve-MicroPlannerModel -ExplicitPath $MicroPlannerModelPath -Quant $MicroPlannerQuant
-
 function Resolve-GrounderModel([string]$ExplicitPath, [string]$Quant) {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
         return $ExplicitPath
@@ -72,8 +86,75 @@ function Resolve-GrounderModel([string]$ExplicitPath, [string]$Quant) {
     return "C:\IFI_SourceCode\models\grounder-v2\grounder-$Quant-a0.7.gguf"
 }
 
-$GroundModel = Resolve-GrounderModel -ExplicitPath $GrounderModelPath -Quant $GrounderQuant
 $GroundMmproj = "C:\IFI_SourceCode\models\grounder-v2\mmproj-F16.gguf"
+$IgpuNamePattern = "\b(intel|amd|radeon)\b"
+$RtxNamePattern = "nvidia"
+
+function Get-GpuInventory {
+    try {
+        return @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)
+    } catch {
+        Write-Host "GPU detection failed ($($_.Exception.Message)); assuming there is no GPU."
+        return @()
+    }
+}
+
+# Same rules as recommend_hardware_profile() in brain/src/freefall/cli.py, which
+# `freefall doctor` prints. Win32_VideoController caps AdapterRAM just below 4 GB.
+function Get-RecommendedProfile([object[]]$Gpus) {
+    $minVramBytes = 3.5GB
+    $names = @($Gpus | ForEach-Object { [string]$_.Name })
+    $rtx = @($Gpus | Where-Object { $_.Name -match $RtxNamePattern -and [double]$_.AdapterRAM -ge $minVramBytes })
+    if ($rtx.Count -gt 0) { return "rtx4gb" }
+    if (@($names -match $IgpuNamePattern).Count -gt 0) { return "igpu" }
+    return "cpu-only"
+}
+
+function Get-ProfilePlan([string]$Name) {
+    switch ($Name) {
+        "rtx4gb" {
+            return @{
+                Grounder = $true; GrounderQuant = "Q8_0"; GrounderDevice = "auto"
+                MicroPlanner = $true; MicroPlannerDevice = "auto"; Verifier = $true
+            }
+        }
+        "igpu" {
+            return @{
+                Grounder = $true; GrounderQuant = "Q4_K_M"; GrounderDevice = "vulkan"
+                MicroPlanner = $false; MicroPlannerDevice = "vulkan"; Verifier = $false
+            }
+        }
+        default {
+            return @{
+                Grounder = $false; GrounderQuant = "Q4_K_M"; GrounderDevice = "cpu"
+                MicroPlanner = $false; MicroPlannerDevice = "cpu"; Verifier = $false
+            }
+        }
+    }
+}
+
+# First llama.cpp Vulkan device whose name matches, for example "Vulkan1". The index
+# depends on the machine: an iGPU is Vulkan0 on its own and Vulkan1 next to an RTX.
+function Find-VulkanDevice([string]$NamePattern) {
+    if (-not (Test-Path $LlamaVulkan)) { return $null }
+    # Windows PowerShell turns native stderr output into errors.
+    $ErrorActionPreference = "Continue"
+    foreach ($line in @(& $LlamaVulkan --list-devices 2>$null)) {
+        if ($line -notmatch "^\s*(?<id>Vulkan\d+):\s*(?<name>.+)$") { continue }
+        $device = $Matches
+        if ($device.name -match $NamePattern) { return $device.id }
+    }
+    return $null
+}
+
+# The matching GPU if there is one, otherwise any Vulkan device.
+function Get-PreferredVulkanDevice([string]$NamePattern) {
+    foreach ($pattern in @($NamePattern, ".")) {
+        $device = Find-VulkanDevice $pattern
+        if ($device) { return $device }
+    }
+    throw "llama-cpp-vulkan found no Vulkan device; use -GrounderDevice cpu or -MicroPlannerDevice cpu"
+}
 
 function Test-GrounderHealth([int]$Port) {
     return (Test-HttpHealth "http://127.0.0.1:$Port/v1/health") -or (Test-HttpHealth "http://127.0.0.1:$Port/health")
@@ -114,19 +195,56 @@ if ($Action -eq "status") {
     exit 0
 }
 
+if ($Profile -eq "auto") {
+    $activeProfile = Get-RecommendedProfile (Get-GpuInventory)
+    Write-Host "Hardware profile: $activeProfile (auto-detected; override with -Profile)"
+} else {
+    $activeProfile = $Profile
+    Write-Host "Hardware profile: $activeProfile"
+}
+
+$plan = Get-ProfilePlan $activeProfile
+if ($PSBoundParameters.ContainsKey("GrounderQuant")) { $plan.GrounderQuant = $GrounderQuant }
+if ($GrounderDevice -ne "auto") {
+    $plan.Grounder = $true
+    $plan.GrounderDevice = $GrounderDevice
+}
+if ($MicroPlannerDevice -ne "auto") {
+    $plan.MicroPlanner = $true
+    $plan.MicroPlannerDevice = $MicroPlannerDevice
+}
+if ($MicroPlannerOnly) {
+    $plan.Grounder = $false
+    $plan.Verifier = $false
+    $plan.MicroPlanner = $true
+}
+
+if (-not ($plan.Grounder -or $plan.MicroPlanner -or $plan.Verifier)) {
+    Write-Host "No resident local models for this profile."
+    Write-Host "  Local without a GPU: EchoPath, UI Automation, OCR and the fuzzy matcher."
+    Write-Host "  Vision steps go to the cloud model."
+    Write-Host "  On-demand CPU grounder: -GrounderDevice cpu -GrounderQuant Q4_K_M"
+    exit 0
+}
+
+$MpModel = Resolve-MicroPlannerModel -ExplicitPath $MicroPlannerModelPath -Quant $MicroPlannerQuant
+$GroundModel = Resolve-GrounderModel -ExplicitPath $GrounderModelPath -Quant $plan.GrounderQuant
+
 $pids = @{}
 $expectVerifier = $false
 $expectMicroPlanner = $false
 $expectDexter = $false
 
-if (-not $MicroPlannerOnly) {
-    if ((Test-Path $D1Model) -and (Test-Path $D1Mmproj) -and (Test-Path $LlamaVulkan)) {
+if ($plan.Verifier) {
+    $d1Installed = (Test-Path $D1Model) -and (Test-Path $D1Mmproj)
+    $arcDevice = if ($d1Installed) { Find-VulkanDevice "\bintel\b.*\barc\b" }
+    if ($arcDevice) {
         $expectVerifier = $true
         if (-not (Test-HttpHealth "http://127.0.0.1:$VerifierPort/health")) {
             $vArgs = @(
                 "-m", $D1Model,
                 "--mmproj", $D1Mmproj,
-                "--device", "Vulkan1",
+                "--device", $arcDevice,
                 "-ngl", "99",
                 "--parallel", "1",
                 "-fa", "on",
@@ -142,24 +260,30 @@ if (-not $MicroPlannerOnly) {
                 -RedirectStandardOutput (Join-Path $LogDir "d1-verifier.out.log") `
                 -RedirectStandardError (Join-Path $LogDir "d1-verifier.err.log") -PassThru
             $pids["d1_verifier"] = $p.Id
-            Write-Host "Started d1-2B Verifier on Vulkan1 :$VerifierPort (PID $($p.Id))"
+            Write-Host "Started d1-2B Verifier on $arcDevice :$VerifierPort (PID $($p.Id))"
         } else {
             Write-Host "d1-2B Verifier already healthy on :$VerifierPort"
         }
+    } elseif ($d1Installed) {
+        Write-Host "SKIP d1-2B Verifier: no Intel Arc GPU in llama-cpp-vulkan; the RTX memory is reserved for the grounder"
     } else {
-        Write-Host "SKIP d1-2B Verifier: model or llama-cpp-vulkan binary not installed ($D1Model)"
+        Write-Host "SKIP d1-2B Verifier: model not installed ($D1Model)"
     }
 }
 
-if (-not (Test-Path $MpModel)) {
-    throw "Micro-Planner model not found at $MpModel"
+if ($plan.MicroPlanner -and -not (Test-Path $MpModel)) {
+    if ($MicroPlannerOnly -or $MicroPlannerDevice -ne "auto" -or $MicroPlannerModelPath) {
+        throw "Micro-Planner model not found at $MpModel"
+    }
+    Write-Host "SKIP Micro-Planner: optional model not installed ($MpModel)"
+    $plan.MicroPlanner = $false
 }
-$expectMicroPlanner = $true
-if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
+$expectMicroPlanner = $plan.MicroPlanner
+if ($expectMicroPlanner -and -not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
     $mpExe = $null
     $mpDeviceLabel = ""
     $extraDeviceArgs = @()
-    switch ($MicroPlannerDevice) {
+    switch ($plan.MicroPlannerDevice) {
         "cuda" {
             if (-not (Test-Path $LlamaCuda)) { throw "llama-cpp-cuda not found at $LlamaCuda" }
             $mpExe = $LlamaCuda
@@ -169,8 +293,8 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
         "vulkan" {
             if (-not (Test-Path $LlamaVulkan)) { throw "llama-cpp-vulkan not found at $LlamaVulkan" }
             $mpExe = $LlamaVulkan
-            $mpDeviceLabel = "Vulkan1"
-            $extraDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+            $mpDeviceLabel = Get-PreferredVulkanDevice $IgpuNamePattern
+            $extraDeviceArgs = @("--device", $mpDeviceLabel, "-ngl", "99")
         }
         "cpu" {
             $mpExe = if (Test-Path $LlamaCuda) { $LlamaCuda } elseif (Test-Path $LlamaVulkan) { $LlamaVulkan } else { $null }
@@ -185,8 +309,8 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
                 $extraDeviceArgs = @("-ngl", "99")
             } elseif (Test-Path $LlamaVulkan) {
                 $mpExe = $LlamaVulkan
-                $mpDeviceLabel = "Vulkan1"
-                $extraDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+                $mpDeviceLabel = Get-PreferredVulkanDevice $RtxNamePattern
+                $extraDeviceArgs = @("--device", $mpDeviceLabel, "-ngl", "99")
             } else {
                 throw "No llama-server.exe found under C:\IFI_SourceCode\Utils"
             }
@@ -208,18 +332,18 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
         -RedirectStandardError (Join-Path $LogDir "microplanner.err.log") -PassThru
     $pids["microplanner"] = $p.Id
     Write-Host "Started Micro-Planner ($mpLabel) on $mpDeviceLabel :$MicroPlannerPort (PID $($p.Id))"
-} else {
+} elseif ($expectMicroPlanner) {
     Write-Host "Micro-Planner already healthy on :$MicroPlannerPort"
 }
 
-if (-not $MicroPlannerOnly) {
+if ($plan.Grounder) {
     if ((Test-Path $GroundModel) -and (Test-Path $GroundMmproj) -and ((Test-Path $LlamaCuda) -or (Test-Path $LlamaVulkan))) {
         $expectDexter = $true
         if (-not (Test-GrounderHealth $DexterPort)) {
             $grExe = $null
             $grDeviceLabel = ""
             $grDeviceArgs = @()
-            switch ($GrounderDevice) {
+            switch ($plan.GrounderDevice) {
                 "cuda" {
                     if (-not (Test-Path $LlamaCuda)) { throw "llama-cpp-cuda not found at $LlamaCuda" }
                     $grExe = $LlamaCuda
@@ -229,13 +353,14 @@ if (-not $MicroPlannerOnly) {
                 "vulkan" {
                     if (-not (Test-Path $LlamaVulkan)) { throw "llama-cpp-vulkan not found at $LlamaVulkan" }
                     $grExe = $LlamaVulkan
-                    $grDeviceLabel = "Vulkan1"
-                    $grDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+                    $grDeviceLabel = Get-PreferredVulkanDevice $IgpuNamePattern
+                    $grDeviceArgs = @("--device", $grDeviceLabel, "-ngl", "99")
                 }
                 "cpu" {
                     $grExe = if (Test-Path $LlamaCuda) { $LlamaCuda } else { $LlamaVulkan }
                     $grDeviceLabel = "CPU"
-                    $grDeviceArgs = @("-ngl", "0")
+                    # -ngl 0 alone still puts the vision projector on the GPU.
+                    $grDeviceArgs = @("-ngl", "0", "--no-mmproj-offload")
                 }
                 default {
                     if (Test-Path $LlamaCuda) {
@@ -244,8 +369,8 @@ if (-not $MicroPlannerOnly) {
                         $grDeviceArgs = @("-ngl", "99")
                     } else {
                         $grExe = $LlamaVulkan
-                        $grDeviceLabel = "Vulkan1"
-                        $grDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+                        $grDeviceLabel = Get-PreferredVulkanDevice $RtxNamePattern
+                        $grDeviceArgs = @("--device", $grDeviceLabel, "-ngl", "99")
                     }
                 }
             }
@@ -268,7 +393,7 @@ if (-not $MicroPlannerOnly) {
         } else {
             Write-Host "Grounder already healthy on :$DexterPort"
         }
-    } elseif (Test-Path $DexterExe) {
+    } elseif ((Test-Path $DexterExe) -and ($plan.GrounderDevice -in @("auto", "cuda"))) {
         $expectDexter = $true
         if (-not (Test-GrounderHealth $DexterPort)) {
             $dArgs = @(

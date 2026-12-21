@@ -45,9 +45,11 @@ use freefall_win_sys::thread_priority::boost_capture_thread;
 use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor, WinEventNotice};
 use freefall_win_sys::window_find::{
     display_for_window_rect, display_physical_rect, focus_window_preferring_display,
-    invalidate_visible_windows_cache, is_hwnd_foreground, launch_app, launch_app_with_options,
-    list_visible_windows, list_visible_windows_cached, match_target_window_preferring_display,
-    normalize_window_onto_work_area, wait_and_normalize_launched_window_with_options,
+    hwnd_matches_target, invalidate_visible_windows_cache, is_hwnd_foreground,
+    is_window_maximized, launch_app, launch_app_with_options, list_visible_windows,
+    list_visible_windows_cached, match_target_window_preferring_display,
+    maximize_window_preferring_display, normalize_window_onto_work_area,
+    restore_window_preferring_display, wait_and_normalize_launched_window_with_options,
     VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
@@ -744,6 +746,7 @@ fn plan_set_target_auto_follow(
         windows,
         target,
         Some(display_physical_rect(active_display)),
+        None,
     )?;
     match auto_follow_display_id(matched.rect, displays, active_display.id) {
         Some(id) => Some((matched.rect, id, true)),
@@ -768,15 +771,162 @@ fn focused_window_json(
     })
 }
 
-fn focus_target_window(
+/// Newest window launched in this session that is still visible and matches
+/// `target`. Launching another app in between must not lose the preference.
+fn preferred_launched_hwnd(
     target: &str,
-    active_display_rect: Option<[i32; 4]>,
+    windows: &[WindowSummary],
+    launched_hwnds: &[isize],
+) -> Option<isize> {
+    launched_hwnds
+        .iter()
+        .rev()
+        .copied()
+        .find(|hwnd| hwnd_matches_target(windows, *hwnd, target))
+}
+
+/// Brings a window Freefall parked off-screen back onto its monitor. A window
+/// that was never parked stays exactly where the user put it.
+fn unpark_target_window(
+    window: &WindowSummary,
+    fallback_displays: &[DisplayInfo],
+    active_display_id: u32,
+) {
+    let was_parked = freefall_win_sys::workspace::is_window_parked(window.id as isize);
+    if !should_normalize_on_focus(was_parked) {
+        return;
+    }
+    let Ok(restored) = freefall_win_sys::workspace::unpark_window(window.id as isize) else {
+        return;
+    };
+    let restored_rect = restored.unwrap_or(window.rect);
+    let current_displays = freefall_win_sys::displays::cached_displays()
+        .unwrap_or_else(|_| fallback_displays.to_vec());
+    let work_display_id = display_for_window_rect(restored_rect, &current_displays)
+        .map(|display| display.id)
+        .unwrap_or(active_display_id);
+    let work = display_work_area(Some(work_display_id), active_display_id);
+    let _ = normalize_window_onto_work_area(window.id as usize, work);
+}
+
+/// Native `window.op` that changes the show state of a window. Never sent as
+/// `Win+Up` / `Win+Down`, which open Windows 11 Snap Assist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowShowOp {
+    Maximize,
+    Restore,
+}
+
+impl WindowShowOp {
+    fn parse(op: &str) -> Option<Self> {
+        match op {
+            "maximize" => Some(Self::Maximize),
+            "restore" => Some(Self::Restore),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowShowPlan {
+    Show,
+    UnparkThenShow,
+    /// Showing the window would pull a background workspace onto the user's
+    /// screen, so the op fails instead.
+    KeepParked,
+}
+
+/// Pure planning step for `window.op="maximize"` / `"restore"`.
+fn plan_window_show(mode: &str, is_parked: bool) -> WindowShowPlan {
+    if !is_parked {
+        WindowShowPlan::Show
+    } else if mode == "background" {
+        WindowShowPlan::KeepParked
+    } else {
+        WindowShowPlan::UnparkThenShow
+    }
+}
+
+fn show_target_window(
+    show_op: WindowShowOp,
+    target: &str,
+    mode: &str,
+    launched_hwnds: &[isize],
     fallback_displays: &[DisplayInfo],
     active_display: &mut DisplayInfo,
     shared_cap: &SharedCapture,
     bg_act: &SharedBgActuator,
 ) -> Result<serde_json::Value> {
-    let window = focus_window_preferring_display(target, active_display_rect)?;
+    let windows = list_visible_windows()?;
+    let preferred_hwnd = preferred_launched_hwnd(target, &windows, launched_hwnds);
+    if let Some(matched) = match_target_window_preferring_display(
+        &windows,
+        target,
+        Some(display_physical_rect(active_display)),
+        preferred_hwnd,
+    ) {
+        let is_parked = freefall_win_sys::workspace::is_window_parked(matched.id as isize);
+        match plan_window_show(mode, is_parked) {
+            WindowShowPlan::Show => {}
+            WindowShowPlan::UnparkThenShow => {
+                unpark_target_window(matched, fallback_displays, active_display.id)
+            }
+            WindowShowPlan::KeepParked => {
+                return Err(anyhow!(
+                    "window {:?} is parked off-screen in background mode; unpark it or switch to Drive first",
+                    matched.title
+                ));
+            }
+        }
+    }
+
+    let displays = freefall_win_sys::displays::cached_displays()
+        .unwrap_or_else(|_| fallback_displays.to_vec());
+    let window = match show_op {
+        WindowShowOp::Maximize => maximize_window_preferring_display(
+            target,
+            active_display.id,
+            &displays,
+            preferred_hwnd,
+        )?,
+        WindowShowOp::Restore => restore_window_preferring_display(
+            target,
+            active_display.id,
+            &displays,
+            preferred_hwnd,
+        )?,
+    };
+    // Resizing moved every control: drop cached UIA boxes and grab a new frame.
+    if let Ok(bg) = bg_act.lock() {
+        bg.invalidate_cache();
+    }
+    shared_cap.trigger_now();
+    let (display_id, display_switched) = follow_active_display_for_window(
+        window.rect,
+        fallback_displays,
+        active_display,
+        shared_cap,
+        bg_act,
+    );
+    let mut data = focused_window_json(&window, display_id, display_switched);
+    data["hwnd"] = json!(window.id);
+    data["maximized"] = json!(is_window_maximized(window.id as usize));
+    if show_op == WindowShowOp::Restore {
+        data["restored"] = json!(true);
+    }
+    Ok(data)
+}
+
+fn focus_target_window(
+    target: &str,
+    active_display_rect: Option<[i32; 4]>,
+    preferred_hwnd: Option<isize>,
+    fallback_displays: &[DisplayInfo],
+    active_display: &mut DisplayInfo,
+    shared_cap: &SharedCapture,
+    bg_act: &SharedBgActuator,
+) -> Result<serde_json::Value> {
+    let window = focus_window_preferring_display(target, active_display_rect, preferred_hwnd)?;
     let (display_id, display_switched) = follow_active_display_for_window(
         window.rect,
         fallback_displays,
@@ -1405,8 +1555,8 @@ fn batch_requires_drive_input(
 }
 
 /// Returns `true` when a `window.op` takes visible foreground control in Drive
-/// mode (`"launch"` or `"focus"`) and must therefore pass through the pre-drive
-/// confirmation prompt before launching or focusing any window.
+/// mode (`"launch"`, `"focus"`, `"maximize"` or `"restore"`) and must therefore
+/// pass through the pre-drive confirmation prompt before it touches any window.
 pub fn window_op_requires_drive_prompt(op: &str, mode: &str, background: bool) -> bool {
     if mode != "drive" {
         return false;
@@ -1416,7 +1566,7 @@ pub fn window_op_requires_drive_prompt(op: &str, mode: &str, background: bool) -
         // (`is_visible_launch = !background || mode == "drive"`).
         "launch" => !background || mode == "drive",
         "focus" => true,
-        _ => false,
+        _ => WindowShowOp::parse(op).is_some(),
     }
 }
 
@@ -2693,6 +2843,8 @@ pub async fn run_client_session_with_drive_options(
         drive_opts.prompt_before_drive && config.mode == "drive" && config.drive_consent,
     );
     let mut suppress_user_input_until: Option<Instant> = None;
+    // Windows this session launched visibly, newest last.
+    let mut launched_hwnds: Vec<isize> = Vec::new();
 
     loop {
         tokio::select! {
@@ -3875,6 +4027,7 @@ pub async fn run_client_session_with_drive_options(
                                                     None
                                                 };
                                                 if let Some(w) = settled {
+                                                    launched_hwnds.push(w.id as isize);
                                                     let (display_id_now, display_switched) =
                                                         follow_active_display_for_window(
                                                             w.rect,
@@ -3921,121 +4074,62 @@ pub async fn run_client_session_with_drive_options(
                                     let is_background = config.mode == "background";
                                     let active_display_rect =
                                         display_physical_rect(&active_display);
-                                    if is_background {
-                                        if let Ok(windows) = list_visible_windows() {
-                                            if let Some(matched) =
-                                                match_target_window_preferring_display(
-                                                    &windows,
-                                                    t,
-                                                    Some(active_display_rect),
-                                                )
-                                            {
-                                                if freefall_win_sys::workspace::is_window_parked(
+                                    let windows = list_visible_windows().unwrap_or_default();
+                                    let preferred_hwnd =
+                                        preferred_launched_hwnd(t, &windows, &launched_hwnds);
+                                    let matched = match_target_window_preferring_display(
+                                        &windows,
+                                        t,
+                                        Some(active_display_rect),
+                                        preferred_hwnd,
+                                    );
+                                    match matched {
+                                        Some(matched)
+                                            if is_background
+                                                && freefall_win_sys::workspace::is_window_parked(
                                                     matched.id as isize,
-                                                ) {
-                                                    let next_target = Some(matched.title.clone());
-                                                    config.target_app = next_target.clone();
-                                                    shared_cap.set_target_app(next_target);
-                                                    let _ = ui_tx.send(UiBridgeEvent::Log(format!(
-                                                        "Kept keyboard focus untouched in Background mode (target {:?} is parked off-screen)",
-                                                        matched.title
-                                                    )));
-                                                    Ok(json!({
-                                                        "id": matched.id,
-                                                        "pid": matched.pid,
-                                                        "exe": matched.exe,
-                                                        "title": matched.title,
-                                                        "rect": matched.rect,
-                                                        "focused": false,
-                                                        "parked_offscreen": true,
-                                                        "display_id": active_display.id,
-                                                        "display_switched": false,
-                                                        "note": "window is parked off-screen; kept keyboard focus untouched in background mode (switch to Drive or unpark to focus)"
-                                                    }))
-                                                } else {
-                                                    focus_target_window(
-                                                        t,
-                                                        Some(active_display_rect),
-                                                        &displays,
-                                                        &mut active_display,
-                                                        &shared_cap,
-                                                        &bg_act,
-                                                    )
-                                                }
-                                            } else {
-                                                focus_target_window(
-                                                    t,
-                                                    Some(active_display_rect),
+                                                ) =>
+                                        {
+                                            let next_target = Some(matched.title.clone());
+                                            config.target_app = next_target.clone();
+                                            shared_cap.set_target_app(next_target);
+                                            let _ = ui_tx.send(UiBridgeEvent::Log(format!(
+                                                "Kept keyboard focus untouched in Background mode (target {:?} is parked off-screen)",
+                                                matched.title
+                                            )));
+                                            Ok(json!({
+                                                "id": matched.id,
+                                                "pid": matched.pid,
+                                                "exe": matched.exe,
+                                                "title": matched.title,
+                                                "rect": matched.rect,
+                                                "focused": false,
+                                                "parked_offscreen": true,
+                                                "display_id": active_display.id,
+                                                "display_switched": false,
+                                                "note": "window is parked off-screen; kept keyboard focus untouched in background mode (switch to Drive or unpark to focus)"
+                                            }))
+                                        }
+                                        matched => {
+                                            // Drive mode: auto-unpark a parked off-screen target window only.
+                                            // Existing visible user windows are NEVER moved or resized by focus.
+                                            if let Some(matched) = matched.filter(|_| !is_background) {
+                                                unpark_target_window(
+                                                    matched,
                                                     &displays,
-                                                    &mut active_display,
-                                                    &shared_cap,
-                                                    &bg_act,
-                                                )
+                                                    active_display.id,
+                                                );
                                             }
-                                        } else {
                                             focus_target_window(
                                                 t,
                                                 Some(active_display_rect),
+                                                preferred_hwnd,
                                                 &displays,
                                                 &mut active_display,
                                                 &shared_cap,
                                                 &bg_act,
                                             )
                                         }
-                                    } else {
-                                        // Drive mode: auto-unpark a parked off-screen target window only.
-                                        // Existing visible user windows are NEVER moved or resized by focus;
-                                        // normalize only the window that was parked and just restored.
-                                        if let Ok(windows) = list_visible_windows() {
-                                            if let Some(matched) =
-                                                match_target_window_preferring_display(
-                                                    &windows,
-                                                    t,
-                                                    Some(active_display_rect),
-                                                )
-                                            {
-                                                let was_parked =
-                                                    freefall_win_sys::workspace::is_window_parked(
-                                                        matched.id as isize,
-                                                    );
-                                                if should_normalize_on_focus(was_parked) {
-                                                    if let Ok(restored) =
-                                                        freefall_win_sys::workspace::unpark_window(
-                                                            matched.id as isize,
-                                                        )
-                                                    {
-                                                        let restored_rect =
-                                                            restored.unwrap_or(matched.rect);
-                                                        let current_displays =
-                                                            freefall_win_sys::displays::cached_displays()
-                                                                .unwrap_or_else(|_| displays.clone());
-                                                        let work_display_id =
-                                                            display_for_window_rect(
-                                                                restored_rect,
-                                                                &current_displays,
-                                                            )
-                                                            .map(|display| display.id)
-                                                            .unwrap_or(active_display.id);
-                                                        let work = display_work_area(
-                                                            Some(work_display_id),
-                                                            active_display.id,
-                                                        );
-                                                        let _ = normalize_window_onto_work_area(
-                                                            matched.id as usize,
-                                                            work,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        focus_target_window(
-                                            t,
-                                            Some(active_display_rect),
-                                            &displays,
-                                            &mut active_display,
-                                            &shared_cap,
-                                            &bg_act,
-                                        )
                                     }
                                 }
                                 "set_target" => {
@@ -4096,7 +4190,19 @@ pub async fn run_client_session_with_drive_options(
                                         Err(anyhow!("unknown display id {did}"))
                                     }
                                 }
-                                other => Err(anyhow!("unknown window.op {other:?}")),
+                                other => match WindowShowOp::parse(other) {
+                                    Some(show_op) => show_target_window(
+                                        show_op,
+                                        target.as_deref().unwrap_or_default(),
+                                        &config.mode,
+                                        &launched_hwnds,
+                                        &displays,
+                                        &mut active_display,
+                                        &shared_cap,
+                                        &bg_act,
+                                    ),
+                                    None => Err(anyhow!("unknown window.op {other:?}")),
+                                },
                             };
                             let (ok, error, data) = match res {
                                 Ok(v) => (true, String::new(), v),
@@ -5409,6 +5515,40 @@ mod settle_sampling_tests {
     }
 
     #[test]
+    fn preferred_launched_hwnd_survives_launching_another_app_in_between() {
+        let window = |id: u64, exe: &str| WindowSummary {
+            id,
+            pid: id as u32,
+            exe: exe.into(),
+            title: "Untitled".into(),
+            rect: [0, 0, 1200, 800],
+        };
+        let windows = vec![
+            window(10, "mspaint.exe"),
+            window(20, "mspaint.exe"),
+            window(30, "winword.exe"),
+        ];
+        // Paint 20, then Word 30, then Paint 40, which the user closed again.
+        let launched = [20isize, 30, 40];
+        assert_eq!(preferred_launched_hwnd("Paint", &windows, &launched), Some(20));
+        assert_eq!(preferred_launched_hwnd("winword", &windows, &launched), Some(30));
+        // Apps Freefall did not launch have no preferred window.
+        assert_eq!(preferred_launched_hwnd("excel", &windows, &launched), None);
+    }
+
+    #[test]
+    fn window_show_ops_are_recognized_and_never_unpark_in_background_mode() {
+        assert_eq!(WindowShowOp::parse("maximize"), Some(WindowShowOp::Maximize));
+        assert_eq!(WindowShowOp::parse("restore"), Some(WindowShowOp::Restore));
+        assert_eq!(WindowShowOp::parse("minimize"), None);
+
+        assert_eq!(plan_window_show("drive", false), WindowShowPlan::Show);
+        assert_eq!(plan_window_show("background", false), WindowShowPlan::Show);
+        assert_eq!(plan_window_show("drive", true), WindowShowPlan::UnparkThenShow);
+        assert_eq!(plan_window_show("background", true), WindowShowPlan::KeepParked);
+    }
+
+    #[test]
     fn auto_follow_display_id_switches_only_when_window_is_on_another_monitor() {
         let displays = vec![
             DisplayInfo {
@@ -5783,11 +5923,13 @@ mod headless_drive_ux_tests {
     }
 
     #[test]
-    fn window_op_requires_drive_prompt_gates_visible_drive_launch_and_focus_only() {
+    fn window_op_requires_drive_prompt_gates_every_foreground_op_only() {
         assert!(window_op_requires_drive_prompt("launch", "drive", false));
         assert!(window_op_requires_drive_prompt("launch", "drive", true));
         assert!(window_op_requires_drive_prompt("focus", "drive", false));
         assert!(window_op_requires_drive_prompt("focus", "drive", true));
+        assert!(window_op_requires_drive_prompt("maximize", "drive", false));
+        assert!(window_op_requires_drive_prompt("restore", "drive", false));
 
         assert!(!window_op_requires_drive_prompt("list", "drive", false));
         assert!(!window_op_requires_drive_prompt("set_target", "drive", false));
@@ -5797,6 +5939,7 @@ mod headless_drive_ux_tests {
             assert!(!window_op_requires_drive_prompt("launch", mode, false));
             assert!(!window_op_requires_drive_prompt("launch", mode, true));
             assert!(!window_op_requires_drive_prompt("focus", mode, false));
+            assert!(!window_op_requires_drive_prompt("maximize", mode, false));
             assert!(!window_op_requires_drive_prompt("list", mode, false));
         }
     }

@@ -7,7 +7,9 @@ import errno
 import inspect
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -347,6 +349,66 @@ def _windows_capabilities() -> list[tuple[str, str, str]]:
     ]
 
 
+RTX_PROFILE_MIN_VRAM_BYTES = int(3.5 * 1024**3)
+_IGPU_NAME_RE = re.compile(r"\b(intel|amd|radeon)\b", re.IGNORECASE)
+
+
+def recommend_hardware_profile(gpus: list[dict]) -> dict:
+    """Pick the `start-local-models.ps1 -Profile` that fits the installed GPUs.
+
+    `gpus` holds Win32_VideoController rows (`Name`, `AdapterRAM` in bytes, which
+    Windows caps just below 4 GB). Same rules as `Get-RecommendedProfile` in
+    scripts/start-local-models.ps1. Returns `{"profile", "reason"}`.
+    """
+    igpu_name = ""
+    small_nvidia_name = ""
+    for gpu in gpus:
+        name = str(gpu.get("Name") or "").strip()
+        if "nvidia" in name.lower():
+            if (gpu.get("AdapterRAM") or 0) >= RTX_PROFILE_MIN_VRAM_BYTES:
+                return {"profile": "rtx4gb", "reason": f"{name}, at least 3.5 GB VRAM"}
+            small_nvidia_name = small_nvidia_name or name
+        elif _IGPU_NAME_RE.search(name):
+            igpu_name = igpu_name or name
+    if igpu_name:
+        return {"profile": "igpu", "reason": f"{igpu_name}, no NVIDIA GPU with 3.5 GB VRAM"}
+    if small_nvidia_name:
+        return {"profile": "cpu-only", "reason": f"{small_nvidia_name} has less than 3.5 GB VRAM"}
+    return {"profile": "cpu-only", "reason": "no supported GPU found"}
+
+
+def _probe_video_controllers() -> list[dict] | None:
+    """Win32_VideoController rows, or None when Windows cannot be asked."""
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        return None
+    script = (
+        "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_VideoController "
+        "-ErrorAction Stop | Select-Object Name, AdapterRAM)"
+    )
+    try:
+        done = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=10,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        rows = json.loads(done.stdout.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _recommended_profile_line() -> str:
+    gpus = _probe_video_controllers()
+    recommendation = recommend_hardware_profile(gpus or [])
+    reason = "GPU detection failed" if gpus is None else recommendation["reason"]
+    return f"Recommended profile: {recommendation['profile']} ({reason})"
+
+
 def lane_health(cfg: Config, capabilities: set[str] | tuple[str, ...] = ()) -> dict[str, str]:
     """Compact health for optional lanes, reusing the doctor checks.
 
@@ -600,6 +662,7 @@ def cmd_doctor(args) -> int:
         width = max(len(name) for name, _status, _why in capabilities) + 2
         for name, cap_status, why in capabilities:
             print(f"  {name:<{width}} {cap_status:<12} {why}")
+        print(f"  {_recommended_profile_line()}")
     try:
         from .capture.displays import cursor_position, list_displays
 

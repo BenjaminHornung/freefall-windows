@@ -283,25 +283,46 @@ fn focused_candidate_id(windows: &[WindowSummary]) -> Option<u64> {
         .map(|w| w.id)
 }
 
+/// Sort key of one window that matches the target; the greatest key wins.
+/// The field order is the priority order (derived `Ord`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WindowRank {
+    preferred: bool,
+    substantial: bool,
+    has_title: bool,
+    focused: bool,
+    on_active_display: bool,
+    area: i64,
+}
+
+/// Ranks one matching window. `preferred_hwnd` is the window Freefall launched
+/// itself: it outranks older twins of the same app even when a twin is focused,
+/// larger, or the launched window is currently minimized.
+fn rank_window_candidate(
+    window: &WindowSummary,
+    focused_id: Option<u64>,
+    active_display_rect: Option<[i32; 4]>,
+    preferred_hwnd: Option<isize>,
+) -> WindowRank {
+    WindowRank {
+        preferred: preferred_hwnd.is_some_and(|hwnd| hwnd == window.id as isize),
+        substantial: is_substantial_app_window(window),
+        has_title: !window.title.trim().is_empty(),
+        focused: focused_id.is_some_and(|id| id == window.id),
+        on_active_display: active_display_rect
+            .is_some_and(|display_rect| rect_overlap_area(window.rect, display_rect) > 0),
+        area: i64::from(window.rect[2].max(0)) * i64::from(window.rect[3].max(0)),
+    }
+}
+
 fn best_window_match<'a>(
     candidates: Vec<&'a WindowSummary>,
     focused_id: Option<u64>,
     active_display_rect: Option<[i32; 4]>,
+    preferred_hwnd: Option<isize>,
 ) -> Option<&'a WindowSummary> {
     candidates.into_iter().max_by_key(|w| {
-        let substantial = is_substantial_app_window(w);
-        let has_title = !w.title.trim().is_empty();
-        let is_focused = focused_id.is_some_and(|id| id == w.id);
-        let on_active_display = active_display_rect
-            .is_some_and(|display_rect| rect_overlap_area(w.rect, display_rect) > 0);
-        let area = (w.rect[2].max(0) as i64) * (w.rect[3].max(0) as i64);
-        (
-            substantial,
-            has_title,
-            is_focused,
-            on_active_display,
-            area,
-        )
+        rank_window_candidate(w, focused_id, active_display_rect, preferred_hwnd)
     })
 }
 
@@ -309,19 +330,35 @@ pub fn match_target_window<'a>(
     windows: &'a [WindowSummary],
     target_app: &str,
 ) -> Option<&'a WindowSummary> {
-    match_target_window_ranked(windows, target_app, None, None)
+    match_target_window_ranked(windows, target_app, None, None, None)
+}
+
+/// Returns `true` when the visible window `hwnd` matches `target_app`.
+pub fn hwnd_matches_target(windows: &[WindowSummary], hwnd: isize, target_app: &str) -> bool {
+    windows
+        .iter()
+        .find(|w| w.id as isize == hwnd)
+        .is_some_and(|w| match_target_window(std::slice::from_ref(w), target_app).is_some())
 }
 
 /// Multi-monitor aware target match: among equivalent matches, prefers the
-/// focused window and windows overlapping the active display before falling
-/// back to the largest area. Keeps [`match_target_window`] backward compatible.
+/// window Freefall launched (`preferred_hwnd`), then the focused window and
+/// windows overlapping the active display before falling back to the largest
+/// area. Keeps [`match_target_window`] backward compatible.
 pub fn match_target_window_preferring_display<'a>(
     windows: &'a [WindowSummary],
     target_app: &str,
     active_display_rect: Option<[i32; 4]>,
+    preferred_hwnd: Option<isize>,
 ) -> Option<&'a WindowSummary> {
     let focused_id = focused_candidate_id(windows);
-    match_target_window_ranked(windows, target_app, active_display_rect, focused_id)
+    match_target_window_ranked(
+        windows,
+        target_app,
+        active_display_rect,
+        focused_id,
+        preferred_hwnd,
+    )
 }
 
 /// Pure, deterministic variant of [`match_target_window_preferring_display`]
@@ -331,8 +368,15 @@ pub fn match_target_window_preferring_display_with_focus<'a>(
     target_app: &str,
     active_display_rect: Option<[i32; 4]>,
     focused_id: Option<u64>,
+    preferred_hwnd: Option<isize>,
 ) -> Option<&'a WindowSummary> {
-    match_target_window_ranked(windows, target_app, active_display_rect, focused_id)
+    match_target_window_ranked(
+        windows,
+        target_app,
+        active_display_rect,
+        focused_id,
+        preferred_hwnd,
+    )
 }
 
 fn match_target_window_ranked<'a>(
@@ -340,6 +384,7 @@ fn match_target_window_ranked<'a>(
     target_app: &str,
     active_display_rect: Option<[i32; 4]>,
     focused_id: Option<u64>,
+    preferred_hwnd: Option<isize>,
 ) -> Option<&'a WindowSummary> {
     let needle = target_app.trim().to_ascii_lowercase();
     if needle.is_empty() {
@@ -363,7 +408,12 @@ fn match_target_window_ranked<'a>(
             exe_low == needle || exe_stem == needle_stem
         })
         .collect();
-    if let Some(best) = best_window_match(exact_matches, focused_id, active_display_rect) {
+    if let Some(best) = best_window_match(
+        exact_matches,
+        focused_id,
+        active_display_rect,
+        preferred_hwnd,
+    ) {
         return Some(best);
     }
     let partial_matches: Vec<&'a WindowSummary> = windows
@@ -377,7 +427,12 @@ fn match_target_window_ranked<'a>(
             exe_low.contains(&needle) || title_low.contains(&needle)
         })
         .collect();
-    best_window_match(partial_matches, focused_id, active_display_rect)
+    best_window_match(
+        partial_matches,
+        focused_id,
+        active_display_rect,
+        preferred_hwnd,
+    )
 }
 
 
@@ -1036,18 +1091,107 @@ pub fn focus_window(target: &str) -> Result<WindowSummary> {
     activate_window(win)
 }
 
+/// Foreground dialog or popup owned by `hwnd`, if one is open.
+#[cfg(windows)]
+fn foreground_popup_owned_by(hwnd: isize) -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GA_ROOTOWNER,
+    };
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() || foreground.0 as isize == hwnd {
+            return None;
+        }
+        let root_owner = GetAncestor(foreground, GA_ROOTOWNER);
+        (root_owner.0 as isize == hwnd).then_some(foreground.0 as isize)
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_popup_owned_by(_hwnd: isize) -> Option<isize> {
+    None
+}
+
 /// Multi-monitor aware variant of [`focus_window`]: resolves the target with
 /// [`match_target_window_preferring_display`] so focusing a generic app name
-/// selects the focused / active-display window instead of a larger window on
-/// another monitor.
+/// selects the freshly launched / focused / active-display window instead of an
+/// older twin or a larger window on another monitor.
 pub fn focus_window_preferring_display(
     target: &str,
     active_display_rect: Option<[i32; 4]>,
+    preferred_hwnd: Option<isize>,
 ) -> Result<WindowSummary> {
     let wins = list_visible_windows()?;
-    let win = match_target_window_preferring_display(&wins, target, active_display_rect)
+    // A dialog of the launched window keeps the focus it already has. Activating
+    // its disabled owner instead would take the keyboard away from the dialog.
+    let preferred_hwnd = preferred_hwnd
+        .and_then(foreground_popup_owned_by)
+        .filter(|popup| hwnd_matches_target(&wins, *popup, target))
+        .or(preferred_hwnd);
+    let win =
+        match_target_window_preferring_display(&wins, target, active_display_rect, preferred_hwnd)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
+    activate_window(win)
+}
+
+fn find_window_to_show(
+    target: &str,
+    active_display: u32,
+    displays: &[DisplayInfo],
+    preferred_hwnd: Option<isize>,
+) -> Result<WindowSummary> {
+    let active_display_rect = displays
+        .iter()
+        .find(|display| display.id == active_display)
+        .map(display_physical_rect);
+    let wins = list_visible_windows()?;
+    match_target_window_preferring_display(&wins, target, active_display_rect, preferred_hwnd)
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))?;
+        .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))
+}
+
+/// Maximizes the best match for `target` on the monitor it is on and focuses it.
+///
+/// Uses `ShowWindow(SW_MAXIMIZE)` because `Win+Up` snaps a window first and then
+/// opens the Windows 11 Snap Assist picker, which steals the foreground.
+pub fn maximize_window_preferring_display(
+    target: &str,
+    active_display: u32,
+    displays: &[DisplayInfo],
+    preferred_hwnd: Option<isize>,
+) -> Result<WindowSummary> {
+    let mut win = find_window_to_show(target, active_display, displays, preferred_hwnd)?;
+    let hwnd = win.id as usize;
+    win.rect = maximize_window_hwnd(hwnd)
+        .ok_or_else(|| anyhow::anyhow!("window {:?} (hwnd={}) is gone", win.title, win.id))?;
+    // Windows ignores the request silently for windows of an elevated process.
+    anyhow::ensure!(
+        wait_for_condition(
+            || is_window_maximized(hwnd),
+            FOREGROUND_SETTLE_TIMEOUT,
+            FOREGROUND_POLL_INTERVAL,
+        ),
+        "window {:?} (hwnd={}) did not maximize",
+        win.title,
+        win.id
+    );
+    activate_window(win)
+}
+
+/// Restores the best match for `target` from the maximized, snapped or minimized
+/// state with `ShowWindow(SW_RESTORE)` and focuses it.
+///
+/// A window that was maximized before it was minimized comes back maximized.
+pub fn restore_window_preferring_display(
+    target: &str,
+    active_display: u32,
+    displays: &[DisplayInfo],
+    preferred_hwnd: Option<isize>,
+) -> Result<WindowSummary> {
+    let mut win = find_window_to_show(target, active_display, displays, preferred_hwnd)?;
+    win.rect = restore_window_hwnd(win.id as usize)
+        .ok_or_else(|| anyhow::anyhow!("window {:?} (hwnd={}) is gone", win.title, win.id))?;
     activate_window(win)
 }
 
@@ -1151,36 +1295,75 @@ fn exe_stem_lower(path_or_name: &str) -> String {
     file.strip_suffix(".exe").unwrap_or(&file).to_string()
 }
 
+#[cfg(windows)]
+fn show_window_and_measure(
+    hwnd_raw: usize,
+    show_command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+) -> Option<[i32; 4]> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, ShowWindow};
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let _ = ShowWindow(hwnd, show_command);
+        invalidate_visible_windows_cache();
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
+        } else {
+            None
+        }
+    }
+}
+
 /// Maximizes `hwnd_raw` via `ShowWindow(hwnd, SW_MAXIMIZE)` and returns its
 /// updated `[x, y, width, height]` bounding rectangle when available.
 pub fn maximize_window_hwnd(hwnd_raw: usize) -> Option<[i32; 4]> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{HWND, RECT};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowRect, IsWindow, ShowWindow, SW_MAXIMIZE,
-        };
-
-        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-        unsafe {
-            if !IsWindow(hwnd).as_bool() {
-                return None;
-            }
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-            invalidate_visible_windows_cache();
-            let mut rc = RECT::default();
-            if GetWindowRect(hwnd, &mut rc).is_ok() {
-                Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
-            } else {
-                None
-            }
-        }
+        show_window_and_measure(
+            hwnd_raw,
+            windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE,
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = hwnd_raw;
         None
     }
+}
+
+/// Restores `hwnd_raw` via `ShowWindow(hwnd, SW_RESTORE)` and returns its
+/// updated `[x, y, width, height]` bounding rectangle when available.
+pub fn restore_window_hwnd(hwnd_raw: usize) -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    {
+        show_window_and_measure(
+            hwnd_raw,
+            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
+#[cfg(windows)]
+pub fn is_window_maximized(hwnd_raw: usize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+    unsafe { IsZoomed(HWND(hwnd_raw as *mut core::ffi::c_void)).as_bool() }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_maximized(_hwnd_raw: usize) -> bool {
+    false
 }
 
 /// After a visible `launch_app`, waits briefly for the new top-level window to appear,
@@ -1714,6 +1897,7 @@ mod window_cache_tests {
                 "firefox",
                 Some(active_display_rect),
                 None,
+                None,
             )
             .unwrap()
             .id,
@@ -1726,6 +1910,7 @@ mod window_cache_tests {
                 "firefox.exe",
                 Some([0, 0, 1920, 1200]),
                 Some(0x00AA_0001),
+                None,
             )
             .unwrap()
             .id,
@@ -1737,10 +1922,63 @@ mod window_cache_tests {
                 &windows,
                 "firefox",
                 Some(active_display_rect),
+                None,
             )
             .unwrap()
             .id,
             0x00AA_0001
+        );
+    }
+
+    #[test]
+    fn freshly_launched_window_outranks_older_twin_of_the_same_app() {
+        let paint = |id: u64, rect: [i32; 4]| WindowSummary {
+            id,
+            pid: id as u32,
+            exe: "mspaint.exe".into(),
+            title: "Unbenannt - Paint".into(),
+            rect,
+        };
+        let notepad = WindowSummary {
+            id: 30,
+            pid: 30,
+            exe: "notepad.exe".into(),
+            title: "Notes".into(),
+            rect: [0, 0, 1920, 1200],
+        };
+        let display = [0, 0, 1920, 1200];
+        let (older, launched) = (10u64, 20u64);
+        let pick = |windows: &[WindowSummary], target: &str, preferred: Option<isize>| {
+            // The older twin is the focused window, as in the live failure.
+            match_target_window_preferring_display_with_focus(
+                windows,
+                target,
+                Some(display),
+                Some(older),
+                preferred,
+            )
+            .map(|w| w.id)
+        };
+
+        let windows = vec![
+            paint(launched, [200, 100, 1000, 700]),
+            paint(older, display),
+            notepad.clone(),
+        ];
+        assert_eq!(pick(&windows, "Paint", None), Some(older));
+        assert_eq!(pick(&windows, "Paint", Some(20)), Some(launched));
+        assert_eq!(pick(&windows, "mspaint.exe", Some(20)), Some(launched));
+        // Minimized windows report a tiny off-screen rect but are still the launched one.
+        let minimized = vec![paint(launched, [-32000, -32000, 160, 28]), paint(older, display)];
+        assert_eq!(pick(&minimized, "Paint", Some(20)), Some(launched));
+
+        // An explicit window id and a different app always beat the preference.
+        assert_eq!(pick(&windows, "10", Some(20)), Some(older));
+        assert_eq!(pick(&windows, "notepad", Some(20)), Some(30));
+        // A launched window that was closed no longer influences the match.
+        assert_eq!(
+            pick(&[paint(older, display), notepad], "Paint", Some(20)),
+            Some(older)
         );
     }
 

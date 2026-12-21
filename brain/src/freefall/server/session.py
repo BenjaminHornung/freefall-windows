@@ -58,6 +58,9 @@ logger = logging.getLogger(__name__)
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+# `window` ops that take the visible foreground. In Drive mode the native client
+# shows its pre-drive confirmation first, so these wait for the user.
+FOREGROUND_WINDOW_OPS = frozenset({"launch", "focus", "maximize", "restore"})
 POINTER_WARMUP_TIMEOUT_S = 1.5
 OBSERVE_DETAILS = ("brief", "normal", "full")
 LAZY_OCR_MIN_UIA_ELEMENTS = 10
@@ -291,7 +294,7 @@ def _mutating_owner(op: str, args: dict) -> str | None:
         return _mutating_owner("macro", _delegated_ui_args(sub, args))
     if op == "ui" and sub == "act":
         return "mcp"
-    if op == "window" and sub in ("launch", "focus", "set_target"):
+    if op == "window" and (sub in FOREGROUND_WINDOW_OPS or sub == "set_target"):
         return "mcp"
     if op == "clipboard" and sub == "write":
         return "mcp"
@@ -351,6 +354,10 @@ def _summarize_narration(op: str, args: dict) -> str | None:
             return _clean_hud_text(f"Oeffne {target}", HUD_TEXT_MAX)
         if sub == "focus":
             return _clean_hud_text(f"Fokus: {target}", HUD_TEXT_MAX)
+        if sub == "maximize":
+            return _clean_hud_text(f"Maximiere {target}", HUD_TEXT_MAX)
+        if sub == "restore":
+            return _clean_hud_text(f"Fenster wiederherstellen: {target}", HUD_TEXT_MAX)
         return None
     if op == "ui":
         sub = str(args.get("subop") or "tree").strip().lower()
@@ -3143,7 +3150,9 @@ class Session:
                 kw["startupinfo"] = si
             proc = subprocess.Popen(cmd, **kw)
             return {"ok": True, "pid": proc.pid}
-        if op in ("list", "focus"):
+        if op in ("maximize", "restore") and sys.platform != "win32":
+            raise ValueError(f"window {op} requires connected Windows client or Windows host")
+        if op in ("list", "focus", "maximize", "restore"):
             if sys.platform == "win32":
                 import ctypes
                 from ctypes import wintypes
@@ -3180,13 +3189,30 @@ class Session:
                 match = next((w for w in wins if needle in w["title"].lower()), None)
                 if not match:
                     raise ValueError(f"window {args.get('target')!r} not found")
-                from ..workspace.pip import force_foreground_window
+                from ..workspace.pip import SW_RESTORE, force_foreground_window
 
+                show_state: dict = {}
+                if op in ("maximize", "restore"):
+                    # ShowWindow, not Win+Up: the hotkey opens Windows 11 Snap Assist.
+                    sw_maximize = 3
+                    hwnd = ctypes.c_void_p(match["id"])
+                    user32.ShowWindow(hwnd, sw_maximize if op == "maximize" else SW_RESTORE)
+                    maximized = bool(user32.IsZoomed(hwnd))
+                    if op == "maximize" and not maximized:
+                        raise RuntimeError(
+                            f"window {match['title']!r} (hwnd={match['id']}) did not maximize"
+                        )
+                    rc = wintypes.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                    match["rect"] = [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top]
+                    show_state = {"hwnd": match["id"], "maximized": maximized}
+                    if op == "restore":
+                        show_state["restored"] = True
                 if not force_foreground_window(match["id"]):
                     raise RuntimeError(
                         f"failed to bring window {match['title']!r} (hwnd={match['id']}) to foreground"
                     )
-                return {"ok": True, "focused": True, **match}
+                return {"ok": True, "focused": True, **match, **show_state}
             return {"ok": True, "windows": []}
         raise ValueError(f"unknown window op {op!r}")
 
@@ -4796,7 +4822,7 @@ class Session:
                 await self._emit_narration("window", args)
                 if "window.op" in self.capabilities and not self.local:
                     key = "win_" + uuid.uuid4().hex
-                    win_timeout = 60.0 if (self.mode == "drive" and sub in ("launch", "focus")) else 5.0
+                    win_timeout = 60.0 if (self.mode == "drive" and sub in FOREGROUND_WINDOW_OPS) else 5.0
                     reply = await self.request(
                         key,
                         "window.op",

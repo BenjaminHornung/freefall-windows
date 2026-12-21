@@ -387,9 +387,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     ):
         """Run a multi-lane program in ONE cloud round-trip.
 
-        Batch mixed lanes instead of paying a model round-trip per lane: `window` (list/launch/focus), `ui` (tree/act/office/macro/plan), `office` (shorthand for ui office), `act` (keyboard/mouse/stroke/point DSL lines), `browser` (CDP DOM), `point` (pointer lane), `say` (HUD/TTS), `observe` (screen/OCR/UIA), `clipboard` (read/write), and `read`.
+        Batch mixed lanes instead of paying a model round-trip per lane: `window` (list/launch/focus/maximize/restore), `ui` (tree/act/office/macro/plan), `office` (shorthand for ui office), `act` (keyboard/mouse/stroke/point DSL lines), `browser` (CDP DOM), `point` (pointer lane), `say` (HUD/TTS), `observe` (screen/OCR/UIA), `clipboard` (read/write), and `read`.
         Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry"}. Steps run sequentially via their lane args. Name a lane's sub-operation `op` or `subop`, e.g. {"op":"window","args":{"op":"focus","target":"Excel"}} or {"op":"office","args":{"subop":"excel_write_range","start_cell":"A1","rows":[["A","B"]]}}.
-        A `window` focus that does not reach the foreground fails its step, so by default the program stops before typing into another window. `launch` does not prove the foreground: add a focus step before `act`.
+        A `window` focus that does not reach the foreground fails its step, so by default the program stops before typing into another window. `launch` does not prove the foreground: add a focus step before `act`. To maximize, use {"op":"window","args":{"op":"maximize","target":"Paint"}}, never `press win+up` (it opens Snap Assist and loses the focus).
         `on_fail="retry"` retries once after 120 ms, `"skip"` continues past a failure, and `"stop"` (default) halts immediately and returns failed_step_index, failed_step, remaining_steps, results, state and timings for diagnosis without a follow-up observe.
         On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Unknown/disallowed ops or programs over max_steps are rejected before any step executes."""
         res = await bridge.call(
@@ -580,14 +580,14 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_window(
-        op: Literal["list", "launch", "focus", "set_target", "set_display"] = "list",
+        op: Literal["list", "launch", "focus", "maximize", "restore", "set_target", "set_display"] = "list",
         target: str | None = None,
         exe: str | None = None,
         args: list[str] | None = None,
         background: bool = True,
         display_id: int | None = None,
     ) -> dict:
-        """List windows, launch apps without stealing focus (background=True), focus windows, or switch target app / monitor."""
+        """List windows, launch apps without stealing focus (background=True), focus windows, maximize/restore and focus them natively (instead of win+up, which opens Snap Assist), or switch target app / monitor. When an app has several windows, focus/maximize/restore prefer the one this session launched last."""
         return await bridge.call(
             "window",
             subop=op,
