@@ -1,9 +1,10 @@
 """Local text-only Micro-Planner client backed by llama.cpp (`batch_grammar.gbnf`).
 
 Converts `[Active Window]`, `[ui_epoch]`, `[Compressed A11y Tree]`, and
-`[Task Goal]` into either a strictly grounded Freefall DSL batch or a
-fail-closed `escalate_cloud` decision. Plain HTTP is accepted only for
-loopback endpoints; remote endpoints must use `https://`.
+`[Task Goal]` into a strictly grounded Freefall DSL batch, a `done` proposal
+(the caller still has to verify it) or a fail-closed `escalate_cloud`
+decision. Plain HTTP is accepted only for loopback endpoints; remote
+endpoints must use `https://`.
 """
 
 from __future__ import annotations
@@ -234,6 +235,27 @@ def _finite_confidence(value: Any) -> float | None:
     return conf if math.isfinite(conf) else None
 
 
+def _validate_done_output(data: dict[str, Any], *, min_confidence: float) -> MicroPlanResult:
+    """Validate a `done` proposal; `confidence` is optional and stays 0.0 when not reported."""
+    if data.get("lines") not in (None, []):
+        # Claiming completion while still proposing actions is contradictory.
+        return _escalate("parse_error")
+    conf = 0.0
+    if "confidence" in data:
+        reported = _finite_confidence(data["confidence"])
+        if reported is None or reported < 0.0 or reported > 1.0:
+            return _escalate("parse_error")
+        if reported < min_confidence:
+            return _escalate("low_confidence", confidence=reported)
+        conf = reported
+    return MicroPlanResult(
+        action="done",
+        lines=[],
+        confidence=conf,
+        reason=str(data.get("reason") or "").strip(),
+    )
+
+
 def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"non-standard JSON constant: {value}")
 
@@ -263,6 +285,9 @@ def validate_microplanner_output(
     if action == "escalate_cloud":
         reason = str(data.get("reason") or "escalate_cloud").strip() or "escalate_cloud"
         return _escalate(reason)
+
+    if action == "done":
+        return _validate_done_output(data, min_confidence=min_conf_num)
 
     if action != "batch":
         return _escalate("parse_error")
@@ -392,8 +417,12 @@ class MicroPlannerClient:
         ui_epoch: int,
         a11y_tree: str,
         task_goal: str,
+        min_confidence: float | None = None,
     ) -> MicroPlanResult:
-        """Request a grounded DSL batch or cloud escalation from the local micro-planner."""
+        """Request a grounded DSL batch, `done` proposal or cloud escalation.
+
+        `min_confidence` overrides the client default for this call only.
+        """
         started = time.perf_counter()
 
         def _elapsed_ms() -> float:
@@ -470,7 +499,9 @@ class MicroPlannerClient:
             result = validate_microplanner_output(
                 raw_text,
                 a11y_tree=compacted_tree,
-                min_confidence=self.min_confidence,
+                min_confidence=(
+                    self.min_confidence if min_confidence is None else min_confidence
+                ),
             )
             return replace(result, available=True, ms=elapsed_ms)
 

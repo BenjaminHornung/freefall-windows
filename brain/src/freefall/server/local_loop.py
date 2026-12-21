@@ -135,7 +135,10 @@ def _build_step_goal(
     notes: list[str] = [f"Step {step}/{max_steps}."]
     if lstc.verified_facts:
         recent_done = "; ".join(lstc.verified_facts[-4:])
-        notes.append(f"Completed: {recent_done}. Do not repeat completed actions; execute the NEXT step.")
+        notes.append(
+            f"Completed: {recent_done}. Do not repeat completed actions; execute the NEXT step. "
+            'If the goal is already reached, answer action "done" with empty lines.'
+        )
     if lstc.failed_paths:
         recent_failed = "; ".join(lstc.failed_paths[-2:])
         notes.append(f"Avoid failed paths: {recent_failed}.")
@@ -1169,7 +1172,11 @@ async def run_local_microplanner_loop(
             else:
                 gate_res = done_gate.evaluate(
                     verified_facts=lstc.verified_facts,
-                    extra_checks={"executed_step": steps_executed > 0},
+                    extra_checks={
+                        "executed_step": steps_executed > 0,
+                        # A failed or vetoed last step contradicts the planner's claim.
+                        "last_step_ok": (lstc.last_transition or {}).get("verdict") == "OK",
+                    },
                 )
             last_done_gate = gate_res
             done_entry["done_gate"] = gate_res

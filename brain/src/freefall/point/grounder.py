@@ -36,6 +36,7 @@ from ..trace import current_trace
 from .dexter import PointResult, PointerError, is_loopback
 from .ground_cascade import (
     DEFAULT_AGREE_PX,
+    DEFAULT_CROP_FRAC,
     compute_shift_crop,
     crop_image_bytes,
     crop_to_full,
@@ -53,7 +54,17 @@ LOCAL_RADIUS_PX = 48
 LOCAL_MAD_THRESHOLD = 3.5
 _LOCAL_SAMPLE_LONG_EDGE = 48
 MAX_ZOOM_REFINEMENT_PX = 96.0
-ZOOM_REFINE_MIN_CONF = 0.70
+# Below this Stage-2 confidence a moved point is noise, not a refinement.
+ZOOM_REFINE_MIN_CONF = 0.55
+# Small targets get a tighter crop than DEFAULT_CROP_FRAC so they fill more of
+# the model input, but never less than this many wire pixels of context.
+SMALL_TARGET_CROP_FRAC = 0.4
+SMALL_TARGET_CROP_MIN_PX = 320
+# A client without capture.crop support must not hold up the click.
+NATIVE_CROP_TIMEOUT_S = 1.0
+
+CropBox = tuple[int, int, int, int]
+NativeCropFn = Callable[[CropBox], Awaitable[bytes | None]]
 
 _SMALL_VISUAL_TARGET_RE = re.compile(
     r"swatch|color|colour|farbe|farbfeld|icon|symbol|checkbox|radio|slider|"
@@ -396,9 +407,28 @@ def classify_direct_pace_decision(
     if has_logprobs and confidence < zoom_below:
         return "zoom"
     large_image = (width <= 0 and height <= 0) or max(width, height) >= 800
-    if large_image and _SMALL_VISUAL_TARGET_RE.search(str(instruction or "")):
+    if large_image and _is_small_visual_target(instruction):
         return "zoom"
     return "accept"
+
+
+def _is_small_visual_target(instruction: str) -> bool:
+    return _SMALL_VISUAL_TARGET_RE.search(str(instruction or "")) is not None
+
+
+def _zoom_crop_box(width: int, height: int, x: int, y: int, instruction: str) -> CropBox:
+    """Stage-2 crop ``(x, y, w, h)`` in frame pixels around the Stage-1 point."""
+    crop_frac = DEFAULT_CROP_FRAC
+    if _is_small_visual_target(instruction):
+        min_frac = SMALL_TARGET_CROP_MIN_PX / min(width, height)
+        crop_frac = min(1.0, max(SMALL_TARGET_CROP_FRAC, min_frac))
+    left, top, crop_w, crop_h = compute_shift_crop(width, height, x, y, crop_frac=crop_frac)
+    return left, top, crop_w, crop_h
+
+
+def _jpeg_size(jpeg: bytes) -> tuple[int, int]:
+    with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
+        return im.size
 
 
 def _coord(body: dict, name: str, limit: int) -> int | None:
@@ -500,6 +530,9 @@ class GroundPointer:
         self.cache_misses = 0
         self.cache_saved_ms_total = 0.0
         self._direct_llama = False
+        # Fetches a crop box of the current frame at native capture resolution.
+        # The session sets it once its client supports capture.crop.
+        self.native_crop_fn: NativeCropFn | None = None
 
     @property
     def cache_hit_rate(self) -> float:
@@ -741,6 +774,23 @@ class GroundPointer:
             return None, _failure_result("error", "parse_error")
         return body, None
 
+    async def _fetch_native_crop(
+        self, crop_fn: NativeCropFn | None, crop_box: CropBox
+    ) -> tuple[bytes, tuple[int, int]] | None:
+        """Return the native-resolution crop and its pixel size, if available.
+
+        The guard box is defined in full-frame pixels, so it cannot judge a
+        crop. A guarded pointer therefore keeps to crops of the guarded frame.
+        """
+        if crop_fn is None or self.guard is not None:
+            return None
+        try:
+            jpeg = await asyncio.wait_for(crop_fn(crop_box), NATIVE_CROP_TIMEOUT_S)
+            return (jpeg, _jpeg_size(jpeg)) if jpeg else None
+        except Exception as exc:
+            logger.debug("native crop unavailable: %s", type(exc).__name__)
+            return None
+
     async def health(self) -> dict:
         """Return the parsed /v1/health JSON (falling back to llama-server /health)."""
         resp = await self._connection().get(
@@ -778,7 +828,14 @@ class GroundPointer:
         dispatch: Callable[[str], Awaitable[bool]],
         should_stop: Callable[[], bool] = lambda: False,
         stop_after_press: bool = False,
+        native_crop_fn: NativeCropFn | None = None,
     ) -> PointResult:
+        """Ground ``instruction`` on the newest frame and dispatch one click.
+
+        ``native_crop_fn`` overrides :attr:`native_crop_fn` for this call. It
+        gets the Stage-2 crop box in frame pixels and returns that region as a
+        native-resolution JPEG, or ``None`` to zoom into the frame itself.
+        """
         text = str(instruction).strip()
         if not text:
             return _failure_result("error", "empty instruction")
@@ -901,43 +958,61 @@ class GroundPointer:
             and float(pace_code) == 1.0
         )
         if self.cascade_enabled and is_zoom:
-            crop_box = compute_shift_crop(frame.width, frame.height, x, y)
-            crop_jpeg = crop_image_bytes(frame.jpeg, crop_box)
+            crop_box = _zoom_crop_box(frame.width, frame.height, x, y, text)
+            native_crop = await self._fetch_native_crop(
+                native_crop_fn or self.native_crop_fn, crop_box
+            )
+            if native_crop is not None:
+                zoom_stage = "stage1_native_zoom"
+                crop_jpeg, (detail_w, detail_h) = native_crop
+            else:
+                zoom_stage = "stage1_zoom"
+                crop_jpeg = crop_image_bytes(frame.jpeg, crop_box)
+                detail_w, detail_h = crop_box[2:]
             detail_payload = {
                 "instruction": text,
                 "image_jpeg_b64": base64.b64encode(crop_jpeg).decode("ascii"),
                 "min_confidence": self.min_confidence,
             }
-            detail_body, detail_failure = await self._post_ground(detail_payload, trace)
+            detail_body, detail_failure = await self._post_ground(
+                detail_payload, trace, width=detail_w, height=detail_h
+            )
             if detail_failure is not None:
                 return detail_failure
             assert detail_body is not None
             cascade_probes = 2
             detail_found = detail_body.get("found")
             detail_conf = _confidence(detail_body)
-            dx_crop = _coord(detail_body, "x", crop_box[2])
-            dy_crop = _coord(detail_body, "y", crop_box[3])
+            detail_x = _coord(detail_body, "x", detail_w)
+            detail_y = _coord(detail_body, "y", detail_h)
             if (
                 not isinstance(detail_found, bool)
                 or not detail_found
                 or detail_conf is None
-                or dx_crop is None
-                or dy_crop is None
+                or detail_x is None
+                or detail_y is None
             ):
                 return _failure_result("error", "cascade_disagreement")
-            rx, ry = crop_to_full(dx_crop, dy_crop, crop_box)
+            # The answer is in pixels of the crop image. A native crop has more
+            # of them than its box has frame pixels, so scale back first.
+            rx, ry = crop_to_full(
+                detail_x * crop_box[2] / detail_w,
+                detail_y * crop_box[3] / detail_h,
+                crop_box,
+            )
+            rx, ry = min(rx, frame.width - 1), min(ry, frame.height - 1)
             shift_px = math.hypot(rx - x, ry - y)
             if shift_px <= DEFAULT_AGREE_PX:
                 x, y = rx, ry
                 confidence = max(confidence, detail_conf)
-                cascade_stage = "stage1_zoom"
+                cascade_stage = zoom_stage
             elif (
                 shift_px <= MAX_ZOOM_REFINEMENT_PX
                 and detail_conf >= max(self.min_confidence, ZOOM_REFINE_MIN_CONF)
             ):
                 x, y = rx, ry
                 confidence = detail_conf
-                cascade_stage = "stage1_zoom_refined"
+                cascade_stage = f"{zoom_stage}_refined"
             else:
                 return _failure_result("error", "cascade_disagreement")
             if trace is not None:

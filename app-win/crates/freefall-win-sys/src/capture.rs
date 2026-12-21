@@ -144,6 +144,107 @@ pub fn downscale_4ch_max_edge(
     Some((new_w, new_h))
 }
 
+/// Smallest edge of a native crop, in native pixels.
+pub const NATIVE_CROP_MIN_EDGE: u32 = 16;
+
+/// The capture behind the newest wire frame, before any wire downscale.
+#[derive(Debug, Clone)]
+pub struct LastNativeFrame {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    /// Size of the wire frame made from this capture; crop boxes use its pixels.
+    pub send_w: u32,
+    pub send_h: u32,
+}
+
+/// Pixels cut out of a [`LastNativeFrame`] without any scaling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCrop {
+    pub pixels: Vec<u8>,
+    pub format: PixelFormat,
+    /// `[x, y, w, h]` inside the native capture.
+    pub native_box: [u32; 4],
+}
+
+impl LastNativeFrame {
+    /// Cuts the native pixels behind `wire_box` (`[x, y, w, h]` in wire-frame
+    /// pixels). `None` when the box is empty or lies outside the frame.
+    pub fn crop(&self, wire_box: [i32; 4]) -> Option<NativeCrop> {
+        let native_box = project_wire_box_to_native(
+            wire_box,
+            (self.send_w, self.send_h),
+            (self.width, self.height),
+        )?;
+        let [x, y, w, h] = native_box.map(|value| value as usize);
+        let stride = self.width as usize * 4;
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for row in y..y + h {
+            let start = row * stride + x * 4;
+            pixels.extend_from_slice(self.pixels.get(start..start + w * 4)?);
+        }
+        Some(NativeCrop {
+            pixels,
+            format: self.format,
+            native_box,
+        })
+    }
+}
+
+impl NativeCrop {
+    /// Encodes the crop as JPEG and returns it with its pixel size. Only a crop
+    /// longer than `max_edge` is scaled down; 0 disables that limit.
+    pub fn encode_jpeg(&self, quality: u8, max_edge: u32) -> Result<(Vec<u8>, u32, u32)> {
+        let [_, _, width, height] = self.native_box;
+        let mut scaled = Vec::new();
+        let (pixels, width, height) =
+            match downscale_4ch_max_edge(&self.pixels, width, height, max_edge, &mut scaled) {
+                Some((scaled_w, scaled_h)) => (scaled.as_slice(), scaled_w, scaled_h),
+                None => (self.pixels.as_slice(), width, height),
+            };
+        let jpeg = encode_jpeg_pixels(pixels, width, height, self.format, quality)?;
+        Ok((jpeg, width, height))
+    }
+}
+
+/// Maps `[x, y, w, h]` from wire-frame pixels to native capture pixels. The
+/// result always lies inside the native frame and is at least
+/// [`NATIVE_CROP_MIN_EDGE`] long where the frame allows it. `None` when the box
+/// is empty or does not touch the wire frame.
+pub fn project_wire_box_to_native(
+    wire_box: [i32; 4],
+    wire_size: (u32, u32),
+    native_size: (u32, u32),
+) -> Option<[u32; 4]> {
+    let [x, y, w, h] = wire_box;
+    let (native_x, native_w) = project_wire_span(x, w, wire_size.0, native_size.0)?;
+    let (native_y, native_h) = project_wire_span(y, h, wire_size.1, native_size.1)?;
+    Some([native_x, native_y, native_w, native_h])
+}
+
+fn project_wire_span(start: i32, len: i32, wire_len: u32, native_len: u32) -> Option<(u32, u32)> {
+    if len <= 0 || wire_len == 0 || native_len == 0 {
+        return None;
+    }
+    let wire_len = i64::from(wire_len);
+    let native_len = i64::from(native_len);
+    let wire_first = i64::from(start).clamp(0, wire_len);
+    let wire_last = (i64::from(start) + i64::from(len)).clamp(0, wire_len);
+    if wire_last <= wire_first {
+        return None;
+    }
+    // Both edges are rounded on their own, so the span never drifts by the
+    // accumulated error of a rounded origin plus a rounded length.
+    let to_native = |edge: i64| (edge * native_len + wire_len / 2) / wire_len;
+    let first = to_native(wire_first);
+    let span = to_native(wire_last) - first;
+    let size = span.max(i64::from(NATIVE_CROP_MIN_EDGE)).min(native_len);
+    // A span grown to the minimum stays centered, then shifts back inside.
+    let origin = (first - (size - span) / 2).clamp(0, native_len - size);
+    Some((origin as u32, size as u32))
+}
+
 #[inline]
 pub fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
     for chunk in pixels.chunks_exact_mut(4) {
@@ -233,11 +334,39 @@ impl WinCapturer {
         }
     }
 
+    /// Writes the native-resolution BGRA pixels of the last captured frame to
+    /// `out` and returns their size. `Ok(None)` means the frame was never
+    /// downscaled, so its [`RawFrame`] already holds the native pixels.
+    pub fn read_native_pixels(&mut self, out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+        #[cfg(windows)]
+        {
+            match self.dxgi.as_ref() {
+                Some(dxgi) => dxgi.read_native_pixels(out),
+                None => Ok(None),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = out;
+            Ok(None)
+        }
+    }
+
+    /// Every capture starts without a staged native copy, so pixels of an
+    /// earlier DXGI frame can never pass for a later PrintWindow or GDI frame.
+    #[cfg(windows)]
+    fn forget_native_copy(&mut self) {
+        if let Some(dxgi) = self.dxgi.as_mut() {
+            dxgi.native_copy = NativeCopy::NotDownscaled;
+        }
+    }
+
     /// Captures a specific window handle directly with PrintWindow, reusing
     /// this capturer's cached DIB section. Used for off-screen parked PiP sources.
     pub fn capture_hwnd_raw(&mut self, hwnd: isize) -> Result<RawFrame> {
         #[cfg(windows)]
         {
+            self.forget_native_copy();
             use windows::Win32::Foundation::{HWND, RECT};
             use windows::Win32::Graphics::Dwm::{
                 DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -292,6 +421,7 @@ impl Capturer for WinCapturer {
     fn capture_raw_tick(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CaptureTick> {
         #[cfg(windows)]
         {
+            self.forget_native_copy();
             if let Some(target) = target_app {
                 // Enumeration walks every window and opens each process for the
                 // PID -> exe mapping; share one walk per TTL with the UIA path.
@@ -649,6 +779,18 @@ impl VideoDownscaler {
     }
 }
 
+/// Where the native pixels of the last DXGI frame are.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeCopy {
+    /// The frame was handed out at native size.
+    NotDownscaled,
+    /// The frame was downscaled on the GPU; `DxgiState::staging` holds the original.
+    Staged,
+    /// The frame was downscaled and copying the original failed.
+    Unavailable,
+}
+
 #[cfg(windows)]
 struct DxgiState {
     output_idx: u32,
@@ -657,6 +799,7 @@ struct DxgiState {
     dupl: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     staging_dims: (u32, u32),
+    native_copy: NativeCopy,
     downscaler: Option<VideoDownscaler>,
     downscaler_failed: bool,
     width: u32,
@@ -732,6 +875,7 @@ impl DxgiState {
                 dupl,
                 staging: None,
                 staging_dims: (0, 0),
+                native_copy: NativeCopy::NotDownscaled,
                 downscaler: None,
                 downscaler_failed: false,
                 width,
@@ -812,12 +956,92 @@ impl DxgiState {
         }
     }
 
-    fn capture_tick(&mut self, max_edge: Option<u32>) -> Result<CaptureTick> {
+    /// Copies the acquired desktop texture into the reused native-size staging
+    /// texture. The copy stays on the GPU until [`Self::read_texture`] maps it.
+    unsafe fn copy_to_staging(
+        &mut self,
+        gpu_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        desc: &windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+    ) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
-            ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
-            D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+            ID3D11Resource, D3D11_CPU_ACCESS_READ, D3D11_USAGE_STAGING,
         };
+
+        if self.staging.is_none() || self.staging_dims != (desc.Width, desc.Height) {
+            let mut sdesc = *desc;
+            sdesc.Usage = D3D11_USAGE_STAGING;
+            sdesc.BindFlags = 0;
+            sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            sdesc.MiscFlags = 0;
+            let mut st = None;
+            self.device.CreateTexture2D(&sdesc, None, Some(&mut st))?;
+            self.staging = st;
+            self.staging_dims = (desc.Width, desc.Height);
+        }
+        let staging = self
+            .staging
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing staging texture"))?;
+        let dst_res: ID3D11Resource = staging.cast()?;
+        let src_res: ID3D11Resource = gpu_tex.cast()?;
+        self.context.CopyResource(&dst_res, &src_res);
+        Ok(staging)
+    }
+
+    /// Reads a CPU-readable BGRA texture into tightly packed rows.
+    unsafe fn read_texture(
+        &self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        };
+
+        let resource: ID3D11Resource = texture.cast()?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        self.context.Map(&resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let row_bytes = (width as usize) * 4;
+        let total_bytes = row_bytes * (height as usize);
+        out.resize(total_bytes, 0);
+        let base = mapped.pData as *const u8;
+        if mapped.RowPitch as usize == row_bytes {
+            out.copy_from_slice(std::slice::from_raw_parts(base, total_bytes));
+        } else {
+            for (y, row) in out.chunks_exact_mut(row_bytes).enumerate() {
+                row.copy_from_slice(std::slice::from_raw_parts(
+                    base.add(y * (mapped.RowPitch as usize)),
+                    row_bytes,
+                ));
+            }
+        }
+        self.context.Unmap(&resource, 0);
+        Ok(())
+    }
+
+    fn read_native_pixels(&self, out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+        match self.native_copy {
+            NativeCopy::NotDownscaled => Ok(None),
+            NativeCopy::Unavailable => Err(anyhow::anyhow!("native copy of the frame failed")),
+            NativeCopy::Staged => {
+                let staging = self
+                    .staging
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing staging texture"))?;
+                let (width, height) = self.staging_dims;
+                unsafe { self.read_texture(staging, width, height, out)? };
+                Ok(Some((width, height)))
+            }
+        }
+    }
+
+    fn capture_tick(&mut self, max_edge: Option<u32>) -> Result<CaptureTick> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
         use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO};
 
         unsafe {
@@ -840,7 +1064,7 @@ impl DxgiState {
                 Err(err) => return Err(err.into()),
             }
 
-            let copy_res = (|| -> Result<(Vec<u8>, u32, u32, Option<[i32; 4]>)> {
+            let copy_res = (|| -> Result<(Vec<u8>, u32, u32, Option<[i32; 4]>, NativeCopy)> {
                 let res = res.ok_or_else(|| anyhow::anyhow!("empty DXGI resource"))?;
                 let gpu_tex: ID3D11Texture2D = res.cast()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -885,50 +1109,24 @@ impl DxgiState {
                     }
                 }
 
-                let read_tex = if let Some(t) = mapped_tex {
-                    t
+                let (read_tex, native_copy) = if let Some(scaled) = mapped_tex {
+                    // The desktop texture is only valid until ReleaseFrame, so
+                    // keep a GPU-side copy now. The costly CPU readback waits
+                    // until the caller asks for the native pixels.
+                    let native_copy = match self.copy_to_staging(&gpu_tex, &desc) {
+                        Ok(_) => NativeCopy::Staged,
+                        Err(_) => NativeCopy::Unavailable,
+                    };
+                    (scaled, native_copy)
                 } else {
-                    if self.staging.is_none() || self.staging_dims != (desc.Width, desc.Height) {
-                        let mut sdesc = desc;
-                        sdesc.Usage = D3D11_USAGE_STAGING;
-                        sdesc.BindFlags = 0;
-                        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                        sdesc.MiscFlags = 0;
-                        let mut st = None;
-                        self.device.CreateTexture2D(&sdesc, None, Some(&mut st))?;
-                        self.staging = st;
-                        self.staging_dims = (desc.Width, desc.Height);
-                    }
-                    let staging = self.staging.as_ref().unwrap().clone();
-                    let dst_res: ID3D11Resource = staging.cast()?;
-                    let src_res: ID3D11Resource = gpu_tex.cast()?;
-                    self.context.CopyResource(&dst_res, &src_res);
+                    let staging = self.copy_to_staging(&gpu_tex, &desc)?;
                     out_w = desc.Width;
                     out_h = desc.Height;
-                    staging
+                    (staging, NativeCopy::NotDownscaled)
                 };
 
-                let dst_res: ID3D11Resource = read_tex.cast()?;
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-                let row_bytes = (out_w as usize) * 4;
-                let total_bytes = row_bytes * (out_h as usize);
-                let mut bgra = Vec::with_capacity(total_bytes);
-                bgra.resize(total_bytes, 0);
-                let base = mapped.pData as *const u8;
-                if mapped.RowPitch as usize == row_bytes {
-                    let src = std::slice::from_raw_parts(base, total_bytes);
-                    bgra.copy_from_slice(src);
-                } else {
-                    for y in 0..out_h as usize {
-                        let src = std::slice::from_raw_parts(
-                            base.add(y * (mapped.RowPitch as usize)),
-                            row_bytes,
-                        );
-                        bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
-                    }
-                }
-                self.context.Unmap(&dst_res, 0);
+                let mut bgra = Vec::new();
+                self.read_texture(&read_tex, out_w, out_h, &mut bgra)?;
 
                 let scaled_dirty = raw_dirty.map(|[dx, dy, dw, dh]| {
                     if (out_w, out_h) == (desc.Width, desc.Height) {
@@ -944,12 +1142,13 @@ impl DxgiState {
                         ]
                     }
                 });
-                Ok((bgra, out_w, out_h, scaled_dirty))
+                Ok((bgra, out_w, out_h, scaled_dirty, native_copy))
             })();
 
             let _ = self.dupl.ReleaseFrame();
-            let (pixels, out_w, out_h, os_changed_rect) = copy_res?;
+            let (pixels, out_w, out_h, os_changed_rect, native_copy) = copy_res?;
             self.has_first_frame = true;
+            self.native_copy = native_copy;
             Ok(CaptureTick::Frame(RawFrame {
                 width: out_w,
                 height: out_h,
@@ -1246,6 +1445,63 @@ mod tests {
         let dims = downscale_4ch_max_edge(&large, 1920, 1080, 1366, &mut out).unwrap();
         assert_eq!(dims, (1366, 768));
         assert_eq!(out.len(), 1366 * 768 * 4);
+    }
+
+    #[test]
+    fn projects_wire_boxes_into_native_1920x1200() {
+        let project = |wire_box| project_wire_box_to_native(wire_box, (1366, 854), (1920, 1200));
+
+        // The whole wire frame is the whole native frame, without drift.
+        assert_eq!(project([0, 0, 1366, 854]), Some([0, 0, 1920, 1200]));
+        // 500 * 1920/1366 = 702.8, 1046 * 1920/1366 = 1470.2,
+        // 60 * 1200/854 = 84.3, 402 * 1200/854 = 564.9.
+        assert_eq!(project([500, 60, 546, 342]), Some([703, 84, 767, 481]));
+        // Overhang is cut at the frame edge instead of shifting the box.
+        assert_eq!(project([-10, -10, 50, 50]), Some([0, 0, 56, 56]));
+        assert_eq!(project([1300, 800, 500, 500]), Some([1827, 1124, 93, 76]));
+        // A tiny box in the corner grows to the minimum and stays inside.
+        assert_eq!(project([1364, 852, 2, 2]), Some([1904, 1184, 16, 16]));
+
+        for refused in [[10, 10, 0, 20], [10, 10, 20, -1], [1366, 0, 40, 40], [0, -50, 40, 50]] {
+            assert_eq!(project(refused), None, "{refused:?}");
+        }
+        // A frame smaller than the minimum edge limits the crop.
+        assert_eq!(project_wire_box_to_native([0, 0, 4, 4], (8, 8), (12, 10)), Some([0, 0, 12, 10]));
+    }
+
+    #[test]
+    fn native_crop_returns_the_unscaled_pixels_behind_the_wire_box() {
+        // Every pixel stores its own coordinates, so a wrong origin, stride or
+        // any resampling shows up in the cut-out bytes.
+        let (width, height) = (192u32, 120u32);
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&[x as u8, y as u8, 7, 255]);
+            }
+        }
+        let frame = LastNativeFrame {
+            pixels,
+            width,
+            height,
+            format: PixelFormat::Bgra,
+            send_w: 96,
+            send_h: 60,
+        };
+
+        let crop = frame.crop([10, 20, 30, 15]).expect("box lies inside the frame");
+        assert_eq!(crop.native_box, [20, 40, 60, 30]);
+        assert_eq!(crop.pixels.len(), 60 * 30 * 4);
+        for (index, px) in crop.pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (20 + index % 60, 40 + index / 60);
+            assert_eq!(px, [x as u8, y as u8, 7, 255], "crop pixel {index}");
+        }
+
+        let (full, full_w, full_h) = crop.encode_jpeg(88, 0).unwrap();
+        assert!(full.starts_with(b"\xff\xd8"));
+        assert_eq!((full_w, full_h), (60, 30));
+        let (_, limited_w, limited_h) = crop.encode_jpeg(88, 40).unwrap();
+        assert_eq!((limited_w, limited_h), (40, 20));
     }
 
     #[test]

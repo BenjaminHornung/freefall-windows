@@ -3,10 +3,12 @@
 import asyncio
 import inspect
 import math
+import re
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from io import BytesIO
 
 from PIL import Image
@@ -457,6 +459,181 @@ def smart_uia_action_for_element(el: dict) -> str:
     return "click"
 
 
+_SNAP_ROLES: frozenset[str] = frozenset({
+    "button",
+    "menuitem",
+    "tabitem",
+    "splitbutton",
+    "checkbox",
+    "radiobutton",
+    "combobox",
+    "listitem",
+    "edit",
+    "hyperlink",
+    "link",
+})
+_UMLAUT_FOLD = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
+_MAX_SCORED_LABEL_CHARS = 200
+_MAX_CANDIDATE_TITLE_CHARS = 80
+_MIN_FUZZY_LABEL_RATIO = 0.6
+_ELEMENT_ID_RE = re.compile(r"([a-z]*)(\d+)")
+
+
+def _has_destructive_label(el: dict) -> bool:
+    """True when a control's own label names a destructive or window-closing action."""
+    # Imported lazily: local_fast_router imports this module.
+    from .local_fast_router import _DESTRUCTIVE_RE
+
+    text = f"{el.get('title') or ''} {el.get('description') or ''}".lower()
+    return bool(_DESTRUCTIVE_RE.search(text)) or any(
+        token in _NEVER_DISAMBIGUATE_TITLES for token in re.findall(r"\w+", text)
+    )
+
+
+def _compact_uia_element(el: dict) -> dict:
+    """Describe one control as ``{id, title, role, box}``; never exposes its value."""
+    title = " ".join(str(el.get("title") or el.get("description") or "").split())
+    rect = _element_box_rect(el)
+    return {
+        "id": str(el.get("id") or "").strip().removeprefix("#"),
+        "title": title[:_MAX_CANDIDATE_TITLE_CHARS],
+        "role": str(el.get("role") or ""),
+        "box": [round(value) for value in rect] if rect is not None else None,
+    }
+
+
+def _snap_point_to_uia(
+    x: int,
+    y: int,
+    elements: list[dict],
+    *,
+    max_box_w: int = 260,
+    max_box_h: int = 120,
+    margin_px: int = 8,
+) -> tuple[int, int, dict | None]:
+    """Snap a vision hit to the center of the compact interactive control it landed on.
+
+    The smallest control containing the point wins; otherwise the nearest one
+    within ``margin_px``. A point on a disabled or password control stays
+    untouched instead of jumping to a neighbour, and a near miss never becomes
+    a hit on a destructive control.
+    """
+    inside: list[tuple[float, bool, dict]] = []
+    nearby: list[tuple[float, float, dict]] = []
+    for el in elements or []:
+        if not isinstance(el, dict) or el.get("occluded") is True:
+            continue
+        if _normalize_ui_role(el.get("role")) not in _SNAP_ROLES:
+            continue
+        rect = _element_box_rect(el)
+        if rect is None:
+            continue
+        left, top, width, height = rect
+        protected = el.get("enabled") is False or bool(el.get("is_password"))
+        if not protected and (width > max_box_w or height > max_box_h):
+            continue
+        distance = math.hypot(
+            max(left - x, 0.0, x - (left + width)),
+            max(top - y, 0.0, y - (top + height)),
+        )
+        if distance == 0:
+            inside.append((width * height, protected, el))
+        elif distance <= margin_px and not protected and not _has_destructive_label(el):
+            nearby.append((distance, width * height, el))
+    if inside:
+        _area, protected, matched = min(inside, key=lambda item: item[0])
+        if protected:
+            return x, y, None
+    elif nearby:
+        _distance, _area, matched = min(nearby, key=lambda item: item[:2])
+    else:
+        return x, y, None
+    left, top, width, height = _element_box_rect(matched)
+    return round(left + width / 2.0), round(top + height / 2.0), matched
+
+
+def _fold_label(text: object) -> str:
+    """Lowercase, fold umlauts (``ä`` -> ``ae``) and drop punctuation for comparison."""
+    folded = str(text or "")[:_MAX_SCORED_LABEL_CHARS].lower().translate(_UMLAUT_FOLD)
+    return " ".join(re.findall(r"[^\W_]+", folded))
+
+
+def _label_similarity(needle: str, label: str) -> float:
+    """Score two folded labels in 0..1 by equality, containment, shared words and typos."""
+    if not needle or not label:
+        return 0.0
+    if needle == label:
+        return 1.0
+    shorter, longer = sorted((needle, label), key=len)
+    score = 0.0
+    if len(shorter) >= 3 and shorter in longer:
+        score = 0.7 + 0.25 * len(shorter) / len(longer)
+    label_tokens = label.split()
+    needle_tokens = needle.split()
+    shared = 0
+    for token in needle_tokens:
+        if any(
+            token == other
+            or (min(len(token), len(other)) >= 4 and (token in other or other in token))
+            for other in label_tokens
+        ):
+            shared += 1
+    score = max(score, 0.7 * shared / len(needle_tokens))
+    matcher = SequenceMatcher(None, needle, label)
+    if matcher.quick_ratio() >= _MIN_FUZZY_LABEL_RATIO:
+        ratio = matcher.ratio()
+        if ratio >= _MIN_FUZZY_LABEL_RATIO:
+            score = max(score, 0.7 * ratio)
+    return score
+
+
+def _element_id_similarity(needle: str, element_id: object) -> float:
+    """Rank runtime ids such as ``e12`` by numeric distance; they carry no label."""
+    wanted = _ELEMENT_ID_RE.fullmatch(needle.strip().lower().removeprefix("#"))
+    actual = _ELEMENT_ID_RE.fullmatch(str(element_id or "").strip().lower().removeprefix("#"))
+    if wanted is None or actual is None or wanted.group(1) != actual.group(1):
+        return 0.0
+    return 1.0 / (1 + abs(int(wanted.group(2)) - int(actual.group(2))))
+
+
+def _top_uia_candidates(needle: str, elements: list[dict], limit: int = 5) -> list[dict]:
+    """Return up to ``limit`` controls most similar to ``needle`` as compact dicts.
+
+    Controls without any similarity are left out, so the list can be empty.
+    """
+    folded_needle = _fold_label(needle)
+    ranked: list[tuple[float, bool, bool, int, dict]] = []
+    for index, el in enumerate(elements or []):
+        if not isinstance(el, dict):
+            continue
+        fields = ["title", "description"]
+        if not el.get("is_password"):
+            fields.append("value")
+        score = max(
+            _element_id_similarity(needle, el.get("id")),
+            *(_label_similarity(folded_needle, _fold_label(el.get(name))) for name in fields),
+        )
+        if score <= 0.0:
+            continue
+        unusable = el.get("occluded") is True or el.get("enabled") is False
+        ranked.append((-score, unusable, _ui_role_score(el) == 0, index, el))
+    ranked.sort(key=lambda item: item[:4])
+    return [_compact_uia_element(item[-1]) for item in ranked[: max(0, limit)]]
+
+
+def _candidates_hint(candidates: list[dict]) -> str:
+    """Render candidates into the failure hint, the only part every caller forwards."""
+    parts: list[str] = []
+    for candidate in candidates:
+        part = f"{candidate['role']} \"{candidate['title']}\""
+        if candidate["id"]:
+            part = f"ui#{candidate['id']} {part}"
+        if candidate["box"]:
+            part = f"{part} {candidate['box']}"
+        parts.append(part)
+    return f"Closest UIA controls: {'; '.join(parts)}. Retry with one of these titles or ui#ids."
+
+
 @dataclass
 class SemanticLookup:
     point: tuple[int, int] | None
@@ -469,6 +646,10 @@ class SemanticLookup:
     uia_action: str | None = None
     ax_state_id: str | None = None
     ax_root_hwnd: object | None = None
+    # UIA elements this lookup searched, kept so later steps need no extra tree walk.
+    elements: list[dict] = field(default_factory=list)
+    # Extra keys describing how the point was found, merged into each attempt entry.
+    attempt_meta: dict = field(default_factory=dict)
 
     def failure(self, strategy: str) -> ActionFailure:
         detail = self.detail or f"{strategy} could not resolve the target"
@@ -783,15 +964,25 @@ def _uia_lookup_from_elements(
         frame_h=_frame_height(frame),
     )
     if el is None:
-        return SemanticLookup(None, reason or "not_found", detail)
+        return SemanticLookup(
+            None,
+            reason or "not_found",
+            detail,
+            elements=elements,
+            ax_state_id=state_id,
+            ax_root_hwnd=root_hwnd,
+        )
     point = _center(el)
     if point is None:
-        return SemanticLookup(None, "ambiguous", "UIA element has no usable center")
+        return SemanticLookup(
+            None, "ambiguous", "UIA element has no usable center", elements=elements
+        )
     if not _within_frame(point, frame):
         return SemanticLookup(
             None,
             "offscreen",
             f"UIA element at {point[0]},{point[1]} is outside the {frame.width}x{frame.height} frame",
+            elements=elements,
         )
     already_selected = (
         bool(el.get("selected"))
@@ -806,6 +997,60 @@ def _uia_lookup_from_elements(
         uia_action=smart_uia_action_for_element(el),
         ax_state_id=state_id,
         ax_root_hwnd=root_hwnd,
+        elements=elements,
+    )
+
+
+def _recover_fuzzy_uia_lookup(
+    target_value: Target, lookup: SemanticLookup, frame
+) -> SemanticLookup | None:
+    """Resolve a paraphrased ``ui:"..."`` label with the zero-LLM fast router.
+
+    Runs only after a definitive UIA miss, on the elements already queried, and
+    keeps the router's destructive/password/top-1-margin guards. The router
+    checks the requested label only, so the matched control is checked as well.
+    """
+    if target_value.kind != "ui" or lookup.reason_code != "not_found" or not lookup.elements:
+        return None
+    # Imported lazily: local_fast_router imports this module.
+    from .local_fast_router import try_fast_route
+
+    match = try_fast_route(f"click {target_value.value}", lookup.elements)
+    if match is None or len(match.lines) != 1:
+        return None
+    routed = parse_line(match.lines[0])
+    routed_target = routed.args.get("target") if isinstance(routed, Command) else None
+    if not isinstance(routed_target, Target) or routed_target.kind != "ui_id":
+        return None
+    recovered = _uia_lookup_from_elements(
+        routed_target,
+        lookup.elements,
+        frame,
+        state_id=lookup.ax_state_id,
+        root_hwnd=lookup.ax_root_hwnd,
+    )
+    if recovered.point is None or _has_destructive_label(recovered.element):
+        return None
+    recovered.attempt_meta = {"fuzzy_uia": _compact_uia_element(recovered.element)}
+    return recovered
+
+
+def _snap_vision_lookup(
+    lookup: SemanticLookup, elements: list[dict], frame
+) -> SemanticLookup:
+    """Move a grounder/Dexter hit onto the UIA control under it, if there is one."""
+    if lookup.point is None:
+        return lookup
+    x, y = lookup.point
+    snap_x, snap_y, matched = _snap_point_to_uia(x, y, elements)
+    if matched is None or not _within_frame((snap_x, snap_y), frame):
+        return lookup
+    return replace(
+        lookup,
+        point=(snap_x, snap_y),
+        attempt_meta={
+            "snapped_uia": {**_compact_uia_element(matched), "from": [x, y], "to": [snap_x, snap_y]}
+        },
     )
 
 
@@ -1441,7 +1686,9 @@ def _uia_action_for_command(
     return None, None
 
 
-async def _fresh_uia_lookup(session, target_value, frame) -> SemanticLookup | None:
+async def _fresh_uia_lookup(
+    session, target_value, frame, *, allow_fuzzy: bool = False
+) -> SemanticLookup | None:
     if not isinstance(target_value, Target):
         return None
     elements, state_id, root_hwnd = await _query_uia_state(session, fresh=True)
@@ -1454,13 +1701,16 @@ async def _fresh_uia_lookup(session, target_value, frame) -> SemanticLookup | No
                 fresh_frame = newest()
             except Exception:
                 fresh_frame = None
-    return _uia_lookup_from_elements(
+    lookup = _uia_lookup_from_elements(
         target_value,
         elements,
         fresh_frame,
         state_id=state_id,
         root_hwnd=root_hwnd,
     )
+    if allow_fuzzy and lookup.point is None:
+        return _recover_fuzzy_uia_lookup(target_value, lookup, fresh_frame) or lookup
+    return lookup
 
 
 class WireSink(Executor):
@@ -1518,7 +1768,13 @@ class WireSink(Executor):
                 }
             )
             try:
-                fresh_lookup = await _fresh_uia_lookup(s, target_value, frame)
+                fresh_lookup = await _fresh_uia_lookup(
+                    s,
+                    target_value,
+                    frame,
+                    # Only a target first found by its paraphrase may be re-found that way.
+                    allow_fuzzy="fuzzy_uia" in lookup.attempt_meta,
+                )
             except Exception:
                 return _stale_state_result(
                     cmd,
@@ -1574,6 +1830,7 @@ class WireSink(Executor):
             "status": "verified",
             "verify_method": f"uia_{action}",
             "detail": detail,
+            **lookup.attempt_meta,
         }
         if readback:
             attempt["readback"] = readback
@@ -1637,6 +1894,8 @@ class WireSink(Executor):
         resolved_any = False
         clicks_tried = 0
         clicked_points: list[tuple[int, int]] = []
+        uia_elements: list[dict] = []
+        uia_miss: dict | None = None
         ui_reader = await _ui_snapshot_reader(s)
 
         for strategy in strategies:
@@ -1649,8 +1908,15 @@ class WireSink(Executor):
                 lookup = await _lookup_uia_with_midbatch_wait(
                     s, target_value, step_frame, cmd, allow_wait=not self.scripted
                 )
+                uia_elements = lookup.elements
+                if lookup.point is None and cmd.verb == "click":
+                    lookup = (
+                        _recover_fuzzy_uia_lookup(target_value, lookup, step_frame) or lookup
+                    )
             else:
                 lookup = await _lookup_strategy(s, target_value, strategy, step_frame)
+                if strategy in ("ground", "dexter"):
+                    lookup = _snap_vision_lookup(lookup, uia_elements, step_frame)
             if lookup.point is None:
                 failure = lookup.failure(strategy)
                 failures.append((strategy, failure))
@@ -1662,6 +1928,8 @@ class WireSink(Executor):
                         "detail": failure.detail,
                     }
                 )
+                if strategy == "uia" and failure.reason_code in ("not_found", "ambiguous"):
+                    uia_miss = attempts[-1]
                 continue
             resolved_any = True
             native_result = await self._try_smart_uia_action(cmd, lookup, step_frame)
@@ -1675,6 +1943,7 @@ class WireSink(Executor):
                         "status": "skipped_duplicate_point",
                         "point": [x, y],
                         "detail": "same target point already clicked",
+                        **lookup.attempt_meta,
                     }
                 )
                 continue
@@ -1703,6 +1972,7 @@ class WireSink(Executor):
                             "status": "error",
                             "reason_code": failure.reason_code,
                             "detail": res.error,
+                            **lookup.attempt_meta,
                         }
                     )
                     stale_result = self._failure_result(cmd, failure, attempts)
@@ -1715,6 +1985,7 @@ class WireSink(Executor):
                             "status": "error",
                             "reason_code": res.reason_code,
                             "detail": res.error,
+                            **lookup.attempt_meta,
                         }
                     )
                     return ExecResult(
@@ -1731,6 +2002,7 @@ class WireSink(Executor):
                         "status": "error",
                         "reason_code": failure.reason_code,
                         "detail": res.error,
+                        **lookup.attempt_meta,
                     }
                 )
                 failures.append((strategy, failure))
@@ -1769,6 +2041,7 @@ class WireSink(Executor):
                         "status": "unverified",
                         "reason_code": failure.reason_code,
                         "detail": detail or "no frame change",
+                        **lookup.attempt_meta,
                     }
                 )
                 continue
@@ -1779,6 +2052,7 @@ class WireSink(Executor):
                     "status": "verified" if method else "done",
                     "verify_method": method,
                     "detail": detail,
+                    **lookup.attempt_meta,
                 }
             )
             if local and s.mode != "dry-run" and cmd.verb in MUTATING:
@@ -1863,7 +2137,21 @@ class WireSink(Executor):
                 )
         else:
             failure = action_failure("not_found", f"{target_value} was not resolved")
-        return self._failure_result(cmd, failure, attempts)
+        candidates: list[dict] = []
+        if uia_miss is not None and target_value.kind in ("ui", "ui_id"):
+            candidates = _top_uia_candidates(target_value.value, uia_elements)
+        if not candidates:
+            return self._failure_result(cmd, failure, attempts)
+        uia_miss["top_candidates"] = candidates
+        hint = _candidates_hint(candidates)
+        if failure.reason_code not in ("not_found", "ambiguous"):
+            # Another lane failed for its own reason; keep that advice as well.
+            hint = f"{failure.hint} {hint}"
+        failed = self._failure_result(
+            cmd, action_failure(failure.reason_code, failure.detail, hint=hint), attempts
+        )
+        failed.top_candidates = candidates
+        return failed
 
     async def _send_remote(self, cmd: Command, frame) -> ExecResult:
         s = self.s
@@ -2056,7 +2344,13 @@ class SessionBrain(Brain):
             # A session-initiated copy is trusted only after the client acks it.
             if result.error is None and self.gate.note_command_executed(cmd, ok=True):
                 s._clipboard_known_safe = True
-            for key in ("strategy", "reason_code", "hint", "verify_method"):
+            for key in (
+                "strategy",
+                "reason_code",
+                "hint",
+                "verify_method",
+                "top_candidates",
+            ):
                 value = getattr(result, key, None)
                 if value:
                     timing.extra[key] = value

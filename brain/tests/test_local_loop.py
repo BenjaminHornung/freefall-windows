@@ -1086,3 +1086,63 @@ def test_local_loop_smart_verify_skips_inline_verify_on_uia_progress_and_re_enab
 
     asyncio.run(_run())
 
+
+@pytest.mark.parametrize(
+    ("act_outcome", "status", "reason"),
+    [
+        ("(ok)", "done", ""),
+        ("(error: not_found: no UIA element)", "escalated", "done_unverified_no_evidence"),
+    ],
+)
+def test_local_loop_planner_done_ends_loop_only_after_a_verified_step(
+    act_outcome: str, status: str, reason: str
+) -> None:
+    """Without done_visual the loop used to keep clicking after the goal was reached."""
+
+    async def _run() -> None:
+        planned = [
+            # Below the client default of 0.75: only the per-call override lets it run.
+            {"action": "batch", "lines": ["click ui#e1"], "confidence": 0.6},
+            {"action": "done", "lines": [], "reason": "goal_reached"},
+        ]
+        prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            prompts.append(json.loads(request.content)["messages"][1]["content"])
+            content = json.dumps(planned[len(prompts) - 1])
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        acted: list[list[str]] = []
+
+        async def read_state(*, fresh: bool = True) -> LoopUiSnapshot:
+            epoch = len(acted) + 1
+            return LoopUiSnapshot(
+                ui_epoch=epoch,
+                active_window=f"Wizard {epoch}",
+                a11y_tree="button#e1 'Next'",
+                a11y_digest=f"d{epoch}",
+            )
+
+        async def act_fn(*, lines: list[str], **_kwargs) -> list[str]:
+            acted.append(lines)
+            return [f"{line} {act_outcome}" for line in lines]
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = MicroPlannerClient("http://127.0.0.1:8783", client=http)
+            res = await run_local_microplanner_loop(
+                None,
+                "Advance the wizard",
+                max_steps=5,
+                min_confidence=0.5,
+                read_state=read_state,
+                plan_fn=client.plan,
+                act_fn=act_fn,
+            )
+
+        assert acted == [["click ui#e1"]]
+        assert len(prompts) == 2
+        assert (res["status"], res["reason"]) == (status, reason)
+        assert res["done_verified"] is (status == "done")
+        assert res["done_gate"]["approved"] is (status == "done")
+
+    asyncio.run(_run())

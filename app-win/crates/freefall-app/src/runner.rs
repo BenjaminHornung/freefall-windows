@@ -17,9 +17,10 @@ use freefall_core::mapping::DisplayMapping;
 use freefall_core::media::HEADER_LEN;
 use freefall_core::ocr_index::{scale_ocr_lines_to_space, scale_ocr_rect_to_space};
 use freefall_core::protocol::{
-    AxActResultData, AxElement, AxResultData, BrainEvent, ClipboardResultData, CommandResultItem,
-    DisplayInfo, MediaFrameMetaData, OcrResultData, RemoteCommand, SessionCreateData,
-    VoiceModeData, VoicePttEventData, WindowOpResultData, WorkspaceResultData,
+    encode_base64, AxActResultData, AxElement, AxResultData, BrainEvent, CaptureCropResultData,
+    ClipboardResultData, CommandResultItem, DisplayInfo, MediaFrameMetaData, OcrResultData,
+    RemoteCommand, SessionCreateData, VoiceModeData, VoicePttEventData, WindowOpResultData,
+    WorkspaceResultData,
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
@@ -27,7 +28,9 @@ use freefall_core::traits::{
     CredentialStore, InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, RawFrame,
     WindowSummary,
 };
-use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_append, WinCapturer};
+use freefall_win_sys::capture::{
+    downscale_4ch_max_edge, encode_jpeg_append, LastNativeFrame, WinCapturer,
+};
 #[cfg(windows)]
 use freefall_win_sys::capture::capture_gdi_region_raw;
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
@@ -1238,6 +1241,10 @@ impl Drop for CaptureThreadManager {
 
 type SharedBgActuator = Arc<Mutex<WinBackgroundActuator>>;
 
+/// Native-resolution source of `capture.crop`. Written only by the capture
+/// thread and always from the same capture as the newest wire frame.
+type SharedNativeFrame = Arc<Mutex<Option<LastNativeFrame>>>;
+
 /// Clone of the newest capture, ready for click-box verification. Frames
 /// without BGRA pixels or a known screen rect cannot be verified.
 fn snapshot_click_frame(shared_cap: &SharedCapture) -> Option<LastFrameForOcr> {
@@ -1904,6 +1911,64 @@ async fn respond_ocr_query(
     handle.send_event("ocr.result", payload).await
 }
 
+/// Cuts and encodes the native pixels behind `wire_box`. Refuses without a
+/// cached capture so the caller can fall back to the wire frame it already has.
+fn crop_latest_native_frame(
+    latest_native: &SharedNativeFrame,
+    id: String,
+    wire_box: Option<[i32; 4]>,
+    quality: u8,
+    max_edge: u32,
+) -> CaptureCropResultData {
+    // Only the pixel copy runs under the lock; encoding must not stall capture.
+    let (crop, native_size) = {
+        let slot = latest_native
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(frame) = slot.as_ref() else {
+            return CaptureCropResultData::refused(id, "no_native_frame");
+        };
+        (
+            wire_box.and_then(|wire_box| frame.crop(wire_box)),
+            [frame.width, frame.height],
+        )
+    };
+    let Some(crop) = crop else {
+        return CaptureCropResultData::refused(id, "invalid_box");
+    };
+    match crop.encode_jpeg(quality, max_edge) {
+        Ok((jpeg, width, height)) => CaptureCropResultData {
+            id,
+            ok: true,
+            error: None,
+            jpeg_b64: Some(encode_base64(&jpeg)),
+            width: Some(width),
+            height: Some(height),
+            native_box: Some(crop.native_box),
+            wire_box,
+            native_size: Some(native_size),
+        },
+        Err(err) => CaptureCropResultData::refused(id, format!("encode_failed: {err}")),
+    }
+}
+
+async fn respond_capture_crop(
+    id: String,
+    wire_box: Option<[i32; 4]>,
+    quality: u8,
+    max_edge: u32,
+    latest_native: SharedNativeFrame,
+    handle: SessionHandle,
+) -> Result<()> {
+    let result = tokio::task::spawn_blocking(move || {
+        crop_latest_native_frame(&latest_native, id, wire_box, quality, max_edge)
+    })
+    .await?;
+    handle
+        .send_event("capture.crop.result", serde_json::to_value(result)?)
+        .await
+}
+
 async fn wait_for_settle(
     shared_cap: &SharedCapture,
     quiet_ms: u64,
@@ -2181,6 +2246,8 @@ pub fn compute_window_diff(before: &[WindowSummary], after: &[WindowSummary]) ->
 trait CaptureSource: Send {
     fn capture_raw_tick(&mut self, display_id: u32, target_app: Option<&str>) -> Result<CaptureTick>;
     fn capture_hwnd_raw(&mut self, hwnd: isize) -> Result<RawFrame>;
+    /// See [`WinCapturer::read_native_pixels`].
+    fn read_native_pixels(&mut self, out: &mut Vec<u8>) -> Result<Option<(u32, u32)>>;
     fn max_edge(&self) -> Option<u32>;
     fn quality(&self) -> u8;
     fn prepare_for_fresh_capture(&mut self) {}
@@ -2193,6 +2260,10 @@ impl CaptureSource for WinCapturer {
 
     fn capture_hwnd_raw(&mut self, hwnd: isize) -> Result<RawFrame> {
         WinCapturer::capture_hwnd_raw(self, hwnd)
+    }
+
+    fn read_native_pixels(&mut self, out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+        WinCapturer::read_native_pixels(self, out)
     }
 
     fn max_edge(&self) -> Option<u32> {
@@ -2208,9 +2279,38 @@ impl CaptureSource for WinCapturer {
     }
 }
 
+/// Replaces the crop source with the native pixels of `raw`, the capture behind
+/// the wire frame of size `wire_size`. The slot stays empty when they cannot be
+/// read: wire-sized pixels must never be served as native detail.
+fn refresh_native_frame<C: CaptureSource>(
+    capturer: &mut C,
+    raw: RawFrame,
+    wire_size: (u32, u32),
+    slot: &mut Option<LastNativeFrame>,
+) {
+    let mut pixels = slot.take().map(|frame| frame.pixels).unwrap_or_default();
+    let (width, height) = match capturer.read_native_pixels(&mut pixels) {
+        Ok(Some(native_size)) => native_size,
+        Ok(None) => {
+            pixels = raw.pixels;
+            (raw.width, raw.height)
+        }
+        Err(_) => return,
+    };
+    *slot = Some(LastNativeFrame {
+        pixels,
+        width,
+        height,
+        format: raw.format,
+        send_w: wire_size.0,
+        send_h: wire_size.1,
+    });
+}
+
 fn spawn_capture_thread<C: CaptureSource + 'static>(
     mut capturer: C,
     shared: Arc<SharedCapture>,
+    latest_native: SharedNativeFrame,
     ocr: Arc<OcrWorker>,
     fps: f64,
     ocr_bg_enabled: bool,
@@ -2231,6 +2331,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                 if !shared.activity.is_active() {
                     *shared.latest_wire.lock().unwrap() = None;
                     *shared.latest_raw_for_ocr.lock().unwrap() = None;
+                    *latest_native.lock().unwrap() = None;
                     *shared.latest_event.lock().unwrap() = None;
                     while !shared.activity.is_active() {
                         if shared.stop_requested() {
@@ -2301,7 +2402,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                 } else {
                     capturer.capture_raw_tick(display_id, target_app.as_deref())
                 };
-                let raw = match tick {
+                let mut raw = match tick {
                     Ok(CaptureTick::Unchanged) => continue,
                     Ok(CaptureTick::Frame(raw)) => raw,
                     Err(_) => continue,
@@ -2402,14 +2503,24 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                                 scale: Some(raw.scale),
                                 changed_rect: scaled_changed,
                                 region: raw.region,
-                                windows: raw.windows,
+                                windows: raw.windows.take(),
                             },
                             shot_dims: (send_w, send_h),
                             capture_ms,
                         };
+                        // The wire frame goes out before the native readback, so
+                        // crops add no frame latency. Holding the slot meanwhile
+                        // makes a crop wait for the matching native pixels.
+                        let mut native_slot = latest_native.lock().unwrap();
                         *shared.latest_wire.lock().unwrap() = Some(wire);
                         shared.changed_seq.fetch_add(1, Ordering::Release);
                         shared.wire_notify.notify_one();
+                        refresh_native_frame(
+                            &mut capturer,
+                            raw,
+                            (send_w, send_h),
+                            &mut native_slot,
+                        );
                     }
                 }
             }
@@ -2477,9 +2588,11 @@ pub async fn run_client_session_with_drive_options(
         start_instant: Instant::now(),
         activity: Arc::clone(&activity),
     });
+    let latest_native = SharedNativeFrame::default();
     let cap_thread = spawn_capture_thread(
         capturer,
         Arc::clone(&shared_cap),
+        Arc::clone(&latest_native),
         Arc::clone(&ocr_worker),
         config.fps,
         ocr_bg_enabled,
@@ -2502,6 +2615,7 @@ pub async fn run_client_session_with_drive_options(
             "ax.query".into(),
             "ax.act".into(),
             "ocr.query".into(),
+            "capture.crop".into(),
             "window.op".into(),
             "clipboard.op".into(),
             "workspace.vdd_pip".into(),
@@ -2546,6 +2660,7 @@ pub async fn run_client_session_with_drive_options(
         Arc::new(Mutex::new(HashMap::new()));
     let ax_read_lane = Arc::new(Semaphore::new(1));
     let ocr_read_lane = Arc::new(Semaphore::new(1));
+    let crop_read_lane = Arc::new(Semaphore::new(1));
     let mut scale_buf: Vec<u8> = Vec::new();
     if activity.is_active() && config.target_app.is_none() {
         if let Some(raw) = fast_initial_capture(&active_display) {
@@ -3609,6 +3724,26 @@ pub async fn run_client_session_with_drive_options(
                                 },
                             );
                         }
+                        BrainEvent::CaptureCrop {
+                            id,
+                            wire_box,
+                            quality,
+                            max_edge,
+                        } => {
+                            spawn_read_lane(
+                                Arc::clone(&crop_read_lane),
+                                ui_tx.clone(),
+                                "capture.crop",
+                                respond_capture_crop(
+                                    id,
+                                    wire_box,
+                                    quality,
+                                    max_edge,
+                                    Arc::clone(&latest_native),
+                                    handle.clone(),
+                                ),
+                            );
+                        }
                         BrainEvent::WindowOp {
                             req_id,
                             op,
@@ -4590,6 +4725,12 @@ mod tests {
             Err(anyhow!("not used"))
         }
 
+        /// Behaves like a 2x GPU downscale of a 32x32 desktop.
+        fn read_native_pixels(&mut self, out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+            *out = vec![*self.marker.lock().unwrap(); 32 * 32 * 4];
+            Ok(Some((32, 32)))
+        }
+
         fn max_edge(&self) -> Option<u32> {
             None
         }
@@ -4651,6 +4792,7 @@ mod tests {
                 marker: Arc::new(Mutex::new(11)),
             },
             Arc::clone(&shared),
+            SharedNativeFrame::default(),
             Arc::new(OcrWorker::new()),
             30.0,
             false,
@@ -4675,6 +4817,7 @@ mod tests {
         let activity = Arc::new(ActivityGate::new());
         activity.set_session_connected(true);
         let shared = mock_shared_capture(Arc::clone(&activity));
+        let latest_native = SharedNativeFrame::default();
         let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let fresh_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let handle = spawn_capture_thread(
@@ -4684,6 +4827,7 @@ mod tests {
                 marker: Arc::new(Mutex::new(11)),
             },
             Arc::clone(&shared),
+            Arc::clone(&latest_native),
             Arc::new(OcrWorker::new()),
             30.0,
             false,
@@ -4696,6 +4840,10 @@ mod tests {
             .is_some(),
             "initial active session captures a frame"
         );
+        let crop = crop_latest_native_frame(&latest_native, "c1".into(), Some([0, 0, 12, 16]), 88, 640);
+        assert!(crop.ok, "a crop follows the first wire frame: {:?}", crop.error);
+        assert_eq!(crop.native_box, Some([0, 0, 24, 32]), "native pixels, not the 16x16 wire frame");
+        assert_eq!((crop.width, crop.height), (Some(24), Some(32)));
 
         activity.set_locked(true);
         assert!(
@@ -4713,6 +4861,18 @@ mod tests {
             frames.load(Ordering::Relaxed),
             frames_while_locked,
             "no capture ticks may run while locked"
+        );
+        assert_eq!(
+            serde_json::to_value(crop_latest_native_frame(
+                &latest_native,
+                "c2".into(),
+                Some([0, 0, 12, 16]),
+                88,
+                640
+            ))
+            .unwrap(),
+            json!({ "id": "c2", "ok": false, "error": "no_native_frame" }),
+            "screen content must not outlive the lock"
         );
 
         let before_resume = shared.changed_seq.load(Ordering::Acquire);

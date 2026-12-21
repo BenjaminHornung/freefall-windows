@@ -1,13 +1,16 @@
 # Freefall Micro-Planner GBNF Grammar for llama.cpp (--grammar-file)
-# Constrains local micro-planner output to either:
+# Constrains local micro-planner output to one of:
 #   1. {"action": "batch", "lines": ["<freefall-dsl-line>", ...], "confidence": 0.0..1.0}
 #   2. {"action": "escalate_cloud", "reason": "..."}
+#   3. {"action": "done", "lines": [], "confidence": 0.0..1.0 (optional), "reason": "..."}
 
-root ::= ws (batch-obj | escalate-obj) ws
+root ::= ws (batch-obj | escalate-obj | done-obj) ws
 
 batch-obj ::= "{" ws "\"action\"" ws ":" ws "\"batch\"" ws "," ws "\"lines\"" ws ":" ws "[" ws dsl-line-string (ws "," ws dsl-line-string)* ws "]" ws "," ws "\"confidence\"" ws ":" ws confidence-num ws "}"
 
 escalate-obj ::= "{" ws "\"action\"" ws ":" ws "\"escalate_cloud\"" ws "," ws "\"reason\"" ws ":" ws json-string ws "}"
+
+done-obj ::= "{" ws "\"action\"" ws ":" ws "\"done\"" ws "," ws "\"lines\"" ws ":" ws "[" ws "]" ws "," ws ("\"confidence\"" ws ":" ws confidence-num ws "," ws)? "\"reason\"" ws ":" ws json-string ws "}"
 
 confidence-num ::= "0" ("." [0-9]+)? | "1" (".0" [0]*)?
 

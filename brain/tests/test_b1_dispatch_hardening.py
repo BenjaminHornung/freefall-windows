@@ -1,10 +1,12 @@
-"""B1 hardening: raw ui_id scope, duplicate click points, OCR-indexed expect text."""
+"""Semantic dispatch hardening: id scope, duplicate points, OCR expects, UIA snap and recovery."""
 
 from __future__ import annotations
 
 import asyncio
 import time
 from types import SimpleNamespace
+
+import pytest
 
 from freefall.commands import Command, Target, parse_line
 from freefall.server import dispatch as dispatch_mod
@@ -13,6 +15,7 @@ from freefall.server.dispatch import (
     _is_duplicate_click_point,
     _resolve_semantic_lookup,
     _semantic_strategies,
+    _snap_point_to_uia,
     _wait_expect_outcome_detailed,
 )
 from freefall.types import Frame
@@ -48,11 +51,13 @@ class _SemanticSession:
         self.ocr_lines = ocr_lines
         self.ocr_calls: list[str | None] = []
         self.pointer_calls: list[bool] = []
+        self.ax_queries: list[bool] = []
         self.requested_lines: list[str] = []
         self._last_ax_state_id = None
         self._last_ax_root_hwnd = None
 
     async def ax_query(self, fresh: bool = False):
+        self.ax_queries.append(fresh)
         return {"elements": list(self.elements)}
 
     async def ocr_query(self, query=None, rect=None):
@@ -176,6 +181,178 @@ def test_semantic_clicks_distinct_ocr_point_after_unverified_uia(monkeypatch) ->
         assert verified == [(400, 200), (700, 200)]
         assert result.error is None
         assert result.strategy == "ocr"
+
+    asyncio.run(_run())
+
+
+def _control(el_id: str, role: str, title: str, box: tuple[int, int, int, int], **extra) -> dict:
+    x, y, w, h = box
+    return {"id": el_id, "role": role, "title": title, "x": x, "y": y, "w": w, "h": h, **extra}
+
+
+class _GroundPointer:
+    """Pointer double whose local grounder always reports one fixed point."""
+
+    def __init__(self, x: int, y: int) -> None:
+        self.ground = self
+        self._line = f"click {x} {y}"
+
+    async def point(self, _instruction, *, frames, dispatch):
+        await dispatch(self._line)
+        return SimpleNamespace(status="done", detail="")
+
+
+async def _click(session: _SemanticSession, line: str):
+    cmd = parse_line(line)
+    assert isinstance(cmd, Command)
+    return await WireSink(session)._execute_semantic(cmd, session.frame, local=False)
+
+
+@pytest.mark.parametrize(
+    ("point", "elements", "expected"),
+    [
+        pytest.param(
+            (412, 207),
+            [
+                _control("e1", "ListItem", "Row", (300, 160, 250, 80)),
+                _control("e2", "Button", "Bold", (380, 185, 40, 30)),
+            ],
+            (400, 200, "e2"),
+            id="smallest-control-under-the-point",
+        ),
+        pytest.param(
+            (424, 207),
+            [_control("e2", "Button", "Bold", (380, 185, 40, 30))],
+            (400, 200, "e2"),
+            id="near-miss-within-margin",
+        ),
+        pytest.param(
+            (412, 207),
+            [
+                _control("e1", "Pane", "Canvas", (0, 0, 1000, 700)),
+                _control("e2", "Edit", "Document text", (100, 100, 800, 500)),
+            ],
+            (412, 207, None),
+            id="large-containers",
+        ),
+        pytest.param(
+            (412, 207),
+            [
+                _control("e1", "Edit", "Password", (300, 185, 118, 30), is_password=True),
+                _control("e2", "Button", "Reveal", (420, 185, 30, 30)),
+            ],
+            (412, 207, None),
+            id="password-field-next-to-a-button",
+        ),
+        pytest.param(
+            (424, 207),
+            [_control("e2", "Button", "Löschen", (380, 185, 40, 30))],
+            (424, 207, None),
+            id="near-miss-of-a-destructive-button",
+        ),
+    ],
+)
+def test_snap_point_to_uia_only_moves_onto_the_compact_control_that_was_hit(
+    point, elements, expected
+) -> None:
+    x, y, matched = _snap_point_to_uia(*point, elements)
+    assert (x, y, matched and matched["id"]) == expected
+
+
+def test_semantic_grounder_hit_clicks_center_of_unlabeled_uia_button(monkeypatch) -> None:
+    _install_verify(monkeypatch, {(400, 200)})
+
+    async def _run() -> None:
+        session = _SemanticSession(elements=[_control("e2", "Button", "", (380, 185, 40, 30))])
+        session.pointer = lambda: _GroundPointer(412, 207)
+        result = await _click(session, 'click ui:"Fett"')
+
+        assert result.error is None and result.strategy == "ground"
+        assert session.requested_lines == ["click 400 200"]
+        snapped = result.attempts[-1]["snapped_uia"]
+        assert (snapped["id"], snapped["from"], snapped["to"]) == ("e2", [412, 207], [400, 200])
+        assert session.ax_queries == [False], "snapping must reuse the elements already queried"
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("line", "reason", "expected_ids"),
+    [
+        # Umlaut spelling and an extra word: too loose to click, close enough to suggest.
+        ('click ui:"Uebersicht anzeigen"', "not_found", ["e7"]),
+        ('click ui:"Speichern"', "ambiguous", ["e1", "e2", "e3", "e4", "e5"]),
+        ("click ui#e9", "not_found", ["e8", "e7", "e6", "e5", "e4"]),
+    ],
+)
+def test_semantic_failure_reports_closest_uia_controls(line, reason, expected_ids) -> None:
+    async def _run() -> None:
+        session = _SemanticSession(
+            elements=[
+                *(_control(f"e{i}", "Button", "Speichern", (i * 60, 20, 50, 30)) for i in range(1, 7)),
+                _control("e7", "Button", "Übersicht", (20, 90, 90, 30)),
+                _control("e8", "Edit", "PIN", (20, 140, 90, 30), is_password=True, value="4711"),
+            ]
+        )
+        result = await _click(session, line)
+
+        assert session.requested_lines == []
+        assert result.reason_code == reason
+        assert [candidate["id"] for candidate in result.top_candidates] == expected_ids
+        assert set(result.top_candidates[0]) == {"id", "title", "role", "box"}
+        assert result.attempts[0]["top_candidates"] == result.top_candidates
+        # Only the error text reaches the cloud model through a plain `act` result.
+        assert all(f"ui#{el_id} " in result.error for el_id in expected_ids)
+        assert "4711" not in str(result)
+
+    asyncio.run(_run())
+
+
+def test_semantic_click_recovers_german_paraphrase_without_ocr_or_grounder() -> None:
+    async def _run() -> None:
+        session = _SemanticSession(
+            elements=[
+                _control("e4", "RadioButton", "Auswahl", (20, 20, 40, 40), patterns=["select"]),
+                _control("e5", "RadioButton", "Radierer", (70, 20, 40, 40), patterns=["select"]),
+            ]
+        )
+        session.capabilities = {"ax.act"}
+        native: list[tuple[str, str]] = []
+
+        async def ax_act(element_id, action="click", value=None, *, state_id=None):
+            native.append((element_id, action))
+            # The tree changes between the query and the first action.
+            return {"ok": True} if len(native) > 1 else {"ok": False, "stale_state": True}
+
+        session.ax_act = ax_act
+        result = await _click(session, 'click ui:"Auswahl-Werkzeug"')
+
+        assert result.error is None and result.strategy == "uia"
+        assert native == [("e4", "select"), ("e4", "select")]
+        assert result.attempts[-1]["fuzzy_uia"]["title"] == "Auswahl"
+        assert session.ocr_calls == [] and session.pointer_calls == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("line", "title"),
+    [
+        ('click ui:"Löschen-Werkzeug"', "Löschen"),
+        # A harmless request must not be stretched onto a destructive control either.
+        ('click ui:"Auswahl-Werkzeug"', "Auswahl löschen"),
+        # Typing needs the exact field; a paraphrase may point at a button.
+        ('type ui:"Suchen-Feld" "abc"', "Suchen"),
+    ],
+)
+def test_semantic_paraphrase_recovery_fails_closed(line, title) -> None:
+    async def _run() -> None:
+        session = _SemanticSession(elements=[_control("e4", "Button", title, (20, 20, 40, 40))])
+        result = await _click(session, line)
+
+        assert result.reason_code == "not_found"
+        assert session.requested_lines == []
+        assert session.ocr_calls, "the regular OCR/grounder fallback must still run"
 
     asyncio.run(_run())
 
