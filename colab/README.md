@@ -1,3 +1,16 @@
+# Freefall All-in-One Colab Pipeline (Micro-Planner v5 + Grounder v2)
+
+Run both small, portable Freefall models sequentially in one Google Colab **L4** or **A100** session (`bf16` required; T4 is refused):
+
+- **Notebook:** `colab/freefall_all_in_one_v5_and_grounder.ipynb`
+- **Colab Direct Link:** https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_all_in_one_v5_and_grounder.ipynb
+- **Stage 1 (`RUN_STAGE_1_MICROPLANNER_V5 = True`):** `LiquidAI/LFM3-1.7B` -> `microplanner-v5-Q4_K_M.gguf` (~1.0 GB) + `microplanner-v5-Q6_K.gguf` (~1.4 GB)
+- **Stage Barrier:** Releases GPU VRAM + Stage 1 temp HF scratch files after verifying Drive exports.
+- **Stage 2 (`RUN_STAGE_2_GROUNDER_V2 = True`):** `Hcompany/Holo-3.1-0.8B` (or `eschatialabs/Deixis-0.8B`) -> `grounder-Q8_0-a<alpha>.gguf` (~1.45 GB) + portable `grounder-Q4_K_M-a<alpha>.gguf` (~0.60 GB) + `mmproj-F16.gguf`
+- **Shared `llama.cpp`:** Compiled once and reused across both stages. Set `AUTO_DISCONNECT_AT_END = True` for unattended overnight runs.
+
+---
+
 # Freefall Universal Grounder — Colab Training & Deployment
 
 Universal, app-agnostic, multilingual (`960x600`) GUI grounder pipeline (`LoRA-SFT` -> `GRPO` -> `WiSE-FT` -> `GGUF`).
