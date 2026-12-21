@@ -607,11 +607,22 @@ class KittenTTS(_LocalTTSBase):
                 "The kittentts runtime does not expose a generate() method."
             )
         try:
+            kwargs: dict[str, Any] = {}
             if voice:
+                kwargs["voice"] = voice
+            if language:
+                kwargs["language"] = language
+            if kwargs:
                 try:
-                    result = generate(text, voice=voice)
+                    result = generate(text, **kwargs)
                 except TypeError:
-                    result = generate(text)
+                    if voice:
+                        try:
+                            result = generate(text, voice=voice)
+                        except TypeError:
+                            result = generate(text)
+                    else:
+                        result = generate(text)
             else:
                 result = generate(text)
         except TTSUnavailable:

@@ -388,8 +388,8 @@ def test_kittentts_mini_iris_alias_and_kittenml_module(monkeypatch):
         def __init__(self, model_id):
             calls.append(("init", model_id))
 
-        def generate(self, text, voice=""):
-            calls.append(("gen", text, voice))
+        def generate(self, text, voice="", language=None):
+            calls.append(("gen", text, voice, language))
             return [0.0, 0.25, -0.25, 0.0]
 
     fake_mod = types.ModuleType("kittenml")
@@ -401,10 +401,10 @@ def test_kittentts_mini_iris_alias_and_kittenml_module(monkeypatch):
     assert adapter.model == "KittenML/kitten-tts-2-mini"
     assert adapter.voice == "Iris"
 
-    res = asyncio.run(adapter.synthesize("Oeffne Einstellungen"))
+    res = asyncio.run(adapter.synthesize("Oeffne Einstellungen", language="de"))
     assert res.sample_rate == 24000
     assert len(res.pcm24k) == 8
     assert calls == [
         ("init", "KittenML/kitten-tts-2-mini"),
-        ("gen", "Oeffne Einstellungen", "Iris"),
+        ("gen", "Oeffne Einstellungen", "Iris", "de"),
     ]
