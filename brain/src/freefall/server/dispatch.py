@@ -322,6 +322,14 @@ def smart_uia_action_for_element(el: dict) -> str:
         return "toggle"
     if "invoke" in patterns:
         return "invoke"
+    if "increment" in patterns:
+        return "increment"
+    if "decrement" in patterns:
+        return "decrement"
+    if "range_value" in patterns:
+        return "range_value"
+    if "set_text" in patterns:
+        return "set_text"
     return "click"
 
 
@@ -335,6 +343,8 @@ class SemanticLookup:
     already_selected: bool = False
     element: dict | None = None
     uia_action: str | None = None
+    ax_state_id: str | None = None
+    ax_root_hwnd: object | None = None
 
     def failure(self, strategy: str) -> ActionFailure:
         detail = self.detail or f"{strategy} could not resolve the target"
@@ -563,20 +573,63 @@ def _semantic_strategies(target_value: Target) -> list[str]:
     return []
 
 
-async def _query_uia_elements(session, *, fresh: bool = False) -> list[dict]:
+def _coerce_ax_query_result(
+    raw, session=None
+) -> tuple[list[dict], str | None, object | None]:
+    """Normalize list/dict ax_query results and recover state-binding metadata."""
+    elements: list[dict] = []
+    state_id: str | None = None
+    root_hwnd = None
+    if isinstance(raw, dict):
+        raw_elements = raw.get("elements")
+        if isinstance(raw_elements, list):
+            elements = [e for e in raw_elements if isinstance(e, dict)]
+        raw_state = raw.get("state_id")
+        if isinstance(raw_state, str) and raw_state.strip():
+            state_id = raw_state.strip()
+        root_hwnd = raw.get("root_hwnd")
+    elif isinstance(raw, (list, tuple)):
+        elements = [e for e in raw if isinstance(e, dict)]
+    if state_id is None and session is not None:
+        session_state = getattr(session, "_last_ax_state_id", None)
+        if isinstance(session_state, str) and session_state.strip():
+            state_id = session_state.strip()
+    if session is not None and state_id is not None:
+        try:
+            session._last_ax_state_id = state_id
+        except Exception:
+            pass
+    if root_hwnd is None and session is not None:
+        root_hwnd = getattr(session, "_last_ax_root_hwnd", None)
+    return elements, state_id, root_hwnd
+
+
+async def _query_uia_state(
+    session, *, fresh: bool = False
+) -> tuple[list[dict], str | None, object | None]:
     if fresh:
         try:
-            elements = await session.ax_query(fresh=True)
+            raw = await session.ax_query(fresh=True)
         except TypeError:
             # Minimal test doubles may still define ax_query() without kwargs.
-            elements = await session.ax_query()
+            raw = await session.ax_query()
     else:
-        elements = await session.ax_query()
+        raw = await session.ax_query()
+    return _coerce_ax_query_result(raw, session)
+
+
+async def _query_uia_elements(session, *, fresh: bool = False) -> list[dict]:
+    elements, _state_id, _root_hwnd = await _query_uia_state(session, fresh=fresh)
     return elements or []
 
 
 def _uia_lookup_from_elements(
-    target_value: Target, elements: list[dict], frame
+    target_value: Target,
+    elements: list[dict],
+    frame,
+    *,
+    state_id: str | None = None,
+    root_hwnd: object | None = None,
 ) -> SemanticLookup:
     target_id = target_value.value if target_value.kind == "ui_id" else None
     el, reason, detail = _match_ui_detailed(
@@ -607,6 +660,8 @@ def _uia_lookup_from_elements(
         already_selected=already_selected,
         element=el,
         uia_action=smart_uia_action_for_element(el),
+        ax_state_id=state_id,
+        ax_root_hwnd=root_hwnd,
     )
 
 
@@ -730,8 +785,14 @@ async def _lookup_uia_with_midbatch_wait(
         ev_seq, frame_seq = await _wait_midbatch_signal(
             session, ev_seq, frame_seq, min(MIDBATCH_UI_POLL_S, remaining)
         )
-        elements = await _query_uia_elements(session, fresh=True)
-        lookup = _uia_lookup_from_elements(target_value, elements, frame)
+        elements, state_id, root_hwnd = await _query_uia_state(session, fresh=True)
+        lookup = _uia_lookup_from_elements(
+            target_value,
+            elements,
+            frame,
+            state_id=state_id,
+            root_hwnd=root_hwnd,
+        )
         if lookup.point is not None or (lookup.reason_code or "not_found") != "not_found":
             return lookup
 
@@ -740,8 +801,14 @@ async def _lookup_strategy(
     session, target_value: Target, strategy: str, frame
 ) -> SemanticLookup:
     if strategy == "uia":
-        elements = await _query_uia_elements(session)
-        return _uia_lookup_from_elements(target_value, elements, frame)
+        elements, state_id, root_hwnd = await _query_uia_state(session)
+        return _uia_lookup_from_elements(
+            target_value,
+            elements,
+            frame,
+            state_id=state_id,
+            root_hwnd=root_hwnd,
+        )
     if strategy == "ocr":
         lookup = await _ocr_center_lookup(session, target_value.value)
         if lookup.point is not None and not _within_frame(lookup.point, frame):
@@ -801,9 +868,10 @@ async def _ui_snapshot_reader(session):
 
     async def snap(fresh: bool = False):
         try:
-            elements = await session.ax_query(fresh=fresh)
+            raw = await session.ax_query(fresh=fresh)
         except Exception:
             return None
+        elements, _state_id, _root_hwnd = _coerce_ax_query_result(raw, session)
         return _ui_snapshot_of(elements)
 
     return snap
@@ -816,7 +884,7 @@ async def _expect_matches(session, target_value, *, ocr: bool = True, visual: bo
     if not needle:
         return False
     if target_value.kind in ("ui", "ui_id"):
-        elements = await session.ax_query() or []
+        elements, _state_id, _root_hwnd = await _query_uia_state(session)
         if target_value.kind == "ui_id":
             return _match_ui(elements, "", target_id=target_value.value) is not None
         frame = None
@@ -1069,6 +1137,124 @@ def _local_backend(session):
     return DryRunBackend(), False
 
 
+def _ax_act_accepts_state_id(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    if "state_id" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _invoke_ax_act(session, element_id, action, value=None, *, state_id=None):
+    fn = getattr(session, "ax_act", None)
+    if not callable(fn):
+        return None
+    kwargs: dict[str, object] = {}
+    clean_state = state_id.strip() if isinstance(state_id, str) else ""
+    if clean_state and _ax_act_accepts_state_id(fn):
+        kwargs["state_id"] = clean_state
+    try:
+        if value is None:
+            return await fn(element_id, action, **kwargs)
+        return await fn(element_id, action, value, **kwargs)
+    except TypeError:
+        # Minimal test doubles may define ax_act without the state_id kwarg.
+        if not kwargs:
+            raise
+        if value is None:
+            return await fn(element_id, action)
+        return await fn(element_id, action, value)
+
+
+def _ax_result_is_stale(res) -> bool:
+    if not isinstance(res, dict):
+        return False
+    stale = res.get("stale_state")
+    if stale is True:
+        return True
+    if isinstance(stale, str) and stale.strip():
+        return True
+    error = str(res.get("error") or "").strip().lower()
+    return error == "stale_state" or error.startswith("stale_state:")
+
+
+def _compact_readback(value) -> str:
+    if value is None or value is False:
+        return ""
+    return " ".join(str(value).split())[:120]
+
+
+def _stale_state_result(
+    cmd: Command, *, detail: str = "", attempts: list[dict] | None = None
+) -> ExecResult:
+    hint = "The UI accessibility state changed; observe fresh state and retry with a fresh target."
+    if detail:
+        hint = f"{detail}. {hint}"
+    return ExecResult(
+        cmd,
+        error="stale_state",
+        reason_code="stale_state",
+        hint=hint,
+        attempts=list(attempts or []),
+    )
+
+
+def _uia_action_for_command(
+    cmd: Command, el: dict, lookup: SemanticLookup
+) -> tuple[str | None, str | None]:
+    patterns = {str(p).strip().lower() for p in (el.get("patterns") or [])}
+    role = _normalize_ui_role(el.get("role"))
+    if cmd.verb == "type":
+        if bool(el.get("is_password")):
+            return None, None
+        text_value = str(cmd.args.get("text", ""))
+        if "set_text" in patterns or "value" in patterns:
+            return "set_text", text_value
+        if "range_value" in patterns or role in {"spinner", "slider"}:
+            return "range_value", text_value
+        if role in {"edit", "document", "combobox"} and "invoke" not in patterns:
+            return "set_text", text_value
+        return None, None
+    if cmd.verb == "click":
+        action = str(lookup.uia_action or smart_uia_action_for_element(el) or "").strip().lower()
+        if action in {"expand", "select", "toggle"}:
+            return action, None
+        if action in {"range_value", "increment", "decrement"}:
+            raw_value = cmd.args.get("value")
+            return action, (str(raw_value) if raw_value is not None else None)
+        if action == "set_text":
+            raw_value = cmd.args.get("text")
+            if raw_value is None:
+                return None, None
+            return action, str(raw_value)
+        return None, None
+    return None, None
+
+
+async def _fresh_uia_lookup(session, target_value, frame) -> SemanticLookup | None:
+    if not isinstance(target_value, Target):
+        return None
+    elements, state_id, root_hwnd = await _query_uia_state(session, fresh=True)
+    fresh_frame = frame
+    if fresh_frame is None:
+        ring = getattr(session, "ring", None)
+        newest = getattr(ring, "newest", None)
+        if callable(newest):
+            try:
+                fresh_frame = newest()
+            except Exception:
+                fresh_frame = None
+    return _uia_lookup_from_elements(
+        target_value,
+        elements,
+        fresh_frame,
+        state_id=state_id,
+        root_hwnd=root_hwnd,
+    )
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
         backend, live = _local_backend(session) if session.local else (DryRunBackend(), False)
@@ -1082,15 +1268,12 @@ class WireSink(Executor):
         return await self._execute_semantic(cmd, frame, local=True)
 
     async def _try_smart_uia_action(
-        self, cmd: Command, lookup: SemanticLookup
+        self, cmd: Command, lookup: SemanticLookup, frame=None
     ) -> ExecResult | None:
-        """Use native UIA expand/select/toggle when a click targets such a control."""
+        """Use native UIA actions when the command targets a supported control."""
         s = self.s
         el = lookup.element
-        if not isinstance(el, dict) or cmd.verb != "click":
-            return None
-        action = lookup.uia_action or smart_uia_action_for_element(el)
-        if action not in {"expand", "select", "toggle"}:
+        if not isinstance(el, dict) or cmd.verb not in ("click", "type"):
             return None
         el_id = str(el.get("id") or "").strip()
         if not el_id or s.mode == "dry-run" or self.scripted:
@@ -1100,20 +1283,94 @@ class WireSink(Executor):
         ax_act = getattr(s, "ax_act", None)
         if not callable(ax_act):
             return None
+        action, value = _uia_action_for_command(cmd, el, lookup)
+        if not action:
+            return None
+        target_value = cmd.args.get("target")
+        is_raw = isinstance(target_value, Target) and target_value.kind == "ui_id"
+        state_id = lookup.ax_state_id or getattr(s, "_last_ax_state_id", None)
+        attempts: list[dict] = []
         try:
-            res = await ax_act(el_id, action)
+            res = await _invoke_ax_act(s, el_id, action, value, state_id=state_id)
         except Exception:
             return None
+        if _ax_result_is_stale(res):
+            if is_raw:
+                # Raw numeric ids are bound to one tree snapshot; never gamble on a changed tree.
+                return _stale_state_result(
+                    cmd,
+                    detail=f"raw UIA element {el_id} belongs to an outdated state",
+                    attempts=attempts,
+                )
+            attempts.append(
+                {
+                    "strategy": "uia",
+                    "status": "stale_state",
+                    "detail": f"stale state for {el_id}; refreshing UIA tree once",
+                }
+            )
+            try:
+                fresh_lookup = await _fresh_uia_lookup(s, target_value, frame)
+            except Exception:
+                return _stale_state_result(
+                    cmd,
+                    detail="fresh UIA query failed",
+                    attempts=attempts,
+                )
+            if fresh_lookup is None or not isinstance(fresh_lookup.element, dict):
+                return _stale_state_result(
+                    cmd,
+                    detail="fresh UIA query found no matching element",
+                    attempts=attempts,
+                )
+            fresh_el = fresh_lookup.element
+            fresh_id = str(fresh_el.get("id") or "").strip()
+            if not fresh_id:
+                return _stale_state_result(
+                    cmd,
+                    detail="fresh UIA match has no element id",
+                    attempts=attempts,
+                )
+            fresh_action, fresh_value = _uia_action_for_command(cmd, fresh_el, fresh_lookup)
+            if not fresh_action:
+                return _stale_state_result(
+                    cmd,
+                    detail="fresh UIA match no longer supports the action",
+                    attempts=attempts,
+                )
+            el_id = fresh_id
+            action = fresh_action
+            value = fresh_value
+            try:
+                res = await _invoke_ax_act(
+                    s,
+                    el_id,
+                    action,
+                    value,
+                    state_id=fresh_lookup.ax_state_id,
+                )
+            except Exception:
+                return None
+            if _ax_result_is_stale(res):
+                return _stale_state_result(
+                    cmd,
+                    detail="fresh UIA state was also stale",
+                    attempts=attempts,
+                )
         if not isinstance(res, dict) or res.get("ok") is not True:
             return None
-        attempts = [
-            {
-                "strategy": "uia",
-                "status": "verified",
-                "verify_method": f"uia_{action}",
-                "detail": f"native UIA {action} on {el_id}",
-            }
-        ]
+        readback = _compact_readback(res.get("readback"))
+        detail = f"native UIA {action} on {el_id}"
+        attempt = {
+            "strategy": "uia",
+            "status": "verified",
+            "verify_method": f"uia_{action}",
+            "detail": detail,
+        }
+        if readback:
+            attempt["readback"] = readback
+            attempt["detail"] = f"{detail} readback={readback}"
+        attempts.append(attempt)
         if cmd.verb in MUTATING:
             acted = getattr(s, "acted", None)
             if isinstance(acted, list):
@@ -1125,6 +1382,8 @@ class WireSink(Executor):
             verify_method=f"uia_{action}",
             attempts=attempts,
         )
+        if readback:
+            final.readback = readback
         final.command = cmd
         return final
 
@@ -1196,7 +1455,7 @@ class WireSink(Executor):
                 )
                 continue
             resolved_any = True
-            native_result = await self._try_smart_uia_action(cmd, lookup)
+            native_result = await self._try_smart_uia_action(cmd, lookup, step_frame)
             if native_result is not None:
                 return native_result
             x, y = lookup.point
@@ -1586,6 +1845,15 @@ class SessionBrain(Brain):
                     suffix_parts.append(f"strategy={result.strategy}")
                 if len(attempts) > 1:
                     suffix_parts.append(f"attempts={len(attempts)}")
+                readback = getattr(result, "readback", None)
+                if not readback:
+                    for attempt in reversed(attempts):
+                        if isinstance(attempt, dict) and attempt.get("readback"):
+                            readback = attempt["readback"]
+                            break
+                if readback:
+                    timing.extra["readback"] = readback
+                    suffix_parts.append(f"readback={readback}")
                 if suffix_parts and self.confirmed and self.confirmed[-1].startswith(cmd.as_written):
                     self.confirmed[-1] = f"{self.confirmed[-1]} [{', '.join(suffix_parts)}]"
         await self.report(timing)

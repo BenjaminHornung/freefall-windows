@@ -12,12 +12,13 @@ import hashlib
 import inspect
 import logging
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .candid_control import ActionStateTracker, LocalLstcState
+from .candid_control import ActionStateTracker, LocalLstcState, UnanimousDoneGate
 from .local_fast_router import click_goal_label, try_fast_route
 
 MIN_LOOP_STEPS = 1
@@ -47,6 +48,27 @@ def _digest_a11y_tree(a11y_tree: str) -> str:
 
 def _batch_signature(lines: list[str]) -> str:
     return " ; ".join(" ".join(str(line or "").strip().split()) for line in lines if str(line or "").strip())
+
+
+_LEDGER_TYPE_VALUE_RE = re.compile(
+    r'(?i)(\btype\s+(?:ui(?:#[\w.-]+|:"[^"]*")\s+)?)"[^"]*"'
+)
+_LEDGER_SECRET_RE = re.compile(
+    r"(?i)(\b(?:password|passwort|secret|token)\s*[:=]\s*)\S+"
+)
+
+
+def _ledger_safe_text(value: Any, max_len: int) -> str:
+    """Collapse and bound ledger text while masking typed/secret values."""
+    text = str(value or "")
+    if not text:
+        return ""
+    text = _LEDGER_TYPE_VALUE_RE.sub(r'\1"***"', text)
+    text = _LEDGER_SECRET_RE.sub(r"\1***", text)
+    text = " ".join(text.split())
+    if len(text) <= max_len:
+        return text
+    return text[: max(0, max_len - 3)] + "..."
 
 
 def _coerce_snapshot(raw: Any) -> LoopUiSnapshot:
@@ -97,9 +119,17 @@ def _build_step_goal(
     step: int,
     max_steps: int,
     lstc: LocalLstcState,
+    step_ledger: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build a step-aware task goal with a cache-stable `LocalLstcState` tail block."""
-    if step <= 1 and not lstc.verified_facts and not lstc.failed_paths and lstc.last_transition is None:
+    ledger = list(step_ledger or [])
+    if (
+        step <= 1
+        and not ledger
+        and not lstc.verified_facts
+        and not lstc.failed_paths
+        and lstc.last_transition is None
+    ):
         return goal
 
     notes: list[str] = [f"Step {step}/{max_steps}."]
@@ -109,6 +139,26 @@ def _build_step_goal(
     if lstc.failed_paths:
         recent_failed = "; ".join(lstc.failed_paths[-2:])
         notes.append(f"Avoid failed paths: {recent_failed}.")
+    if ledger:
+        recent_evidence: list[str] = []
+        for entry in ledger[-3:]:
+            if not isinstance(entry, dict):
+                continue
+            evidence_id = str(entry.get("evidence_id") or "").strip()
+            facts = entry.get("facts")
+            fact_text = ""
+            if isinstance(facts, list) and facts:
+                fact_text = "; ".join(
+                    str(fact) for fact in facts[:2] if str(fact).strip()
+                )
+            if not fact_text:
+                fact_text = str(entry.get("action") or "").strip()
+            if fact_text:
+                recent_evidence.append(
+                    f"{evidence_id}: {fact_text}" if evidence_id else fact_text
+                )
+        if recent_evidence:
+            notes.append("Ledger: " + " | ".join(recent_evidence) + ".")
     return f"{goal}\n{' '.join(notes)}\n{lstc.to_prompt_block()}"
 
 
@@ -485,6 +535,39 @@ async def run_local_microplanner_loop(
     verify_skipped_uia_progressed = 0
     stagnant_prev = False
     echopath_error: str | None = None
+    step_ledger: list[dict[str, Any]] = []
+    done_gate = UnanimousDoneGate()
+    last_done_gate: dict[str, Any] | None = None
+
+    def _record_step_ledger(
+        step_num: int,
+        *,
+        via: str,
+        action_text: Any,
+        state_text: Any,
+        facts: list[Any],
+        after_epoch: int,
+        ok: bool,
+    ) -> None:
+        safe_facts = [
+            fact
+            for fact in (
+                _ledger_safe_text(item, 160) for item in (facts or [])
+            )
+            if fact
+        ][:4]
+        entry = {
+            "step": int(step_num),
+            "via": str(via or "microplanner"),
+            "action": _ledger_safe_text(action_text, 120),
+            "state": _ledger_safe_text(state_text, 80),
+            "facts": safe_facts,
+            "evidence_id": f"obs_e{int(after_epoch or 0)}_s{int(step_num)}",
+            "ok": bool(ok),
+        }
+        step_ledger.append(entry)
+        if len(step_ledger) > 10:
+            del step_ledger[: len(step_ledger) - 10]
 
     def _finish(
         *,
@@ -527,6 +610,8 @@ async def run_local_microplanner_loop(
             ),
             "lstc_summary": lstc.to_dict(),
             "steps": steps,
+            "step_ledger": [dict(entry) for entry in step_ledger],
+            "done_gate": dict(last_done_gate) if isinstance(last_done_gate, dict) else last_done_gate,
         }
         if available is not None:
             payload["available"] = available
@@ -674,6 +759,16 @@ async def run_local_microplanner_loop(
                     "macro_id": macro_id,
                     "results": [],
                 }
+                if replay_steps > 0:
+                    _record_step_ledger(
+                        1,
+                        via="echopath",
+                        action_text=f"macro:{macro_id}" if macro_id else cleaned_goal,
+                        state_text=replay_snap.active_window,
+                        facts=[f"macro replay steps={replay_steps}"],
+                        after_epoch=replay_snap.ui_epoch,
+                        ok=True,
+                    )
                 if cleaned_done_visual is not None:
                     t_verify = time.perf_counter()
                     vis_res = await _check_done_visual(cleaned_done_visual)
@@ -681,7 +776,13 @@ async def run_local_microplanner_loop(
                     verify_ms_total += verify_ms
                     replay_entry["verify_ms"] = verify_ms
                     replay_entry["done_check"] = vis_res
-                    if not _visual_check_passed(vis_res):
+                    visual_passed = _visual_check_passed(vis_res)
+                    last_done_gate = done_gate.evaluate(
+                        visual_verdict="PASS" if visual_passed else "FAIL",
+                        verified_facts=lstc.verified_facts,
+                        extra_checks={"visual_done": visual_passed},
+                    )
+                    if not visual_passed:
                         return _finish(
                             ok=True,
                             status="escalated",
@@ -696,6 +797,11 @@ async def run_local_microplanner_loop(
                             via="echopath",
                             macro_id=macro_id,
                         )
+                else:
+                    last_done_gate = done_gate.evaluate(
+                        verified_facts=lstc.verified_facts,
+                        extra_checks={"executed_step": replay_steps > 0},
+                    )
                 return _finish(
                     ok=True,
                     status="done",
@@ -858,6 +964,15 @@ async def run_local_microplanner_loop(
                     "verdict": "OK",
                 }
             )
+            _record_step_ledger(
+                1,
+                via="fast_router",
+                action_text=_batch_signature(fast_match.lines),
+                state_text=fast_snap.active_window,
+                facts=[f"step 1: {' '.join(fast_match.lines)}"],
+                after_epoch=fast_snap.ui_epoch,
+                ok=True,
+            )
             if cleaned_done_visual is not None:
                 t_verify = time.perf_counter()
                 vis_res = await _check_done_visual(cleaned_done_visual)
@@ -865,7 +980,13 @@ async def run_local_microplanner_loop(
                 verify_ms_total += verify_ms
                 fast_entry["verify_ms"] = verify_ms
                 fast_entry["done_check"] = vis_res
-                if not _visual_check_passed(vis_res):
+                visual_passed = _visual_check_passed(vis_res)
+                last_done_gate = done_gate.evaluate(
+                    visual_verdict="PASS" if visual_passed else "FAIL",
+                    verified_facts=lstc.verified_facts,
+                    extra_checks={"visual_done": visual_passed},
+                )
+                if not visual_passed:
                     return _finish(
                         ok=True,
                         status="escalated",
@@ -880,6 +1001,11 @@ async def run_local_microplanner_loop(
                         steering=all_steering or None,
                         via="fast_router",
                     )
+            else:
+                last_done_gate = done_gate.evaluate(
+                    verified_facts=lstc.verified_facts,
+                    extra_checks={"executed_step": True},
+                )
             return _finish(
                 ok=True,
                 status="done",
@@ -944,6 +1070,7 @@ async def run_local_microplanner_loop(
             step=step,
             max_steps=clamped_max_steps,
             lstc=lstc,
+            step_ledger=step_ledger,
         )
 
         try:
@@ -1012,6 +1139,74 @@ async def run_local_microplanner_loop(
             action = "escalate_cloud"
             plan_lines = []
             reason = "low_confidence"
+
+        if action == "done":
+            done_entry: dict[str, Any] = {
+                "step": step,
+                "ui_epoch": snap.ui_epoch,
+                "active_window": snap.active_window,
+                "action": "done",
+                "confidence": confidence,
+                "reason": reason,
+                "plan_ms": plan_ms,
+                "prompt_chars": prompt_chars,
+                "executed": False,
+            }
+            visual_passed: bool | None = None
+            if cleaned_done_visual is not None:
+                t_verify = time.perf_counter()
+                vis_res = await _check_done_visual(cleaned_done_visual)
+                verify_ms = round((time.perf_counter() - t_verify) * 1000.0, 1)
+                verify_ms_total += verify_ms
+                visual_passed = _visual_check_passed(vis_res)
+                done_entry["verify_ms"] = verify_ms
+                done_entry["done_check"] = vis_res
+                gate_res = done_gate.evaluate(
+                    visual_verdict="PASS" if visual_passed else "FAIL",
+                    verified_facts=lstc.verified_facts,
+                    extra_checks={"visual_done": visual_passed},
+                )
+            else:
+                gate_res = done_gate.evaluate(
+                    verified_facts=lstc.verified_facts,
+                    extra_checks={"executed_step": steps_executed > 0},
+                )
+            last_done_gate = gate_res
+            done_entry["done_gate"] = gate_res
+            if not gate_res.get("approved"):
+                if cleaned_done_visual is not None and visual_passed is False:
+                    fail_reason = "done_visual_unverified"
+                else:
+                    fail_reason = "done_unverified_no_evidence"
+                done_entry["reason"] = fail_reason
+                steps.append(done_entry)
+                return _finish(
+                    ok=True,
+                    status="escalated",
+                    action="escalate_cloud",
+                    reason=fail_reason,
+                    steps=steps,
+                    steps_executed=steps_executed,
+                    done_verified=False,
+                    ui_epoch=snap.ui_epoch,
+                    active_window=snap.active_window,
+                    available=available,
+                    steering=all_steering or None,
+                )
+            steps.append(done_entry)
+            return _finish(
+                ok=True,
+                status="done",
+                action="done",
+                reason="",
+                steps=steps,
+                steps_executed=steps_executed,
+                done_verified=True,
+                ui_epoch=snap.ui_epoch,
+                active_window=snap.active_window,
+                available=available,
+                steering=all_steering or None,
+            )
 
         if action != "batch" or not plan_lines:
             esc_reason = reason or "escalate_cloud"
@@ -1186,6 +1381,11 @@ async def run_local_microplanner_loop(
         }
 
         step_failed = bool(outcome.get("visual_veto") or outcome.get("step_error"))
+        ledger_facts = (
+            [f"step {step} failed: {batch_sig}"]
+            if step_failed
+            else [f"step {step}: {batch_sig}"]
+        )
         if outcome.get("visual_veto"):
             lstc.add_failed_path(f"step {step} veto: {batch_sig}")
             lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "VETO"})
@@ -1223,6 +1423,21 @@ async def run_local_microplanner_loop(
             step_entry["verify_ms"] = verify_ms
             step_entry["done_check"] = vis_res
             if _visual_check_passed(vis_res):
+                last_done_gate = done_gate.evaluate(
+                    visual_verdict="PASS",
+                    verified_facts=lstc.verified_facts,
+                    extra_checks={"visual_done": True},
+                )
+                ledger_snap = smart_after_snap or snap
+                _record_step_ledger(
+                    step,
+                    via="microplanner",
+                    action_text=batch_sig,
+                    state_text=ledger_snap.active_window,
+                    facts=ledger_facts,
+                    after_epoch=ledger_snap.ui_epoch,
+                    ok=True,
+                )
                 steps.append(step_entry)
                 return _finish(
                     ok=True,
@@ -1243,6 +1458,15 @@ async def run_local_microplanner_loop(
             step_entry["candid_blocked"] = cb
             lstc.add_failed_path(f"step {step} stagnated: {batch_sig}")
             lstc.set_last_transition({"step": step, "action": batch_sig[:80], "verdict": "STAGNATED", "blocked": True})
+            _record_step_ledger(
+                step,
+                via="microplanner",
+                action_text=batch_sig,
+                state_text=snap.active_window,
+                facts=ledger_facts,
+                after_epoch=snap.ui_epoch,
+                ok=not step_failed,
+            )
             steps.append(step_entry)
             return _finish(
                 ok=True,
@@ -1266,6 +1490,15 @@ async def run_local_microplanner_loop(
         )
         last_ui_epoch = after_snap.ui_epoch
         last_active_window = after_snap.active_window
+        _record_step_ledger(
+            step,
+            via="microplanner",
+            action_text=batch_sig,
+            state_text=after_snap.active_window,
+            facts=ledger_facts,
+            after_epoch=after_snap.ui_epoch,
+            ok=not step_failed,
+        )
         candid_res = tracker.record_transition(
             batch_sig,
             before_state=snap.state_tuple(),
