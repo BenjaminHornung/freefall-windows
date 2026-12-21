@@ -208,6 +208,123 @@ _NEVER_DISAMBIGUATE_TITLES: frozenset[str] = frozenset({
 })
 
 
+_WRAPPER_ROLES: frozenset[str] = frozenset({
+    "listitem",
+    "treeitem",
+    "group",
+    "pane",
+    "custom",
+    "dataitem",
+})
+_ACTIONABLE_CONTROL_ROLES: frozenset[str] = frozenset({
+    "button",
+    "radiobutton",
+    "checkbox",
+    "menuitem",
+    "tabitem",
+    "combobox",
+    "hyperlink",
+    "splitbutton",
+    "togglebutton",
+})
+_ACTIONABLE_PATTERNS: frozenset[str] = frozenset({
+    "invoke",
+    "toggle",
+    "select",
+    "expand",
+    "value",
+})
+
+
+def _element_box_rect(el: dict) -> tuple[float, float, float, float] | None:
+    """Return ``(x, y, w, h)`` with positive width/height, or ``None``."""
+    raw_box = el.get("box")
+    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+        x = _finite_float(raw_box[0])
+        y = _finite_float(raw_box[1])
+        w = _finite_float(raw_box[2])
+        h = _finite_float(raw_box[3])
+        if x is not None and y is not None and w is not None and h is not None and w > 0 and h > 0:
+            return (x, y, w, h)
+    x = _finite_float(el.get("x"))
+    y = _finite_float(el.get("y"))
+    w = _finite_float(el.get("w"))
+    h = _finite_float(el.get("h"))
+    if x is not None and y is not None and w is not None and h is not None and w > 0 and h > 0:
+        return (x, y, w, h)
+    return None
+
+
+def _box_wraps_inner(
+    outer: tuple[float, float, float, float],
+    inner: tuple[float, float, float, float],
+) -> bool:
+    """True when ``outer`` spatially wraps/overlaps ``inner`` (WinUI3 ListItem -> Button pattern)."""
+    ox, oy, ow, oh = outer
+    ix, iy, iw, ih = inner
+    icx = ix + iw / 2.0
+    icy = iy + ih / 2.0
+    if not (ox <= icx <= ox + ow and oy <= icy <= oy + oh):
+        return False
+    inter_x0 = max(ox, ix)
+    inter_y0 = max(oy, iy)
+    inter_x1 = min(ox + ow, ix + iw)
+    inter_y1 = min(oy + oh, iy + ih)
+    inter_area = max(0.0, inter_x1 - inter_x0) * max(0.0, inter_y1 - inter_y0)
+    inner_area = iw * ih
+    outer_area = ow * oh
+    if inner_area <= 0 or outer_area <= 0:
+        return False
+    # Inner control must be mostly inside outer wrapper, and outer not much smaller than inner.
+    return (inter_area / inner_area) >= 0.70 and outer_area >= inner_area * 0.85
+
+
+def _actionable_pattern_count(el: dict) -> int:
+    pats = el.get("patterns")
+    if not isinstance(pats, (list, tuple, set)):
+        return 0
+    return sum(1 for p in pats if str(p or "").strip().lower() in _ACTIONABLE_PATTERNS)
+
+
+def _drop_redundant_wrapper_candidates(candidates: list[dict]) -> list[dict]:
+    """Drop wrapper ListItem/Group/Pane nodes when an overlapping actionable child control shares the match."""
+    if len(candidates) < 2:
+        return candidates
+    kept: list[dict] = []
+    for idx, cand in enumerate(candidates):
+        role = _normalize_ui_role(cand.get("role"))
+        box = _element_box_rect(cand)
+        if role not in _WRAPPER_ROLES or box is None:
+            kept.append(cand)
+            continue
+        cand_pats = _actionable_pattern_count(cand)
+        cand_title = str(cand.get("title") or "").strip().lower()
+        is_wrapped = False
+        for jdx, other in enumerate(candidates):
+            if idx == jdx:
+                continue
+            if other.get("occluded") is True and cand.get("occluded") is not True:
+                continue
+            other_role = _normalize_ui_role(other.get("role"))
+            other_box = _element_box_rect(other)
+            if other_box is None:
+                continue
+            other_title = str(other.get("title") or "").strip().lower()
+            if cand_title and other_title and cand_title != other_title:
+                continue
+            other_pats = _actionable_pattern_count(other)
+            other_more_actionable = (
+                other_role in _ACTIONABLE_CONTROL_ROLES
+                or other_pats > cand_pats
+            )
+            if other_more_actionable and _box_wraps_inner(box, other_box):
+                is_wrapped = True
+                break
+        if not is_wrapped:
+            kept.append(cand)
+    return kept or candidates
+
+
 def _disambiguate_ui_candidates(
     candidates: list[dict],
     *,
@@ -228,6 +345,9 @@ def _disambiguate_ui_candidates(
         if len(visible) == 1 and occluded:
             return visible[0]
         return None
+    candidates = _drop_redundant_wrapper_candidates(candidates)
+    if len(candidates) == 1:
+        return candidates[0]
     ref_h = _infer_reference_height(candidates, frame_h=frame_h)
     scored = [
         (_ui_match_sort_key(el, ref_h=ref_h, needle=norm_needle), el)

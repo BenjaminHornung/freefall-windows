@@ -68,6 +68,7 @@ FREEFALL_ENVS = {
     "FREEFALL_TTS_VOICE": "voice_tts_voice",
     "FREEFALL_TTS_CMD": "voice_tts_cmd",
     "FREEFALL_VOICE_LANG": "voice_lang",
+    "FREEFALL_APPROVAL_MODE": "approval_mode",
 }
 
 # Security-sensitive keys a project-local ./freefall.toml must never control:

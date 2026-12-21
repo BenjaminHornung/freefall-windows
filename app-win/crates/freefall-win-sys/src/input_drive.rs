@@ -104,6 +104,17 @@ impl HeldInputLedger {
     }
 }
 
+/// Compute adaptive interpolation steps for a pointer drag or held-mouse stroke
+/// from physical pixel deltas so short micro-drags stay crisp (min 6 steps) and
+/// long WinUI3/DirectInk strokes (e.g. Paint) stay continuous (up to 48 steps).
+pub(crate) fn drag_step_count_px(dx_px: f64, dy_px: f64) -> i32 {
+    if !dx_px.is_finite() || !dy_px.is_finite() {
+        return 6;
+    }
+    let dist = dx_px.hypot(dy_px);
+    ((dist / 8.0).ceil() as i32).clamp(6, 48)
+}
+
 /// Pure release-plan builder for a drag that failed after its left-button
 /// down transition. The left button is always included so cleanup is not
 /// skipped even if the down transition was never recorded in the ledger.
@@ -512,8 +523,32 @@ impl InputActuator for WinDriveActuator {
 
             match cmd {
                 ParsedCommand::Move { x, y } => {
-                    let (ax, ay) = map_xy(*x, *y);
-                    Self::dispatch_inputs(&[Self::mouse_event(ax, ay, 0, abs_flags)])?;
+                    let (px2, py2) = mapping.to_physical_px(*x as f64, *y as f64);
+                    let (ax, ay) = to_sendinput_abs(px2, py2, desktop);
+                    let left_held = with_held_ledger(|ledger| {
+                        ledger.held_buttons().contains(&MouseButton::Left)
+                    });
+                    if left_held {
+                        let mut cur = POINT::default();
+                        let cur_pt = unsafe { GetCursorPos(&mut cur).ok().map(|_| cur) };
+                        if let Some(pt) = cur_pt {
+                            let (a1, b1) = to_sendinput_abs(pt.x, pt.y, desktop);
+                            let steps = drag_step_count_px(
+                                (px2 - pt.x) as f64,
+                                (py2 - pt.y) as f64,
+                            );
+                            for step in 1..=steps {
+                                let ix = a1 + ((ax - a1) * step) / steps;
+                                let iy = b1 + ((ay - b1) * step) / steps;
+                                Self::dispatch_inputs(&[Self::mouse_event(ix, iy, 0, abs_flags)])?;
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                        } else {
+                            Self::dispatch_inputs(&[Self::mouse_event(ax, ay, 0, abs_flags)])?;
+                        }
+                    } else {
+                        Self::dispatch_inputs(&[Self::mouse_event(ax, ay, 0, abs_flags)])?;
+                    }
                 }
                 ParsedCommand::Click { x, y, button, count } => {
                     let (ax, ay) = map_xy(*x, *y);
@@ -537,8 +572,11 @@ impl InputActuator for WinDriveActuator {
                     ])?;
                 }
                 ParsedCommand::Drag { x1, y1, x2, y2 } => {
-                    let (a1, b1) = map_xy(*x1, *y1);
-                    let (a2, b2) = map_xy(*x2, *y2);
+                    let (px1, py1) = mapping.to_physical_px(*x1 as f64, *y1 as f64);
+                    let (px2, py2) = mapping.to_physical_px(*x2 as f64, *y2 as f64);
+                    let (a1, b1) = to_sendinput_abs(px1, py1, desktop);
+                    let (a2, b2) = to_sendinput_abs(px2, py2, desktop);
+                    let steps = drag_step_count_px((px2 - px1) as f64, (py2 - py1) as f64);
                     // Settle cursor at the start point for one UI frame (~16 ms)
                     // before pressing down so WinUI3 / XAML canvases (e.g. Paint)
                     // process pointer-enter at (x1, y1) instead of latching on
@@ -554,11 +592,11 @@ impl InputActuator for WinDriveActuator {
                     with_held_ledger(|ledger| ledger.mark_mouse_down(MouseButton::Left));
                     std::thread::sleep(std::time::Duration::from_millis(16));
                     let drag_result = (|| -> Result<()> {
-                        for step in 1..=6 {
-                            let ix = a1 + ((a2 - a1) * step) / 6;
-                            let iy = b1 + ((b2 - b1) * step) / 6;
+                        for step in 1..=steps {
+                            let ix = a1 + ((a2 - a1) * step) / steps;
+                            let iy = b1 + ((b2 - b1) * step) / steps;
                             Self::dispatch_inputs(&[Self::mouse_event(ix, iy, 0, abs_flags)])?;
-                            std::thread::sleep(std::time::Duration::from_millis(4));
+                            std::thread::sleep(std::time::Duration::from_millis(2));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(8));
                         Self::dispatch_inputs(&[Self::mouse_event(
@@ -843,5 +881,15 @@ mod tests {
         let missed_down = HeldInputLedger::new();
         let (_, buttons) = drag_abort_release_plan(&missed_down);
         assert_eq!(buttons, vec![MouseButton::Left]);
+    }
+
+    #[test]
+    fn drag_step_count_px_scales_with_distance_and_clamps_bounds() {
+        assert_eq!(drag_step_count_px(0.0, 0.0), 6);
+        assert_eq!(drag_step_count_px(20.0, 10.0), 6);
+        assert_eq!(drag_step_count_px(160.0, 0.0), 20);
+        assert_eq!(drag_step_count_px(-120.0, -160.0), 25);
+        assert_eq!(drag_step_count_px(1200.0, 800.0), 48);
+        assert_eq!(drag_step_count_px(f64::NAN, 10.0), 6);
     }
 }

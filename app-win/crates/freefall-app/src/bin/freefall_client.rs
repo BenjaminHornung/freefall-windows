@@ -40,7 +40,7 @@ fn print_help() {
          \tfreefall-client doctor [--json]\n\
          \tfreefall-client workspace\n\
          \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72] [--width W --height H] [--max-edge M]\n\
-         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT] [--reconnect] [--reconnect-max-delay-ms 10000] [--voice off|ptt|live] [--no-audio-out]\n\n\
+         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--approval-mode auto|per-task|per-action] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT] [--reconnect] [--reconnect-max-delay-ms 10000] [--voice off|ptt|live] [--no-audio-out]\n\n\
          ENV (connect):\n\
          \tFREEFALL_NO_OVERLAY=1       Disable Drive HUD, Canopy-Orange border and Drop cursor overlay\n\
          \tFREEFALL_NO_DRIVE_PROMPT=1  Skip pre-Drive confirmation dialog (for CI/benchmarks)\n\
@@ -514,6 +514,15 @@ fn should_pin_drive_cursor(drive_active: bool, overlay_active: bool) -> bool {
     should_hide_os_cursor(drive_active, overlay_active)
 }
 
+fn parse_approval_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "auto" | "auto-approve" | "all" | "allow-all" => Some("auto"),
+        "per-task" | "once" | "once-per-task" | "task" => Some("per-task"),
+        "per-action" | "action" | "always" => Some("per-action"),
+        _ => None,
+    }
+}
+
 fn parse_voice_mode(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" => Some("off"),
@@ -535,11 +544,22 @@ fn parse_connect_args(
     let Some(env_voice_mode) = parse_voice_mode(&env_voice_raw) else {
         bail!("invalid FREEFALL_VOICE_MODE value {env_voice_raw:?}: expected off, ptt, or live");
     };
+    let env_approval_mode = match env_lookup("FREEFALL_APPROVAL_MODE") {
+        Some(raw) if !raw.trim().is_empty() => {
+            let Some(norm) = parse_approval_mode(&raw) else {
+                bail!(
+                    "invalid FREEFALL_APPROVAL_MODE value {raw:?}: expected auto, per-task, or per-action"
+                );
+            };
+            Some(norm.to_string())
+        }
+        _ => None,
+    };
     let mut cfg = ConnectCliConfig {
         url: "ws://127.0.0.1:8765/v1/session".into(),
         mode: "dry-run".into(),
         drive_consent: false,
-        approval_mode: env_lookup("FREEFALL_APPROVAL_MODE"),
+        approval_mode: env_approval_mode,
         target_app: None,
         keep_awake: false,
         fps: 4.0,
@@ -569,6 +589,18 @@ fn parse_connect_args(
                 }
             }
             "--drive-consent" => cfg.drive_consent = true,
+            "--approval-mode" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    bail!("--approval-mode requires a value: auto, per-task, or per-action");
+                };
+                let Some(norm) = parse_approval_mode(raw) else {
+                    bail!(
+                        "invalid --approval-mode value {raw:?}: expected auto, per-task, or per-action"
+                    );
+                };
+                cfg.approval_mode = Some(norm.to_string());
+            }
             "--no-overlay" => cfg.no_overlay = true,
             "--no-drive-prompt" => cfg.no_drive_prompt = true,
             "--keep-awake" => cfg.keep_awake = true,
@@ -1760,5 +1792,28 @@ mod tests {
             assert!(!should_pin_drive_cursor(true, cfg.overlay_enabled()));
             assert!(!should_pin_drive_cursor(false, cfg.overlay_enabled()));
         }
+    }
+
+    #[test]
+    fn parse_connect_args_reads_and_validates_approval_mode_flag_and_env() {
+        let no_env = |_: &str| None;
+        let cli = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent", "--approval-mode", "auto"]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(cli.approval_mode.as_deref(), Some("auto"));
+
+        let env_cfg = parse_connect_args(&to_args(&["--mode", "drive"]), |k| {
+            (k == "FREEFALL_APPROVAL_MODE").then(|| "per_task".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.approval_mode.as_deref(), Some("per-task"));
+
+        assert!(parse_connect_args(&to_args(&["--approval-mode", "bogus"]), no_env).is_err());
+        assert!(parse_connect_args(&to_args(&[]), |k| {
+            (k == "FREEFALL_APPROVAL_MODE").then(|| "bogus".to_string())
+        })
+        .is_err());
     }
 }
