@@ -573,6 +573,20 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+_OPTIONAL_LOCAL_LANES = (
+    ("microplanner", 8082),
+    ("grounder", 8771),
+    ("verifier", 8782),
+)
+
+
+def _optional_lane_rows() -> list[tuple[str, int, bool]]:
+    return [
+        (name, port, _port_open("127.0.0.1", port))
+        for name, port in _OPTIONAL_LOCAL_LANES
+    ]
+
+
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
@@ -611,6 +625,13 @@ def cmd_doctor(args) -> int:
     brain_up = _port_open("127.0.0.1", 8765)
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else
           "not running (the desktop app starts one automatically; by hand: freefall serve)"))
+    print("\nOptional local lanes:")
+    for name, port, up in _optional_lane_rows():
+        status = "reachable" if up else "not reachable"
+        print(f"  {name:<14} 127.0.0.1:{port} {status}")
+    print("\nVoice/approval:")
+    print(f"  voice_tts={cfg.voice_tts} voice_lang={cfg.voice_lang} stt={cfg.stt} "
+          f"voice_stt={cfg.voice_stt} approval_mode={cfg.approval_mode}")
     if args.ping:
         print("\nPing (tiny text request, a fraction of a cent each):")
         specs = args.ping_spec or [s for v, s in DEFAULT_PING_MODELS.items() if cfg.api_key(v)]
@@ -992,6 +1013,29 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--headless-mode", choices=["dry-run", "background", "drive"], default=None,
                      help="default mode for headless client (default: background)")
     mcp.set_defaults(func=cmd_mcp)
+    install = sub.add_parser("install-mcp", help="install the Freefall MCP server into local agent configs")
+    install.add_argument(
+        "--client",
+        choices=["claude", "codex", "cursor", "project", "all"],
+        default="all",
+        help="target config (default: all)",
+    )
+    install.add_argument("--target-path", help="override the config path (single client only)")
+    install.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the planned config without writing or creating backups",
+    )
+    install.add_argument(
+        "--approval-mode",
+        choices=["auto", "per-task", "per-action"],
+        help="set FREEFALL_APPROVAL_MODE for the MCP server",
+    )
+    install.add_argument("--microplanner-url", help="set FREEFALL_MICROPLANNER_URL")
+    install.add_argument("--ground-url", help="set FREEFALL_GROUND_URL")
+    install.add_argument("--tts", help="set FREEFALL_TTS voice output spec")
+    install.add_argument("--lang", help="set FREEFALL_VOICE_LANG language code")
+    install.set_defaults(func=cmd_install_mcp)
     ledger = sub.add_parser("ledger", help="read recent voice/activity ledger entries")
     ledger.add_argument("--since", type=int, default=0)
     ledger.add_argument("--format", choices=["json", "md"], default="json")
@@ -1073,6 +1117,44 @@ def cmd_serve(args):
 def cmd_mcp(args):
     from .mcp import run
     run(args.http, headless=args.headless, headless_mode=args.headless_mode)
+
+
+def cmd_install_mcp(args) -> int:
+    from .mcp.installer import InstallOptions, InstallerError, install_mcp
+
+    options = InstallOptions(
+        approval_mode=args.approval_mode,
+        microplanner_url=args.microplanner_url,
+        ground_url=args.ground_url,
+        tts=args.tts,
+        lang=args.lang,
+    )
+    try:
+        results = install_mcp(
+            args.client,
+            target_path=args.target_path,
+            options=options,
+            dry_run=args.dry_run,
+        )
+    except InstallerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for result in results:
+        if args.dry_run:
+            if not result.changed:
+                print(f"dry-run: unchanged {result.client} config at {result.path}")
+                continue
+            action = "would update" if result.existed else "would create"
+            print(f"dry-run: {action} {result.client} config at {result.path}")
+            print(result.snippet.rstrip())
+        else:
+            if result.changed:
+                action = "updated" if result.existed else "created"
+            else:
+                action = "unchanged"
+            suffix = f" (backup: {result.backup_path})" if result.backup_path else ""
+            print(f"{action} {result.client} config at {result.path}{suffix}")
+    return 0
 
 
 async def _query_ledger(since: int = 0, limit: int = 50) -> dict:

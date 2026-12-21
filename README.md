@@ -239,6 +239,13 @@ $env:FREEFALL_DEXTER_URL = "ws://127.0.0.1:8770/ws"
   FREEFALL_DEXTER_URL = "ws://127.0.0.1:8770/ws"
   ```
 
+#### One-command MCP install
+
+```powershell
+freefall install-mcp --client claude|codex|cursor|project --dry-run
+```
+Run without `--dry-run` to update only the `freefall` entry (`--client all` for all four; `--target-path` for a custom file), backing up existing configs to `.bak` and preserving other servers/settings; optional flags: `--approval-mode`, `--microplanner-url`, `--ground-url`, `--tts`, `--lang`.
+
 - **Pi / Any Generic Stdio or Streamable-HTTP MCP Agent**:
   - Stdio: run `<repo>\brain\.venv\Scripts\freefall.exe mcp` with `FREEFALL_DECIDER=local`, `FREEFALL_POINTER=dexter`, `FREEFALL_DEXTER_URL=ws://127.0.0.1:8770/ws`.
   - Local authenticated HTTP: set a random 32+ char `FREEFALL_MCP_TOKEN` and run `freefall mcp --http 127.0.0.1:8766`.
