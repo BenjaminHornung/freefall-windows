@@ -1,9 +1,11 @@
 """App-agnostic, language-agnostic Windows GUI trace & grounding dataset harvester.
 
-Captures or processes ``(screenshot_960x600, process_name, window_title, ui_elements, ocr_lines)``
+Captures or processes ``(screenshot, process_name, window_title, ui_elements, ocr_lines)``
 either live via Freefall Bridge or offline from recorded session directories
 (``--offline-dir``), producing normalized 0..1000 grounding records with:
 - Full native UI language preservation (EN, DE, FR, ES, CJK, etc.)
+- Native pixel dimensions and exact ``box_px`` metadata preserved alongside
+  normalized ``norm_box`` (and ``--preserve-native`` saves native-resolution images)
 - Universal 3-stage Hard Negative generation (50% Tab-Swap, 30% Erased-Box
   Inpainting using pure Pillow, 20% Modal/Overlay Occlusion)
 - Perceptual (dHash) + SHA-256 deduplication against eval holdouts
@@ -218,6 +220,39 @@ def bbox_to_pixel_box(bbox_norm: Sequence[int], width: int = TARGET_WIDTH, heigh
     return x1, y1, x2, y2
 
 
+def native_box_px(
+    raw_bbox: Any,
+    src_width: int,
+    src_height: int,
+    *,
+    coord_space: str = "pixel",
+) -> list[int] | None:
+    """Return an exact clamped native-pixel ``[x1, y1, x2, y2]`` box."""
+    parsed = _parse_bbox_raw(raw_bbox)
+    if parsed is None:
+        return None
+    x1, y1, x2, y2 = parsed
+    if x2 <= x1 or y2 <= y1:
+        return None
+    width = max(1, int(src_width))
+    height = max(1, int(src_height))
+    if coord_space == "norm1000":
+        px1 = int(round((x1 / 1000.0) * width))
+        py1 = int(round((y1 / 1000.0) * height))
+        px2 = int(round((x2 / 1000.0) * width))
+        py2 = int(round((y2 / 1000.0) * height))
+    else:
+        px1 = int(round(x1))
+        py1 = int(round(y1))
+        px2 = int(round(x2))
+        py2 = int(round(y2))
+    px1 = _clamp(px1, 0, width - 1)
+    py1 = _clamp(py1, 0, height - 1)
+    px2 = _clamp(px2, px1 + 1, width)
+    py2 = _clamp(py2, py1 + 1, height)
+    return [px1, py1, px2, py2]
+
+
 def bbox_center(bbox_norm: Sequence[int]) -> dict[str, int]:
     """Return center ``{"x": int, "y": int}`` in 0..1000 coordinates."""
     return {
@@ -265,6 +300,9 @@ def extract_candidates(
             bbox_norm = normalize_bbox(raw_bbox, src_width, src_height, coord_space=coord_space)
             if bbox_norm is None:
                 continue
+            box_px = native_box_px(raw_bbox, src_width, src_height, coord_space=coord_space)
+            if box_px is None:
+                continue
             center = bbox_center(bbox_norm)
             dedup_key = (label.casefold(), center["x"] // 15, center["y"] // 15)
             if dedup_key in seen_keys:
@@ -276,6 +314,7 @@ def extract_candidates(
                     "role": role or ("ocr" if source_name == "ocr" else "control"),
                     "instruction": _build_instruction(label, role),
                     "bbox": bbox_norm,
+                    "box_px": box_px,
                     "target": center,
                     "source": source_name,
                 }
@@ -474,8 +513,15 @@ def harvest_frames(
     max_inpaint_size: int = DEFAULT_MAX_INPAINT_SIZE,
     image_format: str = "png",
     seed: int = 42,
+    preserve_native: bool = False,
 ) -> dict[str, Any]:
-    """Process frames into train.jsonl, val.jsonl, manifest.json, and image crops."""
+    """Process frames into train.jsonl, val.jsonl, manifest.json, and image crops.
+
+    Native pixel size (``native_width``/``native_height``), exact native
+    ``box_px`` and normalized ``norm_box`` are always recorded. With
+    ``preserve_native=True`` the saved images stay at original native
+    resolution instead of being normalized to 960x600.
+    """
     rng = random.Random(seed)
     output_dir.mkdir(parents=True, exist_ok=True)
     eval_sha256, eval_dhashes = load_eval_hashes(eval_hashes_path)
@@ -491,8 +537,8 @@ def harvest_frames(
         if raw_img is None:
             continue
         orig_w, orig_h = raw_img.size
-        img_960 = resize_screenshot(raw_img)
-        sha256_hex, dhash_hex = compute_image_hashes(img_960)
+        saved_img = raw_img.convert("RGB") if preserve_native else resize_screenshot(raw_img)
+        sha256_hex, dhash_hex = compute_image_hashes(saved_img)
 
         if is_eval_duplicate(sha256_hex, dhash_hex, eval_sha256, eval_dhashes):
             dedup_eval_skipped += 1
@@ -504,10 +550,14 @@ def harvest_frames(
         if not candidates:
             continue
 
-        rel_img = _save_image_rel(img_960, output_dir, f"frame_{frame_idx:06d}", fmt=image_format)
+        rel_img = _save_image_rel(saved_img, output_dir, f"frame_{frame_idx:06d}", fmt=image_format)
         frame_info = {
             "frame_idx": frame_idx,
-            "image": img_960,
+            "image": saved_img,
+            "width": saved_img.width,
+            "height": saved_img.height,
+            "native_width": orig_w,
+            "native_height": orig_h,
             "rel_img": rel_img,
             "sha256": sha256_hex,
             "dhash": dhash_hex,
@@ -523,12 +573,17 @@ def harvest_frames(
             if pair_key in seen_pos_pairs:
                 continue
             seen_pos_pairs.add(pair_key)
+            cand_box_px = cand.get("box_px") or native_box_px(
+                cand["bbox"], orig_w, orig_h, coord_space="norm1000"
+            )
             positives.append(
                 {
                     "id": f"pos_{frame_idx:06d}_{cand_idx:04d}",
                     "image": rel_img,
-                    "width": TARGET_WIDTH,
-                    "height": TARGET_HEIGHT,
+                    "width": saved_img.width,
+                    "height": saved_img.height,
+                    "native_width": orig_w,
+                    "native_height": orig_h,
                     "process_name": process_name,
                     "window_title": window_title,
                     "instruction": cand["instruction"],
@@ -539,6 +594,8 @@ def harvest_frames(
                     "negative_type": None,
                     "target": cand["target"],
                     "bbox": cand["bbox"],
+                    "norm_box": cand["bbox"],
+                    "box_px": list(cand_box_px) if cand_box_px else None,
                     "image_sha256": sha256_hex,
                     "image_dhash": dhash_hex,
                 }
@@ -571,8 +628,10 @@ def harvest_frames(
             {
                 "id": f"neg_tab_{idx:06d}",
                 "image": dst_f["rel_img"],
-                "width": TARGET_WIDTH,
-                "height": TARGET_HEIGHT,
+                "width": dst_f["width"],
+                "height": dst_f["height"],
+                "native_width": dst_f["native_width"],
+                "native_height": dst_f["native_height"],
                 "process_name": dst_f["process_name"],
                 "window_title": dst_f["window_title"],
                 "instruction": cand["instruction"],
@@ -583,22 +642,30 @@ def harvest_frames(
                 "negative_type": "tab_swap",
                 "target": {"not_found": True},
                 "bbox": None,
+                "norm_box": None,
+                "box_px": None,
                 "image_sha256": dst_f["sha256"],
                 "image_dhash": dst_f["dhash"],
             }
         )
 
     # Stage 2: 30% Erased-Box Inpainting (pure Pillow)
-    inpaint_pool: list[tuple[dict[str, Any], dict[str, Any], tuple[int, int, int, int]]] = []
+    inpaint_pool: list[tuple[dict[str, Any], dict[str, Any], tuple[int, int, int, int], list[int]]] = []
     for pf in processed_frames:
         for cand in pf["candidates"]:
-            box_px = bbox_to_pixel_box(cand["bbox"], TARGET_WIDTH, TARGET_HEIGHT)
+            if preserve_native and cand.get("box_px"):
+                box_px = tuple(int(v) for v in cand["box_px"])
+            else:
+                box_px = bbox_to_pixel_box(cand["bbox"], pf["width"], pf["height"])
             bw = box_px[2] - box_px[0]
             bh = box_px[3] - box_px[1]
             if 4 <= bw and 4 <= bh and max(bw, bh) <= max_inpaint_size:
-                inpaint_pool.append((pf, cand, box_px))
+                native_box = cand.get("box_px") or native_box_px(
+                    cand["bbox"], pf["native_width"], pf["native_height"], coord_space="norm1000"
+                )
+                inpaint_pool.append((pf, cand, box_px, list(native_box) if native_box else None))
     rng.shuffle(inpaint_pool)
-    for idx, (pf, cand, box_px) in enumerate(inpaint_pool[: neg_plan["erased_inpaint"]]):
+    for idx, (pf, cand, box_px, native_box) in enumerate(inpaint_pool[: neg_plan["erased_inpaint"]]):
         erased_img = inpaint_erased_box(pf["image"], box_px)
         e_sha, e_dhash = compute_image_hashes(erased_img)
         if is_eval_duplicate(e_sha, e_dhash, eval_sha256, eval_dhashes):
@@ -608,8 +675,10 @@ def harvest_frames(
             {
                 "id": f"neg_inpaint_{idx:06d}",
                 "image": rel_img,
-                "width": TARGET_WIDTH,
-                "height": TARGET_HEIGHT,
+                "width": pf["width"],
+                "height": pf["height"],
+                "native_width": pf["native_width"],
+                "native_height": pf["native_height"],
                 "process_name": pf["process_name"],
                 "window_title": pf["window_title"],
                 "instruction": cand["instruction"],
@@ -620,19 +689,27 @@ def harvest_frames(
                 "negative_type": "erased_inpaint",
                 "target": {"not_found": True},
                 "bbox": None,
+                "norm_box": None,
+                "box_px": native_box,
                 "image_sha256": e_sha,
                 "image_dhash": e_dhash,
             }
         )
 
     # Stage 3: 20% Modal/Overlay Occlusion
-    modal_pool: list[tuple[dict[str, Any], dict[str, Any], tuple[int, int, int, int]]] = []
+    modal_pool: list[tuple[dict[str, Any], dict[str, Any], tuple[int, int, int, int], list[int]]] = []
     for pf in processed_frames:
         for cand in pf["candidates"]:
-            box_px = bbox_to_pixel_box(cand["bbox"], TARGET_WIDTH, TARGET_HEIGHT)
-            modal_pool.append((pf, cand, box_px))
+            if preserve_native and cand.get("box_px"):
+                box_px = tuple(int(v) for v in cand["box_px"])
+            else:
+                box_px = bbox_to_pixel_box(cand["bbox"], pf["width"], pf["height"])
+            native_box = cand.get("box_px") or native_box_px(
+                cand["bbox"], pf["native_width"], pf["native_height"], coord_space="norm1000"
+            )
+            modal_pool.append((pf, cand, box_px, list(native_box) if native_box else None))
     rng.shuffle(modal_pool)
-    for idx, (pf, cand, box_px) in enumerate(modal_pool[: neg_plan["modal_occlusion"]]):
+    for idx, (pf, cand, box_px, native_box) in enumerate(modal_pool[: neg_plan["modal_occlusion"]]):
         occ_img = synthesize_modal_occlusion(pf["image"], box_px, rng=rng)
         m_sha, m_dhash = compute_image_hashes(occ_img)
         if is_eval_duplicate(m_sha, m_dhash, eval_sha256, eval_dhashes):
@@ -642,8 +719,10 @@ def harvest_frames(
             {
                 "id": f"neg_modal_{idx:06d}",
                 "image": rel_img,
-                "width": TARGET_WIDTH,
-                "height": TARGET_HEIGHT,
+                "width": pf["width"],
+                "height": pf["height"],
+                "native_width": pf["native_width"],
+                "native_height": pf["native_height"],
                 "process_name": pf["process_name"],
                 "window_title": pf["window_title"],
                 "instruction": cand["instruction"],
@@ -654,6 +733,8 @@ def harvest_frames(
                 "negative_type": "modal_occlusion",
                 "target": {"not_found": True},
                 "bbox": None,
+                "norm_box": None,
+                "box_px": native_box,
                 "image_sha256": m_sha,
                 "image_dhash": m_dhash,
             }
@@ -682,7 +763,11 @@ def harvest_frames(
         neg_breakdown[str(rec["negative_type"])] += 1
 
     manifest = {
-        "resolution": f"{TARGET_WIDTH}x{TARGET_HEIGHT}",
+        "resolution": "native" if preserve_native else f"{TARGET_WIDTH}x{TARGET_HEIGHT}",
+        "preserve_native": bool(preserve_native),
+        "native_resolutions": sorted(
+            {f"{pf['native_width']}x{pf['native_height']}" for pf in processed_frames}
+        ),
         "total_frames": len(processed_frames),
         "total_records": len(all_records),
         "train_records": len(train_records),
@@ -718,6 +803,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--neg-ratio", type=float, default=DEFAULT_NEG_RATIO)
     parser.add_argument("--max-inpaint-size", type=int, default=DEFAULT_MAX_INPAINT_SIZE)
     parser.add_argument("--image-format", choices=("png", "jpg"), default="png")
+    parser.add_argument(
+        "--preserve-native",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Save native-resolution images and native pixel boxes (default: False; metadata is always preserved).",
+    )
     parser.add_argument("--num-frames", type=int, default=10, help="Frames to capture in live --bridge-url mode.")
     parser.add_argument("--interval", type=float, default=1.0, help="Seconds between live bridge captures.")
     parser.add_argument("--seed", type=int, default=42)
@@ -741,6 +832,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_inpaint_size=args.max_inpaint_size,
         image_format=args.image_format,
         seed=args.seed,
+        preserve_native=args.preserve_native,
     )
     if args.zip:
         zip_path = create_zip_archive(args.output_dir)
