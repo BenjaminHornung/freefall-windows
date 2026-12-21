@@ -10,7 +10,7 @@ flowchart LR
     BRAIN["Brain<br/>freefall mcp / serve :8765<br/>tools, safety gate, EchoPath, micro-planner loop"]
     RCTX["RTX PRO 500 (CUDA0)<br/>:8771 Holo-3.1-0.8B v2 GRPO Q8_0<br/>ground-only (one-shot click grounding)"]
     ARC1["Intel Arc Pro 140T (Vulkan1)<br/>:8782 d1-2B Q8_0<br/>visual verifier (1024-tok image prefill)"]
-    ARC2["Intel Arc Pro 140T (Vulkan1)<br/>:8082 LFM3-1.7B Micro-Planner v4 Q6_K<br/>GBNF-constrained batch planner"]
+    ARC2["RTX PRO 500 (CUDA0) / Vulkan1 / CPU<br/>:8082 LFM3-1.7B Micro-Planner v5 Q4_K_M<br/>GBNF-constrained batch planner"]
     RUST["Rust Native Host<br/>freefall-client.exe<br/>DXGI capture + UIA/MSAA + per-word Windows OCR + WinEvent push"]
 
     AGENT <-->|"MCP stdio / 127.0.0.1 HTTP"| BRAIN
@@ -30,7 +30,7 @@ flowchart LR
 | `8770` | dexter-server WebSocket `/ws` | CPU bridge | Optional Dexter servo lane (legacy/auto pointer profile) | `FREEFALL_DEXTER_URL`, `-DexterWsPort` |
 | `8771` | dexter-server HTTP `/v1/health` | **RTX PRO 500** `CUDA0` | **Holo-3.1-0.8B v2 GRPO Q8_0**, ground-only lane (one-shot click grounding) | `FREEFALL_GROUND_URL`; `scripts/start-local-models.ps1 -DexterPort 8771` |
 | `8782` | `llama-server` `/v1/systemone`, `/health` | **Intel Arc Pro 140T** `Vulkan1` | **LiquidAI d1-2B Q8_0** (1024-token image prefill, `--mmproj`, `ctx-size 4096`) visual verifier + inline transition assert | `FREEFALL_VERIFIER_URL`; `-VerifierPort 8782` |
-| `8082` | `llama-server` `/v1/chat/completions`, `/health` | **Intel Arc Pro 140T** `Vulkan1` | **LFM3-1.7B Micro-Planner v4 Q6_K** with GBNF (`batch_grammar.gbnf`) constrained decoding | `FREEFALL_MICROPLANNER_URL`, `FREEFALL_MICROPLANNER_MIN_CONFIDENCE`; `-MicroPlannerPort 8082` |
+| `8082` | `llama-server` `/v1/chat/completions`, `/health` | **RTX PRO 500** `CUDA0` (or `Vulkan1` / `CPU`) | **LFM3-1.7B Micro-Planner v5 Q4_K_M** (or `Q6_K`) with GBNF (`batch_grammar.gbnf`) constrained decoding | `FREEFALL_MICROPLANNER_URL`, `FREEFALL_MICROPLANNER_MIN_CONFIDENCE`; `-MicroPlannerPort 8082`, `-MicroPlannerOnly`, `-MicroPlannerQuant Q4_K_M\|Q6_K`, `-MicroPlannerDevice auto\|cuda\|vulkan\|cpu` |
 | `9222` | CDP `/json/list` + WS | CPU / browser | Chrome / Edge / Lightpanda zero-dependency browser lane (cleartext CDP restricted to loopback) | `FREEFALL_CDP_URL` or `freefall_browser(op="launch")` |
 
 The RTX card is reserved for one-shot visual grounding; the Intel Arc Pro 140T iGPU hosts both the visual verifier and the text-only Micro-Planner so they never consume RTX VRAM. Brain defaults `ground_url` to `http://127.0.0.1:8771`; verifier and micro-planner stay disabled until their env URLs are set.
@@ -63,7 +63,7 @@ The RTX card is reserved for one-shot visual grounding; the Intel Arc Pro 140T i
 | Command | Purpose |
 |---|---|
 | `.\scripts\setup-windows.ps1 -RunTests` | Install/update Brain, Rust client, and environment on Windows. |
-| `.\scripts\start-local-models.ps1` | Start the split-GPU model stack: RTX `CUDA0` Holo v2 grounder (`:8771`), Arc `Vulkan1` d1-2B verifier (`:8782`), Arc `Vulkan1` Micro-Planner v4 (`:8082`). Prints `FREEFALL_GROUND_URL`, `FREEFALL_VERIFIER_URL`, `FREEFALL_MICROPLANNER_URL` once all three are healthy. |
+| `.\scripts\start-local-models.ps1` | Start the split-GPU model stack: RTX `CUDA0` Holo v2 grounder (`:8771`), Arc `Vulkan1` d1-2B verifier (`:8782`), and LFM3-1.7B Micro-Planner v5 Q4_K_M (`:8082`, CUDA0/Vulkan1/CPU). Add `-MicroPlannerOnly` on laptops without optional models. |
 | `.\scripts\start-local-models.ps1 -Action status` | Health-check all three local model endpoints. |
 | `.\scripts\start-local-models.ps1 -Action stop` | Stop processes recorded in the PID file (`C:\IFI_SourceCode\tmp\freefall-stack-logs\local-models.pids.json`). |
 | `.\scripts\test-all.ps1` | Run Brain, Dexter (CPU-forced via `CUDA_VISIBLE_DEVICES=-1`), and Rust workspace suites with a PASS/FAIL summary. |

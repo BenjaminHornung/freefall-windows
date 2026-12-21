@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-Start or stop the local split-GPU Freefall model stack on Windows:
-  - RTX PRO 500 (CUDA0): dexter-server (Holo-3.1 v2 GRPO Q8_0 grounder on :8771) + LFM3-1.7B Micro-Planner v4 (:8082)
+Start or stop the local Freefall model stack on Windows:
+  - RTX PRO 500 (CUDA0): dexter-server (Holo-3.1 v2 GRPO Q8_0 grounder on :8771) + LFM3-1.7B Micro-Planner v5 (:8082)
   - Intel Arc Pro 140T (Vulkan1): LiquidAI d1-2B verifier (:8782)
+Supports -MicroPlannerOnly and -MicroPlannerQuant Q4_K_M|Q6_K for portable low-VRAM laptops.
 #>
 [CmdletBinding()]
 param(
@@ -11,7 +12,13 @@ param(
     [int]$DexterWsPort = 8770,
     [int]$DexterPort = 8771,
     [int]$VerifierPort = 8782,
-    [int]$MicroPlannerPort = 8082
+    [int]$MicroPlannerPort = 8082,
+    [ValidateSet("Q4_K_M", "Q6_K")]
+    [string]$MicroPlannerQuant = "Q4_K_M",
+    [ValidateSet("auto", "cuda", "vulkan", "cpu")]
+    [string]$MicroPlannerDevice = "auto",
+    [string]$MicroPlannerModelPath = "",
+    [switch]$MicroPlannerOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +32,26 @@ $LlamaCuda = "C:\IFI_SourceCode\Utils\llama-cpp-cuda\llama-server.exe"
 $DexterExe = Join-Path $RepoRoot "dexter-server\server\.venv\Scripts\dexter-server.exe"
 $D1Model = "C:\IFI_SourceCode\models\d1-2b\d1-2B-Q8_0.gguf"
 $D1Mmproj = "C:\IFI_SourceCode\models\d1-2b\mmproj-d1-2B-F16.gguf"
-$MpModel = "C:\IFI_SourceCode\models\microplanner-v4\microplanner-v4-sft-Q6_K.gguf"
+
+function Resolve-MicroPlannerModel([string]$ExplicitPath, [string]$Quant) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        return $ExplicitPath
+    }
+    $candidates = @(
+        "C:\IFI_SourceCode\models\microplanner-v5\microplanner-v5-$Quant.gguf",
+        "C:\IFI_SourceCode\models\microplanner-v5\microplanner-v5-Q4_K_M.gguf",
+        "C:\IFI_SourceCode\models\microplanner-v5\microplanner-v5-Q6_K.gguf",
+        "C:\IFI_SourceCode\models\microplanner-v4\microplanner-v4-sft-Q6_K.gguf"
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) {
+            return $candidate
+        }
+    }
+    return $candidates[0]
+}
+
+$MpModel = Resolve-MicroPlannerModel -ExplicitPath $MicroPlannerModelPath -Quant $MicroPlannerQuant
 
 function Test-HttpHealth([string]$Url) {
     try {
@@ -63,38 +89,84 @@ if ($Action -eq "status") {
 }
 
 $pids = @{}
+$expectVerifier = $false
+$expectMicroPlanner = $false
+$expectDexter = $false
 
-if (-not (Test-HttpHealth "http://127.0.0.1:$VerifierPort/health")) {
-    $vArgs = @(
-        "-m", $D1Model,
-        "--mmproj", $D1Mmproj,
-        "--device", "Vulkan1",
-        "-ngl", "99",
-        "--parallel", "1",
-        "-fa", "on",
-        "--cache-ram", "512",
-        "--ctx-size", "4096",
-        "-b", "2048",
-        "-ub", "2048",
-        "--host", "127.0.0.1",
-        "--port", "$VerifierPort",
-        "--no-webui"
-    )
-    $p = Start-Process -FilePath $LlamaVulkan -ArgumentList $vArgs -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $LogDir "d1-verifier.out.log") `
-        -RedirectStandardError (Join-Path $LogDir "d1-verifier.err.log") -PassThru
-    $pids["d1_verifier"] = $p.Id
-    Write-Host "Started d1-2B Verifier on Vulkan1 :$VerifierPort (PID $($p.Id))"
-} else {
-    Write-Host "d1-2B Verifier already healthy on :$VerifierPort"
+if (-not $MicroPlannerOnly) {
+    if ((Test-Path $D1Model) -and (Test-Path $D1Mmproj) -and (Test-Path $LlamaVulkan)) {
+        $expectVerifier = $true
+        if (-not (Test-HttpHealth "http://127.0.0.1:$VerifierPort/health")) {
+            $vArgs = @(
+                "-m", $D1Model,
+                "--mmproj", $D1Mmproj,
+                "--device", "Vulkan1",
+                "-ngl", "99",
+                "--parallel", "1",
+                "-fa", "on",
+                "--cache-ram", "512",
+                "--ctx-size", "4096",
+                "-b", "2048",
+                "-ub", "2048",
+                "--host", "127.0.0.1",
+                "--port", "$VerifierPort",
+                "--no-webui"
+            )
+            $p = Start-Process -FilePath $LlamaVulkan -ArgumentList $vArgs -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $LogDir "d1-verifier.out.log") `
+                -RedirectStandardError (Join-Path $LogDir "d1-verifier.err.log") -PassThru
+            $pids["d1_verifier"] = $p.Id
+            Write-Host "Started d1-2B Verifier on Vulkan1 :$VerifierPort (PID $($p.Id))"
+        } else {
+            Write-Host "d1-2B Verifier already healthy on :$VerifierPort"
+        }
+    } else {
+        Write-Host "SKIP d1-2B Verifier: model or llama-cpp-vulkan binary not installed ($D1Model)"
+    }
 }
 
+if (-not (Test-Path $MpModel)) {
+    throw "Micro-Planner model not found at $MpModel"
+}
+$expectMicroPlanner = $true
 if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
-    $useCudaMp = Test-Path $LlamaCuda
-    $mpExe = if ($useCudaMp) { $LlamaCuda } else { $LlamaVulkan }
-    $mpArgs = @(
-        "-m", $MpModel,
-        "-ngl", "99",
+    $mpExe = $null
+    $mpDeviceLabel = ""
+    $extraDeviceArgs = @()
+    switch ($MicroPlannerDevice) {
+        "cuda" {
+            if (-not (Test-Path $LlamaCuda)) { throw "llama-cpp-cuda not found at $LlamaCuda" }
+            $mpExe = $LlamaCuda
+            $mpDeviceLabel = "CUDA0"
+            $extraDeviceArgs = @("-ngl", "99")
+        }
+        "vulkan" {
+            if (-not (Test-Path $LlamaVulkan)) { throw "llama-cpp-vulkan not found at $LlamaVulkan" }
+            $mpExe = $LlamaVulkan
+            $mpDeviceLabel = "Vulkan1"
+            $extraDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+        }
+        "cpu" {
+            $mpExe = if (Test-Path $LlamaCuda) { $LlamaCuda } elseif (Test-Path $LlamaVulkan) { $LlamaVulkan } else { $null }
+            if (-not $mpExe) { throw "No llama-server.exe found under C:\IFI_SourceCode\Utils" }
+            $mpDeviceLabel = "CPU"
+            $extraDeviceArgs = @("-ngl", "0")
+        }
+        default {
+            if (Test-Path $LlamaCuda) {
+                $mpExe = $LlamaCuda
+                $mpDeviceLabel = "CUDA0"
+                $extraDeviceArgs = @("-ngl", "99")
+            } elseif (Test-Path $LlamaVulkan) {
+                $mpExe = $LlamaVulkan
+                $mpDeviceLabel = "Vulkan1"
+                $extraDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+            } else {
+                throw "No llama-server.exe found under C:\IFI_SourceCode\Utils"
+            }
+        }
+    }
+    $mpArgs = @("-m", $MpModel) + $extraDeviceArgs + @(
         "--parallel", "1",
         "-fa", "on",
         "--cache-reuse", "128",
@@ -104,37 +176,41 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
         "--port", "$MicroPlannerPort",
         "--no-webui"
     )
-    if (-not $useCudaMp) {
-        $mpArgs = @("-m", $MpModel, "--device", "Vulkan1") + $mpArgs[2..($mpArgs.Length - 1)]
-    }
-    $mpDeviceLabel = if ($useCudaMp) { "CUDA0" } else { "Vulkan1" }
+    $mpLabel = Split-Path -Leaf $MpModel
     $p = Start-Process -FilePath $mpExe -ArgumentList $mpArgs -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $LogDir "microplanner-v4.out.log") `
-        -RedirectStandardError (Join-Path $LogDir "microplanner-v4.err.log") -PassThru
-    $pids["microplanner_v4"] = $p.Id
-    Write-Host "Started Micro-Planner v4 SFT on $mpDeviceLabel :$MicroPlannerPort (PID $($p.Id))"
+        -RedirectStandardOutput (Join-Path $LogDir "microplanner.out.log") `
+        -RedirectStandardError (Join-Path $LogDir "microplanner.err.log") -PassThru
+    $pids["microplanner"] = $p.Id
+    Write-Host "Started Micro-Planner ($mpLabel) on $mpDeviceLabel :$MicroPlannerPort (PID $($p.Id))"
 } else {
-    Write-Host "Micro-Planner v4 already healthy on :$MicroPlannerPort"
+    Write-Host "Micro-Planner already healthy on :$MicroPlannerPort"
 }
 
-if (-not (Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health")) {
-    $dArgs = @(
-        "serve",
-        "--host", "127.0.0.1",
-        "--port", "$DexterWsPort",
-        "--http-port", "$DexterPort",
-        "--lanes", "ground",
-        "--ground-model", "deixis-0.8b",
-        "--device", "cuda:0"
-    )
-    $p = Start-Process -FilePath $DexterExe -ArgumentList $dArgs `
-        -WorkingDirectory (Join-Path $RepoRoot "dexter-server\server") -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $LogDir "dexter-server.out.log") `
-        -RedirectStandardError (Join-Path $LogDir "dexter-server.err.log") -PassThru
-    $pids["dexter_server"] = $p.Id
-    Write-Host "Started dexter-server (Holo v2 GRPO Q8_0 on CUDA0) :$DexterPort (PID $($p.Id))"
-} else {
-    Write-Host "dexter-server already healthy on :$DexterPort"
+if (-not $MicroPlannerOnly) {
+    if (Test-Path $DexterExe) {
+        $expectDexter = $true
+        if (-not (Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health")) {
+            $dArgs = @(
+                "serve",
+                "--host", "127.0.0.1",
+                "--port", "$DexterWsPort",
+                "--http-port", "$DexterPort",
+                "--lanes", "ground",
+                "--ground-model", "deixis-0.8b",
+                "--device", "cuda:0"
+            )
+            $p = Start-Process -FilePath $DexterExe -ArgumentList $dArgs `
+                -WorkingDirectory (Join-Path $RepoRoot "dexter-server\server") -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $LogDir "dexter-server.out.log") `
+                -RedirectStandardError (Join-Path $LogDir "dexter-server.err.log") -PassThru
+            $pids["dexter_server"] = $p.Id
+            Write-Host "Started dexter-server (Holo v2 GRPO Q8_0 on CUDA0) :$DexterPort (PID $($p.Id))"
+        } else {
+            Write-Host "dexter-server already healthy on :$DexterPort"
+        }
+    } else {
+        Write-Host "SKIP dexter-server: binary not installed ($DexterExe)"
+    }
 }
 
 if ($pids.Count -gt 0) {
@@ -143,14 +219,14 @@ if ($pids.Count -gt 0) {
 
 $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Date) -lt $deadline) {
-    $okV = Test-HttpHealth "http://127.0.0.1:$VerifierPort/health"
-    $okM = Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health"
-    $okD = Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health"
+    $okV = (-not $expectVerifier) -or (Test-HttpHealth "http://127.0.0.1:$VerifierPort/health")
+    $okM = (-not $expectMicroPlanner) -or (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")
+    $okD = (-not $expectDexter) -or (Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health")
     if ($okV -and $okM -and $okD) {
-        Write-Host "ALL 3 LOCAL MODEL SERVERS HEALTHY!"
-        Write-Host "  FREEFALL_GROUND_URL=http://127.0.0.1:$DexterPort"
-        Write-Host "  FREEFALL_VERIFIER_URL=http://127.0.0.1:$VerifierPort"
-        Write-Host "  FREEFALL_MICROPLANNER_URL=http://127.0.0.1:$MicroPlannerPort"
+        Write-Host "LOCAL MODEL SERVERS HEALTHY!"
+        if ($expectDexter) { Write-Host "  FREEFALL_GROUND_URL=http://127.0.0.1:$DexterPort" }
+        if ($expectVerifier) { Write-Host "  FREEFALL_VERIFIER_URL=http://127.0.0.1:$VerifierPort" }
+        if ($expectMicroPlanner) { Write-Host "  FREEFALL_MICROPLANNER_URL=http://127.0.0.1:$MicroPlannerPort" }
         exit 0
     }
     Start-Sleep -Milliseconds 500
