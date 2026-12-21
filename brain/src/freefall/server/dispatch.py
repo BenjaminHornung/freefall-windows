@@ -1953,6 +1953,9 @@ class SessionBrain(Brain):
         timing.extra["cmd_id"] = s.cmd_id
         result = getattr(self.executor, "last_result", None)
         if result is not None and getattr(result, "command", None) is cmd:
+            # A session-initiated copy is trusted only after the client acks it.
+            if result.error is None and self.gate.note_command_executed(cmd, ok=True):
+                s._clipboard_known_safe = True
             for key in ("strategy", "reason_code", "hint", "verify_method"):
                 value = getattr(result, key, None)
                 if value:

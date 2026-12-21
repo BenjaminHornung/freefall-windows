@@ -68,6 +68,10 @@ SAFE_COMBOS = [
 ]
 CHECK_VERBS = {"click", "double", "drag", "type", "press"}
 APPROVAL_MODES = {"auto", "per-task", "per-action"}
+CONFIRM_DENIED_HINT = (
+    "hint: pass --approval-mode auto or FREEFALL_APPROVAL_MODE=auto "
+    "for headless Drive drag/hold/paste"
+)
 
 
 def normalize_approval_mode(value: str | None, *, default: str = "per-task") -> str:
@@ -158,6 +162,21 @@ class SafetyGate:
             k.removeprefix("right") if k.startswith("right") and k != "right" else k
             for k in cmd.args["keys"]
         }
+
+    @classmethod
+    def is_clipboard_copy(cls, cmd: Command) -> bool:
+        """True for a non-destructive copy combo (`press ctrl+c` / `cmd+c`)."""
+        if cmd.verb != "press":
+            return False
+        keys = cls._normalized_press_keys(cmd)
+        return {"cmd", "c"} <= keys or {"control", "c"} <= keys
+
+    def note_command_executed(self, cmd: Command, *, ok: bool) -> bool:
+        """Record a successfully executed copy so a following paste is trusted."""
+        if not ok or not self.is_clipboard_copy(cmd):
+            return False
+        self.clipboard_known_safe = True
+        return True
 
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb in {"type", "clipboard"} and DENY_TEXT.search(cmd.args["text"]):
@@ -295,7 +314,11 @@ class SafetyGate:
                     else:
                         v.action, v.reason = "allow", (v.reason + " (confirmed by user)").strip()
                 else:
-                    v.action, v.reason = "deny", (v.reason + " (not confirmed)").strip()
+                    v.action, v.reason = "deny", (
+                        v.reason + f" (not confirmed; {CONFIRM_DENIED_HINT})"
+                    ).strip()
+        if cmd.verb == "clipboard" and v.action == "deny":
+            self.clipboard_known_safe = False
         if v.action != "deny":
             if cmd.verb == "clipboard":
                 self.mark_clipboard_written(str(cmd.args.get("text") or ""))
@@ -307,6 +330,8 @@ class SafetyGate:
                     or {"cmd", "x"} <= keys
                     or {"control", "x"} <= keys
                 ):
+                    # Copy/cut replaces the clipboard; `note_command_executed`
+                    # re-trusts a copy only after the session confirms it ran.
                     self.clipboard_known_safe = False
             elif cmd.verb == "hold":
                 self.held.add(cmd.args["key"])
