@@ -3,9 +3,16 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use freefall_core::activity::ActivityGate;
 #[cfg(any(windows, test))]
-use freefall_core::safety::{is_our_injected_event, is_synthetic_hotkey_pulse};
+use freefall_core::safety::{is_our_injected_event, should_emit_keyboard_interrupt};
 use freefall_core::safety::InputInterrupt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+static INTERRUPT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn interrupt_generation() -> u64 {
+    INTERRUPT_GENERATION.load(Ordering::SeqCst)
+}
 
 static HOOK_SENDER: OnceLock<std::sync::Mutex<Option<UnboundedSender<InputInterrupt>>>> =
     OnceLock::new();
@@ -100,6 +107,7 @@ fn emit_interrupt(ev: InputInterrupt) {
             }
         }
     }
+    INTERRUPT_GENERATION.fetch_add(1, Ordering::SeqCst);
     if let Some(lock) = HOOK_SENDER.get() {
         if let Ok(guard) = lock.lock() {
             if let Some(tx) = guard.as_ref() {
@@ -113,7 +121,6 @@ fn emit_interrupt(ev: InputInterrupt) {
 fn hook_thread_main(tid_tx: std::sync::mpsc::SyncSender<u32>) {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
@@ -123,18 +130,15 @@ fn hook_thread_main(tid_tx: std::sync::mpsc::SyncSender<u32>) {
     unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam.0 != 0 {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            if !is_our_injected_event(kb.dwExtraInfo)
-                && !is_synthetic_hotkey_pulse(kb.vkCode, kb.scanCode, kb.flags.0)
-            {
-                let msg = wparam.0 as u32;
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                    if kb.vkCode == VK_ESCAPE.0 as u32 {
-                        emit_interrupt(InputInterrupt::Escape);
-                    } else {
-                        emit_interrupt(InputInterrupt::UserInput {
-                            kind: "keyboard".into(),
-                        });
-                    }
+            let msg = wparam.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if let Some(interrupt) = should_emit_keyboard_interrupt(
+                    kb.vkCode,
+                    kb.scanCode,
+                    kb.flags.0,
+                    kb.dwExtraInfo,
+                ) {
+                    emit_interrupt(interrupt);
                 }
             }
         }

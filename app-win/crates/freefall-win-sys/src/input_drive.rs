@@ -115,6 +115,29 @@ pub(crate) fn drag_step_count_px(dx_px: f64, dy_px: f64) -> i32 {
     ((dist / 8.0).ceil() as i32).clamp(6, 48)
 }
 
+/// Expand a polyline into evenly spaced pixel samples. Every segment uses the
+/// adaptive drag step count (minimum 6, maximum 48) and ends exactly on its
+/// endpoint, so consecutive segments join without gaps.
+pub(crate) fn interpolate_stroke_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let Some(&first) = points.first() else {
+        return Vec::new();
+    };
+    let mut out = vec![first];
+    for pair in points.windows(2) {
+        let from = pair[0];
+        let to = pair[1];
+        let dx = i64::from(to.0) - i64::from(from.0);
+        let dy = i64::from(to.1) - i64::from(from.1);
+        let steps = i64::from(drag_step_count_px(dx as f64, dy as f64));
+        for step in 1..=steps {
+            let x = i64::from(from.0) + (dx * step) / steps;
+            let y = i64::from(from.1) + (dy * step) / steps;
+            out.push((x as i32, y as i32));
+        }
+    }
+    out
+}
+
 /// Pure release-plan builder for a drag that failed after its left-button
 /// down transition. The left button is always included so cleanup is not
 /// skipped even if the down transition was never recorded in the ledger.
@@ -138,7 +161,8 @@ fn confirm_release_on_success(
 pub fn win_vk_for_key(name: &str) -> Option<(u16, bool)> {
     let ext = matches!(
         name,
-        "forwarddelete"
+        "delete"
+            | "forwarddelete"
             | "home"
             | "end"
             | "pageup"
@@ -203,9 +227,9 @@ pub fn win_vk_for_key(name: &str) -> Option<(u16, bool)> {
         "return" => 0x0D,
         "tab" => 0x09,
         "space" => 0x20,
-        "delete" => 0x08,
+        "backspace" => 0x08,
         "escape" => 0x1B,
-        "forwarddelete" => 0x2E,
+        "delete" | "forwarddelete" => 0x2E,
         "home" => 0x24,
         "end" => 0x23,
         "pageup" => 0x21,
@@ -369,6 +393,18 @@ impl WinDriveActuator {
             seq.push(Self::mouse_event(0, 0, 0, up));
         }
         Self::dispatch_inputs(&seq)
+    }
+
+    #[cfg(windows)]
+    fn release_aborted_left_button() -> Result<()> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTUP;
+        let cleanup_buttons = with_held_ledger(|ledger| drag_abort_release_plan(ledger).1);
+        if !cleanup_buttons.contains(&MouseButton::Left) {
+            return Ok(());
+        }
+        Self::dispatch_inputs(&[Self::mouse_event(0, 0, 0, MOUSEEVENTF_LEFTUP)])?;
+        with_held_ledger(|ledger| ledger.mark_mouse_up(MouseButton::Left));
+        Ok(())
     }
 
     fn release_held_inputs(&mut self) -> Result<()> {
@@ -608,21 +644,64 @@ impl InputActuator for WinDriveActuator {
                         Ok(())
                     })();
                     if let Err(err) = drag_result {
-                        let cleanup_buttons =
-                            with_held_ledger(|ledger| drag_abort_release_plan(ledger).1);
-                        if cleanup_buttons.contains(&MouseButton::Left)
-                            && Self::dispatch_inputs(&[Self::mouse_event(
-                                0,
-                                0,
-                                0,
-                                MOUSEEVENTF_LEFTUP,
-                            )])
-                            .is_ok()
-                        {
-                            with_held_ledger(|ledger| {
-                                ledger.mark_mouse_up(MouseButton::Left);
-                            });
+                        let _ = Self::release_aborted_left_button();
+                        return Err(err);
+                    }
+                    with_held_ledger(|ledger| ledger.mark_mouse_up(MouseButton::Left));
+                }
+                ParsedCommand::Stroke { points } => {
+                    if points.len() < 2 {
+                        return Err(anyhow!("stroke needs at least 2 points"));
+                    }
+                    let start_generation = crate::hooks::interrupt_generation();
+                    let physical_points: Vec<(i32, i32)> = points
+                        .iter()
+                        .map(|&(x, y)| mapping.to_physical_px(x as f64, y as f64))
+                        .collect();
+                    let (start_x, start_y) = physical_points[0];
+                    let (a1, b1) = to_sendinput_abs(start_x, start_y, desktop);
+                    Self::dispatch_inputs(&[Self::mouse_event(a1, b1, 0, abs_flags)])?;
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    if crate::hooks::interrupt_generation() != start_generation {
+                        return Err(anyhow!("stroke interrupted by user input"));
+                    }
+                    Self::dispatch_inputs(&[Self::mouse_event(
+                        a1,
+                        b1,
+                        0,
+                        abs_flags | MOUSEEVENTF_LEFTDOWN,
+                    )])?;
+                    with_held_ledger(|ledger| ledger.mark_mouse_down(MouseButton::Left));
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    let interpolated = interpolate_stroke_points(&physical_points);
+                    let stroke_result = (|| -> Result<()> {
+                        for &(px, py) in interpolated.iter().skip(1) {
+                            if crate::hooks::interrupt_generation() != start_generation {
+                                return Err(anyhow!("stroke interrupted by user input"));
+                            }
+                            let (ax, ay) = to_sendinput_abs(px, py, desktop);
+                            Self::dispatch_inputs(&[Self::mouse_event(ax, ay, 0, abs_flags)])?;
+                            std::thread::sleep(std::time::Duration::from_millis(2));
                         }
+                        let (end_x, end_y) = physical_points
+                            .last()
+                            .copied()
+                            .unwrap_or((start_x, start_y));
+                        let (end_ax, end_ay) = to_sendinput_abs(end_x, end_y, desktop);
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        if crate::hooks::interrupt_generation() != start_generation {
+                            return Err(anyhow!("stroke interrupted by user input"));
+                        }
+                        Self::dispatch_inputs(&[Self::mouse_event(
+                            end_ax,
+                            end_ay,
+                            0,
+                            abs_flags | MOUSEEVENTF_LEFTUP,
+                        )])?;
+                        Ok(())
+                    })();
+                    if let Err(err) = stroke_result {
+                        let _ = Self::release_aborted_left_button();
                         return Err(err);
                     }
                     with_held_ledger(|ledger| ledger.mark_mouse_up(MouseButton::Left));
@@ -781,6 +860,7 @@ impl InputActuator for WinDriveActuator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freefall_core::commands::parse_command_line;
 
     #[test]
     fn maps_common_keys_and_extended_flags() {
@@ -789,6 +869,75 @@ mod tests {
         assert_eq!(win_vk_for_key("control"), Some((0xA2, false)));
         assert_eq!(win_vk_for_key("rightcontrol"), Some((0xA3, true)));
         assert!(win_vk_for_key("nonexistent").is_none());
+    }
+
+    #[test]
+    fn maps_delete_and_backspace_to_windows_virtual_keys() {
+        assert_eq!(win_vk_for_key("delete"), Some((0x2E, true)));
+        assert_eq!(win_vk_for_key("forwarddelete"), Some((0x2E, true)));
+        assert_eq!(win_vk_for_key("backspace"), Some((0x08, false)));
+
+        for (line, expected_key, expected_vk) in [
+            ("press delete", "delete", (0x2E, true)),
+            ("press del", "delete", (0x2E, true)),
+            ("press forwarddelete", "delete", (0x2E, true)),
+            ("press entf", "delete", (0x2E, true)),
+            ("press backspace", "backspace", (0x08, false)),
+            ("press bksp", "backspace", (0x08, false)),
+        ] {
+            let ParsedCommand::Press { keys } =
+                parse_command_line(line).unwrap_or_else(|err| panic!("{line}: {err}"))
+            else {
+                panic!("expected press for {line}");
+            };
+            assert_eq!(keys, vec![expected_key.to_string()], "{line}");
+            assert_eq!(win_vk_for_key(&keys[0]), Some(expected_vk), "{line}");
+        }
+    }
+
+    #[test]
+    fn interpolate_stroke_points_is_smooth_and_preserves_endpoints() {
+        assert!(interpolate_stroke_points(&[]).is_empty());
+        assert_eq!(interpolate_stroke_points(&[(7, 9)]), vec![(7, 9)]);
+
+        let polyline = interpolate_stroke_points(&[(0, 0), (40, 0), (40, 30)]);
+        assert_eq!(polyline.first(), Some(&(0, 0)));
+        assert_eq!(polyline.last(), Some(&(40, 30)));
+        assert_eq!(
+            polyline.iter().filter(|&&point| point == (40, 0)).count(),
+            1,
+            "shared corner must be emitted exactly once"
+        );
+        assert!(polyline.windows(2).all(|pair| {
+            let dx = (pair[1].0 - pair[0].0).abs();
+            let dy = (pair[1].1 - pair[0].1).abs();
+            dx.max(dy) <= 8
+        }));
+
+        let capped = interpolate_stroke_points(&[(0, 0), (1200, 0)]);
+        assert_eq!(
+            capped.len(),
+            49,
+            "long segments cap at 48 interpolation steps"
+        );
+        assert_eq!(capped.first(), Some(&(0, 0)));
+        assert_eq!(capped.last(), Some(&(1200, 0)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sendinput_events_always_carry_our_tag() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE;
+
+        let mouse = WinDriveActuator::mouse_event(10, 20, 0, MOUSEEVENTF_MOVE);
+        let key = WinDriveActuator::key_vk_event(0x1B, false, false);
+        let unicode = WinDriveActuator::key_unicode_pair(0x41);
+        unsafe {
+            assert_eq!(mouse.Anonymous.mi.dwExtraInfo, OUR_TAG);
+            assert_eq!(key.Anonymous.ki.dwExtraInfo, OUR_TAG);
+            assert_eq!(unicode[0].Anonymous.ki.dwExtraInfo, OUR_TAG);
+            assert_eq!(unicode[1].Anonymous.ki.dwExtraInfo, OUR_TAG);
+        }
     }
 
     #[test]

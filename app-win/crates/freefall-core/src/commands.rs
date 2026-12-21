@@ -28,6 +28,7 @@ pub enum ParsedCommand {
     Click { x: i32, y: i32, button: MouseButton, count: u8 },
     Double { x: i32, y: i32 },
     Drag { x1: i32, y1: i32, x2: i32, y2: i32 },
+    Stroke { points: Vec<(i32, i32)> },
     Scroll { x: i32, y: i32, dx: i32, dy: i32 },
     TypeText { text: String },
     Press { keys: Vec<String> },
@@ -66,8 +67,8 @@ pub fn normalize_key_name(raw: &str) -> Option<String> {
         "⇧" => "shift",
         "enter" | "ret" | "↩" => "return",
         "esc" => "escape",
-        "backspace" | "bksp" => "delete",
-        "del" => "forwarddelete",
+        "backspace" | "bksp" => "backspace",
+        "del" | "delete" | "forwarddelete" | "entf" => "delete",
         "pgup" | "page_up" => "pageup",
         "pgdn" | "page_down" => "pagedown",
         "arrowleft" => "left",
@@ -399,6 +400,29 @@ pub fn parse_command_line(line: &str) -> Result<ParsedCommand, CommandParseError
                 y2: parse_i32_token(toks[3])?,
             })
         }
+        "stroke" => {
+            let toks = split_args(rest);
+            if toks.len() % 2 != 0 {
+                return Err(CommandParseError::Invalid(
+                    "stroke needs an even number of coordinates (x y pairs)".into(),
+                ));
+            }
+            if toks.len() < 4 {
+                return Err(CommandParseError::Invalid(
+                    "stroke needs at least 2 points (x1 y1 x2 y2 ...)".into(),
+                ));
+            }
+            if toks.len() > 128 {
+                return Err(CommandParseError::Invalid(
+                    "stroke supports at most 64 points".into(),
+                ));
+            }
+            let mut points = Vec::with_capacity(toks.len() / 2);
+            for pair in toks.chunks_exact(2) {
+                points.push((parse_i32_token(pair[0])?, parse_i32_token(pair[1])?));
+            }
+            Ok(ParsedCommand::Stroke { points })
+        }
         "scroll" => {
             let toks = split_args(rest);
             if toks.len() < 4 {
@@ -641,6 +665,69 @@ mod tests {
                 ms: 1500
             }
         );
+    }
+
+    #[test]
+    fn maps_delete_and_backspace_to_windows_semantics() {
+        assert_eq!(
+            parse_command_line("press delete").unwrap(),
+            ParsedCommand::Press {
+                keys: vec!["delete".into()]
+            }
+        );
+        assert_eq!(
+            parse_command_line("press del").unwrap(),
+            ParsedCommand::Press {
+                keys: vec!["delete".into()]
+            }
+        );
+        assert_eq!(
+            parse_command_line("press forwarddelete").unwrap(),
+            ParsedCommand::Press {
+                keys: vec!["delete".into()]
+            }
+        );
+        assert_eq!(
+            parse_command_line("press entf").unwrap(),
+            ParsedCommand::Press {
+                keys: vec!["delete".into()]
+            }
+        );
+        assert_eq!(
+            parse_command_line("press backspace").unwrap(),
+            ParsedCommand::Press {
+                keys: vec!["backspace".into()]
+            }
+        );
+        assert_eq!(
+            parse_command_line("press bksp").unwrap(),
+            ParsedCommand::Press {
+                keys: vec!["backspace".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn parses_stroke_polyline_and_rejects_invalid_point_counts() {
+        assert_eq!(
+            parse_command_line("stroke 10 20 30 40 50 60").unwrap(),
+            ParsedCommand::Stroke {
+                points: vec![(10, 20), (30, 40), (50, 60)]
+            }
+        );
+        let max_points: Vec<String> = (0..64).map(|i| format!("{} {}", i, i * 2)).collect();
+        assert_eq!(
+            parse_command_line(&format!("stroke {}", max_points.join(" "))).unwrap(),
+            ParsedCommand::Stroke {
+                points: (0..64).map(|i| (i, i * 2)).collect()
+            }
+        );
+        assert_invalid("stroke");
+        assert_invalid("stroke 1 2");
+        assert_invalid("stroke 1 2 3");
+        assert_invalid("stroke 1 2 3 4 5");
+        let too_many: Vec<String> = (0..65).map(|i| format!("{} {}", i, i)).collect();
+        assert_invalid(&format!("stroke {}", too_many.join(" ")));
     }
 
     fn assert_invalid(line: &str) {

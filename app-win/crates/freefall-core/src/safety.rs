@@ -32,6 +32,29 @@ pub fn is_synthetic_hotkey_pulse(vk: u32, scan_code: u32, flags: u32) -> bool {
     (flags & LLKHF_INJECTED) != 0 && scan_code == 0 && (0x7C..=0x87).contains(&vk)
 }
 
+const VK_ESCAPE: u32 = 0x1B;
+
+/// Decides whether a low-level keyboard hook event should produce an interrupt.
+/// Our own SendInput events (tagged with OUR_TAG) and synthetic macro hotkey
+/// pulses must never interrupt active drive input.
+pub fn should_emit_keyboard_interrupt(
+    vk: u32,
+    scan_code: u32,
+    flags: u32,
+    extra_info: usize,
+) -> Option<InputInterrupt> {
+    if is_our_injected_event(extra_info) || is_synthetic_hotkey_pulse(vk, scan_code, flags) {
+        return None;
+    }
+    if vk == VK_ESCAPE {
+        Some(InputInterrupt::Escape)
+    } else {
+        Some(InputInterrupt::UserInput {
+            kind: "keyboard".into(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HeldTracker {
     keys: BTreeSet<String>,
@@ -124,5 +147,27 @@ mod tests {
         assert_eq!(keys, vec!["shift".to_string()]);
         assert_eq!(btns, vec![MouseButton::Left]);
         assert!(held.snapshot().is_empty());
+    }
+
+    #[test]
+    fn keyboard_interrupt_filter_ignores_our_injected_escape() {
+        assert_eq!(
+            should_emit_keyboard_interrupt(0x1B, 0x01, 0, 0),
+            Some(InputInterrupt::Escape)
+        );
+        assert_eq!(
+            should_emit_keyboard_interrupt(0x1B, 0x01, 0, OUR_TAG),
+            None
+        );
+        assert_eq!(
+            should_emit_keyboard_interrupt(0x41, 0x1E, 0, 0),
+            Some(InputInterrupt::UserInput {
+                kind: "keyboard".into()
+            })
+        );
+        assert_eq!(
+            should_emit_keyboard_interrupt(0x41, 0x1E, 0, OUR_TAG),
+            None
+        );
     }
 }

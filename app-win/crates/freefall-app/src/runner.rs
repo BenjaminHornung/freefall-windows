@@ -909,6 +909,13 @@ fn pointer_feedback_for_command(
             cursor: Some(physical_point(mapping, *x2, *y2)),
             click: Some(physical_point(mapping, *x1, *y1)),
         },
+        ParsedCommand::Stroke { points } => match (points.first(), points.last()) {
+            (Some(&(x1, y1)), Some(&(x2, y2))) => PointerFeedback {
+                cursor: Some(physical_point(mapping, x2, y2)),
+                click: Some(physical_point(mapping, x1, y1)),
+            },
+            _ => PointerFeedback::default(),
+        },
         _ => PointerFeedback::default(),
     }
 }
