@@ -52,6 +52,14 @@ _RIGHT = re.compile(r"\b(?:right[-\s]?click|right[-\s]?klick|rechtsklick(?:en)?)
 LOCAL_RADIUS_PX = 48
 LOCAL_MAD_THRESHOLD = 3.5
 _LOCAL_SAMPLE_LONG_EDGE = 48
+MAX_ZOOM_REFINEMENT_PX = 96.0
+ZOOM_REFINE_MIN_CONF = 0.70
+
+_SMALL_VISUAL_TARGET_RE = re.compile(
+    r"swatch|color|colour|farbe|farbfeld|icon|symbol|checkbox|radio|slider|"
+    r"handle|pixel|dot|tiny|small|klein|eck|corner|palette|pinsel|brush",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -319,6 +327,80 @@ def parse_direct_llama_ground_reply(
     }
 
 
+def _geometric_mean_probability(logprobs: list[float]) -> float:
+    mean_logprob = sum(logprobs) / len(logprobs)
+    if mean_logprob >= 0.0:
+        return 0.99
+    probability = math.exp(mean_logprob)
+    return max(0.01, min(0.99, probability))
+
+
+def confidence_from_chat_logprobs(choice: dict) -> float | None:
+    """Return geometric-mean token confidence from a chat-completion choice.
+
+    Coordinate/digit tokens carry the confidence of the predicted JSON
+    coordinates. When the reply has no digit tokens, all finite content token
+    logprobs are used instead. Missing or empty logprobs return ``None`` so
+    callers can keep their legacy fallback confidence.
+    """
+    if not isinstance(choice, dict):
+        return None
+    logprobs_obj = choice.get("logprobs")
+    if not isinstance(logprobs_obj, dict):
+        return None
+    content = logprobs_obj.get("content")
+    if not isinstance(content, list) or not content:
+        return None
+    digit_logprobs: list[float] = []
+    all_logprobs: list[float] = []
+    for entry in content:
+        if not isinstance(entry, dict):
+            continue
+        token = entry.get("token")
+        logprob = entry.get("logprob")
+        if (
+            isinstance(logprob, bool)
+            or not isinstance(logprob, (int, float))
+            or not math.isfinite(logprob)
+        ):
+            continue
+        value = float(logprob)
+        all_logprobs.append(value)
+        if isinstance(token, str) and any("0" <= ch <= "9" for ch in token):
+            digit_logprobs.append(value)
+    selected = digit_logprobs or all_logprobs
+    if not selected:
+        return None
+    return _geometric_mean_probability(selected)
+
+
+def classify_direct_pace_decision(
+    confidence: float,
+    instruction: str,
+    *,
+    has_logprobs: bool,
+    zoom_below: float = 0.85,
+    refuse_below: float = 0.25,
+    width: int = 0,
+    height: int = 0,
+) -> str:
+    """Classify a direct llama-server grounding into PACE accept/zoom/refuse.
+
+    Low token-probability confidence zooms for a second, crop-local pass when
+    logprobs are available. Small visual controls on a large image always zoom
+    so tiny swatches/icons are re-localized on the 50% crop. Omitted/unknown
+    dimensions are treated as large for direct helper calls.
+    """
+    if confidence < refuse_below:
+        return "refuse"
+    if has_logprobs and confidence < zoom_below:
+        return "zoom"
+    large_image = (width <= 0 and height <= 0) or max(width, height) >= 800
+    if large_image and _SMALL_VISUAL_TARGET_RE.search(str(instruction or "")):
+        return "zoom"
+    return "accept"
+
+
 def _coord(body: dict, name: str, limit: int) -> int | None:
     value = body.get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -550,6 +632,8 @@ class GroundPointer:
             ],
             "temperature": 0.0,
             "max_tokens": 48,
+            "logprobs": True,
+            "top_logprobs": 1,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         try:
@@ -575,8 +659,10 @@ class GroundPointer:
             return None, _failure_result("error", "parse_error")
         choices = data.get("choices") if isinstance(data, dict) else None
         content = ""
+        choice = None
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message")
+            choice = choices[0]
+            msg = choice.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("content"), str):
                 content = msg["content"]
         parsed = parse_direct_llama_ground_reply(
@@ -584,6 +670,24 @@ class GroundPointer:
         )
         if parsed is None:
             return None, _failure_result("error", "parse_error")
+        if parsed.get("found") is not True:
+            return parsed, None
+        logprob_confidence = (
+            confidence_from_chat_logprobs(choice) if choice is not None else None
+        )
+        confidence = (
+            logprob_confidence
+            if logprob_confidence is not None
+            else float(parsed.get("confidence", 0.90))
+        )
+        parsed["confidence"] = confidence
+        parsed["pace_decision"] = classify_direct_pace_decision(
+            confidence,
+            instruction,
+            has_logprobs=logprob_confidence is not None,
+            width=width,
+            height=height,
+        )
         return parsed, None
 
     async def _post_ground(
@@ -822,11 +926,20 @@ class GroundPointer:
             ):
                 return _failure_result("error", "cascade_disagreement")
             rx, ry = crop_to_full(dx_crop, dy_crop, crop_box)
-            if math.hypot(rx - x, ry - y) > DEFAULT_AGREE_PX:
+            shift_px = math.hypot(rx - x, ry - y)
+            if shift_px <= DEFAULT_AGREE_PX:
+                x, y = rx, ry
+                confidence = max(confidence, detail_conf)
+                cascade_stage = "stage1_zoom"
+            elif (
+                shift_px <= MAX_ZOOM_REFINEMENT_PX
+                and detail_conf >= max(self.min_confidence, ZOOM_REFINE_MIN_CONF)
+            ):
+                x, y = rx, ry
+                confidence = detail_conf
+                cascade_stage = "stage1_zoom_refined"
+            else:
                 return _failure_result("error", "cascade_disagreement")
-            x, y = rx, ry
-            confidence = max(confidence, detail_conf)
-            cascade_stage = "stage1_zoom"
             if trace is not None:
                 trace.note(cascade_stage=cascade_stage, cascade_probes=cascade_probes)
 
