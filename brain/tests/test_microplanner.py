@@ -116,6 +116,47 @@ def test_validate_explicit_escalate_cloud_passes_through() -> None:
     )
 
 
+def test_validate_done_proposal_and_rejects_contradictory_or_unsure_done() -> None:
+    done = validate_microplanner_output(
+        json.dumps({"action": "done", "lines": [], "reason": "goal_reached"}),
+        a11y_tree=SAMPLE_TREE,
+    )
+    assert done == MicroPlanResult(action="done", lines=[], confidence=0.0, reason="goal_reached")
+
+    # "Done" while still proposing a click must not end the loop as completed.
+    contradictory = validate_microplanner_output(
+        json.dumps({"action": "done", "lines": ["click ui#e12"], "reason": "goal_reached"}),
+        a11y_tree=SAMPLE_TREE,
+    )
+    assert (contradictory.action, contradictory.reason) == ("escalate_cloud", "parse_error")
+
+    unsure = validate_microplanner_output(
+        json.dumps({"action": "done", "lines": [], "confidence": 0.3, "reason": "maybe"}),
+        a11y_tree=SAMPLE_TREE,
+    )
+    assert (unsure.action, unsure.reason) == ("escalate_cloud", "low_confidence")
+
+
+def test_client_plan_min_confidence_override_applies_to_one_call_only() -> None:
+    async def _run() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            content = json.dumps({"action": "batch", "lines": ["click ui#e12"], "confidence": 0.6})
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = MicroPlannerClient("http://127.0.0.1:8783", client=http)
+            request = dict(
+                active_window="Notepad", ui_epoch=1, a11y_tree=SAMPLE_TREE, task_goal="Save"
+            )
+            relaxed = await client.plan(**request, min_confidence=0.5)
+            default = await client.plan(**request)
+
+        assert (relaxed.action, relaxed.lines) == ("batch", ["click ui#e12"])
+        assert (default.action, default.reason) == ("escalate_cloud", "low_confidence")
+
+    asyncio.run(_run())
+
+
 def test_client_plan_sends_grammar_and_handles_fallback_and_errors() -> None:
     async def _run() -> None:
         seen_chat_payloads: list[dict] = []
@@ -160,7 +201,7 @@ def test_client_plan_sends_grammar_and_handles_fallback_and_errors() -> None:
 
         assert len(seen_chat_payloads) == 1
         sent = seen_chat_payloads[0]
-        assert "root ::= ws (batch-obj | escalate-obj) ws" in sent["grammar"]
+        assert "root ::= ws (batch-obj | escalate-obj | done-obj) ws" in sent["grammar"]
         assert sent["temperature"] == 0.0
         assert sent["max_tokens"] == 160
         assert sent["chat_template_kwargs"] == {"enable_thinking": False}
