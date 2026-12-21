@@ -23,8 +23,9 @@ use freefall_core::protocol::{
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
-    AxProvider, AxSnapshot, BackgroundActuator, CaptureTick, Capturer, CredentialStore,
-    InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, RawFrame, WindowSummary,
+    AxActOutcome, AxProvider, AxSnapshot, BackgroundActuator, CaptureTick, Capturer,
+    CredentialStore, InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, RawFrame,
+    WindowSummary,
 };
 use freefall_win_sys::capture::{downscale_4ch_max_edge, encode_jpeg_append, WinCapturer};
 #[cfg(windows)]
@@ -1570,6 +1571,8 @@ async fn query_ax_cached_async(
 ) -> Result<(AxSnapshot, u64, u64)> {
     run_uia_blocking(actuator, move |bg| {
         let cached = bg.query_cached(Some(target_app.as_str()), max_age_ms, fresh)?;
+        let state_id = cached.state_id.clone();
+        let root_hwnd = cached.root_hwnd;
         let mut windows: Vec<[i32; 4]> = Vec::new();
         if let Some(target_rect) = cached.target_rect {
             if target_rect[2] > 0 && target_rect[3] > 0 {
@@ -1599,6 +1602,8 @@ async fn query_ax_cached_async(
                 windows,
                 frame,
                 elements: cached.elements,
+                state_id,
+                root_hwnd,
             },
             cached.age_ms,
             cached.seq,
@@ -1621,9 +1626,10 @@ async fn act_element_async(
     id: String,
     action: String,
     value: Option<String>,
-) -> Result<()> {
+    state_id: Option<String>,
+) -> Result<AxActOutcome> {
     run_uia_blocking(actuator, move |bg| {
-        bg.act_element(&id, &action, value.as_deref())
+        bg.act_element_with_state(&id, &action, value.as_deref(), state_id.as_deref())
     })
     .await
 }
@@ -2992,16 +2998,20 @@ pub async fn run_client_session_with_drive_options(
                                                                             el_id,
                                                                             "set_value".to_string(),
                                                                             Some(t),
+                                                                            None,
                                                                         )
                                                                         .await
+                                                                        .map(|_| ())
                                                                     } else {
                                                                         act_element_async(
                                                                             &bg_act,
                                                                             el_id,
                                                                             "invoke".to_string(),
                                                                             None,
+                                                                            None,
                                                                         )
                                                                         .await
+                                                                        .map(|_| ())
                                                                     }
                                                                 } else if let Some(target_app) =
                                                                     config.target_app.as_deref()
@@ -3225,6 +3235,8 @@ pub async fn run_client_session_with_drive_options(
                                         windows: Vec::new(),
                                         frame: None,
                                         elements: Vec::new(),
+                                        state_id: None,
+                                        root_hwnd: None,
                                     },
                                     0,
                                     0,
@@ -3281,16 +3293,39 @@ pub async fn run_client_session_with_drive_options(
                                     elements: wire_elements,
                                     age_ms: Some(age_ms),
                                     seq: Some(seq),
+                                    state_id: snap.state_id,
+                                    root_hwnd: snap.root_hwnd,
                                 })
                                 .await?;
                         }
-                        BrainEvent::AxAct { req_id, id, action, value } => {
+                        BrainEvent::AxAct {
+                            req_id,
+                            id,
+                            action,
+                            value,
+                            state_id,
+                        } => {
                             let t0 = Instant::now();
                             // Element ids come from the last UIA query cache, which is keyed by
                             // the resolved foreground HWND when no target_app is configured.
-                            let res = act_element_async(&bg_act, id.clone(), action, value).await;
+                            let res =
+                                act_element_async(&bg_act, id.clone(), action, value, state_id)
+                                    .await;
                             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            if res.is_ok() {
+                            let (ok, error, readback, stale_state) = match res {
+                                Ok(outcome) => (
+                                    true,
+                                    String::new(),
+                                    outcome.readback,
+                                    outcome.stale_state.then_some(true),
+                                ),
+                                Err(err) => {
+                                    let message = err.to_string();
+                                    let stale = message.starts_with("stale_state:");
+                                    (false, message, None, stale.then_some(true))
+                                }
+                            };
+                            if ok {
                                 if let Some(target) = last_ax_targets.get(&id) {
                                     let point = target.center();
                                     let _ = ui_tx.send(UiBridgeEvent::GhostCursor {
@@ -3315,9 +3350,11 @@ pub async fn run_client_session_with_drive_options(
                             handle
                                 .send_ax_act_result(AxActResultData {
                                     req_id,
-                                    ok: res.is_ok(),
-                                    error: res.err().map(|e| e.to_string()).unwrap_or_default(),
+                                    ok,
+                                    error,
                                     elapsed_ms,
+                                    readback,
+                                    stale_state,
                                 })
                                 .await?;
                         }

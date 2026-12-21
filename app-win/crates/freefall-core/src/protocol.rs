@@ -131,6 +131,10 @@ pub struct AxResultData {
     pub age_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_hwnd: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,6 +143,10 @@ pub struct AxActResultData {
     pub ok: bool,
     pub error: String,
     pub elapsed_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_state: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,6 +267,8 @@ pub enum BrainEvent {
         id: String,
         action: String,
         value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_id: Option<String>,
     },
     OcrQuery {
         query_id: String,
@@ -382,6 +392,7 @@ impl BrainEvent {
                 id: d.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
                 action: d.get("action").and_then(Value::as_str).unwrap_or("invoke").to_string(),
                 value: d.get("value").and_then(Value::as_str).map(ToString::to_string),
+                state_id: d.get("state_id").and_then(Value::as_str).map(ToString::to_string),
             },
             "ocr.query" => Self::OcrQuery {
                 query_id: d.get("query_id").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -709,6 +720,8 @@ mod tests {
         assert_eq!(legacy.frame, None);
         assert_eq!(legacy.age_ms, None);
         assert_eq!(legacy.seq, None);
+        assert_eq!(legacy.state_id, None);
+        assert_eq!(legacy.root_hwnd, None);
         assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_json);
 
         let result = AxResultData {
@@ -732,12 +745,125 @@ mod tests {
             }],
             age_ms: Some(42),
             seq: Some(7),
+            state_id: Some("st_7_100_g2".to_string()),
+            root_hwnd: Some(0x100),
         };
         let encoded = serde_json::to_value(&result).unwrap();
         assert_eq!(encoded["age_ms"], json!(42));
         assert_eq!(encoded["seq"], json!(7));
+        assert_eq!(encoded["state_id"], json!("st_7_100_g2"));
+        assert_eq!(encoded["root_hwnd"], json!(0x100));
         let decoded: AxResultData = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn parses_and_roundtrips_ax_act_optional_state_id_and_result_fields() {
+        let make_envelope = |data: Value| Envelope {
+            kind: "ax.act".to_string(),
+            id: "evt_ax_act".to_string(),
+            session: Some("s_abc".to_string()),
+            ts: 5.0,
+            data,
+        };
+
+        match BrainEvent::from_envelope(&make_envelope(json!({
+            "req_id": "act_legacy",
+            "id": "e1",
+            "action": "invoke"
+        })))
+        .unwrap()
+        {
+            BrainEvent::AxAct {
+                req_id,
+                id,
+                action,
+                value,
+                state_id,
+            } => {
+                assert_eq!(req_id, "act_legacy");
+                assert_eq!(id, "e1");
+                assert_eq!(action, "invoke");
+                assert_eq!(value, None);
+                assert_eq!(state_id, None);
+            }
+            other => panic!("expected AxAct variant, got {other:?}"),
+        }
+
+        match BrainEvent::from_envelope(&make_envelope(json!({
+            "req_id": "act_bound",
+            "id": "e2",
+            "action": "set_value",
+            "value": "hello",
+            "state_id": "st_9_100_g2"
+        })))
+        .unwrap()
+        {
+            BrainEvent::AxAct {
+                req_id,
+                id,
+                action,
+                value,
+                state_id,
+            } => {
+                assert_eq!(req_id, "act_bound");
+                assert_eq!(id, "e2");
+                assert_eq!(action, "set_value");
+                assert_eq!(value.as_deref(), Some("hello"));
+                assert_eq!(state_id.as_deref(), Some("st_9_100_g2"));
+            }
+            other => panic!("expected AxAct variant, got {other:?}"),
+        }
+
+        let bound = BrainEvent::AxAct {
+            req_id: "act_roundtrip".to_string(),
+            id: "e3".to_string(),
+            action: "toggle".to_string(),
+            value: None,
+            state_id: Some("st_10_200_g3".to_string()),
+        };
+        let encoded = serde_json::to_value(&bound).unwrap();
+        assert_eq!(encoded["AxAct"]["state_id"], json!("st_10_200_g3"));
+        let decoded: BrainEvent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, bound);
+
+        let legacy = BrainEvent::AxAct {
+            req_id: "act_legacy_roundtrip".to_string(),
+            id: "e4".to_string(),
+            action: "invoke".to_string(),
+            value: None,
+            state_id: None,
+        };
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded["AxAct"].get("state_id").is_none());
+        let decoded: BrainEvent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, legacy);
+
+        let legacy_result_json = json!({
+            "req_id": "act_legacy",
+            "ok": true,
+            "error": "",
+            "elapsed_ms": 1.5
+        });
+        let legacy_result: AxActResultData =
+            serde_json::from_value(legacy_result_json.clone()).unwrap();
+        assert_eq!(legacy_result.readback, None);
+        assert_eq!(legacy_result.stale_state, None);
+        assert_eq!(serde_json::to_value(&legacy_result).unwrap(), legacy_result_json);
+
+        let result_with_metadata = AxActResultData {
+            req_id: "act_bound".to_string(),
+            ok: false,
+            error: "stale_state: look not found or expired".to_string(),
+            elapsed_ms: 0.25,
+            readback: Some("checked".to_string()),
+            stale_state: Some(true),
+        };
+        let encoded = serde_json::to_value(&result_with_metadata).unwrap();
+        assert_eq!(encoded["readback"], json!("checked"));
+        assert_eq!(encoded["stale_state"], json!(true));
+        let decoded: AxActResultData = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, result_with_metadata);
     }
 
     #[test]

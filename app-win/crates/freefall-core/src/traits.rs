@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 use crate::commands::ParsedCommand;
 use crate::mapping::{DisplayMapping, VirtualDesktopBounds};
@@ -53,11 +54,21 @@ pub struct WindowSummary {
     pub rect: [i32; 4],
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AxSnapshot {
     pub windows: Vec<[i32; 4]>,
     pub frame: Option<[i32; 2]>,
     pub elements: Vec<AxElement>,
+    #[serde(default)]
+    pub state_id: Option<String>,
+    #[serde(default)]
+    pub root_hwnd: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AxActOutcome {
+    pub readback: Option<String>,
+    pub stale_state: bool,
 }
 
 pub trait Capturer: Send + Sync {
@@ -96,6 +107,16 @@ pub trait AxProvider: Send + Sync {
     fn query(&self, target_app: Option<&str>) -> Result<AxSnapshot>;
     fn act_element(&self, _id: &str, _action: &str, _value: Option<&str>) -> Result<()> {
         anyhow::bail!("act_element not supported on this AxProvider")
+    }
+    fn act_element_with_state(
+        &self,
+        id: &str,
+        action: &str,
+        value: Option<&str>,
+        _expected_state_id: Option<&str>,
+    ) -> Result<AxActOutcome> {
+        self.act_element(id, action, value)
+            .map(|()| AxActOutcome::default())
     }
 }
 

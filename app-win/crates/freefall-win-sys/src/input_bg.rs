@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use freefall_core::commands::MouseButton;
 use freefall_core::commands::ParsedCommand;
 use freefall_core::mapping::DisplayMapping;
 use freefall_core::protocol::AxElement;
-use freefall_core::traits::{AxProvider, AxSnapshot, BackgroundActuator};
+use freefall_core::traits::{AxActOutcome, AxProvider, AxSnapshot, BackgroundActuator};
 
 #[cfg(windows)]
 use crate::input_drive::win_vk_for_key;
@@ -27,11 +27,128 @@ pub struct CachedUiaSnapshot {
     pub target_rect: Option<[i32; 4]>,
     pub elements: Vec<AxElement>,
     pub from_cache: bool,
+    pub state_id: Option<String>,
+    pub root_hwnd: Option<u64>,
 }
 
 const BACKGROUND_REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
 const FIND_CACHE_MAX_AGE_MS: u64 = 2_000;
 const FOREGROUND_TARGET_KEY: &str = "__foreground__";
+pub const MAX_RETAINED_LOOKS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedLook<T> {
+    pub state_id: String,
+    pub seq: u64,
+    pub root_hwnd: usize,
+    pub root_gen: u64,
+    pub elements: T,
+}
+
+/// Immutable ring of the most recent native UIA/MSAA looks. A look is only
+/// addressable by its exact `state_id`; the oldest look is evicted FIFO once
+/// the ring reaches `MAX_RETAINED_LOOKS`.
+#[derive(Debug, Clone)]
+pub struct RetainedLookRing<T> {
+    looks: VecDeque<RetainedLook<T>>,
+}
+
+impl<T> RetainedLookRing<T> {
+    pub fn new() -> Self {
+        Self {
+            looks: VecDeque::with_capacity(MAX_RETAINED_LOOKS),
+        }
+    }
+
+    pub fn push(&mut self, look: RetainedLook<T>) {
+        if self.looks.len() >= MAX_RETAINED_LOOKS {
+            self.looks.pop_front();
+        }
+        self.looks.push_back(look);
+    }
+
+    pub fn get(&self, state_id: &str) -> Option<&RetainedLook<T>> {
+        self.looks.iter().rev().find(|look| look.state_id == state_id)
+    }
+
+    pub fn latest(&self) -> Option<&RetainedLook<T>> {
+        self.looks.back()
+    }
+
+    pub fn resolve(&self, state_id: Option<&str>) -> Option<&RetainedLook<T>> {
+        match state_id {
+            Some(state_id) => self.get(state_id),
+            None => self.latest(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.looks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.looks.is_empty()
+    }
+}
+
+impl<T> Default for RetainedLookRing<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn format_state_id(seq: u64, root_hwnd: usize, root_gen: u64) -> String {
+    format!("st_{seq}_{root_hwnd:x}_g{root_gen}")
+}
+
+/// Password controls fail closed: an unreadable `IsPassword` is treated as protected.
+pub fn resolve_is_password_fail_closed<E>(res: Result<bool, E>) -> bool {
+    res.unwrap_or(true)
+}
+
+pub fn validate_range_value(target: f64, min: f64, max: f64) -> Result<f64> {
+    if !target.is_finite() || !min.is_finite() || !max.is_finite() {
+        anyhow::bail!("range_non_finite: target={target} min={min} max={max}");
+    }
+    if min > max {
+        anyhow::bail!("range_bounds_invalid: minimum {min} exceeds maximum {max}");
+    }
+    if target < min || target > max {
+        anyhow::bail!("range_value_out_of_bounds: {target} is outside [{min}, {max}]");
+    }
+    Ok(target)
+}
+
+pub fn compute_range_step(
+    current: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    direction: i8,
+) -> Result<f64> {
+    if !current.is_finite() || !min.is_finite() || !max.is_finite() || !step.is_finite() {
+        anyhow::bail!(
+            "range_step_non_finite: current={current} min={min} max={max} step={step}"
+        );
+    }
+    if step <= 0.0 {
+        anyhow::bail!("range_step_invalid: step must be positive, got {step}");
+    }
+    let target = match direction {
+        1 => current + step,
+        -1 => current - step,
+        other => anyhow::bail!("range_direction_invalid: direction must be 1 or -1, got {other}"),
+    };
+    validate_range_value(target, min, max)
+}
+
+fn format_range_value(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        value.to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct UiaCacheKey {
@@ -47,11 +164,14 @@ struct UiaCacheEntry {
     elements: Vec<AxElement>,
     dirty: bool,
     last_refresh_trigger: Option<Instant>,
+    state_id: Option<String>,
+    root_hwnd: Option<u64>,
 }
 
 #[derive(Debug, Default)]
 struct UiaCacheState {
     next_seq: u64,
+    invalidation_generation: u64,
     entries: HashMap<UiaCacheKey, UiaCacheEntry>,
     refresh_triggers: HashMap<Option<String>, Instant>,
     last_query_target: Option<Option<String>>,
@@ -84,17 +204,34 @@ struct FreshQueryReply {
     seq: u64,
 }
 
+#[cfg(any(not(windows), test))]
 fn store_fresh_snapshot(
     cache: &Mutex<UiaCacheState>,
     target_app: Option<&str>,
     hwnd: isize,
     snapshot: &AxSnapshot,
 ) -> u64 {
+    let seq = reserve_cache_seq(cache);
+    store_fresh_snapshot_with_seq(cache, target_app, hwnd, seq, snapshot);
+    seq
+}
+
+fn reserve_cache_seq(cache: &Mutex<UiaCacheState>) -> u64 {
+    let mut state = lock_cache(cache);
+    state.next_seq = state.next_seq.saturating_add(1);
+    state.next_seq
+}
+
+fn store_fresh_snapshot_with_seq(
+    cache: &Mutex<UiaCacheState>,
+    target_app: Option<&str>,
+    hwnd: isize,
+    seq: u64,
+    snapshot: &AxSnapshot,
+) {
     let normalized = normalize_target_app(target_app);
     let captured_at = Instant::now();
     let mut state = lock_cache(cache);
-    state.next_seq = state.next_seq.saturating_add(1);
-    let seq = state.next_seq;
     let key = UiaCacheKey {
         target_app: normalized.clone(),
         hwnd,
@@ -121,10 +258,11 @@ fn store_fresh_snapshot(
             elements: snapshot.elements.clone(),
             dirty: false,
             last_refresh_trigger,
+            state_id: snapshot.state_id.clone(),
+            root_hwnd: snapshot.root_hwnd,
         },
     );
     state.last_query_target = Some(normalized);
-    seq
 }
 
 #[cfg(windows)]
@@ -657,7 +795,8 @@ enum ComJob {
         id: String,
         action: String,
         value: Option<String>,
-        reply: SyncSender<Result<()>>,
+        expected_state_id: Option<String>,
+        reply: SyncSender<Result<Option<String>>>,
     },
 }
 
@@ -744,17 +883,22 @@ impl WinBackgroundActuator {
             }
         }
         let (snapshot, seq) = self.query_fresh_snapshot(target_app)?;
+        let state_id = snapshot.state_id.clone();
+        let root_hwnd = snapshot.root_hwnd;
         Ok(CachedUiaSnapshot {
             seq,
             age_ms: 0,
             target_rect: snapshot.windows.first().copied(),
             elements: snapshot.elements,
             from_cache: false,
+            state_id,
+            root_hwnd,
         })
     }
 
     pub fn invalidate_cache(&self) {
         let mut cache = lock_cache(&self.cache);
+        cache.invalidation_generation = cache.invalidation_generation.saturating_add(1);
         for entry in cache.entries.values_mut() {
             entry.dirty = true;
         }
@@ -898,6 +1042,8 @@ fn lookup_cached_snapshot(
         target_rect: entry.target_rect,
         elements: entry.elements.clone(),
         from_cache: true,
+        state_id: entry.state_id.clone(),
+        root_hwnd: entry.root_hwnd,
     })
 }
 
@@ -908,6 +1054,17 @@ impl AxProvider for WinBackgroundActuator {
     }
 
     fn act_element(&self, id: &str, action: &str, value: Option<&str>) -> Result<()> {
+        self.act_element_with_state(id, action, value, None)
+            .map(|_| ())
+    }
+
+    fn act_element_with_state(
+        &self,
+        id: &str,
+        action: &str,
+        value: Option<&str>,
+        expected_state_id: Option<&str>,
+    ) -> Result<AxActOutcome> {
         if !self.active() {
             return Err(anyhow!("UIA paused while no active unlocked session"));
         }
@@ -917,18 +1074,25 @@ impl AxProvider for WinBackgroundActuator {
                 id: id.to_string(),
                 action: action.to_string(),
                 value: value.map(ToString::to_string),
+                expected_state_id: expected_state_id.map(ToString::to_string),
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("UIA COM worker stopped"))?;
         let result = reply_rx
             .recv()
             .map_err(|_| anyhow!("UIA COM worker dropped reply"))?;
-        if result.is_ok() {
-            let refresh_target = self.last_query_target().unwrap_or(None);
-            self.invalidate_cache();
-            self.trigger_background_refresh(refresh_target);
+        match result {
+            Ok(readback) => {
+                let refresh_target = self.last_query_target().unwrap_or(None);
+                self.invalidate_cache();
+                self.trigger_background_refresh(refresh_target);
+                Ok(AxActOutcome {
+                    readback,
+                    stale_state: false,
+                })
+            }
+            Err(err) => Err(err),
         }
-        result
     }
 }
 
@@ -1059,7 +1223,10 @@ mod win_uia {
         UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
         UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
         UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_TreeItemControlTypeId,
-        UIA_ValuePatternId, UIA_ValueValuePropertyId,
+        UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+        UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueMaximumPropertyId,
+        UIA_RangeValueMinimumPropertyId, UIA_RangeValueSmallChangePropertyId,
+        UIA_RangeValueValuePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ChildWindowFromPointEx, EnumChildWindows, GetClassNameW, GetWindow, GetWindowRect,
@@ -1078,6 +1245,8 @@ mod win_uia {
     const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
     const STATE_SYSTEM_PROTECTED: u32 = 0x2000_0000;
     const MAX_ELEMENTS: usize = 768;
+    const PROTECTED_PASSWORD_MUTATION_ERROR: &str =
+        "protected_password_element: refusing value mutation on password control";
 
     #[derive(Clone)]
     enum CachedTarget {
@@ -1085,11 +1254,13 @@ mod win_uia {
         Msaa { acc: IAccessible, child_id: i32 },
     }
 
+    #[derive(Clone)]
     struct CachedEl {
         target: CachedTarget,
         screen_rect: [i32; 4],
         control_type: i32,
         has_focus: bool,
+        is_password: bool,
     }
 
     struct WorkerState {
@@ -1099,6 +1270,10 @@ mod win_uia {
         cached_target_rect: [i32; 4],
         elements: HashMap<String, CachedEl>,
         element_order: Vec<String>,
+        looks: RetainedLookRing<HashMap<String, CachedEl>>,
+        root_gen: u64,
+        observed_invalidation_gen: u64,
+        resolved_root_hwnd: isize,
         woken_hwnds: HashSet<isize>,
         cache_req: Option<IUIAutomationCacheRequest>,
         interactive_cond: Option<IUIAutomationCondition>,
@@ -1121,10 +1296,36 @@ mod win_uia {
                 cached_target_rect: [0; 4],
                 elements: HashMap::new(),
                 element_order: Vec::new(),
+                looks: RetainedLookRing::new(),
+                root_gen: 0,
+                observed_invalidation_gen: 0,
+                resolved_root_hwnd: 0,
                 woken_hwnds: HashSet::new(),
                 cache_req,
                 interactive_cond,
             }
+        }
+
+        unsafe fn sync_root_generation(
+            &mut self,
+            cache: &Mutex<UiaCacheState>,
+            root_hwnd: isize,
+        ) -> u64 {
+            let invalidations = lock_cache(cache).invalidation_generation;
+            if invalidations != self.observed_invalidation_gen {
+                self.observed_invalidation_gen = invalidations;
+                self.root_gen = self.root_gen.saturating_add(1);
+            }
+            if root_hwnd != self.resolved_root_hwnd {
+                self.resolved_root_hwnd = root_hwnd;
+                self.root_gen = self.root_gen.saturating_add(1);
+            } else if root_hwnd != 0 {
+                let hwnd = HWND(root_hwnd as *mut core::ffi::c_void);
+                if !IsWindow(hwnd).as_bool() {
+                    self.root_gen = self.root_gen.saturating_add(1);
+                }
+            }
+            self.root_gen
         }
 
         unsafe fn resolve_hwnd(&mut self, target_app: Option<&str>) -> Option<(HWND, [i32; 4])> {
@@ -1199,6 +1400,12 @@ mod win_uia {
             UIA_ControlTypePropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_ValueValuePropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
+            UIA_RangeValueValuePropertyId,
+            UIA_RangeValueIsReadOnlyPropertyId,
+            UIA_RangeValueMinimumPropertyId,
+            UIA_RangeValueMaximumPropertyId,
+            UIA_RangeValueSmallChangePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_IsPasswordPropertyId,
@@ -1328,79 +1535,212 @@ mod win_uia {
         }
     }
 
+    fn is_value_mutating_action(action: &str) -> bool {
+        matches!(
+            action.to_ascii_lowercase().as_str(),
+            "set_value" | "set_text" | "type" | "increment" | "decrement"
+        )
+    }
+
+    fn should_propagate_act_error(message: &str) -> bool {
+        message.starts_with("protected_password_element:")
+            || message.starts_with("stale_state:")
+            || message.starts_with("value_read_only:")
+            || message.starts_with("range_")
+    }
+
+    unsafe fn ensure_not_password_element(el: &IUIAutomationElement) -> Result<()> {
+        let is_password =
+            resolve_is_password_fail_closed(el.CurrentIsPassword().map(|b| b.as_bool()));
+        if is_password {
+            anyhow::bail!("{PROTECTED_PASSWORD_MUTATION_ERROR}");
+        }
+        Ok(())
+    }
+
+    unsafe fn ensure_value_pattern_writable(vp: &IUIAutomationValuePattern) -> Result<()> {
+        let read_only = vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true);
+        if read_only {
+            anyhow::bail!("value_read_only: ValuePattern reports read-only");
+        }
+        Ok(())
+    }
+
+    unsafe fn ensure_range_pattern_writable(rp: &IUIAutomationRangeValuePattern) -> Result<()> {
+        let read_only = rp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true);
+        if read_only {
+            anyhow::bail!("value_read_only: RangeValuePattern reports read-only");
+        }
+        Ok(())
+    }
+
+    unsafe fn value_pattern_readback(vp: &IUIAutomationValuePattern) -> Option<String> {
+        vp.CurrentValue().ok().map(|value| value.to_string())
+    }
+
+    unsafe fn range_value_readback(rp: &IUIAutomationRangeValuePattern) -> Option<String> {
+        rp.CurrentValue()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(format_range_value)
+    }
+
+    unsafe fn toggle_readback(tp: &IUIAutomationTogglePattern) -> Option<String> {
+        let state = tp.CurrentToggleState().ok()?;
+        if state == ToggleState_On {
+            Some("checked".to_string())
+        } else if state == ToggleState_Off {
+            Some("unchecked".to_string())
+        } else if state == ToggleState_Indeterminate {
+            Some("indeterminate".to_string())
+        } else {
+            None
+        }
+    }
+
+    unsafe fn expand_collapse_readback(
+        ep: &IUIAutomationExpandCollapsePattern,
+    ) -> Option<String> {
+        let state = ep.CurrentExpandCollapseState().ok()?;
+        if state == ExpandCollapseState_Expanded {
+            Some("expanded".to_string())
+        } else if state == ExpandCollapseState_Collapsed {
+            Some("collapsed".to_string())
+        } else if state == ExpandCollapseState_PartiallyExpanded {
+            Some("partially_expanded".to_string())
+        } else {
+            None
+        }
+    }
+
     unsafe fn try_invoke_element(
         el: &IUIAutomationElement,
         action: &str,
         value: Option<&str>,
-    ) -> Result<()> {
-        match action.to_ascii_lowercase().as_str() {
-            "set_value" | "type" => {
+    ) -> Result<Option<String>> {
+        let normalized = action.to_ascii_lowercase();
+        if is_value_mutating_action(&normalized) {
+            ensure_not_password_element(el)?;
+        }
+        match normalized.as_str() {
+            "set_value" | "set_text" | "type" => {
                 let txt = value.unwrap_or("");
-                if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                if let Ok(vp) =
+                    el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                {
+                    ensure_value_pattern_writable(&vp)?;
                     vp.SetValue(&BSTR::from(txt))?;
-                    return Ok(());
+                    return Ok(value_pattern_readback(&vp));
                 }
-                if let Ok(rp) = el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) {
-                    if let Ok(v) = txt.trim().parse::<f64>() {
-                        rp.SetValue(v)?;
-                        return Ok(());
-                    }
+                if let Ok(rp) = el
+                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                {
+                    let parsed = txt
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| anyhow!("range_value_invalid: {txt:?} is not a number"))?;
+                    ensure_range_pattern_writable(&rp)?;
+                    let min = rp.CurrentMinimum()?;
+                    let max = rp.CurrentMaximum()?;
+                    let target = validate_range_value(parsed, min, max)?;
+                    rp.SetValue(target)?;
+                    return Ok(range_value_readback(&rp));
                 }
                 anyhow::bail!("element does not expose ValuePattern")
             }
+            "increment" | "decrement" => {
+                let rp = el
+                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    .map_err(|_| {
+                        anyhow!(
+                            "range_value_unavailable: element does not expose RangeValuePattern"
+                        )
+                    })?;
+                ensure_range_pattern_writable(&rp)?;
+                let current = rp.CurrentValue()?;
+                let min = rp.CurrentMinimum()?;
+                let max = rp.CurrentMaximum()?;
+                let step = rp.CurrentSmallChange()?;
+                let direction = if normalized == "increment" { 1 } else { -1 };
+                let target = compute_range_step(current, min, max, step, direction)?;
+                rp.SetValue(target)?;
+                Ok(range_value_readback(&rp))
+            }
             "toggle" => {
-                let tp = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)?;
+                let tp =
+                    el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)?;
                 tp.Toggle()?;
-                Ok(())
+                Ok(toggle_readback(&tp))
             }
             "expand" => {
-                let ep = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)?;
+                let ep = el
+                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                        UIA_ExpandCollapsePatternId,
+                    )?;
                 ep.Expand()?;
-                Ok(())
+                Ok(expand_collapse_readback(&ep))
             }
             "collapse" => {
-                let ep = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)?;
+                let ep = el
+                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                        UIA_ExpandCollapsePatternId,
+                    )?;
                 ep.Collapse()?;
-                Ok(())
+                Ok(expand_collapse_readback(&ep))
             }
             "select" => {
-                let sp = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?;
+                let sp = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )?;
                 sp.Select()?;
-                Ok(())
+                let selected = sp
+                    .CurrentIsSelected()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                Ok(selected.then(|| "selected".to_string()))
             }
             "scroll" => {
-                let sp = el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)?;
+                let sp =
+                    el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)?;
                 match value.unwrap_or("down").to_ascii_lowercase().as_str() {
                     "up" => sp.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeDecrement)?,
                     "left" => sp.Scroll(ScrollAmount_LargeDecrement, ScrollAmount_NoAmount)?,
                     "right" => sp.Scroll(ScrollAmount_LargeIncrement, ScrollAmount_NoAmount)?,
                     _ => sp.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement)?,
                 }
-                Ok(())
+                Ok(None)
             }
             "focus" => {
                 el.SetFocus()?;
-                Ok(())
+                Ok(None)
             }
             _ => {
-                if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                if let Ok(inv) =
+                    el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
                     if invoke_pattern_nonblocking(inv, Duration::from_millis(650)).is_ok() {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
-                if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                ) {
                     if sp.Select().is_ok() {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
-                if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                if let Ok(tp) =
+                    el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
                     if tp.Toggle().is_ok() {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
-                if let Ok(ep) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                if let Ok(ep) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                ) {
                     if ep.Expand().is_ok() {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
                 anyhow::bail!("no invokable UIA pattern on element")
@@ -1441,6 +1781,7 @@ mod win_uia {
     struct UiaQueryResult {
         snapshot: AxSnapshot,
         hwnd: isize,
+        seq: u64,
     }
 
     unsafe fn hwnd_class_name(hwnd: HWND) -> String {
@@ -1578,9 +1919,9 @@ mod win_uia {
                 continue;
             }
             let is_password = if used_cache {
-                el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false)
+                resolve_is_password_fail_closed(el.CachedIsPassword().map(|b| b.as_bool()))
             } else {
-                el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false)
+                resolve_is_password_fail_closed(el.CurrentIsPassword().map(|b| b.as_bool()))
             };
             let rect_r = if used_cache {
                 el.CachedBoundingRectangle().unwrap_or_default()
@@ -1651,12 +1992,32 @@ mod win_uia {
                 {
                     patterns.push("invoke".into());
                 }
-                if !is_password
-                    && el
-                        .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .is_ok()
-                {
-                    patterns.push("value".into());
+                if !is_password {
+                    if let Ok(vp) =
+                        el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    {
+                        if let Ok(read_only) = vp.CachedIsReadOnly() {
+                            if !read_only.as_bool() {
+                                patterns.push("value".into());
+                            }
+                        }
+                    }
+                    if let Ok(rp) = el.GetCachedPatternAs::<IUIAutomationRangeValuePattern>(
+                        UIA_RangeValuePatternId,
+                    ) {
+                        if let Ok(read_only) = rp.CachedIsReadOnly() {
+                            if !read_only.as_bool() {
+                                patterns.push("range_value".into());
+                            }
+                        }
+                        if value.is_empty() {
+                            if let Ok(range_value) = rp.CachedValue() {
+                                if range_value.is_finite() {
+                                    value = format_range_value(range_value);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Ok(tp) =
                     el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
@@ -1730,6 +2091,7 @@ mod win_uia {
                     screen_rect: [rect_r.left, rect_r.top, w, h],
                     control_type: ctype_id,
                     has_focus,
+                    is_password,
                 },
             );
             state.element_order.push(id.clone());
@@ -1844,7 +2206,7 @@ mod win_uia {
                 let mut patterns = vec!["invoke".to_string()];
                 if matches!(role_id, 56 | 58 | 62) {
                     patterns.push("expand".into());
-                } else if role_id == 42 {
+                } else if role_id == 42 && !is_password {
                     patterns.push("value".into());
                 } else if matches!(role_id, 44 | 45) {
                     patterns.push("toggle".into());
@@ -1878,6 +2240,7 @@ mod win_uia {
                             0
                         },
                         has_focus,
+                        is_password,
                     },
                 );
                 state.element_order.push(id.clone());
@@ -1985,20 +2348,51 @@ mod win_uia {
         );
     }
 
+    unsafe fn finish_uia_query(
+        state: &mut WorkerState,
+        cache: &Mutex<UiaCacheState>,
+        hwnd: isize,
+        mut snapshot: AxSnapshot,
+    ) -> UiaQueryResult {
+        let root_gen = state.sync_root_generation(cache, hwnd);
+        let seq = reserve_cache_seq(cache);
+        let root_hwnd = hwnd.max(0) as usize;
+        let state_id = format_state_id(seq, root_hwnd, root_gen);
+        snapshot.state_id = Some(state_id.clone());
+        snapshot.root_hwnd = (hwnd != 0).then_some(hwnd as u64);
+        state.looks.push(RetainedLook {
+            state_id,
+            seq,
+            root_hwnd,
+            root_gen,
+            elements: state.elements.clone(),
+        });
+        UiaQueryResult {
+            snapshot,
+            hwnd,
+            seq,
+        }
+    }
+
     unsafe fn run_uia_query(
         uia: &IUIAutomation,
         state: &mut WorkerState,
+        cache: &Mutex<UiaCacheState>,
         target_app: Option<&str>,
     ) -> Result<UiaQueryResult> {
         let Some((mut hwnd, mut rect)) = state.resolve_hwnd(target_app) else {
-            return Ok(UiaQueryResult {
-                snapshot: AxSnapshot {
-                    windows: Vec::new(),
-                    frame: None,
-                    elements: Vec::new(),
-                },
-                hwnd: 0,
-            });
+            state.cached_target_hwnd = 0;
+            state.cached_target_rect = [0; 4];
+            state.elements.clear();
+            state.element_order.clear();
+            let empty = AxSnapshot {
+                windows: Vec::new(),
+                frame: None,
+                elements: Vec::new(),
+                state_id: None,
+                root_hwnd: None,
+            };
+            return Ok(finish_uia_query(state, cache, 0, empty));
         };
         wake_accessibility(state, hwnd);
 
@@ -2146,43 +2540,82 @@ mod win_uia {
             );
         }
 
-        Ok(UiaQueryResult {
-            snapshot: AxSnapshot {
-                windows: vec![rect],
-                frame: Some([rect[2].max(1), rect[3].max(1)]),
-                elements,
-            },
-            hwnd: hwnd.0 as isize,
-        })
+        let snapshot = AxSnapshot {
+            windows: vec![rect],
+            frame: Some([rect[2].max(1), rect[3].max(1)]),
+            elements,
+            state_id: None,
+            root_hwnd: None,
+        };
+        Ok(finish_uia_query(state, cache, hwnd.0 as isize, snapshot))
     }
 
     unsafe fn run_act_element(
         state: &mut WorkerState,
+        cache: &Mutex<UiaCacheState>,
         id: &str,
         action: &str,
         value: Option<&str>,
-    ) -> Result<()> {
-        let Some(cached) = state.elements.get(id) else {
-            return Err(anyhow!("unknown cached UIA element {id:?}; refresh freefall_ui(op='tree')"));
+        expected_state_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let current_root = state.resolved_root_hwnd;
+        state.sync_root_generation(cache, current_root);
+        let (target, cached_is_password, rect, look_root_hwnd) = {
+            let look = match expected_state_id {
+                Some(state_id) => {
+                    let Some(look) = state.looks.get(state_id) else {
+                        anyhow::bail!("stale_state: look not found or expired");
+                    };
+                    if look.root_gen != state.root_gen || look.root_hwnd == 0 {
+                        anyhow::bail!("stale_state: root window changed or closed");
+                    }
+                    let hwnd = HWND(look.root_hwnd as *mut core::ffi::c_void);
+                    if !IsWindow(hwnd).as_bool() {
+                        anyhow::bail!("stale_state: root window changed or closed");
+                    }
+                    look
+                }
+                None => {
+                    let Some(look) = state.looks.latest() else {
+                        anyhow::bail!(
+                            "unknown cached UIA element {id:?}; refresh freefall_ui(op='tree')"
+                        );
+                    };
+                    look
+                }
+            };
+            let Some(cached) = look.elements.get(id) else {
+                anyhow::bail!("unknown cached UIA element {id:?}; refresh freefall_ui(op='tree')");
+            };
+            (
+                cached.target.clone(),
+                cached.is_password,
+                cached.screen_rect,
+                look.root_hwnd as isize,
+            )
         };
-        let target = cached.target.clone();
-        let rect = cached.screen_rect;
+        if is_value_mutating_action(action) && cached_is_password {
+            anyhow::bail!("{PROTECTED_PASSWORD_MUTATION_ERROR}");
+        }
         match &target {
             CachedTarget::Uia(el) => {
                 state.last_target_element = Some(el.clone());
-                if try_invoke_element(el, action, value).is_ok() {
-                    return Ok(());
+                match try_invoke_element(el, action, value) {
+                    Ok(readback) => return Ok(readback),
+                    Err(err) if should_propagate_act_error(&err.to_string()) => return Err(err),
+                    Err(_) => {}
                 }
             }
             CachedTarget::Msaa { acc, child_id } => {
                 if acc.accDoDefaultAction(&VARIANT::from(*child_id)).is_ok() {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
+        let action_lower = action.to_ascii_lowercase();
         // Fallback to window messages targeted at cached HWND + element center
-        if state.cached_target_hwnd != 0 {
-            let hwnd = HWND(state.cached_target_hwnd as *mut core::ffi::c_void);
+        if look_root_hwnd != 0 {
+            let hwnd = HWND(look_root_hwnd as *mut core::ffi::c_void);
             if IsWindow(hwnd).as_bool() {
                 let cls = hwnd_class_name(hwnd);
                 if let Some(err) = super::background_unavailable_error(&cls, action) {
@@ -2190,7 +2623,7 @@ mod win_uia {
                 }
                 let cx = rect[0] + rect[2] / 2;
                 let cy = rect[1] + rect[3] / 2;
-                if action == "set_value" || action == "type" {
+                if matches!(action_lower.as_str(), "set_value" | "set_text" | "type") {
                     let (target_child, _) = resolve_deepest_child(hwnd, POINT { x: cx, y: cy });
                     let child_cls = hwnd_class_name(target_child);
                     if let Some(err) = super::background_unavailable_error(&child_cls, action) {
@@ -2199,7 +2632,7 @@ mod win_uia {
                     for unit in value.unwrap_or("").encode_utf16() {
                         let _ = PostMessageW(target_child, WM_CHAR, WPARAM(unit as usize), LPARAM(0));
                     }
-                    return Ok(());
+                    return Ok(None);
                 } else {
                     let display_details =
                         crate::displays::cached_display_details().unwrap_or_default();
@@ -2217,7 +2650,7 @@ mod win_uia {
                             blocker_title,
                             ..
                         } = crate::window_find::check_point_occlusion(
-                            state.cached_target_hwnd as usize,
+                            look_root_hwnd as usize,
                             target_pid,
                             cx,
                             cy,
@@ -2226,7 +2659,7 @@ mod win_uia {
                         }
                     }
                     post_click_child(hwnd, cx, cy, MouseButton::Left, 1);
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -2236,6 +2669,7 @@ mod win_uia {
     unsafe fn run_background_action(
         uia: Option<&IUIAutomation>,
         state: &mut WorkerState,
+        cache: &Mutex<UiaCacheState>,
         cmd: &ParsedCommand,
         target_app: &str,
         mapping: &DisplayMapping,
@@ -2268,7 +2702,7 @@ mod win_uia {
                             || state.cached_target_rect != rect
                             || state.elements.is_empty()
                         {
-                            let _ = run_uia_query(auto, state, Some(target_app));
+                            let _ = run_uia_query(auto, state, cache, Some(target_app));
                         }
                         let best_id = super::find_click_hit_id(
                             state.element_order.iter().filter_map(|id| {
@@ -2336,8 +2770,13 @@ mod win_uia {
             ParsedCommand::TypeText { text } => {
                 // 1. Prefer the last interacted element in this target window (never steal foreground focus).
                 if let Some(el) = state.last_target_element.as_ref() {
-                    if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                        if vp.SetValue(&BSTR::from(text)).is_ok() {
+                    ensure_not_password_element(el)?;
+                    if let Ok(vp) =
+                        el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    {
+                        if ensure_value_pattern_writable(&vp).is_ok()
+                            && vp.SetValue(&BSTR::from(text)).is_ok()
+                        {
                             return Ok(());
                         }
                     }
@@ -2348,7 +2787,7 @@ mod win_uia {
                         || state.cached_target_rect != rect
                         || state.elements.is_empty()
                     {
-                        let _ = run_uia_query(auto, state, Some(target_app));
+                        let _ = run_uia_query(auto, state, cache, Some(target_app));
                     }
                     let mut chosen: Option<&CachedEl> = state
                         .element_order
@@ -2366,9 +2805,17 @@ mod win_uia {
                             });
                     }
                     if let Some(c) = chosen {
+                        if c.is_password {
+                            anyhow::bail!("{PROTECTED_PASSWORD_MUTATION_ERROR}");
+                        }
                         if let CachedTarget::Uia(el) = &c.target {
-                            if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                                if vp.SetValue(&BSTR::from(text)).is_ok() {
+                            ensure_not_password_element(el)?;
+                            if let Ok(vp) = el
+                                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                            {
+                                if ensure_value_pattern_writable(&vp).is_ok()
+                                    && vp.SetValue(&BSTR::from(text)).is_ok()
+                                {
                                     state.last_target_element = Some(el.clone());
                                     return Ok(());
                                 }
@@ -2474,20 +2921,25 @@ mod win_uia {
                 ComJob::Warm => {}
                 ComJob::Query { target_app, reply } => {
                     let res = match uia_ref {
-                        Ok(auto) => run_uia_query(auto, state_mut, target_app.as_deref()).map(
-                            |result| {
-                                let seq = store_fresh_snapshot(
-                                    cache.as_ref(),
-                                    target_app.as_deref(),
-                                    result.hwnd,
-                                    &result.snapshot,
-                                );
-                                FreshQueryReply {
-                                    snapshot: result.snapshot,
-                                    seq,
-                                }
-                            },
-                        ),
+                        Ok(auto) => run_uia_query(
+                            auto,
+                            state_mut,
+                            cache.as_ref(),
+                            target_app.as_deref(),
+                        )
+                        .map(|result| {
+                            store_fresh_snapshot_with_seq(
+                                cache.as_ref(),
+                                target_app.as_deref(),
+                                result.hwnd,
+                                result.seq,
+                                &result.snapshot,
+                            );
+                            FreshQueryReply {
+                                snapshot: result.snapshot,
+                                seq: result.seq,
+                            }
+                        }),
                         Err(e) => Err(anyhow!("CUIAutomation unavailable: {e}")),
                     };
                     let _ = reply.send(res);
@@ -2497,11 +2949,17 @@ mod win_uia {
                         continue;
                     }
                     if let Ok(auto) = uia_ref {
-                        if let Ok(result) = run_uia_query(auto, state_mut, target_app.as_deref()) {
-                            let _ = store_fresh_snapshot(
+                        if let Ok(result) = run_uia_query(
+                            auto,
+                            state_mut,
+                            cache.as_ref(),
+                            target_app.as_deref(),
+                        ) {
+                            store_fresh_snapshot_with_seq(
                                 cache.as_ref(),
                                 target_app.as_deref(),
                                 result.hwnd,
+                                result.seq,
                                 &result.snapshot,
                             );
                         }
@@ -2516,6 +2974,7 @@ mod win_uia {
                     let res = run_background_action(
                         uia_ref.as_ref().ok(),
                         state_mut,
+                        cache.as_ref(),
                         &cmd,
                         &target_app,
                         &mapping,
@@ -2526,9 +2985,17 @@ mod win_uia {
                     id,
                     action,
                     value,
+                    expected_state_id,
                     reply,
                 } => {
-                    let res = run_act_element(state_mut, &id, &action, value.as_deref());
+                    let res = run_act_element(
+                        state_mut,
+                        cache.as_ref(),
+                        &id,
+                        &action,
+                        value.as_deref(),
+                        expected_state_id.as_deref(),
+                    );
                     let _ = reply.send(res);
                 }
             }
@@ -2562,6 +3029,8 @@ fn com_worker_loop(
                         windows: Vec::new(),
                         frame: None,
                         elements: Vec::new(),
+                        state_id: None,
+                        root_hwnd: None,
                     };
                     let seq = store_fresh_snapshot(
                         cache.as_ref(),
@@ -2579,6 +3048,8 @@ fn com_worker_loop(
                         windows: Vec::new(),
                         frame: None,
                         elements: Vec::new(),
+                        state_id: None,
+                        root_hwnd: None,
                     };
                     let _ = store_fresh_snapshot(
                         cache.as_ref(),
@@ -2650,6 +3121,8 @@ mod tests {
                 elements,
                 dirty: false,
                 last_refresh_trigger: None,
+                state_id: None,
+                root_hwnd: None,
             },
         );
         cache.last_query_target = Some(normalized);
@@ -2718,11 +3191,15 @@ mod tests {
             windows: vec![[0, 0, 800, 600]],
             frame: Some([800, 600]),
             elements: vec![sample_element("e1", "Button", "First Window")],
+            state_id: None,
+            root_hwnd: None,
         };
         let second = AxSnapshot {
             windows: vec![[0, 0, 1024, 768]],
             frame: Some([1024, 768]),
             elements: vec![sample_element("e2", "Button", "Second Window")],
+            state_id: None,
+            root_hwnd: None,
         };
 
         store_fresh_snapshot(&actuator.cache, None, 0x1001, &first);
@@ -2788,11 +3265,15 @@ mod tests {
             windows: vec![[10, 20, 300, 200]],
             frame: Some([300, 200]),
             elements: vec![sample_element("e2", "Button", "Notepad Save")],
+            state_id: None,
+            root_hwnd: None,
         };
         let foreground = AxSnapshot {
             windows: vec![[0, 0, 800, 600]],
             frame: Some([800, 600]),
             elements: vec![sample_element("e1", "Button", "Foreground Save")],
+            state_id: None,
+            root_hwnd: None,
         };
 
         store_fresh_snapshot(&actuator.cache, Some(" Notepad.exe "), 0x1234, &explicit);
@@ -3214,5 +3695,95 @@ mod tests {
             sanitize_ax_value("hello".to_string(), false),
             ("hello".to_string(), None)
         );
+    }
+
+    #[test]
+    fn retained_look_ring_keeps_eight_looks_evicts_fifo_and_rejects_forged_ids() {
+        let mut ring: RetainedLookRing<u32> = RetainedLookRing::new();
+        assert!(ring.is_empty());
+        assert!(ring.resolve(None).is_none());
+
+        for seq in 1..=MAX_RETAINED_LOOKS as u64 {
+            ring.push(RetainedLook {
+                state_id: format_state_id(seq, 0x100, 1),
+                seq,
+                root_hwnd: 0x100,
+                root_gen: 1,
+                elements: seq as u32,
+            });
+        }
+        assert_eq!(ring.len(), MAX_RETAINED_LOOKS);
+        assert_eq!(ring.get(&format_state_id(1, 0x100, 1)).unwrap().seq, 1);
+        assert_eq!(ring.latest().unwrap().seq, 8);
+        assert_eq!(ring.resolve(None).unwrap().seq, 8);
+        assert_eq!(
+            ring.resolve(Some(&format_state_id(8, 0x100, 1)))
+                .unwrap()
+                .seq,
+            8
+        );
+
+        ring.push(RetainedLook {
+            state_id: format_state_id(9, 0x100, 1),
+            seq: 9,
+            root_hwnd: 0x100,
+            root_gen: 1,
+            elements: 9,
+        });
+        assert_eq!(ring.len(), MAX_RETAINED_LOOKS);
+        assert!(
+            ring.get(&format_state_id(1, 0x100, 1)).is_none(),
+            "the 9th look must evict the oldest look"
+        );
+        assert!(ring.get(&format_state_id(2, 0x100, 1)).is_some());
+        assert_eq!(ring.latest().unwrap().seq, 9);
+        assert!(
+            ring.resolve(Some("st_forged_0_g0")).is_none(),
+            "a forged state_id must fail closed without fuzzy fallback"
+        );
+        assert!(ring.get("st_forged_0_g0").is_none());
+        assert_eq!(format_state_id(7, 0x1a2b, 3), "st_7_1a2b_g3");
+    }
+
+    #[test]
+    fn resolve_is_password_fail_closed_treats_errors_as_protected() {
+        assert!(!resolve_is_password_fail_closed(Ok::<bool, &str>(false)));
+        assert!(resolve_is_password_fail_closed(Ok::<bool, &str>(true)));
+        assert!(
+            resolve_is_password_fail_closed(Err::<bool, &str>("UIA read failed")),
+            "unreadable IsPassword must fail closed as protected"
+        );
+    }
+
+    #[test]
+    fn range_step_and_validation_reject_out_of_bounds_and_non_finite_values() {
+        assert_eq!(
+            compute_range_step(10.0, 0.0, 20.0, 2.5, 1).unwrap(),
+            12.5
+        );
+        assert_eq!(
+            compute_range_step(10.0, 0.0, 20.0, 2.5, -1).unwrap(),
+            7.5
+        );
+        assert!(compute_range_step(20.0, 0.0, 20.0, 1.0, 1).is_err());
+        assert!(compute_range_step(0.0, 0.0, 20.0, 1.0, -1).is_err());
+        assert!(compute_range_step(10.0, 0.0, 20.0, 0.0, 1).is_err());
+        assert!(compute_range_step(10.0, 0.0, 20.0, -1.0, 1).is_err());
+        assert!(compute_range_step(10.0, 0.0, 20.0, f64::NAN, 1).is_err());
+        assert!(compute_range_step(f64::NAN, 0.0, 20.0, 1.0, 1).is_err());
+        assert!(compute_range_step(10.0, 0.0, f64::INFINITY, 1.0, 1).is_err());
+        assert!(compute_range_step(10.0, 0.0, 20.0, 1.0, 0).is_err());
+
+        assert_eq!(validate_range_value(5.0, 0.0, 10.0).unwrap(), 5.0);
+        assert!(validate_range_value(-0.1, 0.0, 10.0).is_err());
+        assert!(validate_range_value(10.1, 0.0, 10.0).is_err());
+        assert!(validate_range_value(f64::NAN, 0.0, 10.0).is_err());
+        assert!(validate_range_value(f64::INFINITY, 0.0, 10.0).is_err());
+        assert!(validate_range_value(5.0, f64::NAN, 10.0).is_err());
+        assert!(validate_range_value(5.0, 10.0, 0.0).is_err());
+
+        assert_eq!(format_range_value(40.0), "40");
+        assert_eq!(format_range_value(0.5), "0.5");
+        assert_eq!(format_range_value(-0.0), "0");
     }
 }
