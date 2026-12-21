@@ -4491,8 +4491,9 @@ class Session:
                         "reason": "missing goal",
                         "executed": False,
                     }
+                explicit_fast_router = args.get("use_fast_router")
                 mp = self.microplanner()
-                if mp is None:
+                if mp is None and explicit_fast_router is not True:
                     return {
                         "ok": False,
                         "action": "escalate_cloud",
@@ -4509,30 +4510,70 @@ class Session:
                 active_window = snap["active_window"]
                 a11y_text = snap["a11y_tree"]
 
-                plan_kwargs: dict = {
-                    "active_window": active_window,
-                    "ui_epoch": ui_epoch,
-                    "a11y_tree": a11y_text,
-                    "task_goal": goal,
-                }
-                if req_min_conf is not None:
-                    try:
-                        sig = inspect.signature(mp.plan)
-                        if "min_confidence" in sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in sig.parameters.values()
-                        ):
-                            plan_kwargs["min_confidence"] = req_min_conf
-                    except (TypeError, ValueError):
-                        pass
+                def _try_single_step_fast_route():
+                    from .local_fast_router import try_fast_route
 
-                plan_res = await mp.plan(**plan_kwargs)
-                action = str(getattr(plan_res, "action", "") or "")
-                plan_lines = list(getattr(plan_res, "lines", None) or [])
-                confidence = float(getattr(plan_res, "confidence", 0.0) or 0.0)
-                reason = str(getattr(plan_res, "reason", "") or "")
-                available = bool(getattr(plan_res, "available", False))
-                ms = float(getattr(plan_res, "ms", 0.0) or 0.0)
+                    return try_fast_route(
+                        goal=goal,
+                        a11y_tree=a11y_text,
+                        active_window=active_window,
+                    )
+
+                via = "microplanner"
+                fast_match = _try_single_step_fast_route() if explicit_fast_router is True else None
+                if fast_match is not None:
+                    action = "batch"
+                    plan_lines = list(fast_match.lines)
+                    confidence = float(fast_match.confidence)
+                    reason = fast_match.reason
+                    available = True
+                    ms = 0.0
+                    via = "fast_router"
+                elif mp is None:
+                    return {
+                        "ok": False,
+                        "action": "escalate_cloud",
+                        "reason": "microplanner not configured (set FREEFALL_MICROPLANNER_URL or microplanner_url)",
+                        "available": False,
+                        "executed": False,
+                    }
+                else:
+                    plan_kwargs: dict = {
+                        "active_window": active_window,
+                        "ui_epoch": ui_epoch,
+                        "a11y_tree": a11y_text,
+                        "task_goal": goal,
+                    }
+                    if req_min_conf is not None:
+                        try:
+                            sig = inspect.signature(mp.plan)
+                            if "min_confidence" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            ):
+                                plan_kwargs["min_confidence"] = req_min_conf
+                        except (TypeError, ValueError):
+                            pass
+
+                    plan_res = await mp.plan(**plan_kwargs)
+                    action = str(getattr(plan_res, "action", "") or "")
+                    plan_lines = list(getattr(plan_res, "lines", None) or [])
+                    confidence = float(getattr(plan_res, "confidence", 0.0) or 0.0)
+                    reason = str(getattr(plan_res, "reason", "") or "")
+                    available = bool(getattr(plan_res, "available", False))
+                    ms = float(getattr(plan_res, "ms", 0.0) or 0.0)
+
+                    # 0-GPU Portable fallback: if local Micro-Planner server is offline,
+                    # try the deterministic 0-LLM Fast-Router before escalating.
+                    if not available and explicit_fast_router is not False:
+                        offline_fast = _try_single_step_fast_route()
+                        if offline_fast is not None:
+                            action = "batch"
+                            plan_lines = list(offline_fast.lines)
+                            confidence = float(offline_fast.confidence)
+                            reason = offline_fast.reason
+                            available = True
+                            via = "fast_router"
 
                 if (
                     action == "batch"
@@ -4554,6 +4595,7 @@ class Session:
                         "ui_epoch": ui_epoch,
                         "active_window": active_window,
                         "executed": False,
+                        "via": via,
                     }
 
                 if not bool(args.get("execute", False)):
@@ -4567,6 +4609,7 @@ class Session:
                         "ui_epoch": ui_epoch,
                         "active_window": active_window,
                         "executed": False,
+                        "via": via,
                     }
 
                 act_res = await self.call(
@@ -4576,7 +4619,8 @@ class Session:
                     verify_inline=bool(args.get("verify_inline", False)),
                     return_frame=args.get("return_frame", False),
                 )
-                return {
+                act_ok = isinstance(act_res, dict) and act_res.get("ok") is not False and not act_res.get("aborted")
+                out_plan = {
                     "ok": True,
                     "action": "batch",
                     "lines": plan_lines,
@@ -4586,8 +4630,30 @@ class Session:
                     "ui_epoch": ui_epoch,
                     "active_window": active_window,
                     "executed": True,
+                    "via": via,
                     "act": act_res,
                 }
+                if via == "fast_router":
+                    from .candid_control import UnanimousDoneGate
+
+                    sig_txt = " ; ".join(plan_lines)[:120]
+                    step_ledger = [
+                        {
+                            "step": 1,
+                            "via": "fast_router",
+                            "action": sig_txt,
+                            "state": active_window[:80],
+                            "facts": [f"step 1: {sig_txt}"] if act_ok else [],
+                            "evidence_id": f"obs_e{self._epoch_tracker.epoch}_s1",
+                            "ok": bool(act_ok),
+                        }
+                    ]
+                    out_plan["step_ledger"] = step_ledger
+                    out_plan["done_gate"] = UnanimousDoneGate().evaluate(
+                        verified_facts=step_ledger[0]["facts"],
+                        extra_checks={"executed_step": bool(act_ok)},
+                    )
+                return out_plan
             case "decide":
                 answers = await get_decider(self.cfg.decider, self.cfg).decide(
                     [Question(**q) for q in args["questions"]],

@@ -411,16 +411,30 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def freefall_ui(
         op: Literal["tree", "act", "find_text", "office", "macro", "plan"] = "tree",
         id: str | None = None,
-        action: Literal["invoke", "click", "set_value", "toggle", "expand", "collapse", "select", "scroll", "focus"] = "invoke",
+        action: Literal[
+            "invoke",
+            "click",
+            "set_value",
+            "set_text",
+            "toggle",
+            "expand",
+            "collapse",
+            "select",
+            "scroll",
+            "focus",
+            "increment",
+            "decrement",
+        ] = "invoke",
         value: str | None = None,
         query: str | None = None,
         rect: list[int] | None = None,
         return_frame: bool = False,
         wait_change_ms: int = 600,
         fresh: bool = False,
+        state_id: str | None = None,
         params: dict | None = None,
     ):
-        """Zero-GPU X-Ray UI Automation, offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...}), and local Micro-Planner v4 single-step or multi-step fast-loop execution (op='plan', query='<goal>', params={'execute': False, 'loop': False, 'max_steps': 5, 'done_visual': '...', 'stagnation_limit': 2, 'min_confidence': ..., 'verify_inline': ..., 'fresh': ..., 'max_elements': ...})."""
+        """Zero-GPU X-Ray UI Automation (with optional state_id from op='tree' for fail-closed state binding), offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...}), and local Micro-Planner / 0-LLM Fast-Router single-step or multi-step fast-loop execution (op='plan', query='<goal>', params={'execute': False, 'loop': False, 'use_fast_router': True, 'max_steps': 5, 'done_visual': '...', 'stagnation_limit': 2, 'min_confidence': ..., 'verify_inline': ..., 'fresh': ..., 'max_elements': ...})."""
         t0 = time.perf_counter()
         if op in ("office", "macro"):
             call_params = dict(params or {})
@@ -463,6 +477,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             else:
                 call_params["verify_inline"] = bool(raw_params.get("verify_inline", False))
                 call_params["fresh"] = bool(raw_params.get("fresh", fresh))
+                if raw_params.get("use_fast_router") is not None:
+                    call_params["use_fast_router"] = bool(raw_params["use_fast_router"])
             if raw_params.get("min_confidence") is not None:
                 call_params["min_confidence"] = raw_params["min_confidence"]
             if raw_params.get("max_elements") is not None:
@@ -484,18 +500,25 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
                     content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
                 return content
             return res
-        res = await bridge.call(
-            "ui",
-            subop=op,
-            id=id,
-            action=action,
-            value=value,
-            query=query,
-            rect=rect,
-            return_frame=return_frame,
-            wait_change_ms=wait_change_ms,
-            fresh=fresh,
-        )
+        effective_state_id = state_id
+        if not effective_state_id and isinstance(params, dict):
+            raw_sid = params.get("state_id")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                effective_state_id = raw_sid.strip()
+        ui_kwargs: dict = {
+            "subop": op,
+            "id": id,
+            "action": action,
+            "value": value,
+            "query": query,
+            "rect": rect,
+            "return_frame": return_frame,
+            "wait_change_ms": wait_change_ms,
+            "fresh": fresh,
+        }
+        if effective_state_id:
+            ui_kwargs["state_id"] = effective_state_id
+        res = await bridge.call("ui", **ui_kwargs)
         if return_frame and isinstance(res, dict) and "frame" in res:
             frame = res.pop("frame")
             jpeg = frame.pop("jpeg", None)

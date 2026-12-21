@@ -895,7 +895,13 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
             return false;
         }
 
-        if IsIconic(hwnd).as_bool() {
+        let was_iconic = IsIconic(hwnd).as_bool();
+        let settle_timeout = if was_iconic {
+            std::time::Duration::from_millis(180)
+        } else {
+            FOREGROUND_SETTLE_TIMEOUT
+        };
+        if was_iconic {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -903,7 +909,7 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        if wait_for_foreground(hwnd_raw, FOREGROUND_SETTLE_TIMEOUT) {
+        if wait_for_foreground(hwnd_raw, settle_timeout) {
             invalidate_visible_windows_cache();
             return true;
         }
@@ -986,9 +992,12 @@ pub fn bring_hwnd_to_foreground(hwnd_raw: usize) -> bool {
             },
         ];
         let _ = SendInput(&inputs, core::mem::size_of::<INPUT>() as i32);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        let focused = wait_for_foreground(hwnd_raw, FOREGROUND_SETTLE_TIMEOUT);
+        let focused = wait_for_foreground(hwnd_raw, settle_timeout);
         if focused {
             invalidate_visible_windows_cache();
         }
