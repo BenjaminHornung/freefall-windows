@@ -1245,6 +1245,11 @@ fn run_restore_cursor_watchdog(args: &[String]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // Enable Per-Monitor DPI Awareness v2 before any subcommand (especially `connect`)
+    // creates overlay windows, queries monitor rects, or injects coordinates across
+    // mixed-DPI monitors (e.g. 100%, 125%, 150% 4K).
+    let _ = ensure_per_monitor_dpi_aware();
+
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(RESTORE_CURSOR_SUBCOMMAND) {
         return run_restore_cursor_watchdog(&args[2..]);

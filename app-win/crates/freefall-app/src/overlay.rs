@@ -2843,6 +2843,9 @@ mod platform {
     }
 
     fn overlay_thread_main(shared: Arc<OverlayShared>, ready_tx: SyncSender<Result<(), String>>) {
+        let _ = freefall_win_sys::dpi::ensure_per_monitor_dpi_aware();
+        let _ = freefall_win_sys::dpi::ensure_thread_per_monitor_dpi_aware();
+        freefall_win_sys::displays::invalidate_display_cache();
         let mut ui = match unsafe { create_thread_ui(Arc::clone(&shared)) } {
             Ok(ui) => ui,
             Err(err) => {
