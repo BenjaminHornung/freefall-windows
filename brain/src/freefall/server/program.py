@@ -16,6 +16,7 @@ ALLOWED_PROGRAM_OPS: frozenset[str] = frozenset(
     {
         "window",
         "ui",
+        "office",
         "act",
         "browser",
         "point",
@@ -31,6 +32,11 @@ FAILED_STEP_STATUSES: frozenset[str] = frozenset(
 )
 
 ON_FAIL_MODES: frozenset[str] = frozenset({"stop", "skip", "retry"})
+
+# Lanes whose MCP tool calls its sub-operation `op` while `Session._call` reads `subop`.
+SUBOP_LANES: frozenset[str] = frozenset({"window", "ui", "browser", "clipboard"})
+
+DEFAULT_MAX_STEPS = 32
 
 RETRY_DELAY_S = 0.12
 FAILURE_SNAPSHOT_ELEMENTS = 25
@@ -87,12 +93,35 @@ def _act_item_error(item: Any) -> str | None:
     return None
 
 
-def _step_failure(op: str, result: Any) -> str | None:
+def _focus_failure(result: dict) -> str | None:
+    """Return an error when a `window focus` reply denies having the foreground.
+
+    The native client answers `ok=True` with `data.focused=False` when Windows
+    kept another window in front, so `ok` alone does not prove the focus.
+    """
+    data = result.get("data")
+    for reply in (result, data):
+        if not isinstance(reply, dict) or reply.get("focused") is not False:
+            continue
+        title = str(reply.get("title") or "").strip()
+        note = str(reply.get("note") or "").strip()
+        message = "window focus did not reach the foreground"
+        if title:
+            message += f" for {title!r}"
+        return f"{message}: {note}" if note else message
+    return None
+
+
+def _step_failure(op: str, result: Any, *, subop: str = "") -> str | None:
     """Classify a lane result as success (None) or a short failure message."""
     if isinstance(result, dict):
         if result.get("ok") is False:
             return _dict_error_message(result)
-        if op == "act":
+        if op == "window" and subop == "focus":
+            focus_error = _focus_failure(result)
+            if focus_error is not None:
+                return focus_error
+        if op in ("act", "point"):
             nested = result.get("results")
             if isinstance(nested, (list, tuple)):
                 for item in nested:
@@ -229,7 +258,62 @@ def _normalize_return_final(return_final: Any) -> str:
     )
 
 
-def _validate_steps(steps: Any, *, max_steps: Any) -> list[dict]:
+def normalize_return_frame(value: Any) -> Any:
+    """Clean up the stringified `return_frame` values MCP callers send.
+
+    Accepts booleans, `"True"` and over-quoted modes such as `'"image"'`.
+    Unknown modes are returned as-is so the `act` lane can reject them.
+    """
+    if value is None:
+        return False
+    if not isinstance(value, str):
+        return value
+    mode = value.strip("\\\"' \t\r\n").lower()
+    if mode in ("", "false", "none", "null", "off", "no", "0"):
+        return False
+    if mode in ("true", "on", "yes", "1"):
+        return True
+    return mode
+
+
+def normalize_subop_args(args: dict) -> dict:
+    """Return a copy of `args` that names the sub-operation `subop`, never `op`.
+
+    `Session._call(op, **args)` reserves `op` for the lane, so a nested `op` would
+    collide with it. An explicit `subop` wins over `op`.
+    """
+    normalized = dict(args)
+    nested_op = normalized.pop("op", None)
+    if normalized.get("subop") is None:
+        normalized.pop("subop", None)
+        if nested_op is not None:
+            normalized["subop"] = nested_op
+    return normalized
+
+
+def _office_params(args: dict) -> dict:
+    """Merge the flat and the `params`-nested spelling of an `office` step."""
+    nested = args.get("params")
+    if nested is not None and not isinstance(nested, dict):
+        raise ValueError("office params must be an object")
+    flat = {key: value for key, value in args.items() if key != "params"}
+    return {**normalize_subop_args(nested or {}), **normalize_subop_args(flat)}
+
+
+def resolve_step_call(op: str, args: dict) -> tuple[str, dict]:
+    """Translate one program step into the lane and kwargs for `Session._call`."""
+    if op == "office":
+        return "ui", {"subop": "office", "params": _office_params(args)}
+    if op in SUBOP_LANES:
+        return op, normalize_subop_args(args)
+    call_args = {key: value for key, value in args.items() if key != "op"}
+    if op == "act" and "return_frame" in call_args:
+        call_args["return_frame"] = normalize_return_frame(call_args["return_frame"])
+    return op, call_args
+
+
+def validate_program_steps(steps: Any, *, max_steps: Any = DEFAULT_MAX_STEPS) -> list[dict]:
+    """Return allowlisted `{op, args, label, on_fail}` steps or raise ValueError."""
     if not isinstance(steps, (list, tuple)):
         raise ValueError("program steps must be a list")
     if isinstance(max_steps, bool):
@@ -328,7 +412,7 @@ async def run_program(
     steps,
     *,
     return_final: str = "text",
-    max_steps: int = 32,
+    max_steps: int = DEFAULT_MAX_STEPS,
 ) -> dict:
     """Run allowlisted cross-lane steps sequentially in one cloud round-trip.
 
@@ -338,14 +422,16 @@ async def run_program(
     """
     started = time.perf_counter()
     final_mode = _normalize_return_final(return_final)
-    normalized = _validate_steps(steps, max_steps=max_steps)
+    normalized = validate_program_steps(steps, max_steps=max_steps)
+    # Resolve every call before running any, so a malformed step cannot fail halfway.
+    calls = [resolve_step_call(step["op"], step["args"]) for step in normalized]
     results: list[dict] = []
     steps_ms = 0.0
     completed = 0
 
     for index, step in enumerate(normalized):
         op = step["op"]
-        args = step["args"]
+        lane, call_args = calls[index]
         label = step["label"]
         on_fail = step["on_fail"]
         attempt = 0
@@ -355,13 +441,15 @@ async def run_program(
             raw_result = None
             error: str | None = None
             try:
-                raw_result = await session._call(op, **args)
+                raw_result = await session._call(lane, **call_args)
             except Exception as exc:
                 error = _exception_message(exc)
             attempt_ms = _elapsed_ms(attempt_started)
             steps_ms = round(steps_ms + attempt_ms, 1)
             if error is None:
-                error = _step_failure(op, raw_result)
+                error = _step_failure(
+                    lane, raw_result, subop=str(call_args.get("subop") or "")
+                )
             if error is None:
                 results.append(
                     _step_record(

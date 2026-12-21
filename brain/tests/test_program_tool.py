@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections import deque
+from io import BytesIO
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from PIL import Image
 
 from freefall.config import Config
 from freefall.mcp import build
+from freefall.point.grounder import GroundPointer
 from freefall.server.program import ALLOWED_PROGRAM_OPS, run_program
 from freefall.server.session import Session
+from freefall.types import Frame
 
 
 def _element(index: int, *, actionable: bool = False) -> dict:
@@ -399,5 +405,170 @@ def test_freefall_act_mcp_preserves_failure_context_for_frame_modes():
         payload = json.loads(content[0].text)
         assert payload["failure_context"]["failed_step_index"] == 0
         assert payload["failure_context"]["remaining_lines"] == ['type "after"']
+
+    asyncio.run(_run())
+
+
+def test_run_program_accepts_mcp_op_spelling_on_a_real_session():
+    """MCP callers name the sub-operation `op`, which `Session._call` reserves."""
+
+    async def _run():
+        sess = Session(Config(decider="local", log_sessions=False))
+        sess.mode = "drive"
+        focused: list[str] = []
+        office: list[tuple[str, dict]] = []
+
+        async def _window_op(op, **kwargs):
+            focused.append(f"{op}:{kwargs['target']}")
+            return {"ok": True, "focused": True}
+
+        def _execute(op, **kwargs):
+            office.append((op, kwargs))
+            return {"ok": True, "op": op}
+
+        sess._local_window_op = _window_op  # type: ignore[method-assign]
+        sess._office_com = SimpleNamespace(execute=_execute)
+        write = {"start_cell": "A1", "rows": [["Repo", "Stars"]]}
+
+        res = await run_program(
+            sess,
+            [
+                {"op": "window", "args": {"op": "focus", "target": "Firefox"}},
+                {
+                    "op": "ui",
+                    "args": {"op": "office", "params": {"op": "excel_write_range", **write}},
+                },
+                {"op": "office", "args": {"subop": "excel_write_range", **write}},
+                {"op": "office", "args": {"op": "excel_write_range", **write}},
+                {"op": "office", "args": {"params": {"subop": "excel_write_range", **write}}},
+            ],
+            return_final="none",
+        )
+
+        assert [step.get("error") for step in res["results"]] == [None] * 5
+        assert res["ok"] is True
+        assert focused == ["focus:Firefox"]
+        assert office == [("excel_write_range", write)] * 4
+        await sess.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("subop", "reply", "act_runs"),
+    [
+        # Native client shape: the request succeeded but another window stayed in front.
+        ("focus", {"ok": True, "error": "", "data": {"title": "Firefox", "focused": False}}, False),
+        ("focus", {"ok": True, "focused": False}, False),
+        ("focus", {"ok": False, "error": "window.op timed out"}, False),
+        ("launch", {"ok": False, "error": "executable not found"}, False),
+        ("focus", {"ok": True, "error": "", "data": {"title": "Firefox", "focused": True}}, True),
+        # `list` reports unfocused windows as plain data, not as a failure.
+        ("list", {"ok": True, "focused": False}, True),
+    ],
+)
+def test_run_program_stops_before_typing_into_the_wrong_window(subop, reply, act_runs):
+    async def _run():
+        fake = FakeSession({"window": [reply], "act": [["press ctrl+t (ok)"]]})
+        res = await run_program(
+            fake,
+            [
+                {"op": "window", "args": {"op": subop, "target": "Firefox"}},
+                {"op": "act", "args": {"lines": ["press ctrl+t"]}},
+            ],
+            return_final="none",
+        )
+        assert [op for op, _ in fake.calls] == (["window", "act"] if act_runs else ["window"])
+        assert res["ok"] is act_runs
+        if not act_runs:
+            assert res["failed_step_index"] == 0
+            assert res["failed_step"]["error"]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("zoom", [True, False])
+def test_point_response_reports_the_real_grounder_cascade(zoom):
+    """Covers both callers: the MCP tool and a `freefall_run` point step."""
+    buf = BytesIO()
+    Image.new("RGB", (640, 480), (40, 90, 180)).save(buf, "JPEG")
+
+    def _ground(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        image = Image.open(BytesIO(base64.b64decode(body["image_jpeg_b64"])))
+        if image.width == 640:
+            decision = "zoom" if zoom else "accept"
+            return httpx.Response(
+                200,
+                json={"found": True, "x": 320, "y": 240, "confidence": 0.6, "pace_decision": decision},
+            )
+        # The second stage sees the crop and confirms its centre.
+        return httpx.Response(
+            200,
+            json={"found": True, "x": image.width // 2, "y": image.height // 2, "confidence": 0.9},
+        )
+
+    async def _run():
+        sess = Session(Config(decider="local", log_sessions=False))
+        sess.local = False
+        pointer = GroundPointer(
+            "http://127.0.0.1:8771",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_ground)),
+            cache_enabled=False,
+            cascade_enabled=True,
+        )
+        sess.pointer = lambda: pointer  # type: ignore[method-assign]
+
+        async def _acked(*_args, **_kwargs):
+            return {"ok": True}
+
+        sess.request = _acked  # type: ignore[method-assign]
+        sess.ring.push(Frame(buf.getvalue(), 640, 480, sess.clock.now()), seq=1)
+
+        class LocalBridge:
+            async def call(self, op, **kwargs):
+                return await sess.call(op, **kwargs)
+
+        tool = build(LocalBridge())._tool_manager._tools["freefall_point"].fn
+        direct = await tool(instruction='Click "Save"')
+        program = await run_program(
+            sess,
+            [{"op": "point", "args": {"instruction": 'Click "Save"'}}],
+            return_final="none",
+        )
+        await sess.close()
+        return direct, program["results"][0]["result"]
+
+    for response in asyncio.run(_run()):
+        assert response["ok"] is True, response
+        assert response["lane"] == "ground"
+        assert response["latency_ms"] >= 0
+        assert response["cascade_stage"] == ("stage1_zoom" if zoom else None)
+        assert response["cascade_probes"] == (2 if zoom else None)
+
+
+def test_stringified_return_frame_reaches_act_as_a_clean_mode():
+    class RecordingBridge:
+        def __init__(self):
+            self.modes: list = []
+
+        async def call(self, op, **kwargs):
+            self.modes.append(kwargs["return_frame"])
+            return {"results": ["press enter (ok)"], "frame": {"seq": 1}}
+
+    async def _run():
+        bridge = RecordingBridge()
+        fake = FakeSession({"act": [["press enter (ok)"]]})
+        for value in ('"image"', "True", "false", "diff"):
+            await build(bridge).call_tool(
+                "freefall_act", {"lines": ["press enter"], "return_frame": value}
+            )
+            await run_program(
+                fake,
+                [{"op": "act", "args": {"lines": ["press enter"], "return_frame": value}}],
+                return_final="none",
+            )
+        assert bridge.modes == ["image", True, False, "diff"]
+        assert [args["return_frame"] for _, args in fake.calls] == bridge.modes
 
     asyncio.run(_run())

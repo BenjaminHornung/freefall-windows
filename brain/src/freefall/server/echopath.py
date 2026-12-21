@@ -5,6 +5,9 @@ with strict precondition / UIA selector gating, immutable fixed control steps,
 bounded single-attempt local repair per failed step, and lifecycle governance
 (candidate -> verified after 2 clean passes; auto-quarantined after 2
 consecutive failures).
+
+A macro is either an ``act`` macro (command lines inside one process) or a
+``program`` macro (a cross-app ``freefall_run`` step list).
 """
 
 from __future__ import annotations
@@ -15,17 +18,32 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from freefall.commands import VERB_ALIASES, Command, Rejected, _clean, parse_line
+from freefall.server.program import resolve_step_call, run_program, validate_program_steps
 from freefall.server.trace_export import redact_secrets
 
+if TYPE_CHECKING:
+    from freefall.server.session import Session
+
 LifecycleState = Literal["candidate", "verified", "quarantined"]
+MacroKind = Literal["act", "program"]
 
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_PROGRAM_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+_UNESCAPED_QUOTE_RE = re.compile(r'(?<!\\)"')
+# Fields that decide what a program step does; a parameter may only change its data.
+_PROGRAM_CONTROL_KEYS: frozenset[str] = frozenset({"op", "subop", "action"})
+# (lane, subop) -> argument holding text that is typed or pasted verbatim.
+_PROGRAM_LITERAL_INPUTS: dict[tuple[str, str], str] = {
+    ("clipboard", "write"): "text",
+    ("browser", "fill"): "text",
+    ("ui", "act"): "value",
+}
 _RAW_COORD_ACTION_RE = re.compile(
     r"^(?:click|left_click|right_click|double_click|middle_click|move|hover|drag)\s+\d+(?:\s+\d+)+\b",
     re.IGNORECASE,
@@ -57,6 +75,8 @@ class WorkflowMacro:
     success_count: int = 0
     failure_count: int = 0
     consecutive_failures: int = 0
+    # ``steps`` holds act command lines, or ``freefall_run`` steps for "program".
+    kind: MacroKind = "act"
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkflowMacro:
@@ -74,6 +94,7 @@ class WorkflowMacro:
             success_count=int(data.get("success_count", 0)),
             failure_count=int(data.get("failure_count", 0)),
             consecutive_failures=int(data.get("consecutive_failures", 0)),
+            kind="program" if data.get("kind") == "program" else "act",
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -275,6 +296,126 @@ def _substitute_value(
     return copy.deepcopy(value)
 
 
+def _iter_scalars(value: Any, key: str = "") -> Iterator[tuple[str, str]]:
+    """Yield ``(nearest dict key, text)`` for every scalar in a JSON-like value."""
+    if isinstance(value, Mapping):
+        for child_key, child in value.items():
+            yield from _iter_scalars(child, str(child_key))
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _iter_scalars(child, key)
+    elif value is not None:
+        yield key, str(value)
+
+
+def _program_placeholders(steps: Sequence[Mapping[str, Any]]) -> set[str]:
+    return {
+        name
+        for step in steps
+        for _key, text in _iter_scalars(step.get("args"))
+        for name in _PROGRAM_PLACEHOLDER_RE.findall(text)
+    }
+
+
+def _program_focuses_own_window(steps: Sequence[Mapping[str, Any]]) -> bool:
+    """True when no step relies on whichever window is in front at replay start.
+
+    ``window focus`` is the only step that proves the foreground, so it must come
+    before the first step that sends input to, or reads, the foreground window.
+    """
+    for step in steps:
+        lane, call_args = resolve_step_call(step["op"], step["args"])
+        subop = call_args.get("subop")
+        if lane == "window" and subop == "focus":
+            return True
+        if lane in ("act", "point") or (lane == "ui" and subop != "office"):
+            return False
+    return True
+
+
+def _program_goal_matches(macro: "WorkflowMacro", goal: str) -> bool:
+    """Require the same goal words: no process or selector gate narrows a program."""
+    tokens = _goal_tokens(goal)
+    return bool(tokens) and tokens == _goal_tokens(macro.name)
+
+
+def _bind_program_value(
+    value: Any,
+    params: Mapping[str, Any],
+    *,
+    key: str = "",
+    command_text: bool = False,
+) -> Any:
+    if isinstance(value, dict):
+        return {
+            child_key: _bind_program_value(
+                child, params, key=str(child_key), command_text=command_text
+            )
+            for child_key, child in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _bind_program_value(child, params, key=key, command_text=command_text)
+            for child in value
+        ]
+    if not isinstance(value, str):
+        return copy.deepcopy(value)
+
+    names = _PROGRAM_PLACEHOLDER_RE.findall(value)
+    if not names:
+        return value
+    if key in _PROGRAM_CONTROL_KEYS:
+        raise ValueError(f"Control field {key!r} cannot contain placeholders")
+    for name in names:
+        if name not in params:
+            raise ValueError(f"Missing required flexible parameter {name!r}")
+    if not command_text and _PROGRAM_PLACEHOLDER_RE.fullmatch(value):
+        # A lone placeholder keeps the parameter's type, e.g. a list of Excel rows.
+        return copy.deepcopy(params[names[0]])
+
+    def render(match: re.Match[str]) -> str:
+        text = str(params[match.group(1)])
+        inside_quotes = len(_UNESCAPED_QUOTE_RE.findall(value, 0, match.start())) % 2 == 1
+        if not (command_text and inside_quotes):
+            return text
+        # The command parser unescapes quoted text: keep C:\new from typing a newline.
+        return (
+            text.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r\n", "\\n")
+            .replace("\n", "\\n")
+            .replace("\t", "\\t")
+        )
+
+    return _PROGRAM_PLACEHOLDER_RE.sub(render, value)
+
+
+def bind_program_steps(
+    steps: Sequence[Mapping[str, Any]],
+    params: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return a copy of program ``steps`` with every ``{{param}}`` in their args bound.
+
+    Raises ``ValueError`` for a missing parameter and for a placeholder in a
+    control field. The given steps are never mutated.
+    """
+    supplied = dict(params or {})
+    bound_steps: list[dict[str, Any]] = []
+    for step in steps:
+        bound = copy.deepcopy(dict(step))
+        bound["args"] = {
+            key: _bind_program_value(
+                value,
+                supplied,
+                key=key,
+                command_text=step.get("op") == "act" and key == "lines",
+            )
+            for key, value in (step.get("args") or {}).items()
+        }
+        bound_steps.append(bound)
+    return bound_steps
+
+
 def bind_params(
     macro: WorkflowMacro,
     params: Mapping[str, Any] | None = None,
@@ -286,6 +427,8 @@ def bind_params(
     - Fixed control steps (``step.get("fixed") is True``) cannot be mutated
       and cannot accept parameter placeholders.
     - Returns a deep-copied list of bound steps without mutating ``macro``.
+
+    Program macros use ``{{param}}`` placeholders; see ``bind_program_steps``.
     """
     supplied = dict(params or {})
     macro_allowed = set(macro.flexible_params)
@@ -296,6 +439,8 @@ def bind_params(
         raise ValueError(
             f"Parameters {sorted(disallowed)} are not in flexible_params allowlist"
         )
+    if macro.kind == "program":
+        return bind_program_steps(macro.steps, supplied)
 
     bound_steps: list[dict[str, Any]] = []
     for idx, raw_step in enumerate(macro.steps):
@@ -434,6 +579,9 @@ class EchoPathStore:
         quarantined macros never match. Empty process names fail closed on both
         the macro and the caller. When live UI elements/ids/labels are supplied,
         required selectors must be present (fail closed otherwise).
+
+        A program macro that focuses its own window matches from any foreground
+        process, but only for the same goal words. Act macros win ties.
         """
         proc = str(process_name or "").strip().lower()
         if not proc:
@@ -442,8 +590,11 @@ class EchoPathStore:
         for macro in self._macros.values():
             if macro.lifecycle != "verified":
                 continue
+            is_program = macro.kind == "program"
             macro_proc = str(macro.process_name or "").strip().lower()
-            if not macro_proc or macro_proc != proc:
+            if (not macro_proc or macro_proc != proc) and not (
+                is_program and _program_focuses_own_window(macro.steps)
+            ):
                 continue
             if not _title_preconditions_match(macro.preconditions, window_title):
                 continue
@@ -454,13 +605,21 @@ class EchoPathStore:
                 available_elements,
             ):
                 continue
-            if not _goal_matches(macro, goal):
+            goal_matches = _program_goal_matches if is_program else _goal_matches
+            if not goal_matches(macro, goal):
                 continue
             matches.append((_goal_similarity(macro, goal), copy.deepcopy(macro)))
 
         if not matches:
             return None
-        matches.sort(key=lambda item: (-item[0], -item[1].success_count, item[1].macro_id))
+        matches.sort(
+            key=lambda item: (
+                -item[0],
+                item[1].kind == "program",
+                -item[1].success_count,
+                item[1].macro_id,
+            )
+        )
         return matches[0][1]
 
     def bind_params(
@@ -627,6 +786,154 @@ class EchoPathStore:
         )
         self.upsert(macro)
         return self.record_outcome(macro.macro_id, True)
+
+    def _program_line_rejection(self, line: str) -> str | None:
+        cleaned = _clean(line)
+        if _PROGRAM_PLACEHOLDER_RE.match(cleaned):
+            return "the command verb cannot be a {{placeholder}}"
+        parsed = parse_line(cleaned)
+        if (
+            isinstance(parsed, Command)
+            and parsed.verb in ("click", "double", "move", "drag")
+            and ("x" in parsed.args or "x1" in parsed.args)
+        ):
+            return "raw screen coordinates need a semantic target or a {{placeholder}}"
+        if self._is_literal_input_step(line):
+            text = str(parsed.args["text"]) if isinstance(parsed, Command) else cleaned
+            if not _PROGRAM_PLACEHOLDER_RE.search(text):
+                return "typed or clipboard text must come from a {{placeholder}}"
+        return None
+
+    def _program_step_rejection(self, step: Mapping[str, Any]) -> str | None:
+        """Return why a program step must not be persisted, without echoing its data."""
+        for key, text in _iter_scalars(step):
+            if key in _PROGRAM_CONTROL_KEYS and _PROGRAM_PLACEHOLDER_RE.search(text):
+                return f"control field {key!r} cannot use a {{{{placeholder}}}}"
+            if _PROGRAM_PLACEHOLDER_RE.fullmatch(text.strip()):
+                continue
+            if self._contains_secret(text) or self._contains_secret(f"{key}={text}"):
+                return "it contains a secret; pass it as a {{placeholder}}"
+
+        lane, call_args = resolve_step_call(step["op"], step["args"])
+        subop = str(call_args.get("subop") or "")
+        if lane == "ui" and subop in ("macro", "plan"):
+            return "a program macro cannot nest macro or plan steps"
+        if lane == "window" and subop in ("focus", "launch") and step["on_fail"] == "skip":
+            return "window focus/launch must not use on_fail='skip'"
+        if lane == "act":
+            lines = call_args.get("lines")
+            if (
+                not isinstance(lines, list)
+                or not lines
+                or not all(isinstance(line, str) for line in lines)
+            ):
+                return "act lines must be a non-empty list of command strings"
+            for line in lines:
+                reason = self._program_line_rejection(line)
+                if reason is not None:
+                    return reason
+        literal_arg = _PROGRAM_LITERAL_INPUTS.get((lane, subop))
+        literal = str(call_args.get(literal_arg) or "") if literal_arg else ""
+        if literal and not _PROGRAM_PLACEHOLDER_RE.search(literal):
+            return f"{lane} {subop} text must come from a {{{{placeholder}}}}"
+        return None
+
+    def save_program(
+        self,
+        *,
+        name: str,
+        steps: Any,
+        macro_id: str = "",
+        process_name: str = "",
+        preconditions: Mapping[str, Any] | None = None,
+        flexible_params: Sequence[str] | None = None,
+    ) -> WorkflowMacro:
+        """Persist a cross-app ``freefall_run`` program as a candidate macro.
+
+        Raises ``ValueError`` rather than storing secrets, literal typed text,
+        raw click coordinates or nested macros. Saving an identical program again
+        keeps its lifecycle, so a re-save cannot clear a quarantine.
+        """
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("a program macro needs a name or goal")
+        program = validate_program_steps(copy.deepcopy(steps))
+        if not program:
+            raise ValueError("a program macro needs at least one step")
+        for index, step in enumerate(program):
+            reason = self._program_step_rejection(step)
+            if reason is not None:
+                raise ValueError(f"step {index} was not saved: {reason}")
+
+        placeholders = _program_placeholders(program)
+        allowed = (
+            sorted(placeholders)
+            if flexible_params is None
+            else [str(param) for param in flexible_params]
+        )
+        undeclared = placeholders - set(allowed)
+        if undeclared:
+            raise ValueError(f"placeholders {sorted(undeclared)} are not in flexible_params")
+
+        slug = re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_")[:40] or "program"
+        digest = hashlib.sha256(clean_name.lower().encode("utf-8")).hexdigest()[:10]
+        macro = WorkflowMacro(
+            macro_id=str(macro_id or "").strip() or f"prog_{slug}_{digest}",
+            name=clean_name,
+            process_name=str(process_name or "").strip(),
+            preconditions=copy.deepcopy(dict(preconditions or {})),
+            steps=program,
+            flexible_params=allowed,
+            kind="program",
+        )
+        metadata = [macro.macro_id, macro.name, macro.process_name, macro.preconditions]
+        if any(self._contains_secret(text) for _key, text in _iter_scalars(metadata)):
+            raise ValueError("the macro name or preconditions contain a secret")
+
+        existing = self._macros.get(macro.macro_id)
+        if existing is None:
+            self._evict_if_full()
+        elif (
+            existing.kind == "program"
+            and existing.steps == macro.steps
+            and existing.preconditions == macro.preconditions
+        ):
+            macro.lifecycle = existing.lifecycle
+            macro.success_count = existing.success_count
+            macro.failure_count = existing.failure_count
+            macro.consecutive_failures = existing.consecutive_failures
+        return self.upsert(macro)
+
+
+async def replay_program_macro(
+    macro: WorkflowMacro,
+    session: "Session",
+    params: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bind ``params`` and replay a program macro through ``run_program``.
+
+    Returns the ``run_program`` result plus ``macro_id``. The caller records the
+    outcome, because only it knows the visual verifier's verdict.
+    """
+    if macro.kind != "program":
+        raise ValueError(f"Macro {macro.macro_id!r} is not a program macro")
+    if macro.lifecycle == "quarantined":
+        return {
+            "ok": False,
+            "macro_id": macro.macro_id,
+            "code": "macro_quarantined",
+            "error": f"Macro {macro.macro_id!r} is quarantined",
+            "completed_steps": 0,
+            "results": [],
+            "llm_calls": 0,
+        }
+    steps = bind_params(macro, params)
+    for step in steps:
+        if step["op"] == "act":
+            # Bound values must not be re-learned as a literal act macro.
+            step["args"]["_skip_echopath_record"] = True
+    outcome = await run_program(session, steps)
+    return {**outcome, "macro_id": macro.macro_id, "llm_calls": 0}
 
 
 def replay_macro(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 from pathlib import Path
@@ -9,13 +10,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from freefall.commands import parse_line
+from freefall.config import Config
 from freefall.server.echopath import (
     EchoPathStore,
     WorkflowMacro,
     bind_params,
+    bind_program_steps,
     replay_macro,
 )
 from freefall.server.office_com import ALLOWLIST_OPS, MAX_CELLS, OfficeComAdapter
+from freefall.server.session import Session
 from freefall.server.trace_export import export_colab_shards, redact_secrets
 
 
@@ -440,6 +445,185 @@ def test_echopath_record_verified_batch_refuses_raw_pixel_clicks(tmp_path: Path)
     )
     assert res is None
     assert store.list_macros() == []
+
+
+# ---------------------------------------------------------------------------
+# EchoPath cross-app program macros
+# ---------------------------------------------------------------------------
+
+_REPO_REPORT_STEPS = [
+    {"op": "window", "args": {"op": "focus", "target": "Firefox"}},
+    {"op": "act", "args": {"lines": ["press ctrl+l", 'type "github.com/{{repo}}"', "press enter"]}},
+    # Without a typed line, act auto-learning would store this batch with its bound value.
+    {"op": "act", "args": {"lines": ['click text:"{{repo}}"', "wait_settle 120 1500"]}},
+    {
+        "op": "office",
+        "args": {
+            "subop": "excel_write_range",
+            "start_cell": "A1",
+            "rows": [["Repo", "Stars"], ["{{repo}}", "{{stars}}"]],
+        },
+    },
+]
+
+
+class _CrossAppSession(Session):
+    """Real macro/program/act routing with recorded window, input and Office backends."""
+
+    def __init__(self, store_path: Path) -> None:
+        super().__init__(Config(decider="local", log_sessions=False))
+        self._echopath = EchoPathStore(store_path)
+        self.mode = "drive"
+        self.modes = {"dry-run", "drive"}
+        self.consent = True
+        self.local = False
+        self.focus_reaches_foreground = True
+        self.backend_calls: list[tuple] = []
+        self._office_com = SimpleNamespace(execute=self._record_office)
+        # The user starts the replay from an app that the program never touches.
+        self._epoch_tracker.foreground_exe = "Paseo.exe"
+        self._epoch_tracker.foreground_title = "Paseo"
+
+    def _record_office(self, op, **kwargs):
+        self.backend_calls.append(("office", op, kwargs["rows"]))
+        return {"ok": True}
+
+    async def _local_window_op(self, op, **kwargs):
+        self.backend_calls.append(("window", op, kwargs["target"]))
+        return {"ok": True, "focused": self.focus_reaches_foreground}
+
+    def brain(self, **_kwargs):
+        async def raw(lines):
+            self.backend_calls.append(("act", list(lines)))
+            return [f"{line} (ok)" for line in lines]
+
+        return SimpleNamespace(raw=raw)
+
+    async def fresh(self):
+        return None
+
+    async def ax_query(self, *, fresh: bool = False):
+        return []
+
+
+def test_program_macro_binds_replays_across_apps_and_survives_reload(tmp_path: Path):
+    store_path = tmp_path / "macros.json"
+    goal = "Repo report to Excel"
+    params = {"repo": "octo/demo", "stars": 42}
+    expected_calls = [
+        ("window", "focus", "Firefox"),
+        ("act", ["press ctrl+l", 'type "github.com/octo/demo"', "press enter"]),
+        ("act", ['click text:"octo/demo"', "wait_settle 120 1500"]),
+        ("office", "excel_write_range", [["Repo", "Stars"], ["octo/demo", 42]]),
+    ]
+
+    async def _run():
+        first = _CrossAppSession(store_path)
+        saved = await first.call(
+            "ui",
+            subop="macro",
+            params={"subop": "save_program", "name": goal, "steps": _REPO_REPORT_STEPS},
+        )
+        assert saved["ok"] is True, saved
+        macro_id = saved["macro"]["macro_id"]
+        assert saved["macro"]["flexible_params"] == ["repo", "stars"]
+        for lifecycle in ("candidate", "verified"):
+            first.backend_calls.clear()
+            res = await first.call(
+                "macro", subop="replay_program", macro_id=macro_id, params=params
+            )
+            assert res["ok"] is True, res
+            assert res["lifecycle"] == lifecycle
+            assert first.backend_calls == expected_calls
+        await first.close()
+        # Parameter values are run-time data: neither store nor auto-learning keeps them.
+        assert "octo/demo" not in store_path.read_text(encoding="utf-8")
+
+        reloaded = _CrossAppSession(store_path)
+        auto = await reloaded.call("macro", subop="auto_replay", goal=goal, params=params)
+        assert (auto["matched"], auto["replayed"], auto["passed"]) == (True, True, True)
+        assert reloaded.backend_calls == expected_calls
+
+        # Without an app gate, a merely overlapping goal must not trigger the program.
+        reloaded.backend_calls.clear()
+        other = await reloaded.call(
+            "macro", subop="auto_replay", goal=f"{goal} and email it", params=params
+        )
+        unbound = await reloaded.call("macro", subop="auto_replay", goal=goal)
+        assert other["matched"] is False
+        assert (unbound["matched"], unbound["replayed"]) == (True, False)
+        assert reloaded.backend_calls == []
+
+        # Losing the foreground stops the replay before any input and counts as a failure.
+        reloaded.focus_reaches_foreground = False
+        lost = await reloaded.call(
+            "macro", subop="replay_program", macro_id=macro_id, params=params
+        )
+        assert lost["ok"] is False
+        assert reloaded.backend_calls == expected_calls[:1]
+        assert reloaded._echopath.get(macro_id).consecutive_failures == 1
+        await reloaded.close()
+
+    asyncio.run(_run())
+
+
+def test_program_param_with_backslashes_is_typed_verbatim():
+    steps = [{"op": "act", "args": {"lines": ['type "{{path}}"']}}]
+    path = 'C:\\new\\table "draft"'
+
+    bound = bind_program_steps(steps, {"path": path})
+
+    # An unescaped \n would press Enter in the middle of the path.
+    assert parse_line(bound[0]["args"]["lines"][0]).args["text"] == path
+    assert steps[0]["args"]["lines"] == ['type "{{path}}"']
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"op": "act", "args": {"lines": ['type "hunter2"']}},
+        {"op": "act", "args": {"lines": ['type ui:"{{field}}" "hunter2"']}},
+        {"op": "clipboard", "args": {"op": "write", "text": "hunter2"}},
+        {"op": "office", "args": {"subop": "excel_write_range", "rows": [["ghp_" + "a1" * 12]]}},
+        {"op": "browser", "args": {"op": "eval", "script": "login({password: 'hunter2'})"}},
+        {"op": "act", "args": {"lines": ["1. click 100 200"]}},
+        {"op": "act", "args": {"lines": ["{{command}}"]}},
+        {"op": "window", "args": {"op": "{{window_op}}", "target": "Excel"}},
+        {"op": "ui", "args": {"op": "macro", "params": {"subop": "replay_program"}}},
+        {"op": "window", "args": {"op": "focus", "target": "Excel"}, "on_fail": "skip"},
+    ],
+    ids=[
+        "typed-literal",
+        "typed-literal-into-param-field",
+        "clipboard-literal",
+        "token-in-cells",
+        "password-in-script",
+        "raw-coordinates",
+        "param-chooses-command",
+        "param-chooses-subop",
+        "nested-macro",
+        "ignored-focus-failure",
+    ],
+)
+def test_program_macro_refuses_unsafe_steps_on_every_save_path(tmp_path: Path, step):
+    async def _run():
+        store_path = tmp_path / "macros.json"
+        sess = _CrossAppSession(store_path)
+        steps = [{"op": "window", "args": {"op": "focus", "target": "Firefox"}}, step]
+        saved = await sess.call("macro", subop="save_program", name="Report", steps=steps)
+        generic = await sess.call(
+            "macro",
+            subop="save",
+            macro={"macro_id": "m1", "name": "Report", "kind": "program", "steps": steps},
+        )
+        for res in (saved, generic):
+            assert res["code"] == "macro_rejected"
+            assert "step 1" in res["error"]
+            assert "hunter2" not in res["error"]
+        assert not store_path.exists()
+        await sess.close()
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

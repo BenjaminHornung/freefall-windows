@@ -47,8 +47,10 @@ from .lease import ActionLease, BusyVoiceError, LeaseBusyError
 from .ledger import ActivityLedger
 from .program import (
     ACT_FAILURE_SNAPSHOT_ELEMENTS,
+    DEFAULT_MAX_STEPS,
     collect_state_snapshot,
     extract_act_failure_context,
+    normalize_subop_args,
     run_program,
 )
 
@@ -260,14 +262,33 @@ def _subop(op: str, args: dict) -> str:
     return str(args.get("subop") or default)
 
 
+def _delegated_ui_args(sub: str, args: dict) -> dict:
+    """Unwrap `ui` args for the office/macro/plan lanes, as `freefall_ui` does."""
+    params = args.get("params")
+    if params is not None and not isinstance(params, dict):
+        raise ValueError(f"ui {sub} params must be an object")
+    if sub == "plan":
+        inner = {key: value for key, value in (params or {}).items() if key != "op"}
+        inner["goal"] = (
+            inner.get("goal") or args.get("goal") or args.get("query") or args.get("value")
+        )
+        return inner
+    inner = normalize_subop_args(params or {})
+    if "subop" not in inner and args.get("value"):
+        inner["subop"] = args["value"]
+    return inner
+
+
 def _mutating_owner(op: str, args: dict) -> str | None:
     """Return the lease owner for a mutating call; read-only ops return None."""
     if op == "act" and args.get("background"):
         # Background act acquires and releases the lease inside its own task lifecycle.
         return None
-    if op in ("act", "run_task", "set_mode"):
+    if op in ("act", "point", "run_task", "set_mode"):
         return "mcp"
     sub = _subop(op, args)
+    if op == "ui" and sub == "macro":
+        return _mutating_owner("macro", _delegated_ui_args(sub, args))
     if op == "ui" and sub == "act":
         return "mcp"
     if op == "window" and sub in ("launch", "focus", "set_target"):
@@ -278,7 +299,7 @@ def _mutating_owner(op: str, args: dict) -> str | None:
         return "mcp"
     if op == "workspace" and sub != "status":
         return "mcp"
-    if op == "macro" and sub in ("replay", "auto_replay"):
+    if op == "macro" and sub in ("replay", "replay_program", "auto_replay"):
         return "mcp"
     return None
 
@@ -427,6 +448,59 @@ def _verify_blocked(verify_out) -> bool:
     if isinstance(candid, dict) and bool(candid.get("blocked")):
         return True
     return False
+
+
+def _program_replay_passed(outcome: dict) -> bool:
+    """True when a replayed program finished and no act step was visually vetoed."""
+    if outcome.get("ok") is not True:
+        return False
+    return not any(
+        _verify_blocked(step["result"].get("verify"))
+        for step in outcome.get("results") or []
+        if isinstance(step.get("result"), dict)
+    )
+
+
+def point_command_line(instruction: str, lane: str = "auto") -> str:
+    """Render one pointer instruction as the `point` DSL line."""
+    if lane not in ("auto", "ground", "dexter"):
+        raise ValueError("lane must be auto, ground, or dexter")
+    quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
+    return f'point "{quoted}"' if lane == "auto" else f'point via={lane} "{quoted}"'
+
+
+def _point_telemetry(result, trace: ActionTrace | None) -> dict:
+    """Flatten the pointer lane's `PointResult` into the `point` response fields.
+
+    The grounder reports a completed zoom crop as action-trace notes, so
+    `cascade_stage` is null when the second stage did not confirm the target.
+    """
+
+    def field(name: str):
+        value = getattr(result, name, None)
+        if value is None and trace is not None:
+            value = trace.note_value(name)
+        return value
+
+    status = str(getattr(result, "status", None) or "unavailable")
+    out: dict = {
+        "ok": status in ("done", "pressed"),
+        "status": status,
+        "lane": getattr(result, "lane", None),
+        "cascade_stage": field("cascade_stage"),
+        "cascade_probes": field("cascade_probes"),
+    }
+    if not out["ok"]:
+        out["error"] = str(getattr(result, "detail", None) or f"pointer {status}")
+    confidence = field("confidence")
+    if confidence is not None:
+        out["confidence"] = confidence
+    latency_ms = getattr(result, "latency_ms", None)
+    if latency_ms is None and getattr(result, "step_ms", None):
+        latency_ms = sum(result.step_ms)
+    if latency_ms is not None:
+        out["latency_ms"] = round(float(latency_ms), 1)
+    return out
 
 
 def _ui_target_refs(lines) -> list[tuple[str, str]]:
@@ -1141,6 +1215,47 @@ class Session:
             )
         except Exception as exc:
             logger.debug("echopath auto-record skipped: %s", exc, exc_info=True)
+
+    @staticmethod
+    def _save_program_macro(store, spec: dict) -> dict:
+        """Persist a `freefall_run` program as a candidate macro, or say why not."""
+        try:
+            saved = store.save_program(
+                name=spec.get("name") or spec.get("goal") or "",
+                steps=spec.get("steps"),
+                macro_id=spec.get("macro_id") or "",
+                process_name=spec.get("process_name") or "",
+                preconditions=spec.get("preconditions"),
+                flexible_params=spec.get("flexible_params"),
+            )
+        except ValueError as exc:
+            return {"ok": False, "code": "macro_rejected", "error": str(exc)}
+        return {"ok": True, "macro": saved.to_dict()}
+
+    async def _replay_program_macro(self, store, macro, params: dict) -> dict:
+        """Replay one program macro and record its outcome; dry-run only simulates."""
+        from .echopath import bind_params, replay_program_macro
+
+        if self.mode == "dry-run":
+            bound = bind_params(macro, params)
+            return {
+                "ok": True,
+                "dry_run": True,
+                "simulated": True,
+                "lifecycle": macro.lifecycle,
+                "passed": False,
+                "steps": len(bound),
+            }
+        outcome = await replay_program_macro(macro, self, params)
+        passed = _program_replay_passed(outcome)
+        updated = store.record_outcome(macro.macro_id, passed)
+        return {
+            "ok": passed,
+            "lifecycle": updated.lifecycle,
+            "passed": passed,
+            "steps": outcome["completed_steps"],
+            "result": outcome,
+        }
 
     def _record_action(
         self,
@@ -4121,10 +4236,22 @@ class Session:
                     self,
                     args.get("steps"),
                     return_final=args.get("return_final", "text"),
-                    max_steps=32 if raw_max_steps is None else raw_max_steps,
+                    max_steps=DEFAULT_MAX_STEPS if raw_max_steps is None else raw_max_steps,
                 )
             case "run_task":
                 return await self.start(**args)
+            case "point":
+                instruction = str(args.get("instruction") or "").strip()
+                if not instruction:
+                    raise ValueError("point requires an instruction")
+                # Traced: the grounder reports its cascade stage through the trace.
+                return await self._call_traced(
+                    "act",
+                    lines=[point_command_line(instruction, str(args.get("lane") or "auto"))],
+                    return_frame=args.get("return_frame", False),
+                    wait_change_ms=args.get("wait_change_ms"),
+                    point_telemetry=True,
+                )
             case "act":
                 t_total = self.clock.now()
                 trace = current_trace()
@@ -4330,10 +4457,13 @@ class Session:
                     else None
                 )
                 t_exec = self.clock.now()
+                acting_brain = None
 
                 async def act():
+                    nonlocal acting_brain
                     await self.fresh()
-                    return await self.brain(consume_steer=False).raw(lines)
+                    acting_brain = self.brain(consume_steer=False)
+                    return await acting_brain.raw(lines)
 
                 await self.label("Acting")
                 self.job = asyncio.create_task(act())
@@ -4350,6 +4480,11 @@ class Session:
 
                 timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
                 steering = self.consume_steering()
+                point_fields = (
+                    _point_telemetry(getattr(acting_brain, "last_point", None), trace)
+                    if args.get("point_telemetry")
+                    else {}
+                )
                 post_process_name = str(
                     getattr(self._epoch_tracker, "foreground_exe", "") or ""
                 ).strip()
@@ -4379,9 +4514,11 @@ class Session:
                         uia_elements=pre_elements,
                         post_process_name=post_process_name,
                     )
-                    if steering:
+                    if steering or point_fields:
                         timings["total_ms"] = self._elapsed_ms(t_total)
-                        out = dict(results=results, steering=steering, timings=timings)
+                        out = dict(results=results, timings=timings, **point_fields)
+                        if steering:
+                            out["steering"] = steering
                         failure_context = await _failure_context()
                         if failure_context is not None:
                             out["failure_context"] = failure_context
@@ -4397,7 +4534,7 @@ class Session:
                     )
                 else:
                     timings["wait_ms"] = 0.0
-                out: dict = dict(results=results)
+                out: dict = dict(results=results, **point_fields)
                 if return_frame:
                     t_obs = self.clock.now()
                     # Ensure we never return a stale mid-batch frame when capture
@@ -4482,6 +4619,8 @@ class Session:
             case "ui":
                 t_total = self.clock.now()
                 sub = str(args.get("subop") or "tree")
+                if sub in ("office", "macro", "plan"):
+                    return await self._call(sub, **_delegated_ui_args(sub, args))
                 await self._emit_narration("ui", args)
                 if sub == "tree":
                     t_ax = self.clock.now()
@@ -4828,15 +4967,32 @@ class Session:
                     raw_macro = args.get("macro")
                     if not isinstance(raw_macro, dict) or not raw_macro.get("macro_id"):
                         return {"ok": False, "error": "macro dict with macro_id is required"}
+                    if raw_macro.get("kind") == "program":
+                        return self._save_program_macro(store, raw_macro)
                     saved = store.upsert(WorkflowMacro.from_dict(raw_macro))
                     return {"ok": True, "macro": saved.to_dict()}
-                if sub == "replay":
+                if sub == "save_program":
+                    raw_macro = args.get("macro")
+                    return self._save_program_macro(
+                        store, raw_macro if isinstance(raw_macro, dict) else args
+                    )
+                if sub in ("replay", "replay_program"):
                     macro_id = str(args.get("macro_id") or "")
                     macro = store.get(macro_id)
                     if macro is None:
                         return {"ok": False, "error": f"unknown macro_id {macro_id!r}"}
                     if macro.lifecycle == "quarantined":
                         return {"ok": False, "code": "macro_quarantined", "macro_id": macro_id}
+                    if macro.kind == "program":
+                        replayed = await self._replay_program_macro(
+                            store, macro, dict(args.get("params") or {})
+                        )
+                        return {"macro_id": macro_id, "llm_calls": 0, **replayed}
+                    if sub == "replay_program":
+                        return {
+                            "ok": False,
+                            "error": f"macro {macro_id!r} is an act macro; use subop='replay'",
+                        }
                     bound = bind_params(macro, args.get("params") or {})
                     lines = [
                         str(step.get("line") or "").strip()
@@ -4932,6 +5088,26 @@ class Session:
                             "matched": False,
                             "replayed": False,
                             "reason": "no verified macro matched",
+                        }
+                    if macro.kind == "program":
+                        try:
+                            bind_params(macro, params)
+                        except ValueError as exc:
+                            return {
+                                "ok": True,
+                                "matched": True,
+                                "replayed": False,
+                                "macro_id": macro.macro_id,
+                                "flexible_params": macro.flexible_params,
+                                "reason": str(exc),
+                            }
+                        replayed = await self._replay_program_macro(store, macro, params)
+                        return {
+                            **replayed,
+                            "ok": True,
+                            "matched": True,
+                            "replayed": not replayed.get("dry_run", False),
+                            "macro_id": macro.macro_id,
                         }
                     bound = bind_params(macro, params)
                     lines = [_bound_step_to_line(step) for step in bound]

@@ -7,21 +7,27 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from ..config import load_config
 from ..server import Session, socket_path
 from ..server.ipc import open_control_connection
 from ..server.lease import BusyVoiceError
+from ..server.program import normalize_return_frame, normalize_subop_args
+from ..server.session import point_command_line
 from .headless import HeadlessManager, is_headless_env, resolve_headless_mode
 
 Mode = Literal["dry-run", "background", "drive"]
+# Models send "True" or an over-quoted '"image"'; clean those up before validation.
+ReturnFrame = Annotated[
+    bool | Literal["diff", "image", "text", "auto"], BeforeValidator(normalize_return_frame)
+]
 
 
 def _compact_act_line(line: str) -> str:
@@ -308,7 +314,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def freefall_act(
         lines: list[str],
-        return_frame: bool | Literal["diff", "image", "text", "auto"] = False,
+        return_frame: ReturnFrame = False,
         wait_change_ms: int = 800,
         annotate_ui: bool = False,
         verify_inline: bool = False,
@@ -329,6 +335,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         When a step fails and a dict is returned, failure_context carries failed_step_index, remaining_lines, active_window and top UIA elements so no extra observe is needed.
         If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""
         t0 = time.perf_counter()
+        return_frame = normalize_return_frame(return_frame)
         act_kwargs = dict(
             lines=lines,
             return_frame=return_frame,
@@ -349,12 +356,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
                 res = _compact_act_results(res)
             elif isinstance(res, dict) and isinstance(res.get("results"), list):
                 res = {**res, "results": _compact_act_results(res["results"])}
-        want_frame = (
-            bool(return_frame)
-            if isinstance(return_frame, bool)
-            else str(return_frame).strip().lower() not in ("", "false", "none", "off")
-        )
-        if background or not want_frame:
+        if background or not return_frame:
             return res
         frame = res.pop("frame")
         jpeg = frame.pop("jpeg", None)
@@ -385,8 +387,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     ):
         """Run a multi-lane program in ONE cloud round-trip.
 
-        Batch mixed lanes instead of paying a model round-trip per lane: `window` (list/launch/focus), `ui` (tree/act/office/macro/plan), `act` (keyboard/mouse/stroke/point DSL lines), `browser` (CDP DOM), `point` (pointer lane), `say` (HUD/TTS), `observe` (screen/OCR/UIA), `clipboard` (read/write), and `read`.
-        Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry"}. Steps run sequentially via their lane args.
+        Batch mixed lanes instead of paying a model round-trip per lane: `window` (list/launch/focus), `ui` (tree/act/office/macro/plan), `office` (shorthand for ui office), `act` (keyboard/mouse/stroke/point DSL lines), `browser` (CDP DOM), `point` (pointer lane), `say` (HUD/TTS), `observe` (screen/OCR/UIA), `clipboard` (read/write), and `read`.
+        Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry"}. Steps run sequentially via their lane args. Name a lane's sub-operation `op` or `subop`, e.g. {"op":"window","args":{"op":"focus","target":"Excel"}} or {"op":"office","args":{"subop":"excel_write_range","start_cell":"A1","rows":[["A","B"]]}}.
+        A `window` focus that does not reach the foreground fails its step, so by default the program stops before typing into another window. `launch` does not prove the foreground: add a focus step before `act`.
         `on_fail="retry"` retries once after 120 ms, `"skip"` continues past a failure, and `"stop"` (default) halts immediately and returns failed_step_index, failed_step, remaining_steps, results, state and timings for diagnosis without a follow-up observe.
         On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Unknown/disallowed ops or programs over max_steps are rejected before any step executes."""
         res = await bridge.call(
@@ -418,25 +421,21 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     ):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane.
         lane=auto routes clicks to Ground (Deixis-0.8B / Holo fallback) and drags/servo to Dexter; lane=ground|dexter overrides.
-        For multi-step workflows, prefer putting `point "..."` lines inside a bundled `freefall_act` call."""
+        For multi-step workflows, prefer putting `point "..."` lines inside a bundled `freefall_act` call.
+        The response reports ok, status, lane, latency_ms, cascade_stage and cascade_probes; cascade_stage is null when no zoom crop confirmed the target."""
         t0 = time.perf_counter()
-        if lane not in ("auto", "ground", "dexter"):
-            raise ValueError("lane must be auto, ground, or dexter")
-        quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
-        line = f'point "{quoted}"' if lane == "auto" else f'point via={lane} "{quoted}"'
         res = await bridge.call(
             "act",
-            lines=[line],
+            lines=[point_command_line(instruction, lane)],
             return_frame=return_frame,
             wait_change_ms=wait_change_ms,
+            point_telemetry=True,
         )
         if not return_frame:
             return res
         frame = res.pop("frame")
         jpeg = frame.pop("jpeg", None)
-        payload = {"results": res["results"], "frame": frame}
-        if "trace_ms" in res:
-            payload["trace_ms"] = res["trace_ms"]
+        payload = {**res, "frame": frame}
         timings = res.get("timings")
         if not isinstance(timings, dict):
             timings = {}
@@ -474,10 +473,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         state_id: str | None = None,
         params: dict | None = None,
     ):
-        """Zero-GPU X-Ray UI Automation (with optional state_id from op='tree' for fail-closed state binding), offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay', ...}), and local Micro-Planner / 0-LLM Fast-Router single-step or multi-step fast-loop execution (op='plan', query='<goal>', params={'execute': False, 'loop': False, 'use_fast_router': True, 'max_steps': 5, 'done_visual': '...', 'stagnation_limit': 2, 'min_confidence': ..., 'verify_inline': ..., 'fresh': ..., 'max_elements': ...})."""
+        """Zero-GPU X-Ray UI Automation (with optional state_id from op='tree' for fail-closed state binding), offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'word_inspect', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay'|'auto_replay', ...}), cross-app program macros (op='macro', params={'subop':'save_program','name':'<goal>','steps':[<freefall_run steps with {{param}} placeholders>]} then {'subop':'replay_program','macro_id':'...','params':{...}}; typed text must be a placeholder), and local Micro-Planner / 0-LLM Fast-Router single-step or multi-step fast-loop execution (op='plan', query='<goal>', params={'execute': False, 'loop': False, 'use_fast_router': True, 'max_steps': 5, 'done_visual': '...', 'stagnation_limit': 2, 'min_confidence': ..., 'verify_inline': ..., 'fresh': ..., 'max_elements': ...})."""
         t0 = time.perf_counter()
         if op in ("office", "macro"):
-            call_params = dict(params or {})
+            call_params = normalize_subop_args(params or {})
             if "subop" not in call_params and value:
                 call_params["subop"] = value
             return await bridge.call(op, **call_params)
