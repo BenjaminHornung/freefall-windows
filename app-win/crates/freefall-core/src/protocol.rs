@@ -178,6 +178,68 @@ pub struct OcrResultData {
     pub elapsed_ms: f64,
 }
 
+/// JPEG quality of a `capture.crop` reply when the request names none.
+pub const CAPTURE_CROP_DEFAULT_QUALITY: u8 = 88;
+/// Longest edge of a `capture.crop` reply when the request names none. An
+/// explicit `max_edge` of 0 keeps the full native resolution.
+pub const CAPTURE_CROP_DEFAULT_MAX_EDGE: u32 = 640;
+
+/// Reply to `capture.crop`. A refusal carries only `id`, `ok` and `error`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CaptureCropResultData {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_b64: Option<String>,
+    /// Pixel size of the encoded JPEG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// `[x, y, w, h]` that was cropped, in native capture pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_box: Option<[u32; 4]>,
+    /// `[x, y, w, h]` as requested, in wire-frame pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_box: Option<[i32; 4]>,
+    /// `[w, h]` of the whole native capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_size: Option<[u32; 2]>,
+}
+
+impl CaptureCropResultData {
+    pub fn refused(id: String, error: impl Into<String>) -> Self {
+        Self {
+            id,
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Standard base64 (RFC 4648, padded) for binary payloads inside JSON events.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        for position in 0..4 {
+            if position <= chunk.len() {
+                let sextet = (group >> (18 - 6 * position)) & 0x3F;
+                out.push(char::from(ALPHABET[sextet as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WindowOpResultData {
     pub req_id: String,
@@ -274,6 +336,14 @@ pub enum BrainEvent {
         query_id: String,
         query: Option<String>,
         rect: Option<[i32; 4]>,
+    },
+    /// Native-resolution detail of one region of the latest wire frame.
+    CaptureCrop {
+        id: String,
+        /// `[x, y, w, h]` in wire-frame pixels; `None` when missing or malformed.
+        wire_box: Option<[i32; 4]>,
+        quality: u8,
+        max_edge: u32,
     },
     WindowOp {
         req_id: String,
@@ -398,6 +468,20 @@ impl BrainEvent {
                 query_id: d.get("query_id").and_then(Value::as_str).unwrap_or_default().to_string(),
                 query: d.get("query").and_then(Value::as_str).map(ToString::to_string),
                 rect: d.get("rect").and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok()),
+            },
+            "capture.crop" => Self::CaptureCrop {
+                id: d.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                wire_box: d.get("box").and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok()),
+                quality: d
+                    .get("quality")
+                    .and_then(Value::as_u64)
+                    .map_or(CAPTURE_CROP_DEFAULT_QUALITY, |quality| quality.min(100) as u8),
+                max_edge: d
+                    .get("max_edge")
+                    .and_then(Value::as_u64)
+                    .map_or(CAPTURE_CROP_DEFAULT_MAX_EDGE, |edge| {
+                        u32::try_from(edge).unwrap_or(u32::MAX)
+                    }),
             },
             "window.op" => Self::WindowOp {
                 req_id: d.get("req_id").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -707,6 +791,46 @@ mod tests {
         );
         let decoded: BrainEvent = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, legacy_event);
+    }
+
+    #[test]
+    fn parses_capture_crop_defaults_overrides_and_malformed_box() {
+        let parse = |data: Value| {
+            BrainEvent::from_envelope(&Envelope::new("capture.crop", None, 1.0, data)).unwrap()
+        };
+
+        assert_eq!(
+            parse(json!({ "id": "crop_1", "box": [500, 60, 546, 342] })),
+            BrainEvent::CaptureCrop {
+                id: "crop_1".to_string(),
+                wire_box: Some([500, 60, 546, 342]),
+                quality: 88,
+                max_edge: 640,
+            }
+        );
+        assert_eq!(
+            parse(json!({ "id": "crop_2", "box": [1, 2, 3], "quality": 400, "max_edge": 0 })),
+            BrainEvent::CaptureCrop {
+                id: "crop_2".to_string(),
+                wire_box: None,
+                quality: 100,
+                max_edge: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors_for_every_padding_length() {
+        for (plain, encoded) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xFB, 0xFF, 0xFE], "+//+"),
+        ] {
+            assert_eq!(encode_base64(plain), encoded);
+        }
     }
 
     #[test]

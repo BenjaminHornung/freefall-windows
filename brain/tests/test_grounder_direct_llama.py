@@ -19,6 +19,8 @@ from freefall.point.grounder import (
 )
 from freefall.types import Frame
 
+SWATCH = "Click the red color swatch in the Paint color palette"
+
 
 def _dummy_jpeg(w: int = 1000, h: int = 500) -> bytes:
     buf = BytesIO()
@@ -68,6 +70,8 @@ def _run_direct_point(
     *,
     width: int = 1000,
     height: int = 800,
+    native_crop_fn=None,
+    guard=None,
 ) -> tuple[object, list[str], list[dict], list[tuple[int, int]], list]:
     responses = list(chat_responses)
     requests: list[dict] = []
@@ -88,7 +92,7 @@ def _run_direct_point(
     async def _run():
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         pointer = GroundPointer(
-            "http://127.0.0.1:8771", client=client, cache_enabled=True
+            "http://127.0.0.1:8771", client=client, cache_enabled=True, guard=guard
         )
         frame = Frame(
             t=1.0, width=width, height=height, jpeg=_dummy_jpeg(width, height)
@@ -101,7 +105,10 @@ def _run_direct_point(
 
         try:
             result = await pointer.point(
-                instruction, frames=_FakeRing(frame), dispatch=_dispatch
+                instruction,
+                frames=_FakeRing(frame),
+                dispatch=_dispatch,
+                native_crop_fn=native_crop_fn,
             )
             cache_entries = list(pointer._cache.values())
         finally:
@@ -166,16 +173,15 @@ def test_confidence_helpers_and_pace_classification() -> None:
     assert classify_direct_pace_decision(0.20, "Click Save", has_logprobs=True) == "refuse"
     assert classify_direct_pace_decision(0.68, "Click Save", has_logprobs=True) == "zoom"
     assert classify_direct_pace_decision(0.68, "Click Save", has_logprobs=False) == "accept"
-    swatch = "Click the red color swatch in the Paint color palette"
     assert (
         classify_direct_pace_decision(
-            0.95, swatch, has_logprobs=True, width=1000, height=800
+            0.95, SWATCH, has_logprobs=True, width=1000, height=800
         )
         == "zoom"
     )
     assert (
         classify_direct_pace_decision(
-            0.95, swatch, has_logprobs=True, width=640, height=480
+            0.95, SWATCH, has_logprobs=True, width=640, height=480
         )
         == "accept"
     )
@@ -249,32 +255,106 @@ def test_point_zooms_on_medium_logprob_confidence_and_probes_crop() -> None:
     assert cache_entries[0].confidence == pytest.approx(0.92)
 
 
-def test_point_small_swatch_zooms_and_accepts_36px_refinement() -> None:
+@pytest.mark.parametrize("detail_confidence", [0.92, 0.60])
+def test_point_small_swatch_zooms_and_accepts_36px_refinement(
+    detail_confidence: float,
+) -> None:
     result, dispatched, _, image_sizes, cache_entries = _run_direct_point(
-        "Click the red color swatch in the Paint color palette",
+        SWATCH,
         [
             _confident_response('{"x": 500, "y": 500}', 0.95),
-            # 500x400 crop at (250, 200): normalized (572, 500) is crop-local
-            # (286, 200) -> full (536, 400), a 36px correction from (500, 400).
-            _confident_response('{"x": 572, "y": 500}', 0.92),
+            # 400x320 crop at (300, 240): normalized (590, 500) is crop-local
+            # (236, 160) -> full (536, 400), a 36px correction from (500, 400).
+            _confident_response('{"x": 590, "y": 500}', detail_confidence),
         ],
     )
     assert result.status == "done"
-    assert image_sizes == [(1000, 800), (500, 400)]
+    assert image_sizes == [(1000, 800), (400, 320)]
     assert dispatched == ["click 536 400"]
     assert cache_entries
     assert cache_entries[0].x == 536
     assert cache_entries[0].y == 400
     assert cache_entries[0].timings["cascade_stage"] == "stage1_zoom_refined"
     assert cache_entries[0].timings["cascade_probes"] == 2
-    assert cache_entries[0].confidence == pytest.approx(0.92)
+    assert cache_entries[0].confidence == pytest.approx(detail_confidence)
+
+
+def test_point_maps_native_crop_answer_back_to_frame_pixels() -> None:
+    requested: list[tuple[int, int, int, int]] = []
+
+    async def native_crop(box: tuple[int, int, int, int]) -> bytes:
+        requested.append(box)
+        return _dummy_jpeg(768, 480)  # the box at 1920x1200, 1.4x its wire size
+
+    result, dispatched, _, image_sizes, cache_entries = _run_direct_point(
+        SWATCH,
+        [
+            _confident_response('{"x": 500, "y": 500}', 0.95),
+            # Native (461, 240) of 768x480 is wire (327.7, 171) of the 546x342
+            # box at (410, 256) -> full (738, 427), 55px right of (683, 427).
+            _confident_response('{"x": 600, "y": 500}', 0.80),
+        ],
+        width=1366,
+        height=854,
+        native_crop_fn=native_crop,
+    )
+    assert result.status == "done"
+    assert requested == [(410, 256, 546, 342)]
+    assert image_sizes == [(1366, 854), (768, 480)]
+    assert dispatched == ["click 738 427"]
+    assert cache_entries[0].timings["cascade_stage"] == "stage1_native_zoom_refined"
+
+
+async def _no_native_crop(_box) -> bytes | None:
+    return None
+
+
+async def _failing_native_crop(_box) -> bytes | None:
+    raise ConnectionError("client gone")
+
+
+async def _corrupt_native_crop(_box) -> bytes | None:
+    return b"not-a-jpeg"
+
+
+async def _working_native_crop(_box) -> bytes | None:
+    return _dummy_jpeg(768, 480)
+
+
+@pytest.mark.parametrize(
+    ("native_crop_fn", "guard"),
+    [
+        (_no_native_crop, None),
+        (_failing_native_crop, None),
+        (_corrupt_native_crop, None),
+        # The guard only ever approved the wire frame.
+        (_working_native_crop, lambda _jpeg: None),
+    ],
+    ids=["none", "raises", "corrupt", "guarded"],
+)
+def test_point_falls_back_to_wire_crop_without_usable_native_crop(
+    native_crop_fn, guard
+) -> None:
+    result, dispatched, _, image_sizes, cache_entries = _run_direct_point(
+        SWATCH,
+        [
+            _confident_response('{"x": 500, "y": 500}', 0.95),
+            _confident_response('{"x": 500, "y": 500}', 0.92),
+        ],
+        native_crop_fn=native_crop_fn,
+        guard=guard,
+    )
+    assert result.status == "done"
+    assert image_sizes == [(1000, 800), (400, 320)]
+    assert dispatched == ["click 500 400"]
+    assert cache_entries[0].timings["cascade_stage"] == "stage1_zoom"
 
 
 @pytest.mark.parametrize(
     ("detail_content", "detail_confidence"),
     [
-        ('{"x": 800, "y": 500}', 0.92),
-        ('{"x": 572, "y": 500}', 0.40),
+        ('{"x": 875, "y": 500}', 0.92),
+        ('{"x": 590, "y": 500}', 0.40),
     ],
     ids=["150px-jump-high-confidence", "36px-shift-low-confidence"],
 )
@@ -282,7 +362,7 @@ def test_point_rejects_wild_or_low_confidence_zoom_disagreement(
     detail_content: str, detail_confidence: float
 ) -> None:
     result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
-        "Click the red color swatch in the Paint color palette",
+        SWATCH,
         [
             _confident_response('{"x": 500, "y": 500}', 0.95),
             _confident_response(detail_content, detail_confidence),
@@ -292,7 +372,7 @@ def test_point_rejects_wild_or_low_confidence_zoom_disagreement(
     assert result.detail == "cascade_disagreement"
     assert dispatched == []
     assert len(requests) == 2
-    assert image_sizes == [(1000, 800), (500, 400)]
+    assert image_sizes == [(1000, 800), (400, 320)]
     assert cache_entries == []
 
 
