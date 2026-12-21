@@ -315,6 +315,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         compact: bool = True,
         base_epoch: int | None = None,
         expected_window: str | None = None,
+        say: str | None = None,
     ):
         """Run a multi-step command batch in one turn to minimize LLM roundtrips and vision quota.
         Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", wait_settle 120 1500, expect window:"Word" 5000, expect visual:"Orange header && filter arrows visible" 4000, point "Click Save".
@@ -322,6 +323,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         Compound visual assertions separated by `&&` are verified in one single local d1-2B forward pass (0 cloud vision tokens).
         Pass base_epoch from freefall_observe to abort cleanly before destructive steps if an unexpected popup shifts the UI epoch during deliberation.
         Keep wait_settle quiet_ms small (100-250 ms). Avoid follow-up freefall_observe calls: pass return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
+        Pass `say="..."` to show and (when TTS is configured) speak a short pre-batch status line in the top HUD. Without `say`, Freefall still narrates a concise HUD-only action summary.
         By default compact=True summarizes consecutive plain `(ok)` lines into `ok (N steps)` while keeping errors, strategies and steering intact.
         If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""
         t0 = time.perf_counter()
@@ -337,6 +339,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             act_kwargs["base_epoch"] = base_epoch
         if expected_window is not None:
             act_kwargs["expected_window"] = expected_window
+        if isinstance(say, str) and say.strip():
+            act_kwargs["say"] = say
         res = await bridge.call("act", **act_kwargs)
         if compact and not background:
             if isinstance(res, list):
@@ -368,6 +372,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         if jpeg:
             content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return content
+
+    @m.tool()
+    async def freefall_say(text: str, speak: bool = True) -> dict:
+        """Show a short status line in Freefall's Skydive-style top HUD and optionally speak it through the configured TTS backend (FREEFALL_TTS). Uses HUD-only when TTS is off or unavailable; pass speak=False for silent HUD narration."""
+        return await bridge.call("say", text=text, speak=speak)
 
     @m.tool()
     async def freefall_point(
