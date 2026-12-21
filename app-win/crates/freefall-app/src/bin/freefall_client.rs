@@ -508,6 +508,12 @@ fn should_hide_os_cursor(_drive_active: bool, _overlay_active: bool) -> bool {
     false
 }
 
+/// Only pin the custom overlay pointer when the OS cursor is actually hidden,
+/// preventing a duplicate mouse cursor on top of the real Windows pointer.
+fn should_pin_drive_cursor(drive_active: bool, overlay_active: bool) -> bool {
+    should_hide_os_cursor(drive_active, overlay_active)
+}
+
 fn parse_voice_mode(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" => Some("off"),
@@ -915,11 +921,13 @@ fn spawn_ui_logger(
                                   active: bool| {
             if *last != active {
                 *last = active;
+                let hide_os = should_hide_os_cursor(active, overlay.is_some());
+                let pin_cursor = should_pin_drive_cursor(active, overlay.is_some());
                 if let Some(ov) = overlay.as_ref() {
                     ov.set_drive_border(active);
-                    ov.set_drive_cursor_pinned(active);
+                    ov.set_drive_cursor_pinned(pin_cursor);
                 }
-                cursor_hider.set_hidden(should_hide_os_cursor(active, overlay.is_some()));
+                cursor_hider.set_hidden(hide_os);
             }
         };
 
@@ -1749,6 +1757,8 @@ mod tests {
             let cfg = parse_connect_args(&to_args(&args), no_env).unwrap();
             assert!(!should_hide_os_cursor(true, cfg.overlay_enabled()));
             assert!(!should_hide_os_cursor(false, cfg.overlay_enabled()));
+            assert!(!should_pin_drive_cursor(true, cfg.overlay_enabled()));
+            assert!(!should_pin_drive_cursor(false, cfg.overlay_enabled()));
         }
     }
 }

@@ -519,6 +519,12 @@ fn pinned_cursor_visual_state(state: OverlayBuddyState) -> OverlayBuddyState {
     }
 }
 
+/// Overlay cursor sprite must only be drawn when the real OS cursor is hidden;
+/// otherwise the user sees two cursors stacked on top of each other.
+fn should_draw_overlay_cursor_sprite(os_cursor_hidden: bool) -> bool {
+    os_cursor_hidden
+}
+
 fn resolve_effective_cursor(
     animator: &OverlayAnimator,
     now_ms: u64,
@@ -1319,7 +1325,8 @@ mod platform {
         animation_phase, animation_phase_step, composite_bgra, compute_effect_bounds_with_cursor,
         cursor_sprite_origin, ink_accent_for_state, mix_rgb, place_hud_top_center,
         parse_speech_speaker, render_drop_cursor_bgra, render_ink_rect_bgra,
-        render_ripple_and_trail_bgra, resolve_effective_cursor, scale_hud_i32, state_color,
+        render_ripple_and_trail_bgra, resolve_effective_cursor, scale_hud_i32,
+        should_draw_overlay_cursor_sprite, state_color,
         Canvas, OverlayAnimator, OverlayBuddyState, SpeechSpeaker, CANOPY_ORANGE, CUTAWAY_RED,
         HUD_BACKDROP, SKY_BLUE,
     };
@@ -1438,6 +1445,7 @@ mod platform {
         drive_border_hwnds: Vec<HWND>,
         drive_border_active: bool,
         drive_cursor_pinned: bool,
+        os_cursor_hidden: bool,
         last_pinned_effect_key: Option<(i32, i32, OverlayBuddyState, u8)>,
         timer_active: bool,
         hud_visible: bool,
@@ -1553,13 +1561,21 @@ mod platform {
         }
 
         fn render_effects(&mut self, snapshot: &OverlayAnimator, now_ms: u64) -> Result<()> {
-            let pinned_pos = if self.drive_cursor_pinned && !snapshot.is_cursor_visible(now_ms) {
+            let draw_sprite = should_draw_overlay_cursor_sprite(self.os_cursor_hidden);
+            let pinned_pos = if draw_sprite
+                && self.drive_cursor_pinned
+                && !snapshot.is_cursor_visible(now_ms)
+            {
                 let mut pt = POINT::default();
                 unsafe { GetCursorPos(&mut pt).is_ok() }.then_some((pt.x, pt.y))
             } else {
                 None
             };
-            let effective_cursor = resolve_effective_cursor(snapshot, now_ms, pinned_pos);
+            let effective_cursor = if draw_sprite {
+                resolve_effective_cursor(snapshot, now_ms, pinned_pos)
+            } else {
+                None
+            };
             let cursor_pos = effective_cursor.map(|(pos, _, _)| pos);
             let Some([bx, by, bw, bh]) = compute_effect_bounds_with_cursor(
                 snapshot,
@@ -2744,6 +2760,7 @@ mod platform {
             drive_border_hwnds: Vec::new(),
             drive_border_active: false,
             drive_cursor_pinned: false,
+            os_cursor_hidden: false,
             last_pinned_effect_key: None,
             timer_active: false,
             hud_visible: false,
@@ -3970,5 +3987,11 @@ mod tests {
         assert!(!full.is_drive_cursor_pinned());
         std::thread::sleep(std::time::Duration::from_millis(25));
         full.shutdown();
+    }
+
+    #[test]
+    fn overlay_cursor_sprite_suppressed_when_os_cursor_is_visible() {
+        assert!(!should_draw_overlay_cursor_sprite(false));
+        assert!(should_draw_overlay_cursor_sprite(true));
     }
 }
