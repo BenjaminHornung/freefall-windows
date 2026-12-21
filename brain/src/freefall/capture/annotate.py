@@ -1,6 +1,7 @@
 """Smart crop, zoom, Set-of-Mark (SoM) overlays, and compact UIA tree formatting."""
 from __future__ import annotations
 
+import math
 import threading
 from io import BytesIO
 
@@ -161,6 +162,93 @@ def format_ui_tree_compact(
             item["enabled"] = False
         out.append(item)
     return out
+
+
+def _valid_frame_dims(frame) -> tuple[float, float] | None:
+    if not isinstance(frame, (list, tuple)) or len(frame) < 2:
+        return None
+    if isinstance(frame[0], bool) or isinstance(frame[1], bool):
+        return None
+    try:
+        width = float(frame[0])
+        height = float(frame[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(width) or not math.isfinite(height):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def _scale_box_value(value, factor: float) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    return int(round(float(value) * factor))
+
+
+def _copy_ui_element(element):
+    if not isinstance(element, dict):
+        return element
+    copied = dict(element)
+    box = element.get("box")
+    if isinstance(box, list):
+        copied["box"] = list(box)
+    return copied
+
+
+def scale_ui_elements_to_frame(
+    elements: list[dict],
+    src_frame: list[int] | tuple[int, int] | None,
+    dst_frame: list[int] | tuple[int, int] | None,
+) -> list[dict]:
+    """Scale UIA element boxes from ``src_frame`` into ``dst_frame``.
+
+    Scales both compact ``box: [x, y, w, h]`` entries and flat ``x/y/w/h``
+    fields proportionally while preserving every other field. Inputs are never
+    mutated; identical or invalid frames return shallow copies unchanged.
+    """
+    items = list(elements or [])
+    src = _valid_frame_dims(src_frame)
+    dst = _valid_frame_dims(dst_frame)
+    if src is None or dst is None or src == dst:
+        return [_copy_ui_element(el) for el in items]
+
+    scale_x = dst[0] / src[0]
+    scale_y = dst[1] / src[1]
+    scaled_elements: list = []
+    for element in items:
+        if not isinstance(element, dict):
+            scaled_elements.append(element)
+            continue
+        item = dict(element)
+        box = element.get("box")
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            scaled_box = [
+                _scale_box_value(box[0], scale_x),
+                _scale_box_value(box[1], scale_y),
+                _scale_box_value(box[2], scale_x),
+                _scale_box_value(box[3], scale_y),
+            ]
+            if all(value is not None for value in scaled_box):
+                item["box"] = scaled_box
+            elif isinstance(box, list):
+                item["box"] = list(box)
+        for key, factor in (
+            ("x", scale_x),
+            ("y", scale_y),
+            ("w", scale_x),
+            ("h", scale_y),
+        ):
+            if key not in element:
+                continue
+            scaled_value = _scale_box_value(element.get(key), factor)
+            if scaled_value is not None:
+                item[key] = scaled_value
+        scaled_elements.append(item)
+    return scaled_elements
 
 
 def _expand_and_clamp_box(

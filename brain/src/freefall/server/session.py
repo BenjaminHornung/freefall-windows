@@ -27,6 +27,7 @@ from ..capture.annotate import (
     crop_zoom_jpeg,
     draw_set_of_mark,
     format_ui_tree_compact,
+    scale_ui_elements_to_frame,
 )
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -67,6 +68,15 @@ _HARD_STOP_STEER = re.compile(
 VOICE_MEDIA_KIND = 3
 CHUNK_BYTES = 9600  # 200 ms @ 24 kHz mono PCM16
 HUD_TEXT_MAX = 240
+DEFAULT_MICROPLANNER_MAX_ELEMENTS = 60
+_SHELL_WINDOW_TITLES = frozenset({"taskbar", "program manager"})
+_FREEFALL_OVERLAY_TITLE_PREFIXES = (
+    "freefall pip",
+    "freefall rdp",
+    "freefall drive border",
+)
+_MIN_SUBSTANTIAL_WINDOW_WIDTH = 160
+_MIN_SUBSTANTIAL_WINDOW_HEIGHT = 120
 
 
 def encode_voice_pcm24k_frame(pcm_chunk: bytes, *, ts: float, seq: int) -> bytes:
@@ -107,6 +117,60 @@ def _clean_hud_text(text: str, limit: int = HUD_TEXT_MAX) -> str:
             return clean[:1]
         clean = clean[: limit - 1].rstrip() + "\u2026"
     return clean
+
+
+def _frame_size(frame) -> tuple[int, int] | None:
+    """Return positive integer ``(width, height)`` for a frame pair, else None."""
+    if not isinstance(frame, (list, tuple)) or len(frame) < 2:
+        return None
+    if isinstance(frame[0], bool) or isinstance(frame[1], bool):
+        return None
+    try:
+        width = int(frame[0])
+        height = int(frame[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def _pick_window_title(windows, *, require_substantial: bool = False) -> str:
+    """Pick a focused window title, else the first titled (substantial) window."""
+    titled: list[tuple[dict, str]] = []
+    for window in windows or []:
+        if not isinstance(window, dict):
+            continue
+        title = str(window.get("title") or "").strip()
+        if title:
+            titled.append((window, title))
+    for window, title in titled:
+        if window.get("focused"):
+            return title
+    for window, title in titled:
+        if not require_substantial:
+            return title
+        title_low = title.lower()
+        if title_low in _SHELL_WINDOW_TITLES or title_low.startswith(
+            _FREEFALL_OVERLAY_TITLE_PREFIXES
+        ):
+            continue
+        rect = window.get("rect")
+        if isinstance(rect, (list, tuple)) and len(rect) >= 4:
+            try:
+                width = float(rect[2])
+                height = float(rect[3])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if (
+                not math.isfinite(width)
+                or not math.isfinite(height)
+                or width < _MIN_SUBSTANTIAL_WINDOW_WIDTH
+                or height < _MIN_SUBSTANTIAL_WINDOW_HEIGHT
+            ):
+                continue
+        return title
+    return ""
 
 
 def _normalize_workspace_result(reply, op: str) -> dict:
@@ -2746,7 +2810,7 @@ class Session:
         self,
         *,
         fresh: bool = False,
-        max_elements: int = 35,
+        max_elements: int = DEFAULT_MICROPLANNER_MAX_ELEMENTS,
     ) -> dict:
         """Capture live `(ui_epoch, active_window, a11y_tree)` formatted for Micro-Planner v4."""
         ui_epoch = int(self._epoch_tracker.epoch)
@@ -2771,27 +2835,16 @@ class Session:
 
         active_window = str(self._epoch_tracker.foreground_title or "").strip()
         if not active_window and tree_windows:
-            focused_win = next(
-                (
-                    w
-                    for w in tree_windows
-                    if isinstance(w, dict)
-                    and w.get("focused")
-                    and str(w.get("title") or "").strip()
-                ),
-                None,
-            )
-            first_win = next(
-                (
-                    w
-                    for w in tree_windows
-                    if isinstance(w, dict) and str(w.get("title") or "").strip()
-                ),
-                None,
-            )
-            picked_win = focused_win or first_win
-            if picked_win is not None:
-                active_window = str(picked_win.get("title") or "").strip()
+            active_window = _pick_window_title(tree_windows)
+        if not active_window:
+            try:
+                listed_windows = await self.window_list()
+            except Exception:
+                listed_windows = []
+            if isinstance(listed_windows, list):
+                active_window = _pick_window_title(
+                    listed_windows, require_substantial=True
+                )
         if not active_window:
             active_window = str(
                 self.state.get("active_window")
@@ -4332,6 +4385,29 @@ class Session:
                         )
                     else:
                         compact_elements = format_ui_tree_compact(raw_elements)
+                    source_frame = _frame_size(self.ax_frame)
+                    latest = self.ring.newest()
+                    observe_frame = (
+                        _frame_size([latest.width, latest.height])
+                        if latest is not None
+                        else None
+                    )
+                    out_frame = self.ax_frame
+                    coord_space = None
+                    scaled_from = None
+                    if (
+                        observe_frame is not None
+                        and source_frame is not None
+                        and source_frame != observe_frame
+                    ):
+                        compact_elements = scale_ui_elements_to_frame(
+                            compact_elements, source_frame, observe_frame
+                        )
+                        out_frame = [observe_frame[0], observe_frame[1]]
+                        coord_space = "observe_frame"
+                        scaled_from = [source_frame[0], source_frame[1]]
+                    elif source_frame is not None:
+                        coord_space = "observe_frame"
                     timings = {
                         "ax_ms": self._elapsed_ms(t_ax),
                         "total_ms": self._elapsed_ms(t_total),
@@ -4339,9 +4415,13 @@ class Session:
                     out = dict(
                         elements=compact_elements,
                         windows=self.ax_windows,
-                        frame=self.ax_frame,
+                        frame=out_frame,
                         timings=timings,
                     )
+                    if coord_space:
+                        out["coord_space"] = coord_space
+                    if scaled_from is not None:
+                        out["source_frame"] = scaled_from
                     if self._last_ax_state_id:
                         out["state_id"] = self._last_ax_state_id
                     if self._last_ax_root_hwnd is not None:
@@ -4816,7 +4896,7 @@ class Session:
                         raise ValueError("min_confidence must be between 0.0 and 1.0")
                     req_min_conf = parsed_conf
                 raw_max_elements = args.get("max_elements")
-                max_elements = 35
+                max_elements = DEFAULT_MICROPLANNER_MAX_ELEMENTS
                 if raw_max_elements is not None:
                     if isinstance(raw_max_elements, bool) or not isinstance(raw_max_elements, int):
                         raise ValueError("max_elements must be a positive integer")
