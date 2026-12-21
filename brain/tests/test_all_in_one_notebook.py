@@ -71,7 +71,52 @@ def test_stage_barrier_and_sprint_n1_guards_present() -> None:
     assert "is_password=true" in stage1_data
     assert "protected_password_control" in stage1_data
     assert "stale_state_missing_target" in stage1_data
+    assert "format_microplanner_prompt" not in stage1_data
+    assert "format_microplanner_input(" in stage1_data
+    assert '"response": _target' in stage1_data
+    assert '"a11y_tree": _tree' in stage1_data
 
     barrier = _cell_by_id(nb, "stage-barrier-cleanup")
     assert "free_gpu_memory(" in barrier
     assert "MP_WORK_DIR" in barrier
+
+
+def test_no_undefined_top_level_names_across_all_cells() -> None:
+    import builtins
+
+    nb = _load_notebook()
+    defined = set(dir(builtins)) | {"__name__", "__file__", "get_ipython"}
+    undefined_by_cell: dict[str, list[str]] = {}
+    for idx, cell in enumerate(nb["cells"]):
+        if cell.get("cell_type") != "code":
+            continue
+        src = "".join(cell.get("source", []))
+        tree = ast.parse(src, filename=f"cell_{idx}")
+        cell_defs: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                cell_defs.add(node.name)
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    cell_defs.add(a.asname or a.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for a in node.names:
+                    cell_defs.add(a.asname or a.name)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                cell_defs.add(node.id)
+            elif isinstance(node, ast.arg):
+                cell_defs.add(node.arg)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                cell_defs.add(node.name)
+        allowed = defined | cell_defs
+        loads = {
+            n.id
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        }
+        missing = sorted(loads - allowed)
+        if missing:
+            undefined_by_cell[str(cell.get("id") or idx)] = missing
+        defined |= cell_defs
+    assert not undefined_by_cell, f"Undefined names in notebook cells: {undefined_by_cell}"
+
