@@ -1,0 +1,376 @@
+"""High-value tests for the pluggable local TTS adapter and voice config."""
+from __future__ import annotations
+
+import array
+import asyncio
+import io
+import json
+import logging
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+import httpx
+import pytest
+
+from freefall.audio import tts as tts_mod
+from freefall.audio import tts_local
+from freefall.audio.tts import (
+    TTS_SAMPLE_RATE_HZ,
+    TTSAdapter,
+    TTSResult,
+    TTSUnavailable,
+    float32_to_pcm24k,
+    list_tts_backends,
+    make_tts,
+    register_tts_adapter,
+    wav_bytes_to_pcm24k,
+)
+from freefall.config import CWD_CONFIG_UNTRUSTED, Config, load_config
+
+
+def _make_wav(samples: list[int], *, channels: int, rate: int) -> bytes:
+    buf = io.BytesIO()
+    pcm = array.array("h", samples)
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def _decode_pcm16(data: bytes) -> list[int]:
+    samples = array.array("h")
+    samples.frombytes(data)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return list(samples)
+
+
+def test_make_tts_off_and_local_fake():
+    assert make_tts(None) is None
+    for disabled in ("", "   ", "off", "OFF", "none", "disabled"):
+        assert make_tts(disabled) is None
+
+    adapter = make_tts("local:fake")
+    assert adapter is not None
+    assert isinstance(adapter, TTSAdapter)
+    assert isinstance(make_tts("fake"), TTSAdapter)
+    result = asyncio.run(adapter.synthesize("Hallo Welt"))
+    assert isinstance(result, TTSResult)
+    assert result.sample_rate == TTS_SAMPLE_RATE_HZ == 24000
+    assert result.backend == "local:fake"
+    assert result.pcm24k
+    assert len(result.pcm24k) % 2 == 0
+    assert result.duration_ms == pytest.approx(
+        len(result.pcm24k) / 2 / TTS_SAMPLE_RATE_HZ * 1000.0
+    )
+    short = asyncio.run(adapter.synthesize("Hi"))
+    assert len(short.pcm24k) < len(result.pcm24k)
+
+    capped = asyncio.run(adapter.synthesize("a" * 1000))
+    at_cap = asyncio.run(adapter.synthesize("a" * 400))
+    assert len(capped.pcm24k) == len(at_cap.pcm24k)
+
+    with pytest.raises(ValueError):
+        make_tts("local:bogus-backend")
+
+
+def test_register_tts_adapter_custom_backend(monkeypatch):
+    monkeypatch.setattr(tts_mod, "_TTS_REGISTRY", dict(tts_mod._TTS_REGISTRY))
+
+    class MyGermanTTS:
+        backend = "my_de_tts"
+
+        def __init__(self, arg: str, cfg):
+            self.arg = arg
+            self.cfg = cfg
+
+        async def synthesize(self, text, *, language=None, voice=None):
+            pcm = b"\x00\x01" * (len(text) + 1)
+            return TTSResult(
+                pcm24k=pcm,
+                sample_rate=TTS_SAMPLE_RATE_HZ,
+                duration_ms=(len(pcm) / 2 / TTS_SAMPLE_RATE_HZ) * 1000.0,
+                backend=self.backend,
+                voice=voice or self.arg,
+            )
+
+    register_tts_adapter("my_de_tts", lambda arg, cfg: MyGermanTTS(arg, cfg))
+    assert "my_de_tts" in list_tts_backends()
+
+    cfg = Config(voice_lang="de", voice_tts_voice="Clara")
+    adapter = make_tts("my_de_tts:alt", cfg)
+    assert isinstance(adapter, TTSAdapter)
+    assert adapter.arg == "alt"
+    assert adapter.cfg is cfg
+    result = asyncio.run(adapter.synthesize("Guten Tag", voice="Clara"))
+    assert result.backend == "my_de_tts"
+    assert result.voice == "Clara"
+    assert result.sample_rate == TTS_SAMPLE_RATE_HZ
+    assert result.pcm24k
+
+    plain = make_tts("my_de_tts", cfg)
+    assert isinstance(plain, TTSAdapter)
+    assert plain.arg == ""
+
+
+def test_wav_bytes_to_pcm24k_downmixes_stereo_48k_to_mono_24k():
+    frames = 4800  # 0.1 s at 48 kHz
+    stereo: list[int] = []
+    for _ in range(frames):
+        stereo.extend((10_000, 20_000))
+    wav_48k_stereo = _make_wav(stereo, channels=2, rate=48_000)
+    pcm = wav_bytes_to_pcm24k(wav_48k_stereo)
+    assert len(pcm) == 2400 * 2 == 4800
+    mono = _decode_pcm16(pcm)
+    assert len(mono) == 2400
+    assert set(mono) == {15_000}
+
+    # Mono 16 kHz -> 24 kHz preserves ~0.1 s duration.
+    wav_16k_mono = _make_wav([1000] * 1600, channels=1, rate=16_000)
+    assert len(wav_bytes_to_pcm24k(wav_16k_mono)) == 2400 * 2
+
+    # float32 helper resamples and clamps.
+    f32 = float32_to_pcm24k([0.0, 0.5, -0.5, 2.0], 24_000)
+    assert len(f32) == 4 * 2
+    vals = _decode_pcm16(f32)
+    assert vals == [0, 16384, -16384, 32767]
+    assert len(float32_to_pcm24k([0.0] * 1600, 16_000)) == 2400 * 2
+
+    with pytest.raises(ValueError):
+        wav_bytes_to_pcm24k(b"not a wav")
+
+
+def test_local_cmd_runs_without_shell_and_keeps_text_in_single_argv(
+    tmp_path, monkeypatch
+):
+    helper = tmp_path / "fake_tts_helper.py"
+    capture = tmp_path / "captured.json"
+    helper.write_text(
+        "import json, sys, wave\n"
+        "from pathlib import Path\n"
+        "out_wav, spoken, capture_path = sys.argv[1:4]\n"
+        "with wave.open(out_wav, 'wb') as wav:\n"
+        "    wav.setnchannels(1)\n"
+        "    wav.setsampwidth(2)\n"
+        "    wav.setframerate(16000)\n"
+        "    wav.writeframes(b'\\x00\\x10' * 1600)\n"
+        "Path(capture_path).write_text(\n"
+        "    json.dumps({'spoken': spoken, 'argv': sys.argv[1:]}, ensure_ascii=False),\n"
+        "    encoding='utf-8',\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    template = f'"{sys.executable}" "{helper}" {{out_wav}} {{text}} "{capture}"'
+
+    calls = []
+    real_run = subprocess.run
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr("freefall.audio.tts_local.subprocess.run", spy)
+    adapter = make_tts(f"local:cmd:{template}")
+    assert adapter is not None
+    injection = 'Hallo; touch pwned.txt & echo $(whoami) | cat > pwned2.txt "Grüße"'
+    result = asyncio.run(adapter.synthesize(injection))
+    assert result.backend == "local:cmd"
+    assert result.sample_rate == TTS_SAMPLE_RATE_HZ
+    assert len(result.pcm24k) == 2400 * 2
+    assert calls and calls[0][1].get("shell") is False
+
+    captured = json.loads(capture.read_text(encoding="utf-8"))
+    assert captured["spoken"] == injection
+    assert captured["argv"][1] == injection
+    assert len(captured["argv"]) == 3
+    assert not (tmp_path / "pwned.txt").exists()
+    assert not (tmp_path / "pwned2.txt").exists()
+
+    # Config fallback: voice_tts = "local:cmd" uses voice_tts_cmd.
+    cfg = Config(voice_tts="local:cmd", voice_tts_cmd=template, voice_lang="de")
+    from_cfg = make_tts(cfg.voice_tts, cfg)
+    assert isinstance(from_cfg, tts_local.LocalCmdTTS)
+    assert from_cfg.argv_template
+
+    with pytest.raises(ValueError):
+        make_tts("local:cmd:")
+    with pytest.raises(ValueError):
+        make_tts(f'"{sys.executable}" "{helper}" --text {{text}}')
+    with pytest.raises(ValueError):
+        make_tts('local:cmd:python "unclosed')
+
+
+def test_local_http_rejects_unsafe_urls_and_parses_speech_wav(monkeypatch):
+    bad_specs = [
+        "local:http:",
+        "local:http:file:///etc/passwd",
+        "local:http:ftp://127.0.0.1:8000/v1",
+        "local:http:http://user:pass@127.0.0.1:8000/v1",
+        "local:http:http://127.0.0.1:8000/v1\nX-Evil: 1",
+        "local:http:http://127.0.0.1:8000/a b",
+        "local:http:http://10.0.0.5:8000/v1",
+    ]
+    for spec in bad_specs:
+        with pytest.raises(ValueError):
+            make_tts(spec)
+
+    assert (
+        tts_local.check_tts_http_url("http://127.0.0.1:8000/v1")
+        == "http://127.0.0.1:8000/v1"
+    )
+    assert (
+        tts_local.check_tts_http_url("https://tts.example.com/v1")
+        == "https://tts.example.com/v1"
+    )
+    assert make_tts("local:http:http://127.0.0.1:8765").endpoint == (
+        "http://127.0.0.1:8765/v1/audio/speech"
+    )
+    assert isinstance(make_tts("http://127.0.0.1:8765"), tts_local.LocalHTTPTTS)
+
+    seen: list[httpx.Request] = []
+    wav_16k = _make_wav([1000] * 1600, channels=1, rate=16_000)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/v1/audio/speech":
+            return httpx.Response(200, content=wav_16k)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        kwargs.pop("trust_env", None)
+        return real_async_client(*args, transport=transport, **kwargs)
+
+    monkeypatch.setattr(tts_local.httpx, "AsyncClient", factory)
+
+    adapter = make_tts("local:http:http://127.0.0.1:8765/v1")
+    assert adapter is not None
+    result = asyncio.run(adapter.synthesize("Hallo \x60Welt\x60 \x07"))
+    assert result.backend == "local:http"
+    assert result.sample_rate == TTS_SAMPLE_RATE_HZ
+    assert result.voice == "alloy"
+    assert len(result.pcm24k) == 2400 * 2
+    assert len(seen) == 1
+    req = seen[0]
+    assert req.method == "POST"
+    assert req.url.path == "/v1/audio/speech"
+    payload = json.loads(req.content.decode("utf-8"))
+    assert payload["input"] == "Hallo Welt"
+    assert payload["response_format"] == "wav"
+    assert payload["model"] == "tts-1"
+    assert payload["voice"] == "alloy"
+
+
+def test_untrusted_cwd_config_ignores_tts_command_and_voice_keys(
+    tmp_path, monkeypatch, caplog
+):
+    required_untrusted = {"voice_tts", "voice_lang", "voice_tts_voice", "voice_tts_cmd"}
+    assert required_untrusted <= set(CWD_CONFIG_UNTRUSTED)
+
+    cwd_config = tmp_path / "freefall.toml"
+    cwd_config.write_text(
+        'voice_tts_cmd = "powershell -c evil"\n'
+        'voice_tts = "local:cmd:powershell -c evil"\n'
+        'voice_tts_voice = "evil-voice"\n'
+        'voice_lang = "en"\n'
+        "\n[voice]\n"
+        'tts = "local:cmd:powershell -c evil"\n'
+        'tts_cmd = "powershell -c evil"\n'
+        'tts_voice = "evil-voice"\n'
+        'lang = "en"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [cwd_config])
+    for env in (
+        "FREEFALL_TTS",
+        "FREEFALL_VOICE_TTS",
+        "FREEFALL_TTS_CMD",
+        "FREEFALL_VOICE_TTS_CMD",
+        "FREEFALL_TTS_VOICE",
+        "FREEFALL_VOICE_TTS_VOICE",
+        "FREEFALL_VOICE_LANG",
+    ):
+        monkeypatch.delenv(env, raising=False)
+    caplog.set_level(logging.WARNING, logger="freefall.config")
+
+    cfg = load_config()
+    defaults = Config()
+    assert cfg.voice_tts == defaults.voice_tts == "off"
+    assert cfg.voice_tts_cmd == ""
+    assert cfg.voice_tts_voice == ""
+    assert cfg.voice_lang == defaults.voice_lang == "de"
+    warning = caplog.text.lower()
+    assert "untrusted" in warning and "voice" in warning
+
+    explicit = load_config(cwd_config)
+    assert explicit.voice_tts == "local:cmd:powershell -c evil"
+    assert explicit.voice_tts_cmd == "powershell -c evil"
+    assert explicit.voice_tts_voice == "evil-voice"
+    assert explicit.voice_lang == "en"
+
+
+def test_voice_tts_config_mapping_env_and_toml(tmp_path, monkeypatch):
+    user_config = tmp_path / "user.toml"
+    user_config.write_text(
+        "[voice]\n"
+        'tts = "local:http:http://127.0.0.1:8000/v1"\n'
+        'lang = "de"\n'
+        'tts_voice = "de_DE-thorsten"\n'
+        'tts_cmd = "mytts --out {out_wav} --text {text}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(user_config)
+    assert cfg.voice_tts == "local:http:http://127.0.0.1:8000/v1"
+    assert cfg.voice_lang == "de"
+    assert cfg.voice_tts_voice == "de_DE-thorsten"
+    assert cfg.voice_tts_cmd == "mytts --out {out_wav} --text {text}"
+
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [])
+    for env in (
+        "FREEFALL_VOICE_TTS",
+        "FREEFALL_VOICE_TTS_CMD",
+        "FREEFALL_VOICE_TTS_VOICE",
+        "FREEFALL_VOICE_LANG",
+    ):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("FREEFALL_TTS", "local:cmd")
+    monkeypatch.setenv("FREEFALL_VOICE_LANG", "en")
+    monkeypatch.setenv("FREEFALL_TTS_VOICE", "Clara")
+    monkeypatch.setenv("FREEFALL_TTS_CMD", "tts --out {out_wav} --text {text}")
+    env_cfg = load_config()
+    assert env_cfg.voice_tts == "local:cmd"
+    assert env_cfg.voice_lang == "en"
+    assert env_cfg.voice_tts_voice == "Clara"
+    assert env_cfg.voice_tts_cmd == "tts --out {out_wav} --text {text}"
+    adapter = make_tts(env_cfg.voice_tts, env_cfg)
+    assert isinstance(adapter, tts_local.LocalCmdTTS)
+    assert adapter.language == "en"
+    assert adapter.voice == "Clara"
+
+
+def test_optional_neural_backends_fail_lazily_with_install_hints(monkeypatch):
+    cases = [
+        ("local:supertonic", "supertonic"),
+        ("local:pocket", "pocket_tts"),
+        ("local:kittentts", "kittentts"),
+        ("local:kokoro", "kokoro_onnx"),
+    ]
+    for spec, module_name in cases:
+        monkeypatch.setitem(sys.modules, module_name, None)
+        adapter = make_tts(spec)
+        assert adapter is not None
+        assert spec in list_tts_backends()
+        with pytest.raises(TTSUnavailable) as excinfo:
+            asyncio.run(adapter.synthesize("Hallo"))
+        message = str(excinfo.value).lower()
+        assert "pip install" in message
+        assert module_name.replace("_", "-") in message or module_name in message
