@@ -36,6 +36,33 @@ const FIND_CACHE_MAX_AGE_MS: u64 = 2_000;
 const FOREGROUND_TARGET_KEY: &str = "__foreground__";
 pub const MAX_RETAINED_LOOKS: usize = 8;
 
+/// Bounded UIAutomation2 connection/transaction timeouts (milliseconds) so a
+/// hung provider cannot stall the UIA worker indefinitely.
+pub const UIA_CONNECTION_TIMEOUT_MS: u32 = 500;
+pub const UIA_TRANSACTION_TIMEOUT_MS: u32 = 1_200;
+/// Maximum number of UI Automation elements collected per query.
+pub const MAX_AX_ELEMENTS: usize = 768;
+
+/// Wake-up is limited to the root HWND plus a small number of prioritized
+/// renderer child windows inside a bounded time budget.
+const MAX_WAKE_CHILDREN: usize = 3;
+const WAKE_CHILD_BUDGET_MS: u64 = 180;
+
+#[cfg(any(windows, test))]
+fn ax_element_capacity_reached(element_count: usize) -> bool {
+    element_count >= MAX_AX_ELEMENTS
+}
+
+#[cfg(any(windows, test))]
+fn wake_budget_allows(
+    woken_children: usize,
+    elapsed_ms: u64,
+    max_children: usize,
+    budget_ms: u64,
+) -> bool {
+    woken_children < max_children && elapsed_ms < budget_ms
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedLook<T> {
     pub state_id: String,
@@ -477,8 +504,10 @@ pub fn msaa_role_label(role_id: u32) -> String {
 #[cfg(any(windows, test))]
 fn child_hwnd_priority(class_name: &str) -> u8 {
     match class_name {
-        "Chrome_RenderWidgetHostHWND" => 0,
-        "Intermediate D3D Window" => 1,
+        "Chrome_RenderWidgetHostHWND"
+        | "MozillaWindowClass"
+        | "MozillaContentWindowClass" => 0,
+        "Intermediate D3D Window" | "Microsoft.UI.Content.DesktopChildSiteBridge" => 1,
         _ => 2,
     }
 }
@@ -1236,9 +1265,10 @@ mod win_uia {
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        AccessibleChildren, AccessibleObjectFromWindow, CUIAutomation, ExpandCollapseState_Collapsed,
-        ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded, IAccessible,
-        IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+        AccessibleChildren, AccessibleObjectFromWindow, CUIAutomation, CUIAutomation8,
+        ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+        ExpandCollapseState_PartiallyExpanded, IAccessible, IUIAutomation, IUIAutomation2,
+        IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
         IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
@@ -1277,7 +1307,6 @@ mod win_uia {
     const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
     const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
     const STATE_SYSTEM_PROTECTED: u32 = 0x2000_0000;
-    const MAX_ELEMENTS: usize = 768;
     const PROTECTED_PASSWORD_MUTATION_ERROR: &str =
         "protected_password_element: refusing value mutation on password control";
 
@@ -1848,6 +1877,61 @@ mod win_uia {
         );
     }
 
+    unsafe fn send_wm_getobject_budget(target: HWND, budget: std::time::Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        for object_id in [OBJID_CLIENT.0 as isize, UIA_ROOT_OBJECT_ID] {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
+            let _ = SendMessageTimeoutW(
+                target,
+                WM_GETOBJECT,
+                WPARAM(0),
+                LPARAM(object_id),
+                SMTO_ABORTIFHUNG,
+                timeout_ms,
+                None,
+            );
+        }
+    }
+
+    unsafe fn collect_wake_child_hwnds(parent: HWND) -> Vec<HWND> {
+        #[derive(Clone, Copy)]
+        struct WakeCandidate {
+            hwnd: HWND,
+            priority: u8,
+        }
+
+        unsafe extern "system" fn enum_child(child: HWND, lparam: LPARAM) -> BOOL {
+            if child.0.is_null() || !IsWindow(child).as_bool() {
+                return BOOL(1);
+            }
+            let priority = super::child_hwnd_priority(&hwnd_class_name(child));
+            let list = &mut *(lparam.0 as *mut Vec<WakeCandidate>);
+            list.push(WakeCandidate {
+                hwnd: child,
+                priority,
+            });
+            BOOL(1)
+        }
+
+        let mut candidates: Vec<WakeCandidate> = Vec::new();
+        let _ = EnumChildWindows(
+            parent,
+            Some(enum_child),
+            LPARAM((&mut candidates as *mut Vec<WakeCandidate>) as isize),
+        );
+        candidates.sort_by_key(|candidate| candidate.priority);
+        let mut seen = HashSet::with_capacity(candidates.len());
+        candidates
+            .into_iter()
+            .filter(|candidate| seen.insert(candidate.hwnd.0 as isize))
+            .map(|candidate| candidate.hwnd)
+            .collect()
+    }
+
     unsafe fn wake_accessibility(state: &mut WorkerState, hwnd: HWND) {
         let key = hwnd.0 as isize;
         if key == 0 || state.woken_hwnds.contains(&key) {
@@ -1860,14 +1944,24 @@ mod win_uia {
         }
         state.woken_hwnds.insert(key);
         send_wm_getobject(hwnd);
-
-        unsafe extern "system" fn enum_wake_proc(child: HWND, _lparam: LPARAM) -> BOOL {
-            if !child.0.is_null() && IsWindow(child).as_bool() {
-                send_wm_getobject(child);
+        let started = std::time::Instant::now();
+        let mut woken_children = 0usize;
+        for child in collect_wake_child_hwnds(hwnd) {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if !super::wake_budget_allows(
+                woken_children,
+                elapsed_ms,
+                super::MAX_WAKE_CHILDREN,
+                super::WAKE_CHILD_BUDGET_MS,
+            ) {
+                break;
             }
-            BOOL(1)
+            let remaining_ms = super::WAKE_CHILD_BUDGET_MS
+                .saturating_sub(elapsed_ms)
+                .max(1);
+            send_wm_getobject_budget(child, std::time::Duration::from_millis(remaining_ms));
+            woken_children += 1;
         }
-        let _ = EnumChildWindows(hwnd, Some(enum_wake_proc), LPARAM(0));
     }
 
     unsafe fn collect_prioritized_child_hwnds(parent: HWND) -> Vec<HWND> {
@@ -1934,12 +2028,14 @@ mod win_uia {
         elements: &mut Vec<AxElement>,
         next_id: &mut usize,
     ) {
-        let remaining = MAX_ELEMENTS.saturating_sub(elements.len());
-        if remaining == 0 {
+        if super::ax_element_capacity_reached(elements.len()) {
             return;
         }
-        let total = array.Length().unwrap_or(0).max(0).min(remaining as i32);
+        let total = array.Length().unwrap_or(0).max(0);
         for idx in 0..total {
+            if super::ax_element_capacity_reached(elements.len()) {
+                break;
+            }
             let Ok(el) = array.GetElement(idx) else {
                 continue;
             };
@@ -2144,6 +2240,9 @@ mod win_uia {
                 is_password: is_password_flag,
                 occluded: if occluded { Some(true) } else { None },
             });
+            if super::ax_element_capacity_reached(elements.len()) {
+                break;
+            }
         }
     }
 
@@ -2166,7 +2265,7 @@ mod win_uia {
         elements: &mut Vec<AxElement>,
         next_id: &mut usize,
     ) {
-        if elements.len() >= MAX_ELEMENTS || depth > 12 {
+        if super::ax_element_capacity_reached(elements.len()) || depth > 12 {
             return;
         }
         let child_var = VARIANT::from(child_id);
@@ -2296,7 +2395,7 @@ mod win_uia {
             }
         }
 
-        if child_id == 0 && elements.len() < MAX_ELEMENTS {
+        if child_id == 0 && !super::ax_element_capacity_reached(elements.len()) {
             let count = acc.accChildCount().unwrap_or(0).max(0).min(256) as usize;
             if count > 0 {
                 let mut children = vec![VARIANT::default(); count];
@@ -2304,7 +2403,7 @@ mod win_uia {
                 if AccessibleChildren(acc, 0, &mut children, &mut obtained).is_ok() {
                     let n = (obtained.max(0) as usize).min(children.len());
                     for var in &children[..n] {
-                        if elements.len() >= MAX_ELEMENTS {
+                        if super::ax_element_capacity_reached(elements.len()) {
                             break;
                         }
                         if let Ok(unk) = IUnknown::try_from(var) {
@@ -2354,6 +2453,9 @@ mod win_uia {
         elements: &mut Vec<AxElement>,
         next_id: &mut usize,
     ) {
+        if super::ax_element_capacity_reached(elements.len()) {
+            return;
+        }
         let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
         if AccessibleObjectFromWindow(
             hwnd,
@@ -2526,7 +2628,7 @@ mod win_uia {
         // Intermediate D3D Window, etc.).
         if elements.is_empty() {
             for child in collect_prioritized_child_hwnds(hwnd) {
-                if elements.len() >= MAX_ELEMENTS {
+                if super::ax_element_capacity_reached(elements.len()) {
                     break;
                 }
                 let Ok(child_root) = uia.ElementFromHandle(child) else {
@@ -2560,7 +2662,9 @@ mod win_uia {
         // Legacy Win32 / Office dialogs (bosa_sdm_XL9, MsoCommandBarPopup) or
         // empty UIA trees fall back to MSAA (oleacc.dll) IAccessible traversal.
         let hwnd_cls = hwnd_class_name(hwnd);
-        if elements.is_empty() || super::is_legacy_msaa_class(&hwnd_cls) {
+        if !super::ax_element_capacity_reached(elements.len())
+            && (elements.is_empty() || super::is_legacy_msaa_class(&hwnd_cls))
+        {
             collect_msaa_elements(
                 hwnd,
                 rect,
@@ -2928,6 +3032,16 @@ mod win_uia {
         Ok(())
     }
 
+    unsafe fn configure_uia_timeouts(uia: &IUIAutomation) {
+        // CUIAutomation8 / recent CUIAutomation instances expose
+        // IUIAutomation2. Missing support is non-fatal: continue with defaults.
+        let Ok(uia2) = uia.cast::<IUIAutomation2>() else {
+            return;
+        };
+        let _ = uia2.SetConnectionTimeout(super::UIA_CONNECTION_TIMEOUT_MS);
+        let _ = uia2.SetTransactionTimeout(super::UIA_TRANSACTION_TIMEOUT_MS);
+    }
+
     pub unsafe fn worker_loop(
         rx: mpsc::Receiver<ComJob>,
         cache: Arc<Mutex<UiaCacheState>>,
@@ -2944,7 +3058,11 @@ mod win_uia {
             if uia.is_none() {
                 com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
                 let created: Result<IUIAutomation, windows::core::Error> =
-                    CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL);
+                    CoCreateInstance(&CUIAutomation8, None, CLSCTX_ALL)
+                        .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL));
+                if let Ok(auto) = &created {
+                    configure_uia_timeouts(auto);
+                }
                 state = Some(WorkerState::new(created.as_ref().ok()));
                 uia = Some(created);
             }
@@ -3834,6 +3952,47 @@ mod tests {
 
         assert!(child_hwnd_priority("Chrome_RenderWidgetHostHWND") < child_hwnd_priority("Intermediate D3D Window"));
         assert!(child_hwnd_priority("Intermediate D3D Window") < child_hwnd_priority("Button"));
+        assert!(child_hwnd_priority("MozillaWindowClass") < child_hwnd_priority("Button"));
+        assert!(child_hwnd_priority("MozillaContentWindowClass") < child_hwnd_priority("Button"));
+        assert!(
+            child_hwnd_priority("Microsoft.UI.Content.DesktopChildSiteBridge")
+                < child_hwnd_priority("Button")
+        );
+    }
+
+    #[test]
+    fn uia_timeouts_wake_budget_and_element_cap_are_bounded() {
+        assert_eq!(UIA_CONNECTION_TIMEOUT_MS, 500);
+        assert_eq!(UIA_TRANSACTION_TIMEOUT_MS, 1_200);
+        assert!(UIA_CONNECTION_TIMEOUT_MS < UIA_TRANSACTION_TIMEOUT_MS);
+
+        assert_eq!(MAX_AX_ELEMENTS, 768);
+        assert!(!ax_element_capacity_reached(MAX_AX_ELEMENTS - 1));
+        assert!(ax_element_capacity_reached(MAX_AX_ELEMENTS));
+        assert!(ax_element_capacity_reached(MAX_AX_ELEMENTS + 1));
+
+        assert_eq!(MAX_WAKE_CHILDREN, 3);
+        assert_eq!(WAKE_CHILD_BUDGET_MS, 180);
+        assert!(wake_budget_allows(
+            0,
+            0,
+            MAX_WAKE_CHILDREN,
+            WAKE_CHILD_BUDGET_MS
+        ));
+        assert!(wake_budget_allows(
+            MAX_WAKE_CHILDREN - 1,
+            WAKE_CHILD_BUDGET_MS - 1,
+            MAX_WAKE_CHILDREN,
+            WAKE_CHILD_BUDGET_MS
+        ));
+        assert!(
+            !wake_budget_allows(MAX_WAKE_CHILDREN, 0, MAX_WAKE_CHILDREN, WAKE_CHILD_BUDGET_MS),
+            "wake count must cap child messages"
+        );
+        assert!(
+            !wake_budget_allows(0, WAKE_CHILD_BUDGET_MS, MAX_WAKE_CHILDREN, WAKE_CHILD_BUDGET_MS),
+            "wake budget must stop child messages at 180 ms"
+        );
     }
 
     #[test]

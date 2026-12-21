@@ -49,7 +49,7 @@ use freefall_win_sys::window_find::{
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 pub const KNOWN_CREDENTIAL_KEYS: &[&str] = &[
     "OPENROUTER_API_KEY",
@@ -958,6 +958,66 @@ struct CaptureControl {
 /// 4 FPS misses a change that is only visible for a few dozen milliseconds.
 const URGENT_CAPTURE_PERIOD_MS: u64 = 25;
 
+/// Smallest OS dirty rect that is treated as a real visual change even when
+/// the sampled pixel grid did not flag a change. Tiny rects (< 1600 px^2) and
+/// thin 1-4 px strips are caret blink / marching-ant noise.
+const OS_DIRTY_RECT_MIN_AREA: i64 = 1_600;
+const OS_DIRTY_RECT_MIN_EDGE: i32 = 12;
+
+fn is_noisy_os_dirty_rect(rect: [i32; 4], frame_w: u32, frame_h: u32) -> bool {
+    if frame_w == 0 || frame_h == 0 {
+        return true;
+    }
+    let frame_w = i32::try_from(frame_w).unwrap_or(i32::MAX);
+    let frame_h = i32::try_from(frame_h).unwrap_or(i32::MAX);
+    let left = rect[0].max(0);
+    let top = rect[1].max(0);
+    let right = rect[0]
+        .saturating_add(rect[2].max(0))
+        .clamp(0, frame_w);
+    let bottom = rect[1]
+        .saturating_add(rect[3].max(0))
+        .clamp(0, frame_h);
+    let width = right.saturating_sub(left).max(0);
+    let height = bottom.saturating_sub(top).max(0);
+    let area = i64::from(width) * i64::from(height);
+    width < OS_DIRTY_RECT_MIN_EDGE
+        || height < OS_DIRTY_RECT_MIN_EDGE
+        || area < OS_DIRTY_RECT_MIN_AREA
+}
+
+/// Combines the pixel-level `FrameGate` decision with an optional OS dirty
+/// rect. The gate is always evaluated so its previous-frame reference stays
+/// current even while OS dirty rects are present. Tiny/thin OS dirty rects are
+/// suppressed when the grid saw no change so blinking carets or marching ants
+/// cannot keep a settle wait alive; a substantial urgent dirty rect is still
+/// preserved for urgent sampling.
+fn filter_os_changed_rect(
+    os_rect: Option<[i32; 4]>,
+    gate_result: Option<Option<[i32; 4]>>,
+    frame_w: u32,
+    frame_h: u32,
+    urgent: bool,
+) -> Option<Option<[i32; 4]>> {
+    if let Some(gate_rect) = gate_result {
+        // Real sampled pixel change (or heartbeat): keep OS dirty rect
+        // precision when present, otherwise use the gate's bounding box.
+        return Some(os_rect.or(gate_rect));
+    }
+    let Some(rect) = os_rect else {
+        return None;
+    };
+    if is_noisy_os_dirty_rect(rect, frame_w, frame_h) {
+        return None;
+    }
+    if urgent {
+        return Some(Some(rect));
+    }
+    // Gate proved the sampled frame did not materially change; non-urgent OS
+    // dirty rects would only force redundant encodes.
+    None
+}
+
 /// Capture thread tick period: the configured frame period, shortened while a
 /// wait is actively sampling for a change.
 fn capture_tick_period(urgent: bool, period: Duration) -> Duration {
@@ -1258,6 +1318,29 @@ where
     })
     .await
     .map_err(|err| anyhow!("UIA blocking task failed: {err}"))?
+}
+
+/// Spawns a read-only query lane on its own task so UIA/OCR work never stalls
+/// the main `select!` loop. The semaphore keeps one query of a lane in flight
+/// at a time without blocking the caller, and failures are reported to the UI
+/// instead of tearing down the session loop.
+fn spawn_read_lane<F>(
+    lane: Arc<Semaphore>,
+    ui_tx: mpsc::UnboundedSender<UiBridgeEvent>,
+    label: &'static str,
+    job: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let Ok(_permit) = lane.acquire_owned().await else {
+            return;
+        };
+        if let Err(err) = job.await {
+            let _ = ui_tx.send(UiBridgeEvent::Log(format!("{label} failed: {err}")));
+        }
+    })
 }
 
 /// Which interrupt cancels running work: Escape always, human input only while
@@ -1652,6 +1735,173 @@ async fn execute_background_async(
         bg.execute_background(&parsed, &target_app, &mapping)
     })
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn respond_ax_query(
+    query_id: String,
+    fresh: bool,
+    max_age_ms: Option<u64>,
+    target_app: String,
+    bg_act: SharedBgActuator,
+    shared_cap: Arc<SharedCapture>,
+    active_display: DisplayInfo,
+    shot_dims: (u32, u32),
+    last_ax_targets: Arc<Mutex<HashMap<String, AxTargetBox>>>,
+    handle: SessionHandle,
+) -> Result<()> {
+    let (snap, age_ms, seq) =
+        query_ax_cached_async(&bg_act, target_app, max_age_ms.unwrap_or(500), fresh)
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    AxSnapshot {
+                        windows: Vec::new(),
+                        frame: None,
+                        elements: Vec::new(),
+                        state_id: None,
+                        root_hwnd: None,
+                    },
+                    0,
+                    0,
+                )
+            });
+    let win_origin = snap.windows.first().copied().unwrap_or([0, 0, 0, 0]);
+    if let Ok(mut targets) = last_ax_targets.lock() {
+        targets.clear();
+        for el in &snap.elements {
+            if !el.id.is_empty() {
+                targets.insert(
+                    el.id.clone(),
+                    AxTargetBox::new(win_origin, el.x, el.y, el.w, el.h),
+                );
+            }
+        }
+    }
+    let mut wire_elements = snap.elements;
+    if shot_dims.0 > 0 && shot_dims.1 > 0 && !wire_elements.is_empty() {
+        let display_fallback = freefall_win_sys::displays::cached_display_mapping(
+            active_display.id,
+            shot_dims.0,
+            shot_dims.1,
+        )
+        .unwrap_or_else(|| DisplayMapping {
+            display_id: active_display.id,
+            origin_x: active_display.origin[0],
+            origin_y: active_display.origin[1],
+            width_pt: active_display.width_pt,
+            height_pt: active_display.height_pt,
+            scale: active_display.scale,
+            shot_w: shot_dims.0.max(1),
+            shot_h: shot_dims.1.max(1),
+        });
+        let captured_rect = shared_cap
+            .latest_raw_for_ocr
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|f| f.screen_rect));
+        let sr = effective_capture_screen_rect(captured_rect, &display_fallback);
+        scale_ax_elements_to_frame(
+            &mut wire_elements,
+            win_origin,
+            sr,
+            shot_dims.0,
+            shot_dims.1,
+        );
+    }
+    handle
+        .send_ax_result(AxResultData {
+            query_id,
+            windows: snap.windows,
+            frame: snap.frame,
+            elements: wire_elements,
+            age_ms: Some(age_ms),
+            seq: Some(seq),
+            state_id: snap.state_id,
+            root_hwnd: snap.root_hwnd,
+        })
+        .await
+}
+
+async fn respond_ocr_query(
+    query_id: String,
+    query: Option<String>,
+    rect: Option<[i32; 4]>,
+    shared_cap: Arc<SharedCapture>,
+    ocr_worker: Arc<OcrWorker>,
+    destination: (u32, u32),
+    handle: SessionHandle,
+) -> Result<()> {
+    // Snapshot under the lock, then release it: OCR is a blocking WinRT call
+    // and must not hold the capture frame lock for its duration.
+    let fallback = shared_cap.latest_raw_for_ocr.lock().ok().and_then(|slot| slot.clone());
+    let ocr_space = if rect.is_some() {
+        fallback
+            .as_ref()
+            .map(|f| (f.width, f.height))
+            .or_else(|| {
+                ocr_worker
+                    .frame_size()
+                    .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
+            })
+    } else {
+        ocr_worker
+            .frame_size()
+            .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
+            .or_else(|| fallback.as_ref().map(|f| (f.width, f.height)))
+    };
+    let worker_rect = match (rect, ocr_space) {
+        (Some(r), Some((ocr_w, ocr_h))) if destination.0 > 0 && destination.1 > 0 => {
+            Some(scale_ocr_rect_to_space(
+                r,
+                destination.0,
+                destination.1,
+                ocr_w,
+                ocr_h,
+            ))
+        }
+        (r, _) => r,
+    };
+    let worker = Arc::clone(&ocr_worker);
+    let queried = tokio::task::spawn_blocking(move || {
+        let result = {
+            let fallback_ref = fallback
+                .as_ref()
+                .map(|f| (f.pixels.as_slice(), f.width, f.height, f.is_bgra));
+            worker.query(query.as_deref(), worker_rect, fallback_ref)
+        };
+        (result, worker.indexed_seq())
+    })
+    .await;
+    let (mut frame, mut lines, elapsed_ms, indexed_seq) = match queried {
+        Ok((Ok(result), indexed_seq)) => (result.0, result.1, result.2, indexed_seq),
+        Ok((Err(_), indexed_seq)) => (None, Vec::new(), 0.0, indexed_seq),
+        Err(_) => (None, Vec::new(), 0.0, 0),
+    };
+    let source_space = frame
+        .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
+        .or(ocr_space);
+    if let Some((src_w, src_h)) = source_space {
+        if src_w > 0
+            && src_h > 0
+            && destination.0 > 0
+            && destination.1 > 0
+            && (src_w, src_h) != destination
+        {
+            lines = scale_ocr_lines_to_space(lines, src_w, src_h, destination.0, destination.1);
+            frame = Some([destination.0 as i32, destination.1 as i32]);
+        }
+    }
+    let mut payload = serde_json::to_value(OcrResultData {
+        query_id,
+        frame,
+        lines,
+        elapsed_ms,
+    })?;
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("indexed_seq".to_string(), json!(indexed_seq));
+    }
+    handle.send_event("ocr.result", payload).await
 }
 
 async fn wait_for_settle(
@@ -2062,13 +2312,13 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
 
                 let ts = shared.start_instant.elapsed().as_secs_f64();
                 let os_rect = raw.os_changed_rect;
-                let changed_rect = if let Some(rect) = os_rect {
-                    Some(Some(rect))
-                } else if urgent {
+                let gate_result = if urgent {
                     gate.evaluate_unthrottled(&raw.pixels, raw.width, raw.height, ts)
                 } else {
                     gate.evaluate(&raw.pixels, raw.width, raw.height, ts, working || triggered)
                 };
+                let changed_rect =
+                    filter_os_changed_rect(os_rect, gate_result, raw.width, raw.height, urgent);
 
                 if let Some(gate_rect) = changed_rect {
                     let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
@@ -2292,7 +2542,10 @@ pub async fn run_client_session_with_drive_options(
         (active_display.width_pt * active_display.scale).round() as u32,
         (active_display.height_pt * active_display.scale).round() as u32,
     );
-    let mut last_ax_targets: HashMap<String, AxTargetBox> = HashMap::new();
+    let last_ax_targets: Arc<Mutex<HashMap<String, AxTargetBox>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let ax_read_lane = Arc::new(Semaphore::new(1));
+    let ocr_read_lane = Arc::new(Semaphore::new(1));
     let mut scale_buf: Vec<u8> = Vec::new();
     if activity.is_active() && config.target_app.is_none() {
         if let Some(raw) = fast_initial_capture(&active_display) {
@@ -3241,81 +3494,33 @@ pub async fn run_client_session_with_drive_options(
                             fresh,
                             max_age_ms,
                         } => {
-                            let (snap, age_ms, seq) = query_ax_cached_async(
-                                &bg_act,
-                                resolved_ui_target(config.target_app.as_deref()),
-                                max_age_ms.unwrap_or(500),
-                                fresh,
-                            )
-                            .await
-                            .unwrap_or_else(|_| {
-                                (
-                                    AxSnapshot {
-                                        windows: Vec::new(),
-                                        frame: None,
-                                        elements: Vec::new(),
-                                        state_id: None,
-                                        root_hwnd: None,
-                                    },
-                                    0,
-                                    0,
-                                )
-                            });
-                            last_ax_targets.clear();
-                            let win_origin = snap.windows.first().copied().unwrap_or([0, 0, 0, 0]);
-                            for el in &snap.elements {
-                                if !el.id.is_empty() {
-                                    last_ax_targets.insert(
-                                        el.id.clone(),
-                                        AxTargetBox::new(win_origin, el.x, el.y, el.w, el.h),
-                                    );
-                                }
-                            }
-                            let mut wire_elements = snap.elements;
-                            if last_shot.0 > 0 && last_shot.1 > 0 && !wire_elements.is_empty() {
-                                let display_fallback =
-                                    freefall_win_sys::displays::cached_display_mapping(
-                                        active_display.id,
-                                        last_shot.0,
-                                        last_shot.1,
+                            let target_app = resolved_ui_target(config.target_app.as_deref());
+                            let bg_act = Arc::clone(&bg_act);
+                            let shared_cap = Arc::clone(&shared_cap);
+                            let last_ax_targets = Arc::clone(&last_ax_targets);
+                            let active_display = active_display.clone();
+                            let shot_dims = last_shot;
+                            let handle = handle.clone();
+                            spawn_read_lane(
+                                Arc::clone(&ax_read_lane),
+                                ui_tx.clone(),
+                                "ax.query",
+                                async move {
+                                    respond_ax_query(
+                                        query_id,
+                                        fresh,
+                                        max_age_ms,
+                                        target_app,
+                                        bg_act,
+                                        shared_cap,
+                                        active_display,
+                                        shot_dims,
+                                        last_ax_targets,
+                                        handle,
                                     )
-                                    .unwrap_or_else(|| DisplayMapping {
-                                        display_id: active_display.id,
-                                        origin_x: active_display.origin[0],
-                                        origin_y: active_display.origin[1],
-                                        width_pt: active_display.width_pt,
-                                        height_pt: active_display.height_pt,
-                                        scale: active_display.scale,
-                                        shot_w: last_shot.0.max(1),
-                                        shot_h: last_shot.1.max(1),
-                                    });
-                                let captured_rect = shared_cap
-                                    .latest_raw_for_ocr
-                                    .lock()
-                                    .ok()
-                                    .and_then(|slot| slot.as_ref().and_then(|f| f.screen_rect));
-                                let sr =
-                                    effective_capture_screen_rect(captured_rect, &display_fallback);
-                                scale_ax_elements_to_frame(
-                                    &mut wire_elements,
-                                    win_origin,
-                                    sr,
-                                    last_shot.0,
-                                    last_shot.1,
-                                );
-                            }
-                            handle
-                                .send_ax_result(AxResultData {
-                                    query_id,
-                                    windows: snap.windows,
-                                    frame: snap.frame,
-                                    elements: wire_elements,
-                                    age_ms: Some(age_ms),
-                                    seq: Some(seq),
-                                    state_id: snap.state_id,
-                                    root_hwnd: snap.root_hwnd,
-                                })
-                                .await?;
+                                    .await
+                                },
+                            );
                         }
                         BrainEvent::AxAct {
                             req_id,
@@ -3345,7 +3550,11 @@ pub async fn run_client_session_with_drive_options(
                                 }
                             };
                             if ok {
-                                if let Some(target) = last_ax_targets.get(&id) {
+                                let ax_target = last_ax_targets
+                                    .lock()
+                                    .ok()
+                                    .and_then(|targets| targets.get(&id).copied());
+                                if let Some(target) = ax_target {
                                     let point = target.center();
                                     let _ = ui_tx.send(UiBridgeEvent::GhostCursor {
                                         x: point.x,
@@ -3378,89 +3587,27 @@ pub async fn run_client_session_with_drive_options(
                                 .await?;
                         }
                         BrainEvent::OcrQuery { query_id, query, rect } => {
-                            // Snapshot under the lock, then release it: OCR is a
-                            // blocking WinRT call and used to hold the capture
-                            // frame lock (and the runtime worker) for its duration.
-                            let fallback =
-                                shared_cap.latest_raw_for_ocr.lock().unwrap().clone();
+                            let shared_cap = Arc::clone(&shared_cap);
+                            let ocr_worker = Arc::clone(&ocr_worker);
                             let destination = last_shot;
-                            let ocr_space = if rect.is_some() {
-                                fallback
-                                    .as_ref()
-                                    .map(|f| (f.width, f.height))
-                                    .or_else(|| {
-                                        ocr_worker.frame_size().map(|[w, h]| {
-                                            (w.max(0) as u32, h.max(0) as u32)
-                                        })
-                                    })
-                            } else {
-                                ocr_worker
-                                    .frame_size()
-                                    .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
-                                    .or_else(|| fallback.as_ref().map(|f| (f.width, f.height)))
-                            };
-                            let worker_rect = match (rect, ocr_space) {
-                                (Some(r), Some((ocr_w, ocr_h)))
-                                    if destination.0 > 0 && destination.1 > 0 =>
-                                {
-                                    Some(scale_ocr_rect_to_space(
-                                        r,
-                                        destination.0,
-                                        destination.1,
-                                        ocr_w,
-                                        ocr_h,
-                                    ))
-                                }
-                                (r, _) => r,
-                            };
-                            let worker = Arc::clone(&ocr_worker);
-                            let queried = tokio::task::spawn_blocking(move || {
-                                let result = {
-                                    let fallback_ref = fallback.as_ref().map(|f| {
-                                        (f.pixels.as_slice(), f.width, f.height, f.is_bgra)
-                                    });
-                                    worker.query(query.as_deref(), worker_rect, fallback_ref)
-                                };
-                                (result, worker.indexed_seq())
-                            })
-                            .await;
-                            let (mut frame, mut lines, elapsed_ms, indexed_seq) = match queried {
-                                Ok((Ok(result), indexed_seq)) => {
-                                    (result.0, result.1, result.2, indexed_seq)
-                                }
-                                Ok((Err(_), indexed_seq)) => (None, Vec::new(), 0.0, indexed_seq),
-                                Err(_) => (None, Vec::new(), 0.0, 0),
-                            };
-                            let source_space = frame
-                                .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
-                                .or(ocr_space);
-                            if let Some((src_w, src_h)) = source_space {
-                                if src_w > 0
-                                    && src_h > 0
-                                    && destination.0 > 0
-                                    && destination.1 > 0
-                                    && (src_w, src_h) != destination
-                                {
-                                    lines = scale_ocr_lines_to_space(
-                                        lines,
-                                        src_w,
-                                        src_h,
-                                        destination.0,
-                                        destination.1,
-                                    );
-                                    frame = Some([destination.0 as i32, destination.1 as i32]);
-                                }
-                            }
-                            let mut payload = serde_json::to_value(OcrResultData {
-                                query_id,
-                                frame,
-                                lines,
-                                elapsed_ms,
-                            })?;
-                            if let Some(object) = payload.as_object_mut() {
-                                object.insert("indexed_seq".to_string(), json!(indexed_seq));
-                            }
-                            handle.send_event("ocr.result", payload).await?;
+                            let handle = handle.clone();
+                            spawn_read_lane(
+                                Arc::clone(&ocr_read_lane),
+                                ui_tx.clone(),
+                                "ocr.query",
+                                async move {
+                                    respond_ocr_query(
+                                        query_id,
+                                        query,
+                                        rect,
+                                        shared_cap,
+                                        ocr_worker,
+                                        destination,
+                                        handle,
+                                    )
+                                    .await
+                                },
+                            );
                         }
                         BrainEvent::WindowOp {
                             req_id,
@@ -4715,6 +4862,74 @@ mod responsiveness_tests {
         }
         assert_eq!(received, vec!["first".to_string(), "second".to_string()]);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_lane_helper_serializes_jobs_and_reports_errors() {
+        let lane = Arc::new(Semaphore::new(1));
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let release_first = Arc::new(Notify::new());
+        let first_started = Arc::new(Notify::new());
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut jobs = Vec::new();
+        for index in 0..2 {
+            let lane = Arc::clone(&lane);
+            let release_first = Arc::clone(&release_first);
+            let first_started = Arc::clone(&first_started);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let completed = Arc::clone(&completed);
+            jobs.push(spawn_read_lane(
+                lane,
+                ui_tx.clone(),
+                "test.read",
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    if index == 0 {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            ));
+        }
+
+        first_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "read lane must allow only one job at a time"
+        );
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            0,
+            "second job must wait for the permit"
+        );
+        release_first.notify_one();
+        for job in jobs {
+            job.await.expect("read lane task joins");
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        spawn_read_lane(Arc::clone(&lane), ui_tx, "ocr.query", async {
+            Err(anyhow!("boom"))
+        })
+        .await
+        .expect("failing read lane task joins");
+        match ui_rx.try_recv() {
+            Ok(UiBridgeEvent::Log(message)) => {
+                assert!(message.contains("ocr.query failed: boom"), "log: {message}")
+            }
+            _ => panic!("read lane failure must be logged to the UI"),
+        }
+    }
 }
 
 /// Settle and click verification must see changes shorter than one 4 FPS frame.
@@ -4824,6 +5039,105 @@ mod settle_sampling_tests {
         assert_eq!(tracker.update(150, false), SettleOutcome::Waiting);
         assert_eq!(tracker.update(179, false), SettleOutcome::Waiting);
         assert_eq!(tracker.update(181, false), SettleOutcome::Settled);
+    }
+
+    #[test]
+    fn noisy_os_dirty_rects_are_suppressed_unless_real_change_or_urgent_substantial() {
+        let mut gate = FrameGate::new(4.0, 1.0);
+        let baseline = vec![40u8; (W as usize) * (H as usize) * 4];
+        let first = gate.evaluate_unthrottled(&baseline, W, H, 0.0);
+        assert!(matches!(first, Some(Some(_))), "first frame establishes reference");
+
+        // Blinking caret: 1 px column at x=31 falls between the 4 px grid samples.
+        let mut caret = baseline.clone();
+        for y in 10..30usize {
+            let idx = (y * (W as usize) + 31) * 4;
+            caret[idx] = 220;
+            caret[idx + 1] = 220;
+            caret[idx + 2] = 220;
+        }
+        let gate_result = gate.evaluate_unthrottled(&caret, W, H, 0.025);
+        assert_eq!(gate_result, None, "1 px caret must not trip the sampled grid");
+        assert_eq!(
+            filter_os_changed_rect(Some([31, 10, 1, 20]), gate_result, W, H, false),
+            None
+        );
+        assert_eq!(
+            filter_os_changed_rect(Some([31, 10, 1, 20]), gate_result, W, H, true),
+            None,
+            "urgent settle sampling must not chase caret noise either"
+        );
+
+        // Marching-ant strip across the selection border: 1 px tall.
+        let marching_ant = Some([4, 4, 56, 1]);
+        assert_eq!(
+            filter_os_changed_rect(marching_ant, None, W, H, false),
+            None
+        );
+        assert_eq!(
+            filter_os_changed_rect(marching_ant, None, W, H, true),
+            None
+        );
+        // Tiny area below 1600 px^2 is noise even when both edges are >= 12 px.
+        let tiny = Some([10, 10, 30, 30]);
+        assert_eq!(filter_os_changed_rect(tiny, None, W, H, false), None);
+
+        // A real sampled change keeps the OS dirty rect precision.
+        let changed = Some([10, 12, 20, 16]);
+        assert_eq!(
+            filter_os_changed_rect(changed, Some(Some([0, 0, W as i32, H as i32])), W, H, false),
+            Some(changed)
+        );
+        // Without an OS rect the gate bounding box is used.
+        assert_eq!(
+            filter_os_changed_rect(None, Some(Some([4, 8, 20, 16])), W, H, false),
+            Some(Some([4, 8, 20, 16]))
+        );
+        // Heartbeat (gate Some(None)) preserves the outer frame.
+        assert_eq!(
+            filter_os_changed_rect(changed, Some(None), W, H, false),
+            Some(changed)
+        );
+        // Substantial urgent OS dirty rect survives when the grid missed it.
+        let large = Some([8, 8, 40, 40]);
+        assert_eq!(
+            filter_os_changed_rect(large, None, W, H, true),
+            Some(large),
+            "urgent frame preserved"
+        );
+        assert_eq!(filter_os_changed_rect(large, None, W, H, false), None);
+    }
+
+    #[test]
+    fn real_checkbox_toggle_still_emits_small_dirty_rect() {
+        let mut gate = FrameGate::new(4.0, 1.0);
+        let mut pixels = vec![20u8; (W as usize) * (H as usize) * 4];
+        let first = gate.evaluate_unthrottled(&pixels, W, H, 0.0);
+        let os_rect = Some([16, 16, 12, 12]);
+        assert_eq!(
+            filter_os_changed_rect(os_rect, first, W, H, false),
+            Some(os_rect)
+        );
+
+        // 12x12 checkbox toggle aligned to the 4 px sampling grid.
+        for y in 16..28usize {
+            for x in 16..28usize {
+                let idx = (y * (W as usize) + x) * 4;
+                pixels[idx] = 220;
+                pixels[idx + 1] = 220;
+                pixels[idx + 2] = 220;
+            }
+        }
+        let second = gate.evaluate_unthrottled(&pixels, W, H, 0.025);
+        assert!(
+            matches!(second, Some(Some(_))),
+            "12x12 checkbox change must trip the pixel gate"
+        );
+        assert_eq!(
+            filter_os_changed_rect(os_rect, second, W, H, false),
+            Some(os_rect),
+            "real small UI change keeps its OS dirty rect"
+        );
     }
 
     #[test]
