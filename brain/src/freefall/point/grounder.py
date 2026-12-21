@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import math
 import os
@@ -237,6 +238,87 @@ def click_line(instruction: str, x: int, y: int) -> str:
     return f"click {x} {y}"
 
 
+_DIRECT_GROUND_POINT_SCHEMA = {
+    "properties": {
+        "x": {
+            "description": "X coordinate as integer in [0, 1000]",
+            "maximum": 1000,
+            "minimum": 0,
+            "title": "X",
+            "type": "integer",
+        },
+        "y": {
+            "description": "Y coordinate as integer in [0, 1000]",
+            "maximum": 1000,
+            "minimum": 0,
+            "title": "Y",
+            "type": "integer",
+        },
+    },
+    "required": ["x", "y"],
+    "title": "VisualLocalizerOutput",
+    "type": "object",
+}
+_DIRECT_GROUND_NOT_FOUND_SCHEMA = {
+    "properties": {
+        "not_found": {"const": True, "title": "Not Found", "type": "boolean"}
+    },
+    "required": ["not_found"],
+    "title": "NotFound",
+    "type": "object",
+}
+_DIRECT_GROUND_JSON_RE = re.compile(r"\{[^{}]*\}")
+
+
+def _build_direct_ground_prompt(target: str) -> str:
+    schema = {"anyOf": [_DIRECT_GROUND_POINT_SCHEMA, _DIRECT_GROUND_NOT_FOUND_SCHEMA]}
+    return (
+        "Localize an element on the GUI image according to the provided target and output a click position.\n"
+        f" * You must output a valid JSON following the format: {schema}\n"
+        ' * If the target is not visible on the screen, output {"not_found": true} instead.\n'
+        f" Your target is:\n{target}"
+    )
+
+
+def parse_direct_llama_ground_reply(
+    text: str, *, width: int, height: int, elapsed_ms: float = 0.0
+) -> dict | None:
+    """Parse Holo-3.1/Deixis JSON (`0..1000` or `not_found`) into `/v1/ground` response schema."""
+    match = _DIRECT_GROUND_JSON_RE.search(str(text or ""))
+    if match is None:
+        return None
+    try:
+        pred = json.loads(match.group(0))
+    except ValueError:
+        return None
+    if not isinstance(pred, dict):
+        return None
+    if pred.get("not_found") is True:
+        return {"found": False, "reason": "not_found", "timings": {"total_ms": round(elapsed_ms, 2)}}
+    raw_x = pred.get("x")
+    raw_y = pred.get("y")
+    if (
+        isinstance(raw_x, bool)
+        or isinstance(raw_y, bool)
+        or not isinstance(raw_x, (int, float))
+        or not isinstance(raw_y, (int, float))
+        or not math.isfinite(raw_x)
+        or not math.isfinite(raw_y)
+    ):
+        return None
+    if raw_x < 0 or raw_x > 1000 or raw_y < 0 or raw_y > 1000 or width <= 0 or height <= 0:
+        return None
+    px = max(0, min(width - 1, int(round((float(raw_x) / 1000.0) * width))))
+    py = max(0, min(height - 1, int(round((float(raw_y) / 1000.0) * height))))
+    return {
+        "found": True,
+        "x": px,
+        "y": py,
+        "confidence": 0.90,
+        "timings": {"total_ms": round(elapsed_ms, 2)},
+    }
+
+
 def _coord(body: dict, name: str, limit: int) -> int | None:
     value = body.get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -261,6 +343,10 @@ async def probe(url: str, key: str | None = None, timeout: float = HEALTH_TIMEOU
     try:
         async with httpx.AsyncClient(**_client_kwargs(base, key, timeout)) as client:
             resp = await client.get(f"{base}/v1/health")
+            if resp.status_code == 404:
+                llama_resp = await client.get(f"{base}/health")
+                if llama_resp.status_code == 200:
+                    return "health ok, resident=llama-server, lanes=ground"
     except httpx.TimeoutException as exc:
         raise PointerError(f"ground health timed out after {timeout:g} s") from exc
     except httpx.HTTPError as exc:
@@ -331,6 +417,7 @@ class GroundPointer:
         self.cache_hits = 0
         self.cache_misses = 0
         self.cache_saved_ms_total = 0.0
+        self._direct_llama = False
 
     @property
     def cache_hit_rate(self) -> float:
@@ -445,8 +532,82 @@ class GroundPointer:
             **_request_kwargs(self.key, self.timeout_s),
         )
 
-    async def _post_ground(self, payload: dict, trace) -> tuple[dict | None, PointResult | None]:
+    async def _post_llama_chat(
+        self, payload: dict, *, width: int, height: int
+    ) -> tuple[dict | None, PointResult | None]:
+        t0 = time.perf_counter()
+        instruction = str(payload.get("instruction") or "")
+        b64 = str(payload.get("image_jpeg_b64") or "")
+        chat_payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "text", "text": _build_direct_ground_prompt(instruction)},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 48,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        try:
+            resp = await self._connection().post(
+                f"{self.url}/v1/chat/completions",
+                json=chat_payload,
+                **_request_kwargs(self.key, max(self.timeout_s, 10.0)),
+            )
+        except httpx.TimeoutException:
+            return None, _failure_result("timeout", "timeout")
+        except httpx.HTTPError as exc:
+            return None, _failure_result("error", f"error: {type(exc).__name__}")
+        except Exception as exc:
+            return None, _failure_result("error", f"error: {type(exc).__name__}")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if resp.status_code == 503:
+            return None, _failure_result("error", "busy")
+        if resp.status_code != 200:
+            return None, _failure_result("error", f"http_{resp.status_code}")
+        try:
+            data = resp.json()
+        except ValueError:
+            return None, _failure_result("error", "parse_error")
+        choices = data.get("choices") if isinstance(data, dict) else None
+        content = ""
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                content = msg["content"]
+        parsed = parse_direct_llama_ground_reply(
+            content, width=width, height=height, elapsed_ms=elapsed_ms
+        )
+        if parsed is None:
+            return None, _failure_result("error", "parse_error")
+        return parsed, None
+
+    async def _post_ground(
+        self, payload: dict, trace, *, width: int = 0, height: int = 0
+    ) -> tuple[dict | None, PointResult | None]:
+        def _resolve_dims() -> tuple[int, int]:
+            if width > 0 and height > 0:
+                return width, height
+            try:
+                raw = base64.b64decode(str(payload.get("image_jpeg_b64") or ""))
+                with Image.open(BytesIO(raw)) as im:
+                    return im.size
+            except Exception:
+                return 0, 0
+
         http_mark = trace.mark() if trace is not None else None
+        if self._direct_llama:
+            try:
+                w, h = _resolve_dims()
+                return await self._post_llama_chat(payload, width=w, height=h)
+            finally:
+                if trace is not None:
+                    trace.add_since("ground_ms", http_mark)
+
         try:
             try:
                 resp = await self._post_json(payload)
@@ -460,6 +621,10 @@ class GroundPointer:
         except Exception as exc:
             return None, _failure_result("error", f"error: {type(exc).__name__}")
 
+        if resp.status_code == 404:
+            self._direct_llama = True
+            w, h = _resolve_dims()
+            return await self._post_llama_chat(payload, width=w, height=h)
         if resp.status_code == 503:
             return None, _failure_result("error", "busy")
         if resp.status_code != 200:
@@ -473,11 +638,19 @@ class GroundPointer:
         return body, None
 
     async def health(self) -> dict:
-        """Return the parsed /v1/health JSON (for callers that need the fields)."""
+        """Return the parsed /v1/health JSON (falling back to llama-server /health)."""
         resp = await self._connection().get(
             f"{self.url}/v1/health",
             **_request_kwargs(self.key, self.timeout_s),
         )
+        if resp.status_code == 404:
+            llama_resp = await self._connection().get(
+                f"{self.url}/health",
+                **_request_kwargs(self.key, self.timeout_s),
+            )
+            if llama_resp.status_code == 200:
+                self._direct_llama = True
+                return {"status": "ok", "resident": "llama-server", "lanes": ["ground"]}
         if resp.status_code != 200:
             raise PointerError(f"ground health returned HTTP {resp.status_code}")
         try:

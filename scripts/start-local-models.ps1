@@ -18,6 +18,11 @@ param(
     [ValidateSet("auto", "cuda", "vulkan", "cpu")]
     [string]$MicroPlannerDevice = "auto",
     [string]$MicroPlannerModelPath = "",
+    [ValidateSet("Q8_0", "Q4_K_M")]
+    [string]$GrounderQuant = "Q8_0",
+    [ValidateSet("auto", "cuda", "vulkan", "cpu")]
+    [string]$GrounderDevice = "auto",
+    [string]$GrounderModelPath = "",
     [switch]$MicroPlannerOnly
 )
 
@@ -53,6 +58,27 @@ function Resolve-MicroPlannerModel([string]$ExplicitPath, [string]$Quant) {
 
 $MpModel = Resolve-MicroPlannerModel -ExplicitPath $MicroPlannerModelPath -Quant $MicroPlannerQuant
 
+function Resolve-GrounderModel([string]$ExplicitPath, [string]$Quant) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        return $ExplicitPath
+    }
+    $dir = "C:\IFI_SourceCode\models\grounder-v2"
+    if (Test-Path $dir) {
+        foreach ($q in @($Quant, "Q8_0", "Q4_K_M")) {
+            $match = Get-ChildItem -Path $dir -Filter "grounder-$q*.gguf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($match) { return $match.FullName }
+        }
+    }
+    return "C:\IFI_SourceCode\models\grounder-v2\grounder-$Quant-a0.7.gguf"
+}
+
+$GroundModel = Resolve-GrounderModel -ExplicitPath $GrounderModelPath -Quant $GrounderQuant
+$GroundMmproj = "C:\IFI_SourceCode\models\grounder-v2\mmproj-F16.gguf"
+
+function Test-GrounderHealth([int]$Port) {
+    return (Test-HttpHealth "http://127.0.0.1:$Port/v1/health") -or (Test-HttpHealth "http://127.0.0.1:$Port/health")
+}
+
 function Test-HttpHealth([string]$Url) {
     try {
         $r = Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec 2
@@ -81,9 +107,9 @@ if ($Action -eq "stop") {
 
 if ($Action -eq "status") {
     [PSCustomObject]@{
-        dexter_grounder_8771 = Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health"
-        d1_verifier_8782     = Test-HttpHealth "http://127.0.0.1:$VerifierPort/health"
-        microplanner_8082    = Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health"
+        grounder_8771     = Test-GrounderHealth $DexterPort
+        d1_verifier_8782  = Test-HttpHealth "http://127.0.0.1:$VerifierPort/health"
+        microplanner_8082 = Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health"
     } | Format-List
     exit 0
 }
@@ -187,9 +213,63 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
 }
 
 if (-not $MicroPlannerOnly) {
-    if (Test-Path $DexterExe) {
+    if ((Test-Path $GroundModel) -and (Test-Path $GroundMmproj) -and ((Test-Path $LlamaCuda) -or (Test-Path $LlamaVulkan))) {
         $expectDexter = $true
-        if (-not (Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health")) {
+        if (-not (Test-GrounderHealth $DexterPort)) {
+            $grExe = $null
+            $grDeviceLabel = ""
+            $grDeviceArgs = @()
+            switch ($GrounderDevice) {
+                "cuda" {
+                    if (-not (Test-Path $LlamaCuda)) { throw "llama-cpp-cuda not found at $LlamaCuda" }
+                    $grExe = $LlamaCuda
+                    $grDeviceLabel = "CUDA0"
+                    $grDeviceArgs = @("-ngl", "99")
+                }
+                "vulkan" {
+                    if (-not (Test-Path $LlamaVulkan)) { throw "llama-cpp-vulkan not found at $LlamaVulkan" }
+                    $grExe = $LlamaVulkan
+                    $grDeviceLabel = "Vulkan1"
+                    $grDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+                }
+                "cpu" {
+                    $grExe = if (Test-Path $LlamaCuda) { $LlamaCuda } else { $LlamaVulkan }
+                    $grDeviceLabel = "CPU"
+                    $grDeviceArgs = @("-ngl", "0")
+                }
+                default {
+                    if (Test-Path $LlamaCuda) {
+                        $grExe = $LlamaCuda
+                        $grDeviceLabel = "CUDA0"
+                        $grDeviceArgs = @("-ngl", "99")
+                    } else {
+                        $grExe = $LlamaVulkan
+                        $grDeviceLabel = "Vulkan1"
+                        $grDeviceArgs = @("--device", "Vulkan1", "-ngl", "99")
+                    }
+                }
+            }
+            $grArgs = @("-m", $GroundModel, "--mmproj", $GroundMmproj) + $grDeviceArgs + @(
+                "--parallel", "1",
+                "-fa", "on",
+                "--ctx-size", "4096",
+                "--jinja",
+                "--host", "127.0.0.1",
+                "--port", "$DexterPort",
+                "--no-webui"
+            )
+            $grLabel = Split-Path -Leaf $GroundModel
+            $p = Start-Process -FilePath $grExe -ArgumentList $grArgs -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $LogDir "grounder-v2.out.log") `
+                -RedirectStandardError (Join-Path $LogDir "grounder-v2.err.log") -PassThru
+            $pids["grounder_v2"] = $p.Id
+            Write-Host "Started Grounder v2 ($grLabel) on $grDeviceLabel :$DexterPort (PID $($p.Id))"
+        } else {
+            Write-Host "Grounder already healthy on :$DexterPort"
+        }
+    } elseif (Test-Path $DexterExe) {
+        $expectDexter = $true
+        if (-not (Test-GrounderHealth $DexterPort)) {
             $dArgs = @(
                 "serve",
                 "--host", "127.0.0.1",
@@ -209,7 +289,7 @@ if (-not $MicroPlannerOnly) {
             Write-Host "dexter-server already healthy on :$DexterPort"
         }
     } else {
-        Write-Host "SKIP dexter-server: binary not installed ($DexterExe)"
+        Write-Host "SKIP Grounder: neither grounder-v2 GGUF ($GroundModel) nor dexter-server installed"
     }
 }
 
@@ -221,7 +301,7 @@ $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Date) -lt $deadline) {
     $okV = (-not $expectVerifier) -or (Test-HttpHealth "http://127.0.0.1:$VerifierPort/health")
     $okM = (-not $expectMicroPlanner) -or (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")
-    $okD = (-not $expectDexter) -or (Test-HttpHealth "http://127.0.0.1:$DexterPort/v1/health")
+    $okD = (-not $expectDexter) -or (Test-GrounderHealth $DexterPort)
     if ($okV -and $okM -and $okD) {
         Write-Host "LOCAL MODEL SERVERS HEALTHY!"
         if ($expectDexter) { Write-Host "  FREEFALL_GROUND_URL=http://127.0.0.1:$DexterPort" }
