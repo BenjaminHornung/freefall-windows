@@ -14,6 +14,7 @@ struct OcrJob {
     height: u32,
     is_bgra: bool,
     pixels: Vec<u8>,
+    frame_seq: u64,
 }
 
 /// Asynchronous dirty-rect Windows Offline OCR worker with a 1-slot latest-only queue.
@@ -65,9 +66,9 @@ impl OcrWorker {
                     {
                         let mut idx = idx_bg.lock().unwrap();
                         if let Some(rect) = j.patch_rect {
-                            idx.merge_patch(j.full_size, rect, lines);
+                            idx.replace_region(j.frame_seq, j.full_size, rect, lines);
                         } else {
-                            idx.update_full(j.full_size, lines);
+                            idx.replace_all(j.frame_seq, j.full_size, lines);
                         }
                     }
                 }
@@ -87,6 +88,11 @@ impl OcrWorker {
         (idx.frame_size[0] > 0 && idx.frame_size[1] > 0).then_some(idx.frame_size)
     }
 
+    /// Monotonic frame sequence of the latest completed OCR index update.
+    pub fn indexed_seq(&self) -> u64 {
+        self.index.lock().unwrap().indexed_seq()
+    }
+
     /// Submit a full-frame or dirty-rect OCR update without blocking the capture thread.
     pub fn submit_frame(
         &self,
@@ -95,6 +101,20 @@ impl OcrWorker {
         height: u32,
         is_bgra: bool,
         changed_rect: Option<[i32; 4]>,
+    ) {
+        self.submit_frame_with_seq(pixels, width, height, is_bgra, changed_rect, 0);
+    }
+
+    /// Submit a full-frame or dirty-rect OCR update stamped with its capture
+    /// frame sequence so `OcrIndex::indexed_seq` tracks actual frame progress.
+    pub fn submit_frame_with_seq(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        is_bgra: bool,
+        changed_rect: Option<[i32; 4]>,
+        frame_seq: u64,
     ) {
         if width == 0 || height == 0 {
             return;
@@ -105,7 +125,8 @@ impl OcrWorker {
         }
         let w_i = width as i32;
         let h_i = height as i32;
-        let (patch_rect, pw, ph, patch_pixels) = if let Some([rx, ry, rw, rh]) = changed_rect {
+        let full_size = [w_i, h_i];
+        let incoming_patch = if let Some([rx, ry, rw, rh]) = changed_rect {
             let area = (rw.max(0) as i64) * (rh.max(0) as i64);
             let full_area = (w_i as i64) * (h_i as i64);
             // If the dirty area covers < 60% of the screen AND we already have an index, OCR only the padded patch.
@@ -115,27 +136,42 @@ impl OcrWorker {
                 let y0 = (ry - 12).clamp(0, h_i - 1);
                 let x1 = (rx + rw + 12).clamp(x0 + 1, w_i);
                 let y1 = (ry + rh + 12).clamp(y0 + 1, h_i);
-                let pw = (x1 - x0) as u32;
-                let ph = (y1 - y0) as u32;
-                let crop = crop_4ch(pixels, width, height, x0 as u32, y0 as u32, pw, ph);
-                (Some([x0, y0, pw as i32, ph as i32]), pw, ph, crop)
+                Some([x0, y0, x1 - x0, y1 - y0])
             } else {
-                (None, width, height, pixels[..expected].to_vec())
+                None
             }
+        } else {
+            None
+        };
+
+        let (lock, cv) = &*self.slot;
+        let mut slot = lock.lock().unwrap();
+        // Merge with an unstarted pending job for the same frame geometry
+        // instead of silently dropping its dirty region.
+        let merged_patch = match slot.as_ref() {
+            Some(pending) if pending.full_size == full_size => {
+                merge_dirty_patch_rects(pending.patch_rect, incoming_patch, full_size)
+            }
+            _ => incoming_patch,
+        };
+        let (patch_rect, pw, ph, patch_pixels) = if let Some(rect) = merged_patch {
+            let [x0, y0, pw_i, ph_i] = rect;
+            let pw = pw_i.max(0) as u32;
+            let ph = ph_i.max(0) as u32;
+            let crop = crop_4ch(pixels, width, height, x0.max(0) as u32, y0.max(0) as u32, pw, ph);
+            (Some(rect), pw, ph, crop)
         } else {
             (None, width, height, pixels[..expected].to_vec())
         };
-
-        let job = OcrJob {
-            full_size: [w_i, h_i],
+        *slot = Some(OcrJob {
+            full_size,
             patch_rect,
             width: pw,
             height: ph,
             is_bgra,
             pixels: patch_pixels,
-        };
-        let (lock, cv) = &*self.slot;
-        *lock.lock().unwrap() = Some(job);
+            frame_seq,
+        });
         cv.notify_one();
     }
 
@@ -231,6 +267,51 @@ impl Drop for OcrWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.slot.1.notify_all();
+    }
+}
+
+fn clamped_rect_bounds(rect: [i32; 4], full_size: [i32; 2]) -> (i32, i32, i32, i32) {
+    let [fw, fh] = full_size;
+    let x0 = rect[0].clamp(0, fw);
+    let y0 = rect[1].clamp(0, fh);
+    let x1 = rect[0].saturating_add(rect[2].max(0)).clamp(x0, fw);
+    let y1 = rect[1].saturating_add(rect[3].max(0)).clamp(y0, fh);
+    (x0, y0, x1, y1)
+}
+
+/// Merge two pending dirty-rect patches into the smallest bounding rectangle
+/// clamped to `full_size`. `None` represents a full-frame job, so any `None`
+/// input wins; a union covering more than 60% of the frame also promotes to
+/// full-frame OCR to avoid diminishing returns from a huge crop.
+pub fn merge_dirty_patch_rects(
+    existing: Option<[i32; 4]>,
+    incoming: Option<[i32; 4]>,
+    full_size: [i32; 2],
+) -> Option<[i32; 4]> {
+    let [fw, fh] = full_size;
+    if fw <= 0 || fh <= 0 {
+        return None;
+    }
+    let (Some(existing), Some(incoming)) = (existing, incoming) else {
+        return None;
+    };
+    let (ax0, ay0, ax1, ay1) = clamped_rect_bounds(existing, full_size);
+    let (bx0, by0, bx1, by1) = clamped_rect_bounds(incoming, full_size);
+    let x0 = ax0.min(bx0);
+    let y0 = ay0.min(by0);
+    let x1 = ax1.max(bx1);
+    let y1 = ay1.max(by1);
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let area = i64::from(width) * i64::from(height);
+    let full_area = i64::from(fw) * i64::from(fh);
+    if area * 10 > full_area * 6 {
+        None
+    } else {
+        Some([x0, y0, width, height])
     }
 }
 
@@ -487,5 +568,52 @@ mod tests {
         for px in out.chunks_exact(4) {
             assert_eq!(px, [17u8, 34, 51, 255]);
         }
+    }
+
+    #[test]
+    fn merge_dirty_patch_rects_unions_pending_regions_and_promotes_full_frames() {
+        let full = [1000, 800];
+
+        // Either side being a full frame keeps the whole frame.
+        assert_eq!(merge_dirty_patch_rects(None, Some([10, 10, 50, 50]), full), None);
+        assert_eq!(merge_dirty_patch_rects(Some([10, 10, 50, 50]), None, full), None);
+
+        // Two small pending patches merge into their bounding union.
+        assert_eq!(
+            merge_dirty_patch_rects(Some([10, 20, 100, 50]), Some([300, 400, 80, 60]), full),
+            Some([10, 20, 370, 440])
+        );
+
+        // Clamp rects to the frame before unioning.
+        assert_eq!(
+            merge_dirty_patch_rects(
+                Some([-20, -10, 100, 50]),
+                Some([900, 700, 100, 100]),
+                [2000, 2000]
+            ),
+            Some([0, 0, 1000, 800])
+        );
+        assert_eq!(
+            merge_dirty_patch_rects(
+                Some([-20, -10, 30, 20]),
+                Some([1900, 1800, 200, 200]),
+                [2000, 2000]
+            ),
+            None
+        );
+
+        // Exactly 60% stays a patch; above 60% promotes to full-frame.
+        assert_eq!(
+            merge_dirty_patch_rects(Some([0, 0, 600, 800]), Some([0, 0, 600, 800]), full),
+            Some([0, 0, 600, 800])
+        );
+        assert_eq!(
+            merge_dirty_patch_rects(Some([0, 0, 601, 800]), Some([0, 0, 601, 800]), full),
+            None
+        );
+
+        // Degenerate frames or rects fall back to full-frame instead of an empty crop.
+        assert_eq!(merge_dirty_patch_rects(Some([0, 0, 10, 10]), Some([0, 0, 10, 10]), [0, 0]), None);
+        assert_eq!(merge_dirty_patch_rects(Some([0, 0, 0, 0]), Some([0, 0, 0, 0]), full), None);
     }
 }

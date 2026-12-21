@@ -2101,7 +2101,18 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                         if ocr_bg_enabled {
                             // Keep OCR in the native capture space; gate_rect is
                             // already expressed in raw.width x raw.height coords.
-                            ocr.submit_frame(&raw.pixels, raw.width, raw.height, is_bgra, gate_rect);
+                            let frame_seq = shared
+                                .changed_seq
+                                .load(Ordering::Acquire)
+                                .saturating_add(1);
+                            ocr.submit_frame_with_seq(
+                                &raw.pixels,
+                                raw.width,
+                                raw.height,
+                                is_bgra,
+                                gate_rect,
+                                frame_seq,
+                            );
                         }
                         {
                             let mut slot = shared.latest_raw_for_ocr.lock().unwrap();
@@ -3403,19 +3414,23 @@ pub async fn run_client_session_with_drive_options(
                                 (r, _) => r,
                             };
                             let worker = Arc::clone(&ocr_worker);
-                            let (mut frame, mut lines, elapsed_ms) =
-                                match tokio::task::spawn_blocking(move || {
+                            let queried = tokio::task::spawn_blocking(move || {
+                                let result = {
                                     let fallback_ref = fallback.as_ref().map(|f| {
                                         (f.pixels.as_slice(), f.width, f.height, f.is_bgra)
                                     });
                                     worker.query(query.as_deref(), worker_rect, fallback_ref)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(result)) => result,
-                                    Ok(Err(_)) => (None, Vec::new(), 0.0),
-                                    Err(_) => (None, Vec::new(), 0.0),
                                 };
+                                (result, worker.indexed_seq())
+                            })
+                            .await;
+                            let (mut frame, mut lines, elapsed_ms, indexed_seq) = match queried {
+                                Ok((Ok(result), indexed_seq)) => {
+                                    (result.0, result.1, result.2, indexed_seq)
+                                }
+                                Ok((Err(_), indexed_seq)) => (None, Vec::new(), 0.0, indexed_seq),
+                                Err(_) => (None, Vec::new(), 0.0, 0),
+                            };
                             let source_space = frame
                                 .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
                                 .or(ocr_space);
@@ -3436,14 +3451,16 @@ pub async fn run_client_session_with_drive_options(
                                     frame = Some([destination.0 as i32, destination.1 as i32]);
                                 }
                             }
-                            handle
-                                .send_ocr_result(OcrResultData {
-                                    query_id,
-                                    frame,
-                                    lines,
-                                    elapsed_ms,
-                                })
-                                .await?;
+                            let mut payload = serde_json::to_value(OcrResultData {
+                                query_id,
+                                frame,
+                                lines,
+                                elapsed_ms,
+                            })?;
+                            if let Some(object) = payload.as_object_mut() {
+                                object.insert("indexed_seq".to_string(), json!(indexed_seq));
+                            }
+                            handle.send_event("ocr.result", payload).await?;
                         }
                         BrainEvent::WindowOp {
                             req_id,

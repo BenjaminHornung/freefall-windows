@@ -172,6 +172,7 @@ struct UiaCacheEntry {
 struct UiaCacheState {
     next_seq: u64,
     invalidation_generation: u64,
+    refresh_in_flight_gen: Option<u64>,
     entries: HashMap<UiaCacheKey, UiaCacheEntry>,
     refresh_triggers: HashMap<Option<String>, Instant>,
     last_query_target: Option<Option<String>>,
@@ -211,8 +212,16 @@ fn store_fresh_snapshot(
     hwnd: isize,
     snapshot: &AxSnapshot,
 ) -> u64 {
+    let expected_generation = lock_cache(cache).invalidation_generation;
     let seq = reserve_cache_seq(cache);
-    store_fresh_snapshot_with_seq(cache, target_app, hwnd, seq, snapshot);
+    store_fresh_snapshot_with_seq(
+        cache,
+        target_app,
+        hwnd,
+        seq,
+        snapshot,
+        expected_generation,
+    );
     seq
 }
 
@@ -228,10 +237,17 @@ fn store_fresh_snapshot_with_seq(
     hwnd: isize,
     seq: u64,
     snapshot: &AxSnapshot,
-) {
+    expected_generation: u64,
+) -> bool {
     let normalized = normalize_target_app(target_app);
     let captured_at = Instant::now();
     let mut state = lock_cache(cache);
+    if state.invalidation_generation != expected_generation {
+        // The UIA walk started before a structural invalidation (for example
+        // a click that moved focus or opened a dialog). Never overwrite the
+        // still-dirty cache with that pre-invalidation tree.
+        return false;
+    }
     let key = UiaCacheKey {
         target_app: normalized.clone(),
         hwnd,
@@ -263,6 +279,7 @@ fn store_fresh_snapshot_with_seq(
         },
     );
     state.last_query_target = Some(normalized);
+    true
 }
 
 #[cfg(windows)]
@@ -910,8 +927,13 @@ impl WinBackgroundActuator {
         }
         let normalized = normalize_target_app(target_app.as_deref());
         let now = Instant::now();
+        let generation;
         {
             let mut cache = lock_cache(&self.cache);
+            generation = cache.invalidation_generation;
+            if cache.refresh_in_flight_gen == Some(generation) {
+                return;
+            }
             let last_trigger = cache
                 .refresh_triggers
                 .get(&normalized)
@@ -935,11 +957,22 @@ impl WinBackgroundActuator {
                     entry.last_refresh_trigger = Some(now);
                 }
             }
+            cache.refresh_in_flight_gen = Some(generation);
         }
-        if let Some(tx) = &self.tx {
-            let _ = tx.try_send(ComJob::RefreshCache {
-                target_app: normalized,
+        let queued = self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| {
+                tx.try_send(ComJob::RefreshCache {
+                    target_app: normalized,
+                })
+                .is_ok()
             });
+        if !queued {
+            let mut cache = lock_cache(&self.cache);
+            if cache.refresh_in_flight_gen == Some(generation) {
+                cache.refresh_in_flight_gen = None;
+            }
         }
     }
 
@@ -2920,6 +2953,7 @@ mod win_uia {
             match job {
                 ComJob::Warm => {}
                 ComJob::Query { target_app, reply } => {
+                    let expected_generation = lock_cache(cache.as_ref()).invalidation_generation;
                     let res = match uia_ref {
                         Ok(auto) => run_uia_query(
                             auto,
@@ -2934,6 +2968,7 @@ mod win_uia {
                                 result.hwnd,
                                 result.seq,
                                 &result.snapshot,
+                                expected_generation,
                             );
                             FreshQueryReply {
                                 snapshot: result.snapshot,
@@ -2946,8 +2981,19 @@ mod win_uia {
                 }
                 ComJob::RefreshCache { target_app } => {
                     if activity.as_ref().is_some_and(|gate| !gate.is_active()) {
+                        let mut state = lock_cache(cache.as_ref());
+                        let current = state.invalidation_generation;
+                        if state.refresh_in_flight_gen == Some(current) {
+                            state.refresh_in_flight_gen = None;
+                        }
                         continue;
                     }
+                    let expected_generation = {
+                        let mut state = lock_cache(cache.as_ref());
+                        let current = state.invalidation_generation;
+                        state.refresh_in_flight_gen = Some(current);
+                        current
+                    };
                     if let Ok(auto) = uia_ref {
                         if let Ok(result) = run_uia_query(
                             auto,
@@ -2961,8 +3007,13 @@ mod win_uia {
                                 result.hwnd,
                                 result.seq,
                                 &result.snapshot,
+                                expected_generation,
                             );
                         }
+                    }
+                    let mut state = lock_cache(cache.as_ref());
+                    if state.refresh_in_flight_gen == Some(expected_generation) {
+                        state.refresh_in_flight_gen = None;
                     }
                 }
                 ComJob::Act {
@@ -3042,6 +3093,11 @@ fn com_worker_loop(
                 }
                 ComJob::RefreshCache { target_app } => {
                     if activity.as_ref().is_some_and(|gate| !gate.is_active()) {
+                        let mut state = lock_cache(cache.as_ref());
+                        let current = state.invalidation_generation;
+                        if state.refresh_in_flight_gen == Some(current) {
+                            state.refresh_in_flight_gen = None;
+                        }
                         continue;
                     }
                     let snapshot = AxSnapshot {
@@ -3057,6 +3113,11 @@ fn com_worker_loop(
                         0,
                         &snapshot,
                     );
+                    let mut state = lock_cache(cache.as_ref());
+                    let current = state.invalidation_generation;
+                    if state.refresh_in_flight_gen == Some(current) {
+                        state.refresh_in_flight_gen = None;
+                    }
                 }
                 ComJob::Act { reply, .. } | ComJob::ActElement { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("Windows UIA only runs on Windows")));
@@ -3177,6 +3238,100 @@ mod tests {
             .expect("post-invalidation query");
         assert!(!after_invalidate.from_cache);
         assert!(after_invalidate.elements.iter().all(|e| e.title != "Stale"));
+    }
+
+    #[test]
+    fn stale_in_flight_uia_walk_cannot_clear_dirty_after_invalidation() {
+        let target = Some("stale-walk-race");
+        let actuator = WinBackgroundActuator::new();
+        seed_warm_cache(
+            &actuator,
+            target,
+            vec![sample_element("e1", "Button", "Before click")],
+        );
+
+        let hwnd = current_test_hwnd();
+        let stale_snapshot = AxSnapshot {
+            windows: vec![[0, 0, 800, 600]],
+            frame: Some([800, 600]),
+            elements: vec![sample_element("e1", "Button", "Before click")],
+            state_id: None,
+            root_hwnd: None,
+        };
+        let (gen_before, seq) = {
+            let mut cache = lock_cache(&actuator.cache);
+            cache.next_seq = cache.next_seq.saturating_add(1);
+            (cache.invalidation_generation, cache.next_seq)
+        };
+
+        // Click/invalidation happens while the background walk is still running.
+        actuator.invalidate_cache();
+
+        let stored = store_fresh_snapshot_with_seq(
+            &actuator.cache,
+            target,
+            hwnd,
+            seq,
+            &stale_snapshot,
+            gen_before,
+        );
+        assert!(
+            !stored,
+            "a walk from before invalidation must not be stored as fresh"
+        );
+
+        let cache = lock_cache(&actuator.cache);
+        let key = UiaCacheKey {
+            target_app: normalize_target_app(target),
+            hwnd,
+        };
+        let entry = cache.entries.get(&key).expect("cached target entry remains");
+        assert!(
+            entry.dirty,
+            "invalidation must keep the entry dirty after stale walk finishes"
+        );
+        assert!(
+            lookup_cached_snapshot(
+                &cache,
+                normalize_target_app(target),
+                hwnd,
+                Instant::now(),
+                60_000,
+            )
+            .is_none(),
+            "dirty entry must not be served as a warm cache hit"
+        );
+        let current_generation = cache.invalidation_generation;
+        assert_ne!(current_generation, gen_before);
+        drop(cache);
+
+        // A walk started after invalidation may refresh the cache normally.
+        let fresh_snapshot = AxSnapshot {
+            windows: vec![[0, 0, 800, 600]],
+            frame: Some([800, 600]),
+            elements: vec![sample_element("e1", "Button", "After click")],
+            state_id: None,
+            root_hwnd: None,
+        };
+        let stored = store_fresh_snapshot_with_seq(
+            &actuator.cache,
+            target,
+            hwnd,
+            seq + 1,
+            &fresh_snapshot,
+            current_generation,
+        );
+        assert!(stored, "walk from current generation refreshes cache");
+        let cache = lock_cache(&actuator.cache);
+        let hit = lookup_cached_snapshot(
+            &cache,
+            normalize_target_app(target),
+            hwnd,
+            Instant::now(),
+            60_000,
+        )
+        .expect("post-invalidation fresh snapshot is cacheable");
+        assert_eq!(hit.elements[0].title, "After click");
     }
 
     #[test]

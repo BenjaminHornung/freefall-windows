@@ -169,6 +169,8 @@ impl OcrWordHit {
 pub struct OcrIndex {
     pub frame_size: [i32; 2],
     pub lines: Vec<OcrLine>,
+    /// Monotonic capture/frame sequence of the latest completed OCR index update.
+    pub indexed_seq: u64,
 }
 
 impl OcrIndex {
@@ -180,19 +182,47 @@ impl OcrIndex {
         self.lines.is_empty() && self.frame_size == [0, 0]
     }
 
+    pub fn indexed_seq(&self) -> u64 {
+        self.indexed_seq
+    }
+
     pub fn clear(&mut self) {
         self.frame_size = [0, 0];
         self.lines.clear();
     }
 
     pub fn update_full(&mut self, frame_size: [i32; 2], lines: Vec<OcrLine>) {
+        self.replace_all(self.indexed_seq, frame_size, lines);
+    }
+
+    /// Replace the whole OCR index from a completed full-frame OCR job.
+    /// `indexed_seq` only moves forward, so out-of-order completions cannot
+    /// make a newer index look stale.
+    pub fn replace_all(
+        &mut self,
+        frame_seq: u64,
+        frame_size: [i32; 2],
+        lines: Vec<OcrLine>,
+    ) {
         self.frame_size = frame_size;
         self.lines = lines;
+        self.indexed_seq = self.indexed_seq.max(frame_seq);
     }
 
     /// Replace OCR entries whose center lies inside `patch_rect` with newly recognized `patch_lines`
     /// (translated from patch-local coordinates to full-frame coordinates).
     pub fn merge_patch(&mut self, frame_size: [i32; 2], patch_rect: [i32; 4], patch_lines: Vec<OcrLine>) {
+        self.replace_region(self.indexed_seq, frame_size, patch_rect, patch_lines);
+    }
+
+    /// Merge a completed dirty-region OCR job into the existing index.
+    pub fn replace_region(
+        &mut self,
+        frame_seq: u64,
+        frame_size: [i32; 2],
+        patch_rect: [i32; 4],
+        patch_lines: Vec<OcrLine>,
+    ) {
         self.frame_size = frame_size;
         let [px, py, pw, ph] = patch_rect;
         let px2 = px.saturating_add(pw);
@@ -211,6 +241,7 @@ impl OcrIndex {
             }
             self.lines.push(line);
         }
+        self.indexed_seq = self.indexed_seq.max(frame_seq);
     }
 
     /// Case-insensitive substring search returning matching lines with bounding boxes.
@@ -611,5 +642,26 @@ mod tests {
             scale_ocr_rect_to_space([71, 142, 285, 44], 1366, 854, 1920, 1200),
             [99, 199, 402, 63]
         );
+    }
+
+    #[test]
+    fn indexed_seq_tracks_latest_completed_region_or_full_replace_monotonically() {
+        let mut idx = OcrIndex::new();
+        assert_eq!(idx.indexed_seq(), 0);
+
+        idx.replace_all(4, [1366, 768], Vec::new());
+        assert_eq!(idx.indexed_seq(), 4);
+
+        idx.replace_region(6, [1366, 768], [10, 10, 100, 100], Vec::new());
+        assert_eq!(idx.indexed_seq(), 6);
+
+        // An older in-flight region completing late must not regress the sequence.
+        idx.replace_region(5, [1366, 768], [300, 300, 100, 100], Vec::new());
+        assert_eq!(idx.indexed_seq(), 6);
+
+        // The legacy helpers preserve the current sequence when no frame seq is supplied.
+        idx.update_full([1366, 768], Vec::new());
+        idx.merge_patch([1366, 768], [0, 0, 20, 20], Vec::new());
+        assert_eq!(idx.indexed_seq(), 6);
     }
 }
