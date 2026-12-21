@@ -3,7 +3,8 @@
 One command per line; a line is executed as soon as its newline arrives.
 
     move X Y            click X Y [left|right|middle] [xN]     double X Y
-    drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
+    drag X1 Y1 X2 Y2    stroke X1 Y1 X2 Y2 [X3 Y3 ...]
+    scroll X Y DX DY     type "text"
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
     wait_settle [QUIET_MS] [MAX_MS]    expect ui:".."|text:".."|window:".."|visual:".." [MS]
     click ui:"Name" | ui#e12 | text:"OK"    type ui:"Name" "value"
@@ -28,7 +29,7 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 from .act.errors import error_message
 
 VERBS = {
-    "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
+    "move", "click", "double", "drag", "stroke", "scroll", "type", "press", "hold", "release",
     "wait", "wait_change", "wait_ui", "wait_settle", "expect",
     "clipboard", "focus",
     "inspect", "say", "done", "task", "note", "point",
@@ -40,7 +41,7 @@ VERB_ALIASES = {
     "finish": "done", "write": "type",
 }
 # Commands that change the outside world (used by safety and timing).
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "clipboard", "focus"}
+MUTATING = {"click", "double", "drag", "stroke", "type", "press", "hold", "scroll", "clipboard", "focus"}
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 STRING_VERBS = {"type", "say", "done", "note", "point", "clipboard", "focus"}
 MAX_WAIT_MS = 10_000
@@ -49,6 +50,7 @@ MAX_SETTLE_TIMEOUT_MS = 30_000
 MAX_TYPE_CHARS = 2_000
 MAX_CLIPBOARD_CHARS = 16_000
 MAX_POINT_CHARS = 200
+STROKE_MAX_COORDS = 128
 POINT_LANES = {"auto", "ground", "dexter"}
 
 
@@ -397,6 +399,25 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad(error_message("offscreen", "drag point outside screenshot"))
         return Command("drag", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
 
+    if verb == "stroke":
+        if not tokens:
+            return bad("stroke needs X1 Y1 X2 Y2 [X3 Y3 ...]")
+        if not re.fullmatch(_NUM, tokens[0]):
+            return None if m.group(1)[0].isupper() else bad("stroke needs X1 Y1 X2 Y2 [X3 Y3 ...]")
+        if len(tokens) < 4:
+            return bad("stroke needs at least 2 points (4 coordinates)")
+        if len(tokens) > STROKE_MAX_COORDS:
+            return bad(f"stroke takes at most {STROKE_MAX_COORDS} coordinates (64 points)")
+        if len(tokens) % 2 != 0:
+            return bad("stroke needs an even number of coordinates")
+        coords = _nums(tokens, len(tokens))
+        if coords is None:
+            return bad("stroke coordinates must be numbers")
+        points = [[coords[i], coords[i + 1]] for i in range(0, len(coords), 2)]
+        if not all(in_bounds(x, y) for x, y in points):
+            return bad(error_message("offscreen", "stroke point outside screenshot"))
+        return Command("stroke", {"points": points}, raw, index)
+
     if verb == "scroll":
         v = _nums(tokens, 4)
         if v is None:
@@ -590,6 +611,11 @@ def format_command(cmd: Command) -> str:
         return f"click {a['x']} {a['y']}{tail}"
     if cmd.verb == "drag":
         return f"drag {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
+    if cmd.verb == "stroke":
+        points = a.get("points") or []
+        if points:
+            return "stroke " + " ".join(f"{x} {y}" for x, y in points)
+        return cmd.raw
     if cmd.verb == "scroll":
         return f"scroll {a['x']} {a['y']} {a['dx']} {a['dy']}"
     if cmd.verb == "inspect":
@@ -603,6 +629,20 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
     Points and inspect sizes are scaled; scroll amounts (DX DY) stay as they
     are, since the grammar defines them as an amount to scroll, not a place.
     """
+    if cmd.verb == "stroke":
+        raw_points = cmd.args.get("points")
+        if not isinstance(raw_points, list) or not raw_points:
+            return cmd
+        points = [
+            [grid_to_px(int(point[0]), width), grid_to_px(int(point[1]), height)]
+            for point in raw_points
+            if isinstance(point, (list, tuple)) and len(point) >= 2
+        ]
+        if not points:
+            return cmd
+        out = Command("stroke", {**cmd.args, "points": points}, cmd.raw, cmd.index, source=cmd.raw)
+        out.raw = format_command(out)
+        return out
     if cmd.verb not in POINTER or ("x" not in cmd.args and "x1" not in cmd.args):
         return cmd
     a = dict(cmd.args)

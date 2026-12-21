@@ -430,7 +430,7 @@ def test_image_modes_only_when_needed_and_resolution_follows_detail():
     assert "ui_tree" in text_full and len(text_full["ocr"]) == 60
     assert "jpeg" not in auto_text and auto_text["image_included"] is False
     assert (brief["width"], brief["height"]) == (960, 720)
-    assert (normal["width"], normal["height"]) == (1280, 960)
+    assert (normal["width"], normal["height"]) == (1366, 1024)
     assert (full["width"], full["height"]) == (1600, 1200)
     assert (capped["width"], capped["height"]) == (500, 375)
     for payload in (brief, normal, full, capped):

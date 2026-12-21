@@ -14,6 +14,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Callable, Sequence
@@ -28,6 +29,8 @@ ALLOWLIST_OPS: frozenset[str] = frozenset(
         "excel_format_table",
         "excel_list_sheets",
         "excel_auto_fit",
+        "excel_set_layout",
+        "excel_copy_range",
         "excel_add_formula",
         "excel_apply_theme",
         "word_inspect",
@@ -42,6 +45,7 @@ MUTATING_OFFICE_OPS: frozenset[str] = frozenset(
         "excel_write_range",
         "excel_format_table",
         "excel_auto_fit",
+        "excel_set_layout",
         "excel_add_formula",
         "excel_apply_theme",
         "word_insert_text",
@@ -128,6 +132,7 @@ _RANGE_RE = re.compile(
 )
 _SHEET_PREFIX_RE = re.compile(r"^(?:'([^']+)'|([A-Za-z0-9_.\- ]+))!(.+)$")
 _STYLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
+_COLUMN_LETTER_RE = re.compile(r"^[A-Za-z]{1,3}$")
 
 
 def _col_to_index(col: str) -> int:
@@ -227,6 +232,23 @@ def _flatten_row(raw: Any) -> list[Any]:
     if not rows:
         return []
     return rows[0]
+
+
+def _bounded_float(
+    value: Any,
+    minimum: float,
+    maximum: float,
+) -> float | None:
+    """Return a finite float within [minimum, maximum] or None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < minimum or number > maximum:
+        return None
+    return number
 
 
 def _excel_app_from_window() -> Any | None:
@@ -548,13 +570,24 @@ class OfficeComAdapter:
             )
         call_kwargs = dict(kwargs)
         if "range" in call_kwargs:
-            if op in {"excel_read_range", "excel_auto_fit", "excel_format_table"} and "cell_range" not in call_kwargs:
+            if op in {
+                "excel_read_range",
+                "excel_auto_fit",
+                "excel_format_table",
+                "excel_set_layout",
+                "excel_copy_range",
+            } and "cell_range" not in call_kwargs:
                 call_kwargs["cell_range"] = call_kwargs.pop("range")
             elif op == "excel_add_formula" and "cell_ref" not in call_kwargs:
                 call_kwargs["cell_ref"] = call_kwargs.pop("range")
             elif op == "excel_write_range" and "start_cell" not in call_kwargs:
                 raw_range = str(call_kwargs.pop("range") or "").strip()
                 call_kwargs["start_cell"] = raw_range.split(":", 1)[0]
+        if op == "excel_write_range" and "rows" not in call_kwargs:
+            if "values" in call_kwargs:
+                call_kwargs["rows"] = call_kwargs.pop("values")
+            elif "data" in call_kwargs:
+                call_kwargs["rows"] = call_kwargs.pop("data")
         if op == "excel_format_table" and "style" in call_kwargs and "style_name" not in call_kwargs:
             call_kwargs["style_name"] = call_kwargs.pop("style")
         if op == "excel_apply_theme" and "theme" in call_kwargs and "theme_path_or_name" not in call_kwargs:
@@ -739,6 +772,7 @@ class OfficeComAdapter:
         cell_range: str,
         style_name: str,
         has_headers: bool = True,
+        table_name: str | None = None,
     ) -> dict[str, Any]:
         """Create a ListObject table, apply ``style_name``, and ensure autofilter."""
         op = "excel_format_table"
@@ -756,6 +790,9 @@ class OfficeComAdapter:
         style_clean = str(style_name or "").strip()
         if not _STYLE_RE.fullmatch(style_clean):
             return _error("invalid_style", f"invalid table style {style_name!r}", op=op)
+        if table_name is not None and not isinstance(table_name, str):
+            return _error("invalid_args", "table_name must be a string", op=op)
+        table_name_clean = str(table_name or "").strip()
 
         app, err = self._get_app(_EXCEL_PROG_ID, op)
         if err is not None:
@@ -779,6 +816,15 @@ class OfficeComAdapter:
         )
         list_obj.TableStyle = style_clean
         list_obj.ShowAutoFilter = True
+        if table_name_clean:
+            try:
+                list_obj.Name = table_name_clean
+            except Exception as exc:
+                return _error(
+                    "com_error",
+                    f"failed to set table name {table_name_clean!r}: {exc}",
+                    op=op,
+                )
 
         return {
             "ok": True,
@@ -788,6 +834,200 @@ class OfficeComAdapter:
             "style": style_clean,
             "has_headers": bool(has_headers),
             "autofilter": bool(getattr(list_obj, "ShowAutoFilter", True)),
+        }
+
+    def excel_set_layout(
+        self,
+        cell_range: str,
+        column_width: float | None = None,
+        column_widths: dict[str, float] | list[float] | None = None,
+        wrap_text: bool | None = None,
+        auto_fit_rows: bool = True,
+        font_size: float | None = None,
+        sheet: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply bounded layout formatting to a range without saving."""
+        op = "excel_set_layout"
+        range_sheet, a1_range = _split_sheet_prefix(cell_range)
+        try:
+            count = _range_cell_count(a1_range)
+        except ValueError as exc:
+            return _error("invalid_range", str(exc), op=op)
+        if count > MAX_CELLS:
+            return _error(
+                "range_too_large",
+                f"Range {cell_range!r} has {count} cells (max {MAX_CELLS})",
+                op=op,
+            )
+
+        column_width_value: float | None = None
+        if column_width is not None:
+            column_width_value = _bounded_float(column_width, 1.0, 255.0)
+            if column_width_value is None:
+                return _error(
+                    "invalid_args",
+                    f"column_width must be a finite number between 1.0 and 255.0 (got {column_width!r})",
+                    op=op,
+                )
+
+        font_size_value: float | None = None
+        if font_size is not None:
+            font_size_value = _bounded_float(font_size, 6.0, 72.0)
+            if font_size_value is None:
+                return _error(
+                    "invalid_args",
+                    f"font_size must be a finite number between 6.0 and 72.0 (got {font_size!r})",
+                    op=op,
+                )
+
+        normalized_widths: dict[str, float] | list[float] | None = None
+        if column_widths is not None:
+            if isinstance(column_widths, dict):
+                width_map: dict[str, float] = {}
+                for raw_key, raw_width in column_widths.items():
+                    col_key = str(raw_key).strip().upper()
+                    if not _COLUMN_LETTER_RE.fullmatch(col_key):
+                        return _error(
+                            "invalid_args",
+                            f"invalid column key {raw_key!r}",
+                            op=op,
+                        )
+                    width = _bounded_float(raw_width, 1.0, 255.0)
+                    if width is None:
+                        return _error(
+                            "invalid_args",
+                            f"column_widths[{raw_key!r}] must be a finite number between 1.0 and 255.0",
+                            op=op,
+                        )
+                    width_map[col_key] = width
+                normalized_widths = width_map
+            elif isinstance(column_widths, list):
+                width_list: list[float] = []
+                for index, raw_width in enumerate(column_widths, start=1):
+                    width = _bounded_float(raw_width, 1.0, 255.0)
+                    if width is None:
+                        return _error(
+                            "invalid_args",
+                            f"column_widths[{index}] must be a finite number between 1.0 and 255.0",
+                            op=op,
+                        )
+                    width_list.append(width)
+                normalized_widths = width_list
+            else:
+                return _error(
+                    "invalid_args",
+                    "column_widths must be a dict of column letters or a list of numbers",
+                    op=op,
+                )
+
+        effective_sheet = _resolve_range_sheet(sheet, range_sheet)
+
+        app, err = self._get_app(_EXCEL_PROG_ID, op)
+        if err is not None:
+            return err
+        wb = getattr(app, "ActiveWorkbook", None)
+        ws, err = _resolve_worksheet(app, wb, effective_sheet, op)
+        if err is not None:
+            return err
+
+        rng = ws.Range(a1_range)
+        if wrap_text is not None:
+            rng.WrapText = bool(wrap_text)
+        if font_size_value is not None:
+            rng.Font.Size = font_size_value
+        if column_width_value is not None:
+            rng.ColumnWidth = column_width_value
+        if isinstance(normalized_widths, list):
+            for index, width in enumerate(normalized_widths, start=1):
+                rng.Columns(index).ColumnWidth = width
+        elif isinstance(normalized_widths, dict):
+            for col_key, width in normalized_widths.items():
+                ws.Columns(col_key).ColumnWidth = width
+        if auto_fit_rows:
+            entire_row = getattr(rng, "EntireRow", None)
+            auto_fit = getattr(entire_row, "AutoFit", None)
+            if not callable(auto_fit):
+                return _error("com_error", "Range.EntireRow.AutoFit is unavailable", op=op)
+            auto_fit()
+
+        return {
+            "ok": True,
+            "op": op,
+            "workbook": str(getattr(wb, "Name", "")),
+            "sheet": str(getattr(ws, "Name", "")),
+            "range": str(getattr(rng, "Address", a1_range)),
+            "wrap_text": bool(wrap_text) if wrap_text is not None else None,
+            "font_size": font_size_value,
+            "column_width": column_width_value,
+            "column_widths": normalized_widths,
+            "auto_fit_rows": bool(auto_fit_rows),
+            "saved": False,
+        }
+
+    def excel_copy_range(
+        self,
+        cell_range: str,
+        as_picture: bool = True,
+        sheet: str | None = None,
+    ) -> dict[str, Any]:
+        """Copy a range to the clipboard as a crisp bitmap (default) or cells."""
+        op = "excel_copy_range"
+        range_sheet, a1_range = _split_sheet_prefix(cell_range)
+        try:
+            count = _range_cell_count(a1_range)
+        except ValueError as exc:
+            return _error("invalid_range", str(exc), op=op)
+        if count > MAX_CELLS:
+            return _error(
+                "range_too_large",
+                f"Range {cell_range!r} has {count} cells (max {MAX_CELLS})",
+                op=op,
+            )
+        effective_sheet = _resolve_range_sheet(sheet, range_sheet)
+
+        app, err = self._get_app(_EXCEL_PROG_ID, op)
+        if err is not None:
+            return err
+        wb = getattr(app, "ActiveWorkbook", None)
+        ws, err = _resolve_worksheet(app, wb, effective_sheet, op)
+        if err is not None:
+            return err
+
+        rng = ws.Range(a1_range)
+        picture = bool(as_picture)
+        copied_as: str
+        if picture:
+            copied_as = ""
+            copy_picture = getattr(rng, "CopyPicture", None)
+            if callable(copy_picture):
+                try:
+                    copy_picture(1, 2)
+                    copied_as = "bitmap"
+                except (AttributeError, TypeError):
+                    copied_as = ""
+            if not copied_as:
+                copy_method = getattr(rng, "Copy", None)
+                if not callable(copy_method):
+                    return _error("com_error", "Range.Copy is unavailable", op=op)
+                copy_method()
+                copied_as = "cells_fallback"
+        else:
+            copy_method = getattr(rng, "Copy", None)
+            if not callable(copy_method):
+                return _error("com_error", "Range.Copy is unavailable", op=op)
+            copy_method()
+            copied_as = "cells"
+
+        return {
+            "ok": True,
+            "op": op,
+            "workbook": str(getattr(wb, "Name", "")),
+            "sheet": str(getattr(ws, "Name", "")),
+            "range": str(getattr(rng, "Address", a1_range)),
+            "as_picture": picture,
+            "copied_as": copied_as,
+            "clipboard_trusted": True,
+            "saved": False,
         }
 
     def excel_list_sheets(self) -> dict[str, Any]:

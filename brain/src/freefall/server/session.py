@@ -59,7 +59,7 @@ BRIEF_WINDOW_LIMIT = 3
 NORMAL_OCR_LIMIT = 60
 FULL_OCR_LIMIT = 200
 VALUE_STRING_LIMIT = 160
-DETAIL_MAX_EDGE = {"brief": 960, "normal": 1280, "full": 1600}
+DETAIL_MAX_EDGE = {"brief": 960, "normal": 1366, "full": 1600}
 STARTUP_FACTS_TIMEOUT_S = 0.25
 _HARD_STOP_STEER = re.compile(
     r"(?:^|\b)(?:stopp?|abort|abbrechen|cancel|halt|sofort\s+stoppen)(?:\b|$)",
@@ -133,6 +133,44 @@ def _frame_size(frame) -> tuple[int, int] | None:
     if width <= 0 or height <= 0:
         return None
     return width, height
+
+
+def _observe_coord_metadata(
+    frame_w: int,
+    frame_h: int,
+    image_w: int | None = None,
+    image_h: int | None = None,
+    *,
+    cropped: bool = False,
+) -> dict:
+    """Tell the model exactly how its image relates to the wire frame.
+
+    Coordinates always use the wire-frame pixel space. When the returned image
+    is a downscaled copy, ship the exact scale so no mental math is needed;
+    cropped images keep their existing crop_rect/coord_note contract.
+    """
+    out: dict = {"frame_size": [int(frame_w), int(frame_h)]}
+    if image_w and image_h and image_w > 0 and image_h > 0:
+        out["image_size"] = [int(image_w), int(image_h)]
+        if image_w == frame_w and image_h == frame_h:
+            out["coord_space"] = "1:1_frame_pixels"
+        elif not cropped:
+            out["coord_scale"] = [
+                round(frame_w / image_w, 4),
+                round(frame_h / image_h, 4),
+            ]
+    return out
+
+
+def _batch_ends_with_settle(lines: list[str]) -> bool:
+    """True when the last non-empty batch line is a wait_settle command."""
+    for raw in reversed(lines or []):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        text = re.sub(r"^(?:[-*>]+\s*|\d+[.)]\s+|`+)", "", text).strip().strip("`")
+        return bool(re.match(r"(?i)^wait_settle(?:\s|$)", text))
+    return False
 
 
 def _pick_window_title(windows, *, require_substantial: bool = False) -> str:
@@ -3578,7 +3616,13 @@ class Session:
                 view_mode = str(args.get("mode") or "image").lower()
                 if view_mode not in ("image", "text", "auto", "diff"):
                     raise ValueError(f"unknown observe mode {view_mode!r}")
-                detail = str(args.get("detail") or "brief").lower()
+                raw_detail = args.get("detail")
+                if raw_detail in (None, ""):
+                    # mode="image" defaults to the wire-frame size (1366px on
+                    # the 1366x854 client) so image pixels map 1:1 to clicks.
+                    detail = "normal" if view_mode == "image" else "brief"
+                else:
+                    detail = str(raw_detail).lower()
                 if detail not in OBSERVE_DETAILS:
                     raise ValueError(f"unknown observe detail {detail!r}")
                 if detail == "brief" and (include_ui_tree or include_ocr):
@@ -3640,6 +3684,7 @@ class Session:
                         height=f.height,
                         full_width=f.width,
                         full_height=f.height,
+                        frame_size=[f.width, f.height],
                         seq=f.seq,
                         label=self.status,
                         mode=self.mode,
@@ -3666,6 +3711,15 @@ class Session:
                         out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
                         out["width"], out["height"] = out_w, out_h
                         out["image_included"] = True
+                        out.update(
+                            _observe_coord_metadata(
+                                f.width,
+                                f.height,
+                                out_w,
+                                out_h,
+                                cropped=diff_rect is not None,
+                            )
+                        )
                         if diff_rect is not None:
                             out["diff_crop"] = True
                             out["crop_rect"] = diff_rect
@@ -3828,6 +3882,7 @@ class Session:
                     out = dict(
                         width=f.width,
                         height=f.height,
+                        frame_size=[f.width, f.height],
                         seq=f.seq,
                         ui_epoch=self._epoch_tracker.epoch,
                         label=self.status,
@@ -3893,6 +3948,15 @@ class Session:
                         out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
                         out["width"], out["height"] = out_w, out_h
                         out["full_width"], out["full_height"] = f.width, f.height
+                        out.update(
+                            _observe_coord_metadata(
+                                f.width,
+                                f.height,
+                                out_w,
+                                out_h,
+                                cropped=crop is not None,
+                            )
+                        )
                         out["image_included"] = True
                         self._last_observed_jpeg = f.jpeg
                         timings["image_ms"] = self._elapsed_ms(t_img)
@@ -3952,6 +4016,13 @@ class Session:
                     height=out_h,
                     full_width=f.width,
                     full_height=f.height,
+                    **_observe_coord_metadata(
+                        f.width,
+                        f.height,
+                        out_w,
+                        out_h,
+                        cropped=crop is not None,
+                    ),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
@@ -4134,7 +4205,11 @@ class Session:
                             await self.fresh()
                             bg_results = await self.brain(consume_steer=False).raw(lines)
                             bg_timings: dict[str, float] = {"exec_ms": self._elapsed_ms(t_exec)}
-                            if verify_inline and wait_change_ms > 0:
+                            if (
+                                verify_inline
+                                and wait_change_ms > 0
+                                and not _batch_ends_with_settle(lines)
+                            ):
                                 bg_timings["wait_ms"] = await self._post_action_settle(
                                     wait_change_ms, since=t_exec
                                 )
@@ -4235,7 +4310,6 @@ class Session:
                 verify_timings: dict[str, float] = {}
                 before_frame_obj = self.ring.newest() if (return_frame or verify_inline) else None
                 before_jpeg = before_frame_obj.jpeg if before_frame_obj is not None else None
-                before_seq = before_frame_obj.seq if before_frame_obj is not None else None
                 before_state = (
                     await self._inline_verify_state(verify_timings, "before")
                     if verify_inline
@@ -4251,6 +4325,8 @@ class Session:
                 self.job = asyncio.create_task(act())
                 try:
                     results = await self.job
+                    t_act_done = self.clock.now()
+                    post_act_seq = self.ring.seq
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
@@ -4278,30 +4354,38 @@ class Session:
                         timings["total_ms"] = self._elapsed_ms(t_total)
                         return dict(results=results, steering=steering, timings=timings)
                     return results
-                t_wait = self.clock.now()
-                timings["wait_ms"] = (
-                    await self._post_action_settle(wait_change_ms, since=t_exec)
-                    if wait_change_ms > 0
-                    else 0.0
-                )
+                if _batch_ends_with_settle(lines):
+                    # The batch's own trailing wait_settle already paid the settle
+                    # round-trip; a second one just adds ~200 ms per act.
+                    timings["wait_ms"] = 0.0
+                elif wait_change_ms > 0:
+                    timings["wait_ms"] = await self._post_action_settle(
+                        wait_change_ms, since=t_exec
+                    )
+                else:
+                    timings["wait_ms"] = 0.0
                 out: dict = dict(results=results)
                 if return_frame:
                     t_obs = self.clock.now()
-                    # Ensure we never return a stale pre-act frame when capture lags by a tick.
-                    if (
-                        before_seq is not None
-                        and wait_change_ms > 0
-                        and self.ring.newest() is not None
-                        and self.ring.newest().seq == before_seq
-                    ):
+                    # Ensure we never return a stale mid-batch frame when capture
+                    # lags behind the final command by a tick.
+                    newest = self.ring.newest()
+                    frame_is_post_act = newest is not None and (
+                        newest.t > t_act_done or newest.seq > post_act_seq
+                    )
+                    if not frame_is_post_act:
                         await self.ring.wait_for(
-                            lambda f, prev=before_seq: f.seq > prev,
-                            min(wait_change_ms / 1000.0, 0.35),
+                            lambda f, t=t_act_done, seq=post_act_seq: (
+                                f.t > t or f.seq > seq
+                            ),
+                            min(max(wait_change_ms, 200) / 1000.0, 0.35),
                         )
                     obs_kwargs: dict = {
                         "mode": return_frame_mode or "image",
                         "annotate_ui": annotate_ui,
                     }
+                    if return_frame_mode == "image":
+                        obs_kwargs["detail"] = "normal"
                     if return_frame_mode == "diff" and before_jpeg is not None:
                         obs_kwargs["diff_baseline"] = before_jpeg
                     out["frame"] = await self._call("observe", **obs_kwargs)
@@ -4672,7 +4756,14 @@ class Session:
                     for k, v in args.items()
                     if k != "subop" and v is not None
                 }
-                return await asyncio.to_thread(self._office_com.execute, sub, **call_kwargs)
+                res = await asyncio.to_thread(self._office_com.execute, sub, **call_kwargs)
+                if sub == "excel_copy_range":
+                    # The COM copy wrote the clipboard inside this session; trust a
+                    # following press ctrl+v even without approval_mode=auto.
+                    self._clipboard_known_safe = bool(
+                        isinstance(res, dict) and res.get("ok") is True
+                    )
+                return res
             case "macro":
                 from .echopath import WorkflowMacro, bind_params, replay_macro
 
