@@ -4833,9 +4833,8 @@ class Session:
                     from .local_fast_router import try_fast_route
 
                     return try_fast_route(
-                        goal=goal,
-                        a11y_tree=a11y_text,
-                        active_window=active_window,
+                        goal,
+                        self._cached_ax_elements(),
                     )
 
                 via = "microplanner"

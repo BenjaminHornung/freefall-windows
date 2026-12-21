@@ -493,3 +493,74 @@ def test_compact_step_ledger_tracks_multi_step_evidence_and_prompt() -> None:
 
     asyncio.run(_run())
 
+
+def test_single_step_plan_falls_back_to_zero_llm_fast_router_when_offline() -> None:
+    async def _run() -> None:
+        cfg = Config()
+        cfg.microplanner_url = "http://127.0.0.1:18082"
+        sess = Session(cfg)
+        sess.capabilities = {"ax.query", "ax.act"}
+        sess.ax_elements = [
+            {
+                "id": "e5",
+                "role": "Button",
+                "title": "Verlauf",
+                "description": "HistoryButton",
+                "x": 100,
+                "y": 50,
+                "w": 40,
+                "h": 30,
+                "patterns": ["invoke"],
+                "enabled": True,
+            }
+        ]
+
+        async def _fake_read_state(*, fresh=False, max_elements=35):
+            return {
+                "ui_epoch": 3,
+                "active_window": "Rechner",
+                "a11y_tree": '[e5] button "Verlauf" [invoke]',
+            }
+
+        class _OfflineMP:
+            async def plan(self, **_kwargs):
+                return SimpleNamespace(
+                    action="escalate_cloud",
+                    lines=[],
+                    confidence=0.0,
+                    reason="offline",
+                    available=False,
+                    ms=1.0,
+                )
+
+        called_act: list[dict] = []
+
+        async def _fake_call(op, **kwargs):
+            if op == "act":
+                called_act.append(kwargs)
+                return {"ok": True, "results": ["click ui#e5 (ok)"]}
+            return await Session.call(sess, op, **kwargs)
+
+        sess._read_microplanner_state = _fake_read_state  # type: ignore[method-assign]
+        sess._microplanner = _OfflineMP()
+        sess._microplanner_init = True
+        sess.call = _fake_call  # type: ignore[method-assign]
+
+        res = await Session.call(
+            sess,
+            "plan",
+            goal="Click Verlauf",
+            execute=True,
+            use_fast_router=True,
+        )
+        assert res["ok"] is True
+        assert res["via"] == "fast_router"
+        assert res["executed"] is True
+        assert res["lines"] == ["click ui#e5"]
+        assert len(res["step_ledger"]) == 1
+        assert res["done_gate"]["approved"] is True
+        assert len(called_act) == 1
+        await sess.close()
+
+    asyncio.run(_run())
+

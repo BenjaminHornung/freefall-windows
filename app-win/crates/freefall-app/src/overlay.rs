@@ -591,6 +591,7 @@ fn compute_effect_bounds_with_cursor(
     Some([min_x, min_y, max_x - min_x, max_y - min_y])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn place_hud_top_right(work_area: [i32; 4], width: i32, height: i32) -> [i32; 4] {
     const MARGIN: i32 = 8;
     let [left, top, right, bottom] = work_area;
@@ -598,6 +599,20 @@ fn place_hud_top_right(work_area: [i32; 4], width: i32, height: i32) -> [i32; 4]
     let x = max_x.max(left);
     let max_y = bottom.saturating_sub(height);
     let y = top.saturating_add(MARGIN).min(max_y.max(top));
+    [x, y, width, height]
+}
+
+/// Centers the floating Skydive HUD capsule near the top edge of a monitor's
+/// work area. Works with negative multi-monitor virtual-desktop origins.
+fn place_hud_top_center(work_area: [i32; 4], width: i32, height: i32) -> [i32; 4] {
+    const TOP_MARGIN: i32 = 12;
+    let [left, top, right, bottom] = work_area;
+    let mon_w = right.saturating_sub(left);
+    let centered_x = left.saturating_add((mon_w.saturating_sub(width)) / 2);
+    let max_x = right.saturating_sub(width).max(left);
+    let x = centered_x.clamp(left, max_x);
+    let max_y = bottom.saturating_sub(height).max(top);
+    let y = top.saturating_add(TOP_MARGIN).min(max_y);
     [x, y, width, height]
 }
 
@@ -1291,7 +1306,7 @@ mod platform {
 
     use super::{
         animation_phase, animation_phase_step, composite_bgra, compute_effect_bounds_with_cursor,
-        cursor_sprite_origin, ink_accent_for_state, mix_rgb, place_hud_top_right,
+        cursor_sprite_origin, ink_accent_for_state, mix_rgb, place_hud_top_center,
         parse_speech_speaker, render_drop_cursor_bgra, render_ink_rect_bgra,
         render_ripple_and_trail_bgra, resolve_effective_cursor, state_color, Canvas,
         OverlayAnimator, OverlayBuddyState, SpeechSpeaker, CANOPY_ORANGE, CUTAWAY_RED,
@@ -1304,7 +1319,7 @@ mod platform {
     const WM_APP_DRIVE_BORDER: u32 = WM_APP + 54;
     const WM_APP_PAUSED: u32 = WM_APP + 55;
     const WM_APP_DRIVE_CURSOR_PINNED: u32 = WM_APP + 56;
-    const DRIVE_BORDER_THICKNESS: i32 = 7;
+    const DRIVE_BORDER_THICKNESS: i32 = 10;
     const TIMER_ANIM_ID: usize = 1;
     const TIMER_INTERVAL_MS: u32 = 16;
     const CURSOR_SPRITE_SIZE: u32 = 56;
@@ -1394,6 +1409,7 @@ mod platform {
     struct OverlayThreadUi {
         shared: Arc<OverlayShared>,
         hud_hwnd: HWND,
+        extra_hud_hwnds: Vec<HWND>,
         effect_hwnd: HWND,
         ink_hwnd: HWND,
         drive_border_hwnds: Vec<HWND>,
@@ -1405,6 +1421,7 @@ mod platform {
         effect_visible: bool,
         ink_visible: bool,
         last_hud_key: Option<HudKey>,
+        last_hud_monitors: Vec<[i32; 4]>,
         demo: Option<DemoState>,
     }
 
@@ -1479,6 +1496,11 @@ mod platform {
                 if self.hud_visible {
                     unsafe {
                         let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
+                        for &hwnd in &self.extra_hud_hwnds {
+                            if !hwnd.0.is_null() {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                        }
                     }
                     self.hud_visible = false;
                 }
@@ -1607,7 +1629,11 @@ mod platform {
                 speech: speech.clone(),
                 phase_step,
             };
-            if self.last_hud_key.as_ref() == Some(&key) {
+            let monitors = all_monitor_work_areas();
+            if self.last_hud_key.as_ref() == Some(&key)
+                && self.last_hud_monitors == monitors
+                && self.hud_visible
+            {
                 return Ok(());
             }
 
@@ -1618,16 +1644,58 @@ mod platform {
             };
             let (width, height, pixels) =
                 build_hud_pixels(&label, &key.metrics, key.state, speech.as_deref(), now_ms);
-            let work_area = primary_work_area();
-            let [x, y, w, h] = place_hud_top_right(work_area, width as i32, height as i32);
+
+            let needed_extra = monitors.len().saturating_sub(1);
+            if self.extra_hud_hwnds.len() > needed_extra {
+                unsafe {
+                    for hwnd in self.extra_hud_hwnds.drain(needed_extra..) {
+                        if !hwnd.0.is_null() {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                }
+            }
+            if self.extra_hud_hwnds.len() < needed_extra {
+                if let Ok(module) = unsafe { GetModuleHandleW(None) } {
+                    let hinstance: HINSTANCE = module.into();
+                    while self.extra_hud_hwnds.len() < needed_extra {
+                        match unsafe { create_overlay_window(hinstance, w!("Freefall Overlay HUD")) }
+                        {
+                            Ok(hwnd) => self.extra_hud_hwnds.push(hwnd),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "failed to create secondary monitor HUD window: {err:#}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let primary_area = monitors.first().copied().unwrap_or_else(primary_work_area);
+            let [x, y, w, h] = place_hud_top_center(primary_area, width as i32, height as i32);
             unsafe {
                 update_layered_bgra(self.hud_hwnd, x, y, w, h, &pixels)?;
                 if !self.hud_visible {
                     let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
-                    self.hud_visible = true;
+                }
+                for (mon_area, &extra_hwnd) in
+                    monitors.iter().skip(1).zip(self.extra_hud_hwnds.iter())
+                {
+                    if extra_hwnd.0.is_null() {
+                        continue;
+                    }
+                    let [ex, ey, ew, eh] =
+                        place_hud_top_center(*mon_area, width as i32, height as i32);
+                    if update_layered_bgra(extra_hwnd, ex, ey, ew, eh, &pixels).is_ok() {
+                        let _ = ShowWindow(extra_hwnd, SW_SHOWNOACTIVATE);
+                    }
                 }
             }
+            self.hud_visible = true;
             self.last_hud_key = Some(key);
+            self.last_hud_monitors = monitors;
             Ok(())
         }
 
@@ -1853,6 +1921,11 @@ mod platform {
                         let _ = DestroyWindow(hwnd);
                     }
                 }
+                for hwnd in self.extra_hud_hwnds.drain(..) {
+                    if !hwnd.0.is_null() {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
             }
             self.hud_hwnd = HWND::default();
             self.effect_hwnd = HWND::default();
@@ -1860,6 +1933,7 @@ mod platform {
             self.hud_visible = false;
             self.effect_visible = false;
             self.ink_visible = false;
+            self.last_hud_monitors.clear();
             self.shared.hud_hwnd.store(0, Ordering::SeqCst);
         }
     }
@@ -1931,9 +2005,20 @@ mod platform {
             pill_right,
             pill_bottom,
             pill_radius,
+            2.0,
+            7.5,
+            0.40,
+        );
+        // Subtle Skydive ambient halo around the top capsule tinted with the active state color.
+        canvas.stroke_rounded_rect(
+            pill_left - 1.5,
+            pill_top - 1.5,
+            pill_right + 1.5,
+            pill_bottom + 1.5,
+            pill_radius + 1.5,
             2.5,
-            6.5,
-            0.36,
+            state_rgb,
+            0.16,
         );
         canvas.fill_rounded_rect(
             pill_left,
@@ -1941,8 +2026,8 @@ mod platform {
             pill_right,
             pill_bottom,
             pill_radius,
-            HUD_BACKDROP,
-            1.0,
+            mix_rgb(HUD_BACKDROP, (0x10, 0x12, 0x18), 0.45),
+            0.96,
         );
         canvas.stroke_rounded_rect(
             pill_left,
@@ -1950,9 +2035,9 @@ mod platform {
             pill_right,
             pill_bottom,
             pill_radius,
-            1.0,
-            HUD_BORDER,
-            0.92,
+            1.1,
+            mix_rgb(HUD_BORDER, state_rgb, 0.35),
+            0.94,
         );
 
         let dot_x = (HUD_MARGIN + 18) as f32;
@@ -2333,6 +2418,20 @@ mod platform {
         }
     }
 
+    fn all_monitor_work_areas() -> Vec<[i32; 4]> {
+        let displays = freefall_win_sys::displays::cached_display_details().unwrap_or_default();
+        if displays.is_empty() {
+            return vec![primary_work_area()];
+        }
+        let mut areas = Vec::with_capacity(displays.len());
+        for d in displays.iter() {
+            let right = d.left.saturating_add(d.width_px.max(1));
+            let bottom = d.top.saturating_add(d.height_px.max(1));
+            areas.push([d.left, d.top, right, bottom]);
+        }
+        areas
+    }
+
     fn primary_work_area() -> [i32; 4] {
         unsafe {
             let mut rect = RECT::default();
@@ -2513,8 +2612,10 @@ mod platform {
                     2 => x,
                     _ => w - 1 - x,
                 };
-                let t = 1.0 - (dist as f32 / span as f32);
-                let alpha = (0.88 * t * t * 255.0).round().clamp(24.0, 225.0) as u32;
+                let t = (1.0 - (dist as f32 / span as f32)).clamp(0.0, 1.0);
+                // Smooth Skydive-style ambient inward fade all the way to 0 alpha
+                // so there is no hard inner step line on any monitor.
+                let alpha = (0.74 * t.powf(2.3) * 255.0).round().clamp(0.0, 210.0) as u32;
                 let r = ((cr as u32 * alpha + 127) / 255).min(alpha) as u8;
                 let g = ((cg as u32 * alpha + 127) / 255).min(alpha) as u8;
                 let b = ((cb as u32 * alpha + 127) / 255).min(alpha) as u8;
@@ -2559,6 +2660,7 @@ mod platform {
         Ok(OverlayThreadUi {
             shared,
             hud_hwnd,
+            extra_hud_hwnds: Vec::new(),
             effect_hwnd,
             ink_hwnd,
             drive_border_hwnds: Vec::new(),
@@ -2570,6 +2672,7 @@ mod platform {
             effect_visible: false,
             ink_visible: false,
             last_hud_key: None,
+            last_hud_monitors: Vec::new(),
             demo: None,
         })
     }
@@ -3647,6 +3750,14 @@ mod tests {
         assert_eq!(hud_left, [-376, -192, 368, 48]);
         let hud_primary = place_hud_top_right([0, 0, 1920, 1040], 368, 84);
         assert_eq!(hud_primary, [1544, 8, 368, 84]);
+
+        // Multi-monitor top-center Skydive HUD placement on primary and negative-origin displays.
+        let center_primary = place_hud_top_center([0, 0, 1920, 1200], 480, 113);
+        assert_eq!(center_primary, [720, 12, 480, 113]);
+        let center_left_portrait = place_hud_top_center([-4720, -2264, -2560, 1576], 480, 113);
+        assert_eq!(center_left_portrait, [-3880, -2252, 480, 113]);
+        let center_mid = place_hud_top_center([-2560, -949, 0, 491], 480, 113);
+        assert_eq!(center_mid, [-1520, -937, 480, 113]);
     }
 
     #[test]
