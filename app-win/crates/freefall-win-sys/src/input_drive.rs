@@ -5,6 +5,11 @@ use freefall_core::safety::OUR_TAG;
 use freefall_core::traits::InputActuator;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+/// Grace period after sending Ctrl+V before restoring the previous clipboard.
+/// Win32/Electron/Office apps often process `WM_PASTE` asynchronously, so
+/// restoring too early can paste the old clipboard text instead.
+const FAST_PASTE_RESTORE_DELAY_MS: u64 = 75;
+
 fn held_ledger() -> &'static Mutex<HeldInputLedger> {
     static LEDGER: OnceLock<Mutex<HeldInputLedger>> = OnceLock::new();
     LEDGER.get_or_init(|| Mutex::new(HeldInputLedger::new()))
@@ -738,7 +743,9 @@ impl InputActuator for WinDriveActuator {
                                     Self::key_vk_event(0xA2, false, true),
                                 ]);
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(15));
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                FAST_PASTE_RESTORE_DELAY_MS,
+                            ));
                             if let Some(old_clip) = prev {
                                 let _ = write_clipboard_text(&old_clip);
                             }
