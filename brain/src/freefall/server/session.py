@@ -4368,10 +4368,21 @@ class Session:
                 if return_frame:
                     t_obs = self.clock.now()
                     # Ensure we never return a stale mid-batch frame when capture
-                    # lags behind the final command by a tick.
+                    # lags behind the final command by a tick. If the batch already
+                    # ended with wait_settle and a newer frame arrived during that
+                    # settle window, accept it immediately so static screens do not
+                    # burn a 350 ms wait.
                     newest = self.ring.newest()
+                    settled_in_batch = (
+                        _batch_ends_with_settle(lines)
+                        and before_frame_obj is not None
+                        and newest is not None
+                        and newest.seq > before_frame_obj.seq
+                    )
                     frame_is_post_act = newest is not None and (
-                        newest.t > t_act_done or newest.seq > post_act_seq
+                        settled_in_batch
+                        or newest.t > t_act_done
+                        or newest.seq > post_act_seq
                     )
                     if not frame_is_post_act:
                         await self.ring.wait_for(

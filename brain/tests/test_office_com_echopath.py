@@ -110,6 +110,8 @@ def test_office_com_allowlist_refuses_unknown_and_unsafe_ops():
             "excel_auto_fit",
             "excel_add_formula",
             "excel_apply_theme",
+            "excel_set_layout",
+            "excel_copy_range",
             "word_inspect",
             "word_read_paragraphs",
             "word_insert_text",
