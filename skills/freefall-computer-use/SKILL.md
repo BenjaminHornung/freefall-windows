@@ -38,6 +38,7 @@ freefall-client.exe connect --mode drive --drive-consent
 
 Always pick the highest reliable tier:
 
+0. **Cross-Lane Workflows -> `freefall_run(steps=[...], return_final="text")`** (cuts 10-40 Cloud turns down to 1-3!). Chain heterogeneous steps (`window`, `ui` incl. `office`, `act`, `browser`, `point`, `say`, `observe`, `clipboard`) in ONE single round-trip with per-step `on_fail: "stop" | "retry" | "skip"`. On any failure, `freefall_run` returns `failed_step_index`, `remaining_steps`, and a compact UI/window snapshot so you never waste a follow-up `observe` turn.
 1. **WinCOM Office -> `freefall_ui(op="office", params={"subop": "...", ...})`** (0 vision tokens, atomic COM + deterministic verification). Allowlisted subops:
    - Excel: `excel_inspect`, `excel_read_range`, `excel_write_range`, `excel_format_table`, `excel_list_sheets`, `excel_auto_fit`, `excel_add_formula` (formula-injection guarded), `excel_apply_theme`, `excel_set_layout` (`column_width`/`column_widths`, `wrap_text`, `auto_fit_rows`), `excel_copy_range` (`cell_range="..."`, `as_picture=True` for instant crisp bitmap copy with 0 Ribbon clicks).
    - Word: `word_inspect`, `word_read_paragraphs`, `word_insert_text`.
