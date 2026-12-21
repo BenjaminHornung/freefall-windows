@@ -474,6 +474,7 @@ pub enum UiBridgeEvent {
         mode: String,
         detail: String,
     },
+    VoiceAudioPcm24k(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -3948,7 +3949,7 @@ pub async fn run_client_session_with_drive_options(
                         _ => {}
                     }
                     Some(InboundEvent::VoicePcm24k(frame)) => {
-                        let _ = ui_tx.send(UiBridgeEvent::Log(format!("Voice audio packet: {} bytes", frame.payload.len())));
+                        let _ = ui_tx.send(UiBridgeEvent::VoiceAudioPcm24k(frame.payload.to_vec()));
                     }
                     Some(InboundEvent::Closed) | None => {
                         let _ = ui_tx.send(UiBridgeEvent::Disconnected);

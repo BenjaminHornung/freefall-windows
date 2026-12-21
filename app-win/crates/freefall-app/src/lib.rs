@@ -4,5 +4,6 @@ pub mod hotkey;
 pub mod mic;
 pub mod overlay;
 pub mod runner;
+pub mod speaker;
 pub mod theme;
 pub use runner::*;

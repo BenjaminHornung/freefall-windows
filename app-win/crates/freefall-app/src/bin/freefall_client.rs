@@ -9,7 +9,12 @@ use freefall_app::cursor_hide::{
     parse_restore_cursor_args, run_restore_cursor_on_exit, OsCursorHider,
     RESTORE_CURSOR_SUBCOMMAND,
 };
+use freefall_app::hotkey::{HotkeyConfig, HotkeyEvent, PttHotkeyHook};
+use freefall_app::mic::{LiveVadGate, PcmMicCapture, VadAction};
 use freefall_app::overlay::{state_from_label, OverlayBuddyState, OverlayManager};
+use freefall_app::speaker::{
+    should_suppress_mic_for_echo, PcmAudioPlayer, ANTI_ECHO_TAIL_MS,
+};
 use freefall_app::{
     find_freefall_brain_executable, read_all_credential_statuses,
     run_client_session_with_drive_options, DriveVisualState, SessionDriveOptions, SessionRunConfig,
@@ -35,11 +40,13 @@ fn print_help() {
          \tfreefall-client doctor [--json]\n\
          \tfreefall-client workspace\n\
          \tfreefall-client bench-capture [--frames 30] [--display 1] [--target-app APP] [--quality 72] [--width W --height H] [--max-edge M]\n\
-         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT] [--reconnect] [--reconnect-max-delay-ms 10000]\n\n\
+         \tfreefall-client connect [--url ws://127.0.0.1:8765/v1/session] [--mode dry-run|background|drive] [--drive-consent] [--no-overlay] [--no-drive-prompt] [--target-app APP] [--keep-awake] [--fps 4] [--max-edge 1366] [--text PROMPT] [--reconnect] [--reconnect-max-delay-ms 10000] [--voice off|ptt|live] [--no-audio-out]\n\n\
          ENV (connect):\n\
          \tFREEFALL_NO_OVERLAY=1       Disable Drive HUD, Canopy-Orange border and Drop cursor overlay\n\
          \tFREEFALL_NO_DRIVE_PROMPT=1  Skip pre-Drive confirmation dialog (for CI/benchmarks)\n\
-         \tFREEFALL_RECONNECT=1        Reconnect automatically after transient Brain disconnects"
+         \tFREEFALL_RECONNECT=1        Reconnect automatically after transient Brain disconnects\n\
+         \tFREEFALL_VOICE_MODE=live|ptt|off  Voice input mode (default: off)\n\
+         \tFREEFALL_NO_AUDIO_OUT=1     Mute incoming 24 kHz TTS audio playback"
     );
 }
 
@@ -480,6 +487,8 @@ struct ConnectCliConfig {
     no_drive_prompt: bool,
     reconnect: bool,
     reconnect_max_delay_ms: u64,
+    voice_mode: String,
+    no_audio_out: bool,
 }
 
 impl ConnectCliConfig {
@@ -499,6 +508,15 @@ fn should_hide_os_cursor(_drive_active: bool, _overlay_active: bool) -> bool {
     false
 }
 
+fn parse_voice_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some("off"),
+        "ptt" => Some("ptt"),
+        "live" => Some("live"),
+        _ => None,
+    }
+}
+
 fn parse_connect_args(
     args: &[String],
     env_lookup: impl Fn(&str) -> Option<String>,
@@ -507,6 +525,10 @@ fn parse_connect_args(
         .and_then(|v| v.parse::<u32>().ok())
         .map(|v| (v > 0).then_some(v))
         .unwrap_or(Some(1366));
+    let env_voice_raw = env_lookup("FREEFALL_VOICE_MODE").unwrap_or_else(|| "off".to_string());
+    let Some(env_voice_mode) = parse_voice_mode(&env_voice_raw) else {
+        bail!("invalid FREEFALL_VOICE_MODE value {env_voice_raw:?}: expected off, ptt, or live");
+    };
     let mut cfg = ConnectCliConfig {
         url: "ws://127.0.0.1:8765/v1/session".into(),
         mode: "dry-run".into(),
@@ -521,6 +543,8 @@ fn parse_connect_args(
         no_drive_prompt: env_flag_enabled(env_lookup("FREEFALL_NO_DRIVE_PROMPT").as_deref()),
         reconnect: env_flag_enabled(env_lookup("FREEFALL_RECONNECT").as_deref()),
         reconnect_max_delay_ms: DEFAULT_RECONNECT_MAX_DELAY_MS,
+        voice_mode: env_voice_mode.to_string(),
+        no_audio_out: env_flag_enabled(env_lookup("FREEFALL_NO_AUDIO_OUT").as_deref()),
     };
 
     let mut i = 0;
@@ -558,6 +582,17 @@ fn parse_connect_args(
                 }
                 cfg.reconnect_max_delay_ms = value;
             }
+            "--voice" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    bail!("--voice requires a value: off, ptt, or live");
+                };
+                let Some(mode) = parse_voice_mode(raw) else {
+                    bail!("invalid --voice value {raw:?}: expected off, ptt, or live");
+                };
+                cfg.voice_mode = mode.to_string();
+            }
+            "--no-audio-out" => cfg.no_audio_out = true,
             "--target-app" => {
                 i += 1;
                 cfg.target_app = args.get(i).cloned();
@@ -665,19 +700,215 @@ fn session_run_config(cli_cfg: &ConnectCliConfig) -> SessionRunConfig {
     }
 }
 
+type SharedAudioPlayer = Arc<Mutex<Option<PcmAudioPlayer>>>;
+
+fn lock_audio_player(
+    state: &SharedAudioPlayer,
+) -> std::sync::MutexGuard<'_, Option<PcmAudioPlayer>> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn mic_suppressed_for_echo(audio_state: &SharedAudioPlayer) -> bool {
+    let guard = lock_audio_player(audio_state);
+    let Some(player) = guard.as_ref() else {
+        return false;
+    };
+    let is_playing = player.is_playing_flag().load(Ordering::SeqCst);
+    let last_ended = *player
+        .last_ended_at()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    should_suppress_mic_for_echo(is_playing, last_ended, Instant::now(), ANTI_ECHO_TAIL_MS)
+}
+
+struct VoiceInputHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VoiceInputHandle {
+    fn spawn(
+        voice_mode: String,
+        cmd_tx: mpsc::UnboundedSender<UiCommand>,
+        audio_state: SharedAudioPlayer,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let join = match std::thread::Builder::new()
+            .name(format!("freefall-voice-{voice_mode}"))
+            .spawn(move || match voice_mode.as_str() {
+                "live" => run_live_voice_input(cmd_tx, audio_state, thread_stop),
+                "ptt" => run_ptt_voice_input(cmd_tx, thread_stop),
+                _ => {}
+            }) {
+            Ok(join) => Some(join),
+            Err(err) => {
+                eprintln!("warning: failed to start voice input thread: {err:#}");
+                None
+            }
+        };
+        Self { stop, join }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn run_live_voice_input(
+    cmd_tx: mpsc::UnboundedSender<UiCommand>,
+    audio_state: SharedAudioPlayer,
+    stop: Arc<AtomicBool>,
+) {
+    let (mut capture, mic_rx) = match PcmMicCapture::start() {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("warning: live microphone capture unavailable: {err:#}");
+            return;
+        }
+    };
+    let mut vad = LiveVadGate::new();
+    while !stop.load(Ordering::SeqCst) {
+        let mut received_any = false;
+        while let Ok(chunk) = mic_rx.try_recv() {
+            received_any = true;
+            if mic_suppressed_for_echo(&audio_state) {
+                if vad.is_speaking() {
+                    let _ = cmd_tx.send(UiCommand::VoicePttStop);
+                }
+                vad.reset();
+                continue;
+            }
+            match vad.push_chunk(chunk) {
+                VadAction::Idle => {}
+                VadAction::SpeechStarted(pre_chunks) => {
+                    let _ = cmd_tx.send(UiCommand::VoicePttStart);
+                    for chunk in pre_chunks {
+                        let _ = cmd_tx.send(UiCommand::VoiceAudioPcm(chunk));
+                    }
+                }
+                VadAction::SpeechChunk(chunk) => {
+                    let _ = cmd_tx.send(UiCommand::VoiceAudioPcm(chunk));
+                }
+                VadAction::SpeechEnded => {
+                    let _ = cmd_tx.send(UiCommand::VoicePttStop);
+                }
+            }
+        }
+        if !received_any {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if vad.is_speaking() {
+        let _ = cmd_tx.send(UiCommand::VoicePttStop);
+    }
+    capture.stop();
+}
+
+fn run_ptt_voice_input(cmd_tx: mpsc::UnboundedSender<UiCommand>, stop: Arc<AtomicBool>) {
+    let (mut hook, hotkey_rx) = match PttHotkeyHook::start(HotkeyConfig::default()) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("warning: push-to-talk hotkey unavailable: {err:#}");
+            return;
+        }
+    };
+    let mut capture: Option<PcmMicCapture> = None;
+    let mut mic_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>> = None;
+    let mut recording = false;
+    while !stop.load(Ordering::SeqCst) {
+        let mut idle = true;
+        while let Ok(event) = hotkey_rx.try_recv() {
+            idle = false;
+            match event {
+                HotkeyEvent::PttDown => {
+                    if !recording {
+                        match PcmMicCapture::start() {
+                            Ok((new_capture, new_rx)) => {
+                                capture = Some(new_capture);
+                                mic_rx = Some(new_rx);
+                                recording = true;
+                                let _ = cmd_tx.send(UiCommand::VoicePttStart);
+                            }
+                            Err(err) => {
+                                eprintln!("warning: push-to-talk microphone unavailable: {err:#}");
+                            }
+                        }
+                    }
+                }
+                HotkeyEvent::PttUp => {
+                    if recording {
+                        if let Some(rx) = mic_rx.as_ref() {
+                            while let Ok(chunk) = rx.try_recv() {
+                                let _ = cmd_tx.send(UiCommand::VoiceAudioPcm(chunk));
+                            }
+                        }
+                        if let Some(mut active_capture) = capture.take() {
+                            active_capture.stop();
+                        }
+                        mic_rx = None;
+                        recording = false;
+                        let _ = cmd_tx.send(UiCommand::VoicePttStop);
+                    }
+                }
+                HotkeyEvent::ToggleLiveVoice => {}
+                HotkeyEvent::Cancel => {
+                    if recording {
+                        if let Some(mut active_capture) = capture.take() {
+                            active_capture.stop();
+                        }
+                        mic_rx = None;
+                        recording = false;
+                        let _ = cmd_tx.send(UiCommand::VoicePttStop);
+                    }
+                    let _ = cmd_tx.send(UiCommand::StopTask);
+                }
+            }
+        }
+        if recording {
+            if let Some(rx) = mic_rx.as_ref() {
+                while let Ok(chunk) = rx.try_recv() {
+                    idle = false;
+                    let _ = cmd_tx.send(UiCommand::VoiceAudioPcm(chunk));
+                }
+            }
+        }
+        if idle {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if recording {
+        let _ = cmd_tx.send(UiCommand::VoicePttStop);
+    }
+    if let Some(mut active_capture) = capture.take() {
+        active_capture.stop();
+    }
+    hook.stop();
+}
+
 fn spawn_ui_logger(
     cli_cfg: &ConnectCliConfig,
     overlay: Option<OverlayManager>,
     mut ui_rx: mpsc::UnboundedReceiver<UiBridgeEvent>,
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
     connected_at: Arc<Mutex<Option<Instant>>>,
+    audio_state: SharedAudioPlayer,
 ) -> tokio::task::JoinHandle<Option<OverlayManager>> {
     let drive_consent = cli_cfg.drive_consent;
     let prompt_before_drive = cli_cfg.drive_prompt_enabled();
+    let voice_mode = cli_cfg.voice_mode.clone();
+    let no_audio_out = cli_cfg.no_audio_out;
     tokio::spawn(async move {
         let mut drive_visual = DriveVisualState::new(prompt_before_drive);
         let mut cursor_hider = OsCursorHider::new();
         let mut last_drive_active = false;
+        let mut voice_input: Option<VoiceInputHandle> = None;
+        let mut audio_out_failed = false;
         let sync_drive_visuals = |overlay: &Option<OverlayManager>,
                                   cursor_hider: &mut OsCursorHider,
                                   last: &mut bool,
@@ -702,6 +933,19 @@ fn spawn_ui_logger(
                     if let Some(ov) = overlay.as_ref() {
                         ov.set_status("Listening", OverlayBuddyState::Listening);
                     }
+                    if voice_mode != "off" {
+                        let _ = cmd_tx.send(UiCommand::VoiceSetMode {
+                            mode: voice_mode.clone(),
+                            profile: "fastlane-only".to_string(),
+                        });
+                        if voice_input.is_none() {
+                            voice_input = Some(VoiceInputHandle::spawn(
+                                voice_mode.clone(),
+                                cmd_tx.clone(),
+                                Arc::clone(&audio_state),
+                            ));
+                        }
+                    }
                     if drive_consent {
                         let active = drive_visual.on_connected();
                         sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
@@ -720,7 +964,7 @@ fn spawn_ui_logger(
                 }
                 UiBridgeEvent::Say(t) => {
                     if let Some(ov) = overlay.as_ref() {
-                        ov.set_speech(&t, 4200);
+                        ov.set_speech(&t, 7500);
                     }
                     println!("say: {t}");
                 }
@@ -753,7 +997,60 @@ fn spawn_ui_logger(
                         ov.set_metrics(&metrics);
                     }
                 }
-                UiBridgeEvent::WorkspaceStatus(_) | UiBridgeEvent::VoiceState { .. } => {}
+                UiBridgeEvent::WorkspaceStatus(_) => {}
+                UiBridgeEvent::VoiceState {
+                    state,
+                    mode: _,
+                    detail,
+                } => {
+                    if let Some(ov) = overlay.as_ref() {
+                        match state.as_str() {
+                            "recording" => {
+                                ov.set_status("Mic · Live", OverlayBuddyState::Recording);
+                            }
+                            "transcribing" => {
+                                ov.set_status("Transcribing", OverlayBuddyState::Transcribing);
+                            }
+                            "idle" | "done" => {
+                                ov.set_status("Listening", OverlayBuddyState::Listening);
+                                let detail = detail.trim();
+                                if !detail.is_empty()
+                                    && !detail.starts_with("Voice mode set to")
+                                {
+                                    ov.set_speech(&format!("Du: {detail}"), 6500);
+                                }
+                            }
+                            "armed" | "listening" => {
+                                ov.set_status("Listening", OverlayBuddyState::Listening);
+                            }
+                            "error" => {
+                                ov.set_status("Error", OverlayBuddyState::Error);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                UiBridgeEvent::VoiceAudioPcm24k(bytes) => {
+                    if no_audio_out || bytes.is_empty() || audio_out_failed {
+                        continue;
+                    }
+                    let needs_start = lock_audio_player(&audio_state).is_none();
+                    if needs_start {
+                        match PcmAudioPlayer::start() {
+                            Ok(player) => {
+                                *lock_audio_player(&audio_state) = Some(player);
+                            }
+                            Err(err) => {
+                                eprintln!("warning: audio output unavailable: {err:#}");
+                                audio_out_failed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(player) = lock_audio_player(&audio_state).as_ref() {
+                        player.enqueue(bytes);
+                    }
+                }
                 UiBridgeEvent::Confirm(c) => {
                     println!("confirm.request ({}): {} -> auto-denying in headless mode", c.confirm_id, c.summary);
                     let _ = cmd_tx.send(UiCommand::ConfirmReply {
@@ -789,6 +1086,13 @@ fn spawn_ui_logger(
                 }
             }
         }
+        if let Some(mut voice) = voice_input.take() {
+            voice.stop();
+        }
+        let player = lock_audio_player(&audio_state).take();
+        if let Some(mut player) = player {
+            player.stop();
+        }
         cursor_hider.set_hidden(false);
         if let Some(ov) = overlay.as_ref() {
             ov.set_drive_border(false);
@@ -811,9 +1115,21 @@ async fn run_one_session(
     let cfg = session_run_config(cli_cfg);
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let logger = spawn_ui_logger(cli_cfg, overlay, ui_rx, cmd_tx, connected_at);
+    let audio_state: SharedAudioPlayer = Arc::new(Mutex::new(None));
+    let logger = spawn_ui_logger(
+        cli_cfg,
+        overlay,
+        ui_rx,
+        cmd_tx,
+        connected_at,
+        Arc::clone(&audio_state),
+    );
     let session_res = run_client_session_with_drive_options(cfg, drive_opts, ui_tx, cmd_rx).await;
     let overlay = logger.await.unwrap_or(None);
+    let player = lock_audio_player(&audio_state).take();
+    if let Some(mut player) = player {
+        player.stop();
+    }
     (overlay, session_res)
 }
 
@@ -1064,6 +1380,70 @@ mod tests {
         assert_eq!(backoff.current_ms, 500);
         assert_eq!(backoff.register_failure(), Duration::from_millis(500));
         assert_eq!(backoff.register_failure(), Duration::from_millis(1_000));
+    }
+
+    #[test]
+    fn parse_connect_args_reads_voice_mode_and_audio_output_flags() {
+        let no_env = |_: &str| None;
+
+        let defaults = parse_connect_args(&to_args(&[]), no_env).unwrap();
+        assert_eq!(defaults.voice_mode, "off");
+        assert!(!defaults.no_audio_out);
+
+        for mode in ["off", "ptt", "live"] {
+            let cfg = parse_connect_args(&to_args(&["--voice", mode]), no_env).unwrap();
+            assert_eq!(cfg.voice_mode, mode);
+        }
+
+        let env_live = parse_connect_args(&to_args(&[]), |k| match k {
+            "FREEFALL_VOICE_MODE" => Some("LIVE".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_live.voice_mode, "live");
+
+        let cli_override = parse_connect_args(&to_args(&["--voice", "ptt"]), |k| match k {
+            "FREEFALL_VOICE_MODE" => Some("live".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cli_override.voice_mode, "ptt");
+
+        let no_audio = parse_connect_args(&to_args(&["--no-audio-out"]), no_env).unwrap();
+        assert!(no_audio.no_audio_out);
+        let env_no_audio = parse_connect_args(&to_args(&[]), |k| match k {
+            "FREEFALL_NO_AUDIO_OUT" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_no_audio.no_audio_out);
+        let env_audio_on = parse_connect_args(&to_args(&[]), |k| match k {
+            "FREEFALL_NO_AUDIO_OUT" => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_audio_on.no_audio_out);
+
+        for bad in [
+            vec!["--voice"],
+            vec!["--voice", "bogus"],
+            vec!["--voice", "hands-free"],
+            vec!["--voice", ""],
+        ] {
+            let err = parse_connect_args(&to_args(&bad), no_env)
+                .expect_err("must reject invalid --voice");
+            assert!(
+                format!("{err:#}").contains("--voice"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        let env_err = parse_connect_args(&to_args(&[]), |k| match k {
+            "FREEFALL_VOICE_MODE" => Some("bogus".into()),
+            _ => None,
+        })
+        .expect_err("must reject invalid FREEFALL_VOICE_MODE");
+        assert!(format!("{env_err:#}").contains("FREEFALL_VOICE_MODE"));
     }
 
     #[test]

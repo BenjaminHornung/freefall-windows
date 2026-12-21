@@ -87,6 +87,44 @@ pub fn state_from_label(label: &str) -> OverlayBuddyState {
     OverlayBuddyState::Idle
 }
 
+/// Who authored a HUD speech bubble line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechSpeaker {
+    Agent,
+    User,
+}
+
+fn strip_prefix_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Splits an optional speaker prefix from HUD speech text.
+///
+/// `Du:`, `You:` and `Steer:` mark user speech (for example an STT
+/// transcript); `Agent:`, `Modell:` and `Model:` mark agent speech.
+/// Unprefixed text defaults to the agent speaker.
+pub fn parse_speech_speaker(raw: &str) -> (SpeechSpeaker, &str) {
+    let trimmed = raw.trim();
+    const USER_PREFIXES: [&str; 3] = ["Du:", "You:", "Steer:"];
+    const AGENT_PREFIXES: [&str; 3] = ["Agent:", "Modell:", "Model:"];
+    for prefix in USER_PREFIXES {
+        if let Some(rest) = strip_prefix_ascii_case(trimmed, prefix) {
+            return (SpeechSpeaker::User, rest.trim());
+        }
+    }
+    for prefix in AGENT_PREFIXES {
+        if let Some(rest) = strip_prefix_ascii_case(trimmed, prefix) {
+            return (SpeechSpeaker::Agent, rest.trim());
+        }
+    }
+    (SpeechSpeaker::Agent, trimmed)
+}
+
 pub const CANOPY_ORANGE: (u8, u8, u8) = (0xFF, 0x62, 0x33);
 pub const HOLD_AMBER: (u8, u8, u8) = (0xF2, 0xA6, 0x00);
 pub const CUTAWAY_RED: (u8, u8, u8) = (0xE3, 0x36, 0x5A);
@@ -1237,8 +1275,8 @@ mod platform {
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, DrawTextW, GetDC,
         GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS,
-        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD, HDC, HFONT,
-        HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
+        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_SEMIBOLD, HDC,
+        HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1254,9 +1292,10 @@ mod platform {
     use super::{
         animation_phase, animation_phase_step, composite_bgra, compute_effect_bounds_with_cursor,
         cursor_sprite_origin, ink_accent_for_state, mix_rgb, place_hud_top_right,
-        render_drop_cursor_bgra, render_ink_rect_bgra, render_ripple_and_trail_bgra,
-        resolve_effective_cursor, state_color, Canvas, OverlayAnimator, OverlayBuddyState,
-        CANOPY_ORANGE, CUTAWAY_RED, HUD_BACKDROP, SKY_BLUE,
+        parse_speech_speaker, render_drop_cursor_bgra, render_ink_rect_bgra,
+        render_ripple_and_trail_bgra, resolve_effective_cursor, state_color, Canvas,
+        OverlayAnimator, OverlayBuddyState, SpeechSpeaker, CANOPY_ORANGE, CUTAWAY_RED,
+        HUD_BACKDROP, SKY_BLUE,
     };
 
     const WM_APP_WAKE: u32 = WM_APP + 51;
@@ -1270,10 +1309,10 @@ mod platform {
     const TIMER_INTERVAL_MS: u32 = 16;
     const CURSOR_SPRITE_SIZE: u32 = 56;
 
-    const HUD_CANVAS_W: i32 = 368;
+    const HUD_CANVAS_W: i32 = 480;
     const HUD_MARGIN: i32 = 10;
     const HUD_PILL_H: i32 = 40;
-    const HUD_SPEECH_H: i32 = 30;
+    const HUD_SPEECH_H: i32 = 48;
     const HUD_GAP: i32 = 5;
     const HUD_CANVAS_H: i32 = HUD_MARGIN * 2 + HUD_PILL_H;
     const HUD_CANVAS_H_SPEECH: i32 = HUD_MARGIN * 2 + HUD_PILL_H + HUD_GAP + HUD_SPEECH_H;
@@ -1868,7 +1907,10 @@ mod platform {
         speech: Option<&str>,
         now_ms: u64,
     ) -> (u32, u32, Vec<u8>) {
-        let has_speech = speech.is_some_and(|text| !text.trim().is_empty());
+        let parsed_speech = speech
+            .filter(|text| !text.trim().is_empty())
+            .map(parse_speech_speaker);
+        let has_speech = parsed_speech.is_some();
         let width = HUD_CANVAS_W;
         let height = if has_speech {
             HUD_CANVAS_H_SPEECH
@@ -1998,12 +2040,16 @@ mod platform {
             canvas.fill_circle(dot_x, dot_y, 4.0, state_rgb, 1.0);
         }
 
-        if has_speech {
+        if let Some((speaker, _)) = parsed_speech {
             let speech_left = HUD_MARGIN as f32;
             let speech_top = (HUD_MARGIN + HUD_PILL_H + HUD_GAP) as f32;
             let speech_right = (HUD_CANVAS_W - HUD_MARGIN) as f32;
             let speech_bottom = speech_top + HUD_SPEECH_H as f32;
             let speech_radius = 12.0;
+            let accent_rgb = match speaker {
+                SpeechSpeaker::User => SKY_BLUE,
+                SpeechSpeaker::Agent => CANOPY_ORANGE,
+            };
             canvas.draw_rounded_shadow(
                 speech_left,
                 speech_top,
@@ -2038,13 +2084,33 @@ mod platform {
             let bar_right = bar_left + 3.0;
             let bar_bottom = speech_bottom - 8.0;
             canvas.fill_rounded_rect(
-                bar_left, bar_top, bar_right, bar_bottom, 1.5, state_rgb, 0.95,
+                bar_left, bar_top, bar_right, bar_bottom, 1.5, accent_rgb, 0.95,
             );
+            let badge_cx = speech_left + 27.0;
+            let badge_cy = speech_top + HUD_SPEECH_H as f32 / 2.0;
+            canvas.fill_circle(badge_cx, badge_cy, 9.0, accent_rgb, 1.0);
+            match speaker {
+                SpeechSpeaker::User => {
+                    draw_live_mic_glyph(&mut canvas, badge_cx, badge_cy, HUD_TEXT_PRIMARY);
+                }
+                SpeechSpeaker::Agent => {
+                    canvas.fill_circle(badge_cx, badge_cy - 2.3, 2.6, HUD_TEXT_PRIMARY, 1.0);
+                    canvas.fill_rounded_rect(
+                        badge_cx - 4.0,
+                        badge_cy + 1.2,
+                        badge_cx + 4.0,
+                        badge_cy + 5.2,
+                        2.0,
+                        HUD_TEXT_PRIMARY,
+                        1.0,
+                    );
+                }
+            }
         }
 
         let mut pixels = canvas.into_pixels();
         if let Err(err) =
-            unsafe { draw_hud_text(&mut pixels, width, height, label, metrics, speech) }
+            unsafe { draw_hud_text(&mut pixels, width, height, label, metrics, parsed_speech) }
         {
             tracing::warn!("freefall overlay HUD text rendering failed: {err:#}");
         }
@@ -2084,13 +2150,37 @@ mod platform {
         SelectObject(hdc, old_font);
     }
 
+    unsafe fn draw_gdi_wrapped_text(
+        hdc: HDC,
+        text: &str,
+        rect: RECT,
+        rgb: (u8, u8, u8),
+        font: HFONT,
+    ) {
+        if text.is_empty() || font.0.is_null() {
+            return;
+        }
+        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut text_rect = rect;
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, colorref(rgb));
+        let _ = DrawTextW(
+            hdc,
+            &mut wide,
+            &mut text_rect,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(hdc, old_font);
+    }
+
     unsafe fn draw_hud_text(
         pixels: &mut [u8],
         width: i32,
         height: i32,
         label: &str,
         metrics: &str,
-        speech: Option<&str>,
+        speech: Option<(SpeechSpeaker, &str)>,
     ) -> Result<()> {
         ensure!(width > 0 && height > 0, "invalid HUD dimensions");
         let expected_len = width as usize * height as usize * 4;
@@ -2149,7 +2239,7 @@ mod platform {
                 RECT {
                     left: 42,
                     top: 10,
-                    right: 214,
+                    right: 268,
                     bottom: 50,
                 },
                 HUD_TEXT_PRIMARY,
@@ -2160,9 +2250,9 @@ mod platform {
                 mem_dc,
                 metrics,
                 RECT {
-                    left: 218,
+                    left: 272,
                     top: 10,
-                    right: 348,
+                    right: 458,
                     bottom: 50,
                 },
                 HUD_TEXT_SECONDARY,
@@ -2176,7 +2266,7 @@ mod platform {
                 RECT {
                     left: 42,
                     top: 10,
-                    right: 348,
+                    right: 458,
                     bottom: 50,
                 },
                 HUD_TEXT_PRIMARY,
@@ -2185,20 +2275,19 @@ mod platform {
             );
         }
 
-        if let Some(speech) = speech {
-            if !speech.trim().is_empty() {
-                draw_gdi_text(
+        if let Some((_speaker, body)) = speech {
+            if !body.is_empty() {
+                draw_gdi_wrapped_text(
                     mem_dc,
-                    speech,
+                    body,
                     RECT {
-                        left: 33,
-                        top: 55,
-                        right: 348,
-                        bottom: 85,
+                        left: 56,
+                        top: 61,
+                        right: 458,
+                        bottom: 97,
                     },
                     HUD_TEXT_PRIMARY,
                     speech_font,
-                    DT_LEFT,
                 );
             }
         }
@@ -2927,6 +3016,58 @@ mod platform {
         }
 
         #[test]
+        fn hud_speech_wraps_two_lines_and_uses_speaker_accent() {
+            let long_speech = "Du: please move the active window to the left monitor and keep the terminal focused while I finish reading this long status update carefully";
+            let (width, height, user_pixels) = build_hud_pixels(
+                "Listening",
+                "mic | 60 fps",
+                OverlayBuddyState::Listening,
+                Some(long_speech),
+                0,
+            );
+            assert_eq!(width, HUD_CANVAS_W as u32);
+            assert_eq!(width, 480);
+            assert_eq!(height, HUD_CANVAS_H_SPEECH as u32);
+            assert_eq!(height, 113);
+            for (index, pixel) in user_pixels.chunks_exact(4).enumerate() {
+                let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
+                assert!(b <= a && g <= a && r <= a, "HUD pixel {index}: {b},{g},{r},{a}");
+            }
+            let second_line_has_text = (79..97).any(|y| {
+                (56..458).any(|x| {
+                    let idx = ((y as u32 * width + x as u32) * 4) as usize;
+                    user_pixels[idx + 2] > 180
+                        && user_pixels[idx + 1] > 180
+                        && user_pixels[idx] > 180
+                })
+            });
+            assert!(
+                second_line_has_text,
+                "wrapped speech text should reach the second line of the 48px speech box"
+            );
+
+            // Speech box accent bar: Sky-Blue for user speech, Canopy-Orange for agent speech.
+            let bar_idx = ((79u32 * width + 21u32) * 4) as usize;
+            let user_bar = &user_pixels[bar_idx..bar_idx + 4];
+            assert!(
+                user_bar[0] > user_bar[2],
+                "user accent bar should be Sky-Blue (BGRA), got {user_bar:?}"
+            );
+            let (_, _, agent_pixels) = build_hud_pixels(
+                "Listening",
+                "mic | 60 fps",
+                OverlayBuddyState::Listening,
+                Some("Agent: all done"),
+                0,
+            );
+            let agent_bar = &agent_pixels[bar_idx..bar_idx + 4];
+            assert!(
+                agent_bar[2] > agent_bar[0],
+                "agent accent bar should be Canopy-Orange (BGRA), got {agent_bar:?}"
+            );
+        }
+
+        #[test]
         fn hud_voice_states_pulse_and_shimmer() {
             for (state, label, period) in [
                 (
@@ -3210,6 +3351,46 @@ mod tests {
         assert_eq!(state_from_label("Landed"), OverlayBuddyState::Landed);
         assert_eq!(state_from_label("Done"), OverlayBuddyState::Landed);
         assert_eq!(state_from_label(""), OverlayBuddyState::Idle);
+    }
+
+    #[test]
+    fn parse_speech_speaker_distinguishes_user_agent_and_unprefixed_text() {
+        assert_eq!(
+            parse_speech_speaker("Du: move the window"),
+            (SpeechSpeaker::User, "move the window")
+        );
+        assert_eq!(
+            parse_speech_speaker("steer:  open settings  "),
+            (SpeechSpeaker::User, "open settings")
+        );
+        assert_eq!(
+            parse_speech_speaker("YOU: confirm"),
+            (SpeechSpeaker::User, "confirm")
+        );
+        assert_eq!(
+            parse_speech_speaker("Agent: Ready on Windows 11"),
+            (SpeechSpeaker::Agent, "Ready on Windows 11")
+        );
+        assert_eq!(
+            parse_speech_speaker("modell:  erledigt "),
+            (SpeechSpeaker::Agent, "erledigt")
+        );
+        assert_eq!(
+            parse_speech_speaker("Model: still working"),
+            (SpeechSpeaker::Agent, "still working")
+        );
+        assert_eq!(
+            parse_speech_speaker("  Ready on Windows 11  "),
+            (SpeechSpeaker::Agent, "Ready on Windows 11")
+        );
+        assert_eq!(
+            parse_speech_speaker("Du:"),
+            (SpeechSpeaker::User, "")
+        );
+        assert_eq!(
+            parse_speech_speaker("Dual monitor moved"),
+            (SpeechSpeaker::Agent, "Dual monitor moved")
+        );
     }
 
     #[test]
