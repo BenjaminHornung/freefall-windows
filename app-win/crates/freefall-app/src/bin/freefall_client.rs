@@ -27,11 +27,18 @@ use freefall_core::traits::{Capturer, PixelFormat};
 use freefall_win_sys::capture::{
     bgra_to_rgba_in_place, downscale_4ch_max_edge, encode_jpeg_into, encode_jpeg_rgba, WinCapturer,
 };
-use freefall_win_sys::displays::{enumerate_displays, virtual_desktop_bounds};
+use freefall_win_sys::displays::{
+    enumerate_display_details, enumerate_displays, virtual_desktop_bounds, DisplayDetail,
+};
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
 use freefall_win_sys::window_find::list_visible_windows;
 use serde_json::json;
 use tokio::sync::mpsc;
+
+// Keep the shared local-STT readiness probe usable from this binary without
+// changing the library module list in this change.
+#[path = "../voice_stt.rs"]
+mod voice_stt;
 
 fn print_help() {
     println!(
@@ -106,20 +113,63 @@ fn probe_local_services() -> LocalServiceStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct DoctorDisplay {
+    id: u32,
+    origin: [f64; 2],
+    scale: f64,
+    width_pt: f64,
+    height_pt: f64,
+    rect_px: [i32; 4],
+}
+
+impl DoctorDisplay {
+    fn from_detail(detail: &DisplayDetail) -> Self {
+        let scale = detail.scale.max(0.1);
+        let width_px = detail.width_px.max(1) as f64;
+        let height_px = detail.height_px.max(1) as f64;
+        Self {
+            id: detail.id,
+            origin: [
+                (detail.left as f64) / scale,
+                (detail.top as f64) / scale,
+            ],
+            scale,
+            width_pt: (width_px / scale).round(),
+            height_pt: (height_px / scale).round(),
+            rect_px: [detail.left, detail.top, detail.width_px, detail.height_px],
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "id": self.id,
+            "origin": self.origin,
+            "scale": self.scale,
+            "width_pt": self.width_pt,
+            "height_pt": self.height_pt,
+            "rect_px": self.rect_px,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_doctor_json(
     dpi_v2_enabled: bool,
     virtual_desktop: &VirtualDesktopBounds,
-    displays: &[freefall_core::protocol::DisplayInfo],
+    displays: &[DoctorDisplay],
     visible_windows: usize,
     brain_binary: &Path,
     services: &LocalServiceStatus,
     credentials: &[(&str, bool)],
+    voice_stt_ready: bool,
 ) -> serde_json::Value {
     let mut credential_map = serde_json::Map::new();
     for (name, present) in credentials {
         credential_map.insert((*name).to_string(), json!(*present));
     }
+    let display_entries: Vec<serde_json::Value> =
+        displays.iter().map(DoctorDisplay::to_json).collect();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "os": "windows",
@@ -130,7 +180,8 @@ fn build_doctor_json(
             "width": virtual_desktop.width,
             "height": virtual_desktop.height,
         },
-        "displays": displays,
+        "displays": display_entries,
+        "voice_stt_ready": voice_stt_ready,
         "visible_windows": visible_windows,
         "brain_binary": brain_binary.display().to_string(),
         "services": {
@@ -153,12 +204,17 @@ fn run_doctor(args: &[String]) -> Result<()> {
     }
 
     let dpi_ok = ensure_per_monitor_dpi_aware();
-    let displays = enumerate_displays()?;
+    let display_details = enumerate_display_details()?;
+    let displays: Vec<DoctorDisplay> = display_details
+        .iter()
+        .map(DoctorDisplay::from_detail)
+        .collect();
     let desktop = virtual_desktop_bounds();
     let windows = list_visible_windows()?;
     let brain_bin = find_freefall_brain_executable();
     let services = probe_local_services();
     let credentials = read_all_credential_statuses();
+    let voice_stt_ready = voice_stt::is_local_stt_available();
 
     if json_output {
         let payload = build_doctor_json(
@@ -169,6 +225,7 @@ fn run_doctor(args: &[String]) -> Result<()> {
             &brain_bin,
             &services,
             &credentials,
+            voice_stt_ready,
         );
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -183,10 +240,23 @@ fn run_doctor(args: &[String]) -> Result<()> {
     println!("  displays ({}):", displays.len());
     for d in &displays {
         println!(
-            "    - id={} {:.0}x{:.0}pt scale={:.2} origin=({:.0},{:.0})",
-            d.id, d.width_pt, d.height_pt, d.scale, d.origin[0], d.origin[1]
+            "    - id={} {:.0}x{:.0}pt scale={:.2} origin=({:.0},{:.0}) rect_px=[{},{},{},{}]",
+            d.id,
+            d.width_pt,
+            d.height_pt,
+            d.scale,
+            d.origin[0],
+            d.origin[1],
+            d.rect_px[0],
+            d.rect_px[1],
+            d.rect_px[2],
+            d.rect_px[3]
         );
     }
+    println!(
+        "  voice STT ready:    {}",
+        if voice_stt_ready { "yes" } else { "no" }
+    );
     println!("  visible windows:    {}", windows.len());
     println!("  brain binary:       {}", brain_bin.display());
     match services.brain_8765.latency_ms {
@@ -498,6 +568,19 @@ impl ConnectCliConfig {
 
     fn drive_prompt_enabled(&self) -> bool {
         self.mode == "drive" && self.drive_consent && !self.no_drive_prompt
+    }
+}
+
+const HEADLESS_DRIVE_APPROVAL_NOTICE: &str = "note: headless Drive mode has no per-action confirm popup; pass --approval-mode auto (or FREEFALL_APPROVAL_MODE=auto) for drag/paste actions.";
+
+fn headless_drive_approval_notice(cli_cfg: &ConnectCliConfig) -> Option<&'static str> {
+    if cli_cfg.mode == "drive"
+        && cli_cfg.drive_consent
+        && cli_cfg.approval_mode.as_deref() != Some("auto")
+    {
+        Some(HEADLESS_DRIVE_APPROVAL_NOTICE)
+    } else {
+        None
     }
 }
 
@@ -1272,6 +1355,9 @@ async fn run_connect_reconnecting(cli_cfg: &ConnectCliConfig) -> Result<()> {
 
 async fn run_connect(args: &[String]) -> Result<()> {
     let cli_cfg = parse_connect_args(args, |key| std::env::var(key).ok())?;
+    if let Some(notice) = headless_drive_approval_notice(&cli_cfg) {
+        eprintln!("{notice}");
+    }
     if cli_cfg.reconnect {
         run_connect_reconnecting(&cli_cfg).await
     } else {
@@ -1328,6 +1414,29 @@ mod tests {
 
     fn to_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn display_detail(
+        id: u32,
+        left: i32,
+        top: i32,
+        width_px: i32,
+        height_px: i32,
+        scale: f64,
+    ) -> DisplayDetail {
+        DisplayDetail {
+            id,
+            device_name: format!("\\\\.\\DISPLAY{id}"),
+            adapter_name: "Test Display".to_string(),
+            primary: id == 1,
+            is_virtual: false,
+            virtual_driver: None,
+            left,
+            top,
+            width_px,
+            height_px,
+            scale,
+        }
     }
 
     #[test]
@@ -1671,13 +1780,10 @@ mod tests {
             width: 3840,
             height: 1080,
         };
-        let displays = vec![freefall_core::protocol::DisplayInfo {
-            id: 1,
-            width_pt: 1920.0,
-            height_pt: 1080.0,
-            scale: 1.0,
-            origin: [0.0, 0.0],
-        }];
+        let displays = vec![
+            DoctorDisplay::from_detail(&display_detail(1, -4720, -2264, 2160, 3840, 1.5)),
+            DoctorDisplay::from_detail(&display_detail(2, 0, 0, 1920, 1080, 1.0)),
+        ];
         let services = LocalServiceStatus {
             brain_8765: ServiceProbe {
                 reachable: true,
@@ -1708,13 +1814,37 @@ mod tests {
             Path::new("C:\\Freefall\\freefall.exe"),
             &services,
             &credentials,
+            true,
         );
 
         assert_eq!(payload["version"], json!(env!("CARGO_PKG_VERSION")));
         assert_eq!(payload["os"], json!("windows"));
         assert_eq!(payload["dpi_v2_enabled"], json!(true));
         assert_eq!(payload["virtual_desktop"]["width"], json!(3840));
-        assert_eq!(payload["displays"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["displays"].as_array().unwrap().len(), 2);
+        let first = payload["displays"][0]
+            .as_object()
+            .expect("display entry object");
+        for key in ["id", "origin", "scale", "width_pt", "height_pt", "rect_px"] {
+            assert!(first.contains_key(key), "display entry missing {key}");
+        }
+        assert_eq!(first.len(), 6);
+        let rect_px = first["rect_px"].as_array().expect("rect_px array");
+        assert_eq!(rect_px.len(), 4);
+        assert!(
+            rect_px.iter().all(serde_json::Value::is_i64),
+            "rect_px must contain 4 integers"
+        );
+        assert_eq!(first["rect_px"], json!([-4720, -2264, 2160, 3840]));
+        assert_eq!(first["id"], json!(1));
+        assert_eq!(first["width_pt"], json!(1440.0));
+        assert_eq!(first["height_pt"], json!(2560.0));
+        assert_eq!(first["scale"], json!(1.5));
+        assert_eq!(payload["voice_stt_ready"], json!(true));
+        assert!(
+            payload["voice_stt_ready"].is_boolean(),
+            "voice_stt_ready must be strictly boolean"
+        );
         assert_eq!(payload["visible_windows"], json!(7));
         assert_eq!(
             payload["brain_binary"],
@@ -1774,6 +1904,94 @@ mod tests {
             creds.values().all(serde_json::Value::is_boolean),
             "credentials must never contain secret values"
         );
+    }
+
+    #[test]
+    fn build_doctor_json_serializes_voice_stt_readiness_as_boolean_only() {
+        let desktop = VirtualDesktopBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let services = LocalServiceStatus::default();
+        for ready in [true, false] {
+            let payload = build_doctor_json(
+                true,
+                &desktop,
+                &[],
+                0,
+                Path::new("C:\\Freefall\\freefall.exe"),
+                &services,
+                &[],
+                ready,
+            );
+            assert_eq!(payload["voice_stt_ready"], json!(ready));
+            assert!(
+                payload["voice_stt_ready"].is_boolean(),
+                "voice_stt_ready must be strictly boolean"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_drive_approval_notice_triggers_only_for_drive_consent_without_auto() {
+        let no_env = |_: &str| None;
+        let expected = "note: headless Drive mode has no per-action confirm popup; pass --approval-mode auto (or FREEFALL_APPROVAL_MODE=auto) for drag/paste actions.";
+
+        let drive = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent"]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(headless_drive_approval_notice(&drive), Some(expected));
+
+        let per_action = parse_connect_args(
+            &to_args(&[
+                "--mode",
+                "drive",
+                "--drive-consent",
+                "--approval-mode",
+                "per-action",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(headless_drive_approval_notice(&per_action), Some(expected));
+
+        let auto_flag = parse_connect_args(
+            &to_args(&[
+                "--mode",
+                "drive",
+                "--drive-consent",
+                "--approval-mode",
+                "auto",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(headless_drive_approval_notice(&auto_flag), None);
+
+        let auto_env = parse_connect_args(
+            &to_args(&["--mode", "drive", "--drive-consent"]),
+            |key| (key == "FREEFALL_APPROVAL_MODE").then(|| "auto".to_string()),
+        )
+        .unwrap();
+        assert_eq!(headless_drive_approval_notice(&auto_env), None);
+
+        let dry_run = parse_connect_args(&to_args(&["--drive-consent"]), no_env).unwrap();
+        assert_eq!(headless_drive_approval_notice(&dry_run), None);
+
+        let background = parse_connect_args(
+            &to_args(&["--mode", "background", "--drive-consent"]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(headless_drive_approval_notice(&background), None);
+
+        let drive_without_consent =
+            parse_connect_args(&to_args(&["--mode", "drive"]), no_env).unwrap();
+        assert_eq!(headless_drive_approval_notice(&drive_without_consent), None);
     }
 
     #[test]
