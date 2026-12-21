@@ -25,6 +25,10 @@ SEMANTIC_MAX_CLICK_ATTEMPTS = 3
 MIDBATCH_UI_WAIT_S = 0.65
 MIDBATCH_UI_POLL_S = 0.08
 MIDBATCH_UI_RECENT_ACTION_S = 1.0
+# The expect loop ticks every 60 ms, so cooldowns just under one/two ticks
+# yield ~60 ms stale-index re-polls and ~120 ms older-client re-checks.
+EXPECT_OCR_STALE_COOLDOWN_S = 0.05
+EXPECT_OCR_UNINDEXED_COOLDOWN_S = 0.10
 
 
 def target(cmd, frame):
@@ -686,11 +690,31 @@ def _semantic_strategies(target_value: Target) -> list[str]:
     # Try zero-GPU local strategies (UIA, OCR) and the already-resident
     # lightweight grounder (Deixis-0.8B) before waking Dexter, so one-shot
     # semantic clicks never thrash the single-resident GPU slot.
-    if target_value.kind in ("ui", "ui_id"):
+    if target_value.kind == "ui_id":
+        # Raw numeric ids are bound to one UIA snapshot; never search OCR or
+        # grounder text for the literal id.
+        return ["uia"]
+    if target_value.kind == "ui":
         return ["uia", "ocr", "ground", "dexter"]
     if target_value.kind == "text":
         return ["ocr", "uia", "ground", "dexter"]
     return []
+
+
+def _is_duplicate_click_point(
+    point: tuple[int, int],
+    prior_points: list[tuple[int, int]],
+    radius_px: int = 12,
+) -> bool:
+    """Return True when ``point`` lies within ``radius_px`` of an earlier click."""
+    x, y = point
+    limit = radius_px * radius_px
+    for prior_x, prior_y in prior_points:
+        dx = x - prior_x
+        dy = y - prior_y
+        if dx * dx + dy * dy <= limit:
+            return True
+    return False
 
 
 def _coerce_ax_query_result(
@@ -997,6 +1021,40 @@ async def _ui_snapshot_reader(session):
     return snap
 
 
+def _extract_ocr_indexed_seq(ocr_res) -> int | None:
+    """Return the frame sequence an OCR response was indexed from, if reported."""
+    if not isinstance(ocr_res, dict):
+        return None
+    value = ocr_res.get("indexed_seq")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _session_supports_ocr_polling(session) -> bool:
+    """False when the session has no OCR transport, so re-polling cannot help."""
+    caps = getattr(session, "capabilities", None)
+    if caps is None:
+        return True
+    try:
+        return "ocr.query" in caps
+    except TypeError:
+        return True
+
+
+async def _ocr_expect_match(session, target_value: Target) -> tuple[bool, int | None]:
+    needle = target_value.value.strip().lower()
+    if not needle:
+        return False, None
+    res = await session.ocr_query(query=target_value.value)
+    matched = any(
+        needle in str(line.get("text", "")).lower()
+        for line in ((res or {}).get("lines") or [])
+        if isinstance(line, dict)
+    )
+    return matched, _extract_ocr_indexed_seq(res)
+
+
 async def _expect_matches(session, target_value, *, ocr: bool = True, visual: bool = True) -> bool:
     if not isinstance(target_value, Target):
         return False
@@ -1016,12 +1074,8 @@ async def _expect_matches(session, target_value, *, ocr: bool = True, visual: bo
     if target_value.kind == "text":
         if not ocr:
             return False  # an unchanged frame cannot read differently
-        res = await session.ocr_query(query=target_value.value)
-        return any(
-            needle in str(line.get("text", "")).lower()
-            for line in ((res or {}).get("lines") or [])
-            if isinstance(line, dict)
-        )
+        matched, _indexed_seq = await _ocr_expect_match(session, target_value)
+        return matched
     if target_value.kind == "window":
         # Ignore closing/hiding events so dismissing a window never falsely
         # satisfies `expect window:"..."`.
@@ -1083,29 +1137,63 @@ async def _wait_expect_outcome_detailed(
     seen = None
     ev_seq = getattr(session, "_ui_event_seq", 0)
     last_detail: str | None = None
+    is_text = isinstance(target_value, Target) and target_value.kind == "text"
+    ocr_rechecks = _session_supports_ocr_polling(session)
+    text_last_seq = None
+    text_last_at: float | None = None
+    text_cooldown_s = 0.0
     while True:
         frame = session.ring.newest()
         seq = frame.seq if frame is not None else None
         # The UIA and window probes always run; the OCR probe only for a
         # frame this loop has not read, since an unchanged screen reads the
-        # same. The deadline is unchanged, so nothing fails earlier.
-        frame_fresh = seq is None or seq != seen
-        if isinstance(target_value, Target) and target_value.kind == "visual":
-            if frame_fresh:
-                matched, error, detail = await _visual_expect_match(session, target_value.value)
-                if detail:
-                    last_detail = detail
-                if error:
-                    return False, error, last_detail
-            else:
-                matched = False
-        else:
-            matched = await _expect_matches(
-                session, target_value, ocr=frame_fresh, visual=frame_fresh
+        # same. An OCR response that reports a stale indexed_seq, or an older
+        # client that cannot report one, keeps a static frame eligible for
+        # bounded re-checks. The deadline is unchanged, so nothing fails earlier.
+        if is_text:
+            now = session.clock.now()
+            due = (
+                text_last_seq != seq
+                or text_last_at is None
+                or now - text_last_at >= text_cooldown_s
             )
+            matched = False
+            if due:
+                matched, indexed_seq = await _ocr_expect_match(session, target_value)
+                if not matched:
+                    text_last_seq = seq
+                    text_last_at = session.clock.now()
+                    if seq is None:
+                        text_cooldown_s = 0.0
+                    elif not ocr_rechecks:
+                        text_cooldown_s = math.inf
+                    elif indexed_seq is not None and indexed_seq < seq:
+                        text_cooldown_s = EXPECT_OCR_STALE_COOLDOWN_S
+                    elif indexed_seq is None:
+                        text_cooldown_s = EXPECT_OCR_UNINDEXED_COOLDOWN_S
+                    else:
+                        text_cooldown_s = math.inf
+        else:
+            frame_fresh = seq is None or seq != seen
+            if isinstance(target_value, Target) and target_value.kind == "visual":
+                if frame_fresh:
+                    matched, error, detail = await _visual_expect_match(
+                        session, target_value.value
+                    )
+                    if detail:
+                        last_detail = detail
+                    if error:
+                        return False, error, last_detail
+                else:
+                    matched = False
+            else:
+                matched = await _expect_matches(
+                    session, target_value, ocr=frame_fresh, visual=frame_fresh
+                )
         if matched:
             return True, None, None
-        seen = seq
+        if not is_text:
+            seen = seq
         remaining = deadline - session.clock.now()
         if remaining <= 0:
             return False, None, last_detail
@@ -1548,6 +1636,7 @@ class WireSink(Executor):
         failures: list[tuple[str, ActionFailure]] = []
         resolved_any = False
         clicks_tried = 0
+        clicked_points: list[tuple[int, int]] = []
         ui_reader = await _ui_snapshot_reader(s)
 
         for strategy in strategies:
@@ -1579,6 +1668,16 @@ class WireSink(Executor):
             if native_result is not None:
                 return native_result
             x, y = lookup.point
+            if _is_duplicate_click_point((x, y), clicked_points):
+                attempts.append(
+                    {
+                        "strategy": strategy,
+                        "status": "skipped_duplicate_point",
+                        "point": [x, y],
+                        "detail": "same target point already clicked",
+                    }
+                )
+                continue
             click_cmd = Command(
                 "click",
                 {"x": x, "y": y, "button": "left", "count": 1},
@@ -1638,6 +1737,7 @@ class WireSink(Executor):
                 return self._failure_result(cmd, failure, attempts)
 
             clicks_tried += 1
+            clicked_points.append((x, y))
             verified = True
             method: str | None = None
             detail = ""
