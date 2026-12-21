@@ -64,6 +64,10 @@ FREEFALL_ENVS = {
     "FREEFALL_KEEP_AWAKE": "keep_awake",
     "FREEFALL_VERIFIER_URL": "verifier_url",
     "FREEFALL_MICROPLANNER_URL": "microplanner_url",
+    "FREEFALL_TTS": "voice_tts",
+    "FREEFALL_TTS_VOICE": "voice_tts_voice",
+    "FREEFALL_TTS_CMD": "voice_tts_cmd",
+    "FREEFALL_VOICE_LANG": "voice_lang",
 }
 
 # Security-sensitive keys a project-local ./freefall.toml must never control:
@@ -101,6 +105,10 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "voice_cli_command",
         "voice_hotkey",
         "on_voice_complete",
+        "voice_tts",
+        "voice_lang",
+        "voice_tts_voice",
+        "voice_tts_cmd",
     }
 )
 
@@ -225,6 +233,10 @@ class Config:
     # voice / Skyfall Live Voice
     voice_mode: str = "off"  # "ptt" | "hands_free" | "dictate_to_chat" | "off"
     voice_stt: str = "local:cohere-nano"
+    voice_tts: str = "off"  # "off" | "local:<backend>[:<arg>]" | registered plugin name
+    voice_lang: str = "de"
+    voice_tts_voice: str = ""
+    voice_tts_cmd: str = ""
     voice_backend: str = "claude-haiku"  # "claude-haiku" | "agy-hydrogen" | "pi-fast" | "fastlane-only"
     voice_cli_command: str = ""  # optional custom warm stream-CLI command template
     voice_hotkey: str = "ctrl+shift+space"
@@ -283,6 +295,15 @@ _VOICE_SECTION_ALIASES: dict[str, str] = {
     "on_complete": "on_voice_complete",
     "hook": "on_voice_complete",
     "on_voice_complete": "on_voice_complete",
+    "tts": "voice_tts",
+    "voice_tts": "voice_tts",
+    "lang": "voice_lang",
+    "language": "voice_lang",
+    "voice_lang": "voice_lang",
+    "tts_voice": "voice_tts_voice",
+    "voice_tts_voice": "voice_tts_voice",
+    "tts_cmd": "voice_tts_cmd",
+    "voice_tts_cmd": "voice_tts_cmd",
 }
 
 
