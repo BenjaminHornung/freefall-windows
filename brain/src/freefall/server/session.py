@@ -805,6 +805,8 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_elements: list[dict] = []  # cached elements from the last ax.result
         self.ax_frame = None  # [w, h] of the frame those rects belong to
+        self._last_ax_state_id: str | None = None
+        self._last_ax_root_hwnd = None
         self._last_ui_snapshot: list[dict] | None = None
         self._last_observed_jpeg: bytes | None = None
         self._last_ocr_lines: list[dict] | None = None
@@ -1911,6 +1913,12 @@ class Session:
         reply = await self.request(key, "ax.query", 2.0, query_id=key, fresh=bool(fresh))
         if not reply:
             return None
+        state_id = reply.get("state_id")
+        self._last_ax_state_id = (
+            state_id.strip() if isinstance(state_id, str) and state_id.strip() else None
+        )
+        root_hwnd = reply.get("root_hwnd")
+        self._last_ax_root_hwnd = root_hwnd if root_hwnd not in (None, "") else None
         wins = reply.get("windows")
         self.ax_windows = [r for r in wins if isinstance(r, list)] if isinstance(wins, list) else []
         self.ax_frame = reply.get("frame")
@@ -1933,9 +1941,27 @@ class Session:
                     result = task.result()
                 except Exception:
                     result = None
+                if isinstance(result, dict):
+                    self._record_ax_query_result(result)
+                    result = result.get("elements")
                 if isinstance(result, list) and result:
                     return [e for e in result if isinstance(e, dict)]
         return []
+
+    def _record_ax_query_result(self, result):
+        """Remember state-binding metadata and preserve it on dict results."""
+        if isinstance(result, dict):
+            state_id = result.get("state_id")
+            if isinstance(state_id, str) and state_id.strip():
+                self._last_ax_state_id = state_id.strip()
+            elif "state_id" in result:
+                self._last_ax_state_id = None
+            root_hwnd = result.get("root_hwnd")
+            if "root_hwnd" in result:
+                self._last_ax_root_hwnd = (
+                    root_hwnd if root_hwnd not in (None, "") else None
+                )
+        return result
 
     async def ax_query(self, fresh: bool = False):
         """Actionable elements of the session's target app (only that app when
@@ -1946,19 +1972,38 @@ class Session:
             entry = self._prefetch.get("ax")
             if entry is not None:
                 self._drop_prefetch("ax", entry[1])
-            return await self._ax_query_live(True)
-        seq = self.ring.seq
-        return await self._prefetch_or("ax", seq, lambda: self._ax_query_live(False))
+            result = await self._ax_query_live(True)
+        else:
+            seq = self.ring.seq
+            result = await self._prefetch_or("ax", seq, lambda: self._ax_query_live(False))
+        return self._record_ax_query_result(result)
 
-    async def ax_act(self, id: str, action: str = "invoke", value: str | None = None):
+    async def ax_act(
+        self,
+        element_id: str,
+        action: str = "click",
+        value: str | None = None,
+        *,
+        state_id: str | None = None,
+    ):
         if "ax.act" not in self.capabilities:
             raise ValueError("connected client does not support ax.act")
         key = "axact_" + uuid.uuid4().hex
-        payload = {"req_id": key, "id": id, "action": action}
+        payload = {"req_id": key, "id": element_id, "action": action}
         if value is not None:
             payload["value"] = value
+        if isinstance(state_id, str) and state_id.strip():
+            payload["state_id"] = state_id.strip()
         reply = await self.request(key, "ax.act", 5.0, **payload)
-        return reply or {"ok": False, "error": "ax.act timed out"}
+        if not reply:
+            return {"ok": False, "error": "ax.act timed out"}
+        if not isinstance(reply, dict):
+            return {"ok": False, "error": "ax.act invalid reply"}
+        result = dict(reply)
+        for field in ("readback", "stale_state"):
+            if field in reply:
+                result[field] = reply[field]
+        return result
 
     async def _ocr_query_live(self, query: str | None = None, rect=None):
         key = "ocr_" + uuid.uuid4().hex
@@ -3934,6 +3979,10 @@ class Session:
                         frame=self.ax_frame,
                         timings=timings,
                     )
+                    if self._last_ax_state_id:
+                        out["state_id"] = self._last_ax_state_id
+                    if self._last_ax_root_hwnd is not None:
+                        out["root_hwnd"] = self._last_ax_root_hwnd
                     if query:
                         out["total_elements"] = total_elements
                         out["matched_count"] = matched_count
@@ -3945,6 +3994,7 @@ class Session:
                         raise ValueError("ui act requires id")
                     action = str(args.get("action") or "invoke")
                     val = args.get("value")
+                    state_id = args.get("state_id")
                     t_act = self.clock.now()
                     if self.mode == "dry-run":
                         res = {
@@ -3954,8 +4004,15 @@ class Session:
                             "action": action,
                             "value": val,
                         }
+                        if isinstance(state_id, str) and state_id.strip():
+                            res["state_id"] = state_id.strip()
                     else:
-                        res = await self.ax_act(el_id, action, val)
+                        if isinstance(state_id, str) and state_id.strip():
+                            res = await self.ax_act(
+                                el_id, action, val, state_id=state_id.strip()
+                            )
+                        else:
+                            res = await self.ax_act(el_id, action, val)
                     timings = {"act_ms": self._elapsed_ms(t_act)}
                     if args.get("return_frame"):
                         wait_ms = int(args.get("wait_change_ms") if args.get("wait_change_ms") is not None else 600)
