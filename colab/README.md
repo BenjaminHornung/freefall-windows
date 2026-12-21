@@ -9,6 +9,14 @@ Run both small, portable Freefall models sequentially in one Google Colab **L4**
 - **Stage 2 (`RUN_STAGE_2_GROUNDER_V2 = True`):** `Hcompany/Holo-3.1-0.8B` (or `eschatialabs/Deixis-0.8B`) -> `grounder-Q8_0-a<alpha>.gguf` (~1.45 GB) + portable `grounder-Q4_K_M-a<alpha>.gguf` (~0.60 GB) + `mmproj-F16.gguf`
 - **Shared `llama.cpp`:** Compiled once and reused across both stages. Set `AUTO_DISCONNECT_AT_END = True` for unattended overnight runs.
 
+### Standalone Crash-Proof Grounder v2 Resume Notebook
+
+When Micro-Planner v5 is already finished on Drive (or if Grounder v2 was interrupted by a Colab disconnect), run the dedicated resume notebook instead:
+
+- **Notebook:** `colab/freefall_grounder_v2_resume.ipynb`
+- **Colab Direct Link:** https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v2_resume.ipynb
+- **Anti-abort fixes:** `dataloader_num_workers=0` (prevents `/dev/shm` SIGBUS crashes on Colab VMs), `TOTAL_SAMPLES=4800` (~300 SFT steps), Drive checkpoints every `50` SFT steps and every `25` GRPO steps, full automatic resume across SFT -> GRPO -> WiSE-FT -> Dual GGUF (`Q8_0` + portable `Q4_K_M`).
+
 ---
 
 # Freefall Universal Grounder — Colab Training & Deployment
