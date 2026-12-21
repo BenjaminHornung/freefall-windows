@@ -17,6 +17,9 @@ MAX_GOAL_CHARS = 80
 DEFAULT_SCROLL_PX = 400
 MIN_SCROLL_PX = 100
 MAX_SCROLL_PX = 2000
+MIN_MATCH_SCORE = 50.0
+MIN_TOP1_MARGIN = 10.0
+INTERACTIVE_ROLE_BONUS = 12.0
 
 _CONNECTORS = (" and ", " then ", " und ", " dann ", "->", ",", ";")
 _DESTRUCTIVE_RE = re.compile(
@@ -31,11 +34,77 @@ _SCROLL_RE = re.compile(
     r"(?:\s+(\d+))?(?:\s*(?:px|pixels?))?",
     re.IGNORECASE,
 )
+_ACTION_VERBS = (
+    "wähle",
+    "waehle",
+    "auswählen",
+    "auswaehlen",
+    "klicke",
+    "klick",
+    "drücke",
+    "druecke",
+    "öffne",
+    "oeffne",
+    "aktiviere",
+    "select",
+    "choose",
+    "pick",
+    "click",
+    "press",
+    "open",
+    "toggle",
+    "activate",
+)
+_ACTION_VERB_ALT = "|".join(
+    sorted((re.escape(verb) for verb in _ACTION_VERBS), key=len, reverse=True)
+)
 _CLICK_RE = re.compile(
-    r"^(?:click|klick|klicke|open|oeffne|öffne|select|waehle|wähle)"
-    r"\s+(?:on\s+|auf\s+)?[\"']?(.+?)[\"']?$",
+    rf"^(?:{_ACTION_VERB_ALT})\s+(?:on\s+|auf\s+)?(.+)$",
     re.IGNORECASE,
 )
+_FILLER_WORDS = frozenset({
+    "das",
+    "die",
+    "der",
+    "den",
+    "dem",
+    "ein",
+    "eine",
+    "auf",
+    "im",
+    "in",
+    "the",
+    "a",
+    "an",
+    "on",
+    "to",
+    "werkzeug",
+    "tool",
+    "button",
+    "schaltfläche",
+    "schaltflaeche",
+    "knopf",
+    "symbol",
+    "icon",
+    "paint",
+    "excel",
+    "firefox",
+    "chrome",
+    "word",
+    "windows",
+    "einstellungen",
+})
+_PAREN_RE = re.compile(r"\(([^()]*)\)")
+_HYPHEN_COMPOUND_RE = re.compile(r"[^\s()]+(?:-[^\s()]+)+")
+_INTERACTIVE_ROLES = frozenset({
+    "button",
+    "menuitem",
+    "tabitem",
+    "listitem",
+    "checkbox",
+    "radiobutton",
+    "combobox",
+})
 
 _SHORTCUTS: dict[str, str] = {
     "press enter": "press enter",
@@ -75,18 +144,82 @@ def _normalize_goal(goal: str) -> str | None:
     return low
 
 
+def _word_tokens(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", str(text or "").lower(), flags=re.UNICODE)
+
+
+def _normalize_phrase(text: str) -> str:
+    return " ".join(_word_tokens(text))
+
+
+def _strip_fillers(tokens: list[str]) -> list[str]:
+    return [token for token in tokens if token not in _FILLER_WORDS]
+
+
+def _strip_outer_quotes(text: str) -> str:
+    cleaned = str(text or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _click_target(low: str) -> str | None:
+    match = _CLICK_RE.fullmatch(low)
+    if match is None:
+        return None
+    label = _strip_outer_quotes(match.group(1))
+    return label or None
+
+
+def _add_phrase_candidate(candidates: list[str], seen: set[str], phrase: str) -> None:
+    normalized = _normalize_phrase(phrase)
+    if not normalized or normalized in seen:
+        return
+    if any(token in _NEVER_DISAMBIGUATE_TITLES for token in normalized.split()):
+        return
+    seen.add(normalized)
+    candidates.append(normalized)
+
+
+def _add_compound_parts(candidates: list[str], seen: set[str], text: str) -> None:
+    for match in _HYPHEN_COMPOUND_RE.finditer(text):
+        for part in match.group(0).split("-"):
+            part_tokens = _strip_fillers(_word_tokens(part))
+            if part_tokens:
+                _add_phrase_candidate(candidates, seen, " ".join(part_tokens))
+
+
+def _target_candidates(label: str) -> list[str]:
+    base = _strip_outer_quotes(label)
+    if not base:
+        return []
+    hints = [m.group(1).strip() for m in _PAREN_RE.finditer(base) if m.group(1).strip()]
+    main_text = _PAREN_RE.sub(" ", base)
+    candidates: list[str] = []
+    seen: set[str] = set()
+    _add_phrase_candidate(candidates, seen, main_text)
+    stripped_main = _strip_fillers(_word_tokens(main_text))
+    if stripped_main:
+        _add_phrase_candidate(candidates, seen, " ".join(stripped_main))
+    _add_compound_parts(candidates, seen, main_text)
+    for hint in hints:
+        _add_phrase_candidate(candidates, seen, hint)
+        hint_tokens = _word_tokens(hint)
+        stripped_hint = _strip_fillers(hint_tokens)
+        if stripped_hint:
+            _add_phrase_candidate(candidates, seen, " ".join(stripped_hint))
+        for token in stripped_hint:
+            _add_phrase_candidate(candidates, seen, token)
+        _add_compound_parts(candidates, seen, hint)
+    return candidates
+
+
 def click_goal_label(goal: str) -> str | None:
     """Return the click target label when the goal is a safe single click."""
     low = _normalize_goal(goal)
     if low is None:
         return None
-    match = _CLICK_RE.fullmatch(low)
-    if match is None:
-        return None
-    label = match.group(1).strip()
-    if not label:
-        return None
-    return label
+    return _click_target(low)
 
 
 def _scroll_match(low: str) -> FastRouteMatch | None:
@@ -114,17 +247,9 @@ def _shortcut_match(low: str) -> FastRouteMatch | None:
     return FastRouteMatch(lines=[line], reason="shortcut", confidence=1.0)
 
 
-def _click_match(low: str, elements: list[dict] | None) -> FastRouteMatch | None:
-    if not elements:
-        return None
-    match = _CLICK_RE.fullmatch(low)
-    if match is None:
-        return None
-    label = match.group(1).strip()
-    if not label or label in _NEVER_DISAMBIGUATE_TITLES:
-        return None
-    matches: list[dict] = []
-    for el in elements:
+def _eligible_elements(elements: list[dict] | None) -> list[dict]:
+    eligible: list[dict] = []
+    for el in elements or []:
         if not isinstance(el, dict):
             continue
         if el.get("enabled") is False:
@@ -133,27 +258,137 @@ def _click_match(low: str, elements: list[dict] | None) -> FastRouteMatch | None
             continue
         if el.get("is_password") is True:
             continue
-        title = str(el.get("title") or "").strip()
-        title_low = title.lower()
+        title_low = str(el.get("title") or "").strip().lower()
         if title_low in _NEVER_DISAMBIGUATE_TITLES:
             continue
-        el_id = str(el.get("id") or "").strip()
-        id_low = el_id.lower().removeprefix("#")
-        if title_low == label or id_low == label:
-            matches.append(el)
-    if len(matches) != 1:
-        return None
-    el = matches[0]
+        eligible.append(el)
+    return eligible
+
+
+def _click_line_for_element(el: dict) -> str | None:
     el_id = str(el.get("id") or "").strip()
     if el_id:
-        line = f"click ui#{el_id.removeprefix('#')}"
-    else:
-        title = str(el.get("title") or "").strip()
-        if not title:
+        return f"click ui#{el_id.removeprefix('#')}"
+    title = str(el.get("title") or "").strip()
+    if not title:
+        return None
+    escaped = title.replace("\\", "\\\\").replace('"', '\\"')
+    return f'click ui:"{escaped}"'
+
+
+def _contains_tokens(haystack: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    width = len(needle)
+    return any(
+        haystack[index : index + width] == needle
+        for index in range(len(haystack) - width + 1)
+    )
+
+
+def _field_score(
+    candidate: str,
+    field_text: str,
+    *,
+    exact_score: float,
+    whole_word_score: float,
+    substring_score: float,
+) -> float:
+    if not candidate or not field_text:
+        return 0.0
+    if field_text == candidate:
+        return exact_score
+    if _contains_tokens(field_text.split(), candidate.split()):
+        return whole_word_score
+    if len(candidate) >= 4 and candidate in field_text:
+        return substring_score
+    return 0.0
+
+
+def _element_score(el: dict, candidates: list[str]) -> float:
+    title = _normalize_phrase(str(el.get("title") or ""))
+    description = _normalize_phrase(str(el.get("description") or ""))
+    automation_id = _normalize_phrase(str(el.get("automation_id") or ""))
+    best = 0.0
+    for candidate in candidates:
+        best = max(
+            best,
+            _field_score(
+                candidate,
+                title,
+                exact_score=100.0,
+                whole_word_score=72.0,
+                substring_score=45.0,
+            ),
+            _field_score(
+                candidate,
+                description,
+                exact_score=85.0,
+                whole_word_score=60.0,
+                substring_score=35.0,
+            ),
+            _field_score(
+                candidate,
+                automation_id,
+                exact_score=105.0,
+                whole_word_score=68.0,
+                substring_score=38.0,
+            ),
+        )
+    if best <= 0.0:
+        return 0.0
+    role = str(el.get("role") or "").strip().lower()
+    if role in _INTERACTIVE_ROLES:
+        best += INTERACTIVE_ROLE_BONUS
+    return best
+
+
+def _click_match(low: str, elements: list[dict] | None) -> FastRouteMatch | None:
+    if not elements:
+        return None
+    label = _click_target(low)
+    if label is None or label in _NEVER_DISAMBIGUATE_TITLES:
+        return None
+    eligible = _eligible_elements(elements)
+    if not eligible:
+        return None
+
+    exact_matches = [
+        el
+        for el in eligible
+        if str(el.get("title") or "").strip().lower() == label
+        or str(el.get("id") or "").strip().lower().removeprefix("#") == label
+    ]
+    if len(exact_matches) > 1:
+        return None
+    if len(exact_matches) == 1:
+        line = _click_line_for_element(exact_matches[0])
+        if line is None:
             return None
-        escaped = title.replace("\\", "\\\\").replace('"', '\\"')
-        line = f'click ui:"{escaped}"'
-    return FastRouteMatch(lines=[line], reason="unique_uia_click", confidence=1.0)
+        return FastRouteMatch(
+            lines=[line], reason="unique_uia_click", confidence=1.0
+        )
+
+    candidates = _target_candidates(label)
+    if not candidates:
+        return None
+    scored: list[tuple[float, dict]] = []
+    for el in eligible:
+        score = _element_score(el, candidates)
+        if score >= MIN_MATCH_SCORE:
+            scored.append((score, el))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_el = scored[0]
+    if len(scored) > 1 and (best_score - scored[1][0]) <= MIN_TOP1_MARGIN:
+        return None
+    line = _click_line_for_element(best_el)
+    if line is None:
+        return None
+    return FastRouteMatch(
+        lines=[line], reason="unique_uia_match", confidence=0.95
+    )
 
 
 def try_fast_route(

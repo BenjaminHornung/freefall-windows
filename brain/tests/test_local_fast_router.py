@@ -12,7 +12,11 @@ from freefall.server.dispatch import (
     WireSink,
     smart_uia_action_for_element,
 )
-from freefall.server.local_fast_router import FastRouteMatch, try_fast_route
+from freefall.server.local_fast_router import (
+    FastRouteMatch,
+    click_goal_label,
+    try_fast_route,
+)
 
 
 class _FakeClock:
@@ -307,3 +311,180 @@ def test_fast_route_click_fails_closed_on_ambiguity_and_unsafe_elements():
         ],
     )
     assert match is not None and match.lines == ["click ui#e2"]
+
+
+def test_fast_route_german_natural_language_click_uses_phrase_hint_and_compound_parts():
+    goal = "Wähle das Auswahl-Werkzeug (Rechteckauswahl) in Paint"
+    assert click_goal_label(goal) is not None
+
+    paint_tree = [
+        {
+            "id": "e10",
+            "title": "Auswahl",
+            "description": "Rechteckauswahl",
+            "role": "Button",
+        },
+        {"id": "e11", "title": "Radiergummi", "role": "Button"},
+        {"id": "e12", "title": "Auswahl umkehren", "role": "Button"},
+    ]
+    main_match = try_fast_route(goal, paint_tree)
+    assert main_match is not None
+    assert main_match.lines == ["click ui#e10"]
+    assert main_match.confidence >= 0.9
+
+    # The parenthetical hint resolves when it is the only matching label in the tree.
+    hint_match = try_fast_route(
+        goal,
+        [
+            {"id": "e20", "title": "Radiergummi", "role": "Button"},
+            {"id": "e21", "title": "Rechteckauswahl", "role": "MenuItem"},
+        ],
+    )
+    assert hint_match is not None
+    assert hint_match.lines == ["click ui#e21"]
+
+    # Hyphenated German compounds keep their non-filler parts as candidates.
+    compound_match = try_fast_route(
+        "Klicke auf das Auswahl-Werkzeug in Paint",
+        [{"id": "e30", "title": "Auswahl", "role": "Button"}],
+    )
+    assert compound_match is not None
+    assert compound_match.lines == ["click ui#e30"]
+
+    # English natural-language phrasing strips the verb and filler words too.
+    english_match = try_fast_route(
+        "Select the Rectangle select tool in Paint",
+        [
+            {
+                "id": "e40",
+                "title": "Rectangle select",
+                "automation_id": "RectSelect",
+                "role": "Button",
+            },
+            {"id": "e41", "title": "Pencil", "role": "Button"},
+        ],
+    )
+    assert english_match is not None
+    assert english_match.lines == ["click ui#e40"]
+
+
+def test_fast_route_natural_language_matches_description_and_automation_id():
+    goal = "Wähle das Auswahl-Werkzeug (Rechteckauswahl) in Paint"
+    desc_match = try_fast_route(
+        goal,
+        [
+            {
+                "id": "e50",
+                "title": "Werkzeug",
+                "description": "Rechteckauswahl",
+                "role": "Button",
+            }
+        ],
+    )
+    assert desc_match is not None
+    assert desc_match.lines == ["click ui#e50"]
+
+    id_match = try_fast_route(
+        goal,
+        [
+            {
+                "id": "e51",
+                "title": "Unnamed tool",
+                "automation_id": "Auswahl",
+                "role": "Button",
+            }
+        ],
+    )
+    assert id_match is not None
+    assert id_match.lines == ["click ui#e51"]
+
+
+def test_fast_route_natural_language_destructive_and_ambiguous_ties_fail_closed():
+    goal = "Wähle das Auswahl-Werkzeug (Rechteckauswahl) in Paint"
+    assert click_goal_label("Wähle Löschen in Paint") is None
+    assert (
+        try_fast_route(
+            "Wähle Löschen in Paint",
+            [
+                {"id": "a1", "title": "Auswahl", "role": "Button"},
+                {"id": "d1", "title": "Löschen", "role": "Button"},
+            ],
+        )
+        is None
+    )
+    assert (
+        try_fast_route(
+            "Select Delete tool in Paint",
+            [
+                {"id": "d1", "title": "Delete", "role": "Button"},
+                {"id": "a1", "title": "Auswahl", "role": "Button"},
+            ],
+        )
+        is None
+    )
+
+    # Ambiguous ties still fail closed to the planner/cloud.
+    assert (
+        try_fast_route(
+            goal,
+            [
+                {"id": "a1", "title": "Auswahl", "role": "Button"},
+                {"id": "a2", "title": "Auswahl", "role": "Button"},
+            ],
+        )
+        is None
+    )
+    assert (
+        try_fast_route(
+            goal,
+            [
+                {"id": "a1", "title": "Auswahl", "role": "Button"},
+                {"id": "a2", "title": "Rechteckauswahl", "role": "Button"},
+            ],
+        )
+        is None
+    )
+
+    # Password, occluded and disabled guards stay in force for natural phrasing.
+    assert (
+        try_fast_route(
+            goal,
+            [
+                {
+                    "id": "p1",
+                    "title": "Auswahl",
+                    "role": "Button",
+                    "is_password": True,
+                }
+            ],
+        )
+        is None
+    )
+    assert (
+        try_fast_route(
+            goal,
+            [
+                {
+                    "id": "o1",
+                    "title": "Auswahl",
+                    "role": "Button",
+                    "occluded": True,
+                }
+            ],
+        )
+        is None
+    )
+    assert (
+        try_fast_route(
+            goal,
+            [
+                {
+                    "id": "x1",
+                    "title": "Auswahl",
+                    "role": "Button",
+                    "enabled": False,
+                }
+            ],
+        )
+        is None
+    )

@@ -195,9 +195,9 @@ if (-not (Test-HttpHealth "http://127.0.0.1:$MicroPlannerPort/health")) {
     $mpArgs = @("-m", $MpModel) + $extraDeviceArgs + @(
         "--parallel", "1",
         "-fa", "on",
-        "--cache-reuse", "128",
         "--ctx-size", "2048",
         "--jinja",
+        "--no-reasoning-preserve",
         "--host", "127.0.0.1",
         "--port", "$MicroPlannerPort",
         "--no-webui"
@@ -254,6 +254,7 @@ if (-not $MicroPlannerOnly) {
                 "-fa", "on",
                 "--ctx-size", "4096",
                 "--jinja",
+                "--image-min-tokens", "1024",
                 "--host", "127.0.0.1",
                 "--port", "$DexterPort",
                 "--no-webui"
