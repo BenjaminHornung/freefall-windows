@@ -315,7 +315,7 @@ def test_mcp_act_forwards_verify_inline_and_keeps_exactly_14_tools():
         bridge = LocalBridge(sess)
         server = build(bridge)
         try:
-            assert len(server._tool_manager._tools) == 15
+            assert len(server._tool_manager._tools) == 16
             act = server._tool_manager._tools["freefall_act"].fn
 
             payload = await act(lines=["wait 10"], verify_inline=True, wait_change_ms=0)
@@ -395,7 +395,7 @@ def test_async_background_act_with_non_interrupting_live_steer_and_hard_stop():
         server = build(bridge)
         act = server._tool_manager._tools["freefall_act"].fn
         try:
-            assert len(server._tool_manager._tools) == 15
+            assert len(server._tool_manager._tools) == 16
             started = await act(
                 lines=["wait 10", "wait 10"],
                 background=True,
@@ -641,7 +641,7 @@ def test_levers_1_2_3_diff_crop_self_healing_click_and_one_turn_act():
         ws.send = _send_with_popup  # type: ignore[assignment]
 
         server = build(_LocalBridge(sess))
-        assert len(server._tool_manager._tools) == 15
+        assert len(server._tool_manager._tools) == 16
         obs_fn = server._tool_manager._tools["freefall_observe"].fn
         act_fn = server._tool_manager._tools["freefall_act"].fn
         try:

@@ -528,7 +528,7 @@ def test_mcp_act_and_point_preserve_trace_ms_in_return_frame_payloads():
         point_result = await point(instruction="Click OK", return_frame=True)
         return act_result, point_result
 
-    assert len(mcp._tool_manager._tools) == 15
+    assert len(mcp._tool_manager._tools) == 16
     act_result, point_result = asyncio.run(run())
     for result in (act_result, point_result):
         payload = json.loads(result[0].text)

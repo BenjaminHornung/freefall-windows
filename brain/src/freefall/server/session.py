@@ -45,6 +45,12 @@ from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 from .lease import ActionLease, BusyVoiceError, LeaseBusyError
 from .ledger import ActivityLedger
+from .program import (
+    ACT_FAILURE_SNAPSHOT_ELEMENTS,
+    collect_state_snapshot,
+    extract_act_failure_context,
+    run_program,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4109,6 +4115,14 @@ class Session:
                 return await self.say_and_speak(
                     str(args.get("text") or ""), speak=bool(args.get("speak", True))
                 )
+            case "run_program":
+                raw_max_steps = args.get("max_steps")
+                return await run_program(
+                    self,
+                    args.get("steps"),
+                    return_final=args.get("return_final", "text"),
+                    max_steps=32 if raw_max_steps is None else raw_max_steps,
+                )
             case "run_task":
                 return await self.start(**args)
             case "act":
@@ -4339,6 +4353,21 @@ class Session:
                 post_process_name = str(
                     getattr(self._epoch_tracker, "foreground_exe", "") or ""
                 ).strip()
+
+                async def _failure_context() -> dict | None:
+                    context = extract_act_failure_context(lines, results)
+                    if context is None:
+                        return None
+                    try:
+                        context.update(
+                            await collect_state_snapshot(
+                                self, max_elements=ACT_FAILURE_SNAPSHOT_ELEMENTS
+                            )
+                        )
+                    except Exception:
+                        logger.debug("act failure snapshot failed", exc_info=True)
+                    return context
+
                 if not return_frame and not verify_inline:
                     self._maybe_record_echopath_batch(
                         lines=lines,
@@ -4352,7 +4381,11 @@ class Session:
                     )
                     if steering:
                         timings["total_ms"] = self._elapsed_ms(t_total)
-                        return dict(results=results, steering=steering, timings=timings)
+                        out = dict(results=results, steering=steering, timings=timings)
+                        failure_context = await _failure_context()
+                        if failure_context is not None:
+                            out["failure_context"] = failure_context
+                        return out
                     return results
                 if _batch_ends_with_settle(lines):
                     # The batch's own trailing wait_settle already paid the settle
@@ -4442,6 +4475,9 @@ class Session:
                 )
                 timings["total_ms"] = self._elapsed_ms(t_total)
                 out["timings"] = timings
+                failure_context = await _failure_context()
+                if failure_context is not None:
+                    out["failure_context"] = failure_context
                 return out
             case "ui":
                 t_total = self.clock.now()

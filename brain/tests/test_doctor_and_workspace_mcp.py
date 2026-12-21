@@ -59,7 +59,7 @@ def test_freefall_workspace_tool_registers_and_passes_subop():
         mcp = build(bridge)
         tools = mcp._tool_manager._tools
         assert "freefall_workspace" in tools
-        assert len(tools) == 15
+        assert len(tools) == 16
 
         fn = tools["freefall_workspace"].fn
         result = await fn(op="pip_open", mode="pip", target="notepad.exe", width=800, height=500)

@@ -326,6 +326,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         Keep wait_settle quiet_ms small (100-250 ms). Ending a batch with wait_settle already settles, so Brain skips its redundant post-act settle. Avoid follow-up freefall_observe calls: pass return_frame="image" (exact 1:1 frame pixels, 1366px on the 1366x854 client) or return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
         Pass `say="..."` to show and (when TTS is configured) speak a short pre-batch status line in the top HUD. Without `say`, Freefall still narrates a concise HUD-only action summary.
         By default compact=True summarizes consecutive plain `(ok)` lines into `ok (N steps)` while keeping errors, strategies and steering intact.
+        When a step fails and a dict is returned, failure_context carries failed_step_index, remaining_lines, active_window and top UIA elements so no extra observe is needed.
         If the response contains a 'steering' list (spoken live by the user while you acted), apply it immediately as high-priority user guidance."""
         t0 = time.perf_counter()
         act_kwargs = dict(
@@ -362,6 +363,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             payload["verify"] = res["verify"]
         if "steering" in res:
             payload["steering"] = res["steering"]
+        if "failure_context" in res:
+            payload["failure_context"] = res["failure_context"]
         if "trace_ms" in res:
             payload["trace_ms"] = res["trace_ms"]
         timings = res.get("timings")
@@ -373,6 +376,33 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         if jpeg:
             content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return content
+
+    @m.tool()
+    async def freefall_run(
+        steps: list[dict],
+        return_final: Literal["text", "image", "none"] = "text",
+        max_steps: int = 32,
+    ):
+        """Run a multi-lane program in ONE cloud round-trip.
+
+        Batch mixed lanes instead of paying a model round-trip per lane: `window` (list/launch/focus), `ui` (tree/act/office/macro/plan), `act` (keyboard/mouse/stroke/point DSL lines), `browser` (CDP DOM), `point` (pointer lane), `say` (HUD/TTS), `observe` (screen/OCR/UIA), `clipboard` (read/write), and `read`.
+        Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry"}. Steps run sequentially via their lane args.
+        `on_fail="retry"` retries once after 120 ms, `"skip"` continues past a failure, and `"stop"` (default) halts immediately and returns failed_step_index, failed_step, remaining_steps, results, state and timings for diagnosis without a follow-up observe.
+        On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Unknown/disallowed ops or programs over max_steps are rejected before any step executes."""
+        res = await bridge.call(
+            "run_program",
+            steps=steps,
+            return_final=return_final,
+            max_steps=max_steps,
+        )
+        if isinstance(res, dict):
+            final_state = res.get("final_state")
+            if isinstance(final_state, dict) and final_state.get("jpeg"):
+                jpeg = final_state.pop("jpeg")
+                content = [TextContent(type="text", text=_tool_json(res))]
+                content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+                return content
+        return res
 
     @m.tool()
     async def freefall_say(text: str, speak: bool = True) -> dict:

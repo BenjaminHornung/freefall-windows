@@ -1,0 +1,461 @@
+"""Cross-lane program runner and shared act-failure diagnostics."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import TYPE_CHECKING, Any
+
+from ..capture.annotate import format_ui_tree_compact
+
+if TYPE_CHECKING:
+    from .session import Session
+
+ALLOWED_PROGRAM_OPS: frozenset[str] = frozenset(
+    {
+        "window",
+        "ui",
+        "act",
+        "browser",
+        "point",
+        "say",
+        "observe",
+        "clipboard",
+        "read",
+    }
+)
+
+FAILED_STEP_STATUSES: frozenset[str] = frozenset(
+    {"failed", "error", "denied", "not_found", "occluded", "ambiguous", "timeout"}
+)
+
+ON_FAIL_MODES: frozenset[str] = frozenset({"stop", "skip", "retry"})
+
+RETRY_DELAY_S = 0.12
+FAILURE_SNAPSHOT_ELEMENTS = 25
+ACT_FAILURE_SNAPSHOT_ELEMENTS = 20
+
+_ACT_FAILURE_LINE_RE = re.compile(
+    r"\((?:failed|error|denied|not[_ ]found|occluded|ambiguous|time(?:d)?[_ ]?out|skipped|stale_(?:state|target))\b",
+    re.IGNORECASE,
+)
+
+
+def _dict_error_message(value: dict, default: str = "step failed") -> str:
+    """Return the clearest short error string from a result dict."""
+    for key in ("error", "aborted", "reason", "detail", "message"):
+        item = value.get(key)
+        if isinstance(item, str) and item.strip():
+            return item.strip()
+    status = value.get("status")
+    if isinstance(status, str) and status.strip():
+        return status.strip()
+    return default
+
+
+def _act_item_error(item: Any) -> str | None:
+    """Return a failure description when one `act` result item failed."""
+    if isinstance(item, dict):
+        if item.get("ok") is False:
+            return _dict_error_message(item)
+        status = str(item.get("status") or item.get("reason_code") or "").strip().lower()
+        raw_error = item.get("error")
+        has_error = raw_error is not None and str(raw_error).strip() != ""
+        if status not in FAILED_STEP_STATUSES and not has_error:
+            return None
+        parts: list[str] = []
+        if status in FAILED_STEP_STATUSES:
+            parts.append(status)
+        if has_error:
+            error_text = str(raw_error).strip()
+            if error_text and error_text.lower() != status:
+                parts.append(error_text)
+        detail = str(item.get("detail") or item.get("message") or "").strip()
+        if detail and detail.lower() not in {part.lower() for part in parts}:
+            parts.append(detail)
+        return ": ".join(parts) or status or "step failed"
+    if isinstance(item, (str, bytes)):
+        text = item.decode() if isinstance(item, bytes) else item
+        stripped = text.strip()
+        if not stripped:
+            return None
+        if stripped.lower() in FAILED_STEP_STATUSES:
+            return stripped
+        if _ACT_FAILURE_LINE_RE.search(stripped):
+            return stripped
+    return None
+
+
+def _step_failure(op: str, result: Any) -> str | None:
+    """Classify a lane result as success (None) or a short failure message."""
+    if isinstance(result, dict):
+        if result.get("ok") is False:
+            return _dict_error_message(result)
+        if op == "act":
+            nested = result.get("results")
+            if isinstance(nested, (list, tuple)):
+                for item in nested:
+                    error = _act_item_error(item)
+                    if error is not None:
+                        return error
+            error = _act_item_error(result)
+            if error is not None:
+                return error
+            top_error = result.get("error")
+            if top_error:
+                return _dict_error_message(result)
+            return None
+        top_error = result.get("error")
+        if top_error:
+            return str(top_error).strip() or "step failed"
+        status = str(result.get("status") or "").strip().lower()
+        if status in FAILED_STEP_STATUSES:
+            return _dict_error_message(result, default=status)
+        return None
+    if isinstance(result, (list, tuple)):
+        for item in result:
+            if op == "act" or isinstance(item, dict):
+                error = _act_item_error(item)
+                if error is not None:
+                    return error
+    return None
+
+
+def extract_act_failure_context(lines, results) -> dict | None:
+    """Locate the first failed `act` step and the unexecuted lines after it.
+
+    Pure helper shared by `act` response shaping and `run_program`.
+    """
+    if isinstance(results, dict):
+        nested = results.get("results")
+        results = nested if isinstance(nested, (list, tuple)) else []
+    if not isinstance(results, (list, tuple)):
+        return None
+    line_list = [str(line) for line in (lines or [])]
+    for index, item in enumerate(results):
+        error = _act_item_error(item)
+        if error is None:
+            continue
+        return {
+            "failed_step_index": index,
+            "remaining_lines": line_list[index + 1 :],
+            "failed_line": line_list[index] if index < len(line_list) else "",
+            "error": error,
+        }
+    return None
+
+
+async def collect_state_snapshot(session: "Session", *, max_elements: int = 25) -> dict:
+    """Return compact `{active_window, elements}` UI state, never raising."""
+    try:
+        limit = max(0, int(max_elements))
+    except (TypeError, ValueError, OverflowError):
+        limit = FAILURE_SNAPSHOT_ELEMENTS
+
+    active_window = ""
+    raw_elements: list[dict] = []
+    try:
+        tracker = getattr(session, "_epoch_tracker", None)
+        if tracker is not None:
+            active_window = str(getattr(tracker, "foreground_title", "") or "").strip()
+            if not active_window:
+                active_window = str(getattr(tracker, "foreground_exe", "") or "").strip()
+        if not active_window:
+            state = getattr(session, "state", None)
+            if isinstance(state, dict):
+                active_window = str(
+                    state.get("active_window") or state.get("window") or ""
+                ).strip()
+        if not active_window:
+            active_window = str(getattr(session, "target_app", "") or "").strip()
+    except Exception:
+        active_window = ""
+
+    try:
+        cached_getter = getattr(session, "_cached_ax_elements", None)
+        if callable(cached_getter):
+            cached = cached_getter()
+            if isinstance(cached, list):
+                raw_elements = [el for el in cached if isinstance(el, dict)]
+        if not raw_elements:
+            cached_attr = getattr(session, "ax_elements", None)
+            if isinstance(cached_attr, list):
+                raw_elements = [el for el in cached_attr if isinstance(el, dict)]
+        if not raw_elements:
+            ax_query = getattr(session, "ax_query", None)
+            if callable(ax_query):
+                queried = await ax_query(fresh=False)
+                if isinstance(queried, dict):
+                    queried = queried.get("elements")
+                if isinstance(queried, list):
+                    raw_elements = [el for el in queried if isinstance(el, dict)]
+    except Exception:
+        raw_elements = []
+
+    elements: list[dict] = []
+    if limit > 0 and raw_elements:
+        try:
+            actionable = [el for el in raw_elements if el.get("patterns")]
+            other = [el for el in raw_elements if not el.get("patterns")]
+            ordered = (actionable + other)[:limit]
+            for compact in format_ui_tree_compact(ordered, max_items=limit):
+                if not isinstance(compact, dict):
+                    continue
+                cleaned = dict(compact)
+                value = cleaned.get("value")
+                if isinstance(value, str) and len(value) > 160:
+                    cleaned["value"] = value[:157] + "..."
+                elements.append(cleaned)
+        except Exception:
+            elements = []
+    return {"active_window": active_window, "elements": elements}
+
+
+def _normalize_return_final(return_final: Any) -> str:
+    if isinstance(return_final, bool):
+        return "text" if return_final else "none"
+    if return_final is None:
+        return "none"
+    mode = str(return_final).strip().lower()
+    if mode in ("", "none", "off", "false", "0", "no"):
+        return "none"
+    if mode in ("text", "true", "1", "yes", "auto"):
+        return "text"
+    if mode == "image":
+        return "image"
+    raise ValueError(
+        f"unknown return_final mode {return_final!r}; expected 'text', 'image' or 'none'"
+    )
+
+
+def _validate_steps(steps: Any, *, max_steps: Any) -> list[dict]:
+    if not isinstance(steps, (list, tuple)):
+        raise ValueError("program steps must be a list")
+    if isinstance(max_steps, bool):
+        raise ValueError("max_steps must be a positive integer")
+    try:
+        limit = int(max_steps)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("max_steps must be a positive integer") from None
+    if limit < 1:
+        raise ValueError("max_steps must be a positive integer")
+    if len(steps) > limit:
+        raise ValueError(f"program has {len(steps)} steps, exceeding max_steps={limit}")
+
+    normalized: list[dict] = []
+    allowed_text = ", ".join(sorted(ALLOWED_PROGRAM_OPS))
+    for index, raw in enumerate(steps):
+        if not isinstance(raw, dict):
+            raise ValueError(f"step {index} must be an object")
+        op = raw.get("op")
+        if not isinstance(op, str) or op not in ALLOWED_PROGRAM_OPS:
+            raise ValueError(
+                f"step {index} op {op!r} is not allowed; allowed ops: {allowed_text}"
+            )
+        args = raw.get("args")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise ValueError(f"step {index} args must be an object")
+        label = raw.get("label")
+        if label is None:
+            label = ""
+        if not isinstance(label, str):
+            raise ValueError(f"step {index} label must be a string")
+        on_fail = raw.get("on_fail")
+        if on_fail is None:
+            on_fail = "stop"
+        if not isinstance(on_fail, str) or on_fail not in ON_FAIL_MODES:
+            raise ValueError(
+                f"step {index} on_fail {on_fail!r} must be 'stop', 'skip' or 'retry'"
+            )
+        normalized.append(
+            {"op": op, "args": dict(args), "label": label, "on_fail": on_fail}
+        )
+    return normalized
+
+
+def _elapsed_ms(started: float) -> float:
+    return round(max(0.0, (time.perf_counter() - started) * 1000.0), 1)
+
+
+def _exception_message(exc: BaseException) -> str:
+    text = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {text}" if text else name
+
+
+def _step_summary(index: int, step: dict) -> dict:
+    return {
+        "index": index,
+        "op": step["op"],
+        "label": step["label"],
+        "args": dict(step["args"]),
+    }
+
+
+def _step_record(
+    index: int,
+    op: str,
+    label: str,
+    result: Any,
+    *,
+    error: str | None,
+    attempt: int,
+    ms: float,
+    skipped: bool = False,
+) -> dict:
+    record: dict = {
+        "index": index,
+        "op": op,
+        "label": label,
+        "ok": error is None,
+    }
+    if error is not None:
+        record["error"] = error
+    if attempt > 1:
+        record["attempts"] = attempt
+    if skipped:
+        record["skipped_on_fail"] = True
+    record["result"] = result
+    record["ms"] = round(float(ms), 1)
+    return record
+
+
+async def run_program(
+    session: "Session",
+    steps,
+    *,
+    return_final: str = "text",
+    max_steps: int = 32,
+) -> dict:
+    """Run allowlisted cross-lane steps sequentially in one cloud round-trip.
+
+    Validates every step up front, retries/skips/stops according to each step's
+    `on_fail`, and returns a full diagnostic snapshot on stop so the caller does
+    not need a follow-up `observe` round-trip.
+    """
+    started = time.perf_counter()
+    final_mode = _normalize_return_final(return_final)
+    normalized = _validate_steps(steps, max_steps=max_steps)
+    results: list[dict] = []
+    steps_ms = 0.0
+    completed = 0
+
+    for index, step in enumerate(normalized):
+        op = step["op"]
+        args = step["args"]
+        label = step["label"]
+        on_fail = step["on_fail"]
+        attempt = 0
+        while True:
+            attempt += 1
+            attempt_started = time.perf_counter()
+            raw_result = None
+            error: str | None = None
+            try:
+                raw_result = await session._call(op, **args)
+            except Exception as exc:
+                error = _exception_message(exc)
+            attempt_ms = _elapsed_ms(attempt_started)
+            steps_ms = round(steps_ms + attempt_ms, 1)
+            if error is None:
+                error = _step_failure(op, raw_result)
+            if error is None:
+                results.append(
+                    _step_record(
+                        index,
+                        op,
+                        label,
+                        raw_result,
+                        error=None,
+                        attempt=attempt,
+                        ms=attempt_ms,
+                    )
+                )
+                completed += 1
+                break
+            if on_fail == "retry" and attempt == 1:
+                await asyncio.sleep(RETRY_DELAY_S)
+                continue
+            if on_fail == "skip":
+                results.append(
+                    _step_record(
+                        index,
+                        op,
+                        label,
+                        raw_result,
+                        error=error,
+                        attempt=attempt,
+                        ms=attempt_ms,
+                        skipped=True,
+                    )
+                )
+                break
+            results.append(
+                _step_record(
+                    index,
+                    op,
+                    label,
+                    raw_result,
+                    error=error,
+                    attempt=attempt,
+                    ms=attempt_ms,
+                )
+            )
+            remaining_steps = [
+                _step_summary(remaining_index, remaining_step)
+                for remaining_index, remaining_step in enumerate(
+                    normalized[index + 1 :], start=index + 1
+                )
+            ]
+            try:
+                state = await collect_state_snapshot(
+                    session, max_elements=FAILURE_SNAPSHOT_ELEMENTS
+                )
+            except Exception:
+                state = {"active_window": "", "elements": []}
+            return {
+                "ok": False,
+                "completed_steps": completed,
+                "failed_step_index": index,
+                "failed_step": {
+                    "index": index,
+                    "op": op,
+                    "label": label,
+                    "error": error,
+                },
+                "remaining_steps": remaining_steps,
+                "results": results,
+                "state": state,
+                "timings": {
+                    "total_ms": _elapsed_ms(started),
+                    "steps_ms": steps_ms,
+                },
+            }
+
+    final_state = None
+    if final_mode == "text":
+        final_state = await collect_state_snapshot(
+            session, max_elements=FAILURE_SNAPSHOT_ELEMENTS
+        )
+    elif final_mode == "image":
+        try:
+            final_state = await session._call("observe", mode="image", detail="normal")
+        except Exception as exc:
+            final_state = {"error": _exception_message(exc)}
+
+    out = {
+        "ok": True,
+        "completed_steps": completed,
+        "total_steps": len(normalized),
+        "results": results,
+        "timings": {
+            "total_ms": _elapsed_ms(started),
+            "steps_ms": steps_ms,
+        },
+    }
+    if final_state is not None:
+        out["final_state"] = final_state
+    return out
