@@ -3,6 +3,126 @@ use freefall_core::commands::{MouseButton, ParsedCommand};
 use freefall_core::mapping::{to_sendinput_abs, DisplayMapping, VirtualDesktopBounds};
 use freefall_core::safety::OUR_TAG;
 use freefall_core::traits::InputActuator;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+fn held_ledger() -> &'static Mutex<HeldInputLedger> {
+    static LEDGER: OnceLock<Mutex<HeldInputLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(HeldInputLedger::new()))
+}
+
+fn lock_held_ledger() -> MutexGuard<'static, HeldInputLedger> {
+    held_ledger()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn with_held_ledger<R>(f: impl FnOnce(&mut HeldInputLedger) -> R) -> R {
+    let mut ledger = lock_held_ledger();
+    f(&mut ledger)
+}
+
+/// Platform-independent record of virtual keys and mouse buttons that are
+/// currently held down by this process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldInputLedger {
+    held_keys: Vec<(u16, bool)>,
+    held_buttons: Vec<MouseButton>,
+}
+
+impl HeldInputLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mark_key_down(&mut self, vk: u16, ext: bool) {
+        if !self.held_keys.contains(&(vk, ext)) {
+            self.held_keys.push((vk, ext));
+        }
+    }
+
+    pub fn mark_key_up(&mut self, vk: u16, ext: bool) {
+        self.held_keys
+            .retain(|&(held_vk, held_ext)| held_vk != vk || held_ext != ext);
+    }
+
+    pub fn mark_mouse_down(&mut self, button: MouseButton) {
+        if !self.held_buttons.contains(&button) {
+            self.held_buttons.push(button);
+        }
+    }
+
+    pub fn mark_mouse_up(&mut self, button: MouseButton) {
+        self.held_buttons.retain(|&held| held != button);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held_keys.is_empty() && self.held_buttons.is_empty()
+    }
+
+    pub fn held_keys(&self) -> &[(u16, bool)] {
+        &self.held_keys
+    }
+
+    pub fn held_buttons(&self) -> &[MouseButton] {
+        &self.held_buttons
+    }
+
+    pub fn build_release_plan(
+        &self,
+        extra_keys: &[(u16, bool)],
+        extra_buttons: &[MouseButton],
+    ) -> (Vec<(u16, bool)>, Vec<MouseButton>) {
+        let mut keys = Vec::with_capacity(self.held_keys.len() + extra_keys.len());
+        for &key in self.held_keys.iter().rev() {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        for &key in extra_keys {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+
+        let mut buttons = Vec::with_capacity(self.held_buttons.len() + extra_buttons.len());
+        for &button in self.held_buttons.iter().rev() {
+            if !buttons.contains(&button) {
+                buttons.push(button);
+            }
+        }
+        for &button in extra_buttons {
+            if !buttons.contains(&button) {
+                buttons.push(button);
+            }
+        }
+        (keys, buttons)
+    }
+
+    pub fn confirm_released(&mut self, keys: &[(u16, bool)], buttons: &[MouseButton]) {
+        self.held_keys.retain(|key| !keys.contains(key));
+        self.held_buttons.retain(|button| !buttons.contains(button));
+    }
+}
+
+/// Pure release-plan builder for a drag that failed after its left-button
+/// down transition. The left button is always included so cleanup is not
+/// skipped even if the down transition was never recorded in the ledger.
+fn drag_abort_release_plan(ledger: &HeldInputLedger) -> (Vec<(u16, bool)>, Vec<MouseButton>) {
+    ledger.build_release_plan(&[], &[MouseButton::Left])
+}
+
+/// Clears released entries from the ledger only after the release dispatch
+/// succeeded, so a failed release can be retried.
+fn confirm_release_on_success(
+    ledger: &mut HeldInputLedger,
+    keys: &[(u16, bool)],
+    buttons: &[MouseButton],
+    dispatch: &Result<()>,
+) {
+    if dispatch.is_ok() {
+        ledger.confirm_released(keys, buttons);
+    }
+}
 
 pub fn win_vk_for_key(name: &str) -> Option<(u16, bool)> {
     let ext = matches!(
@@ -219,6 +339,51 @@ impl WinDriveActuator {
             },
         ]
     }
+
+    #[cfg(windows)]
+    fn dispatch_release_plan(keys: &[(u16, bool)], buttons: &[MouseButton]) -> Result<()> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
+        };
+        let mut seq = Vec::with_capacity(keys.len() + buttons.len());
+        for &(vk, ext) in keys {
+            seq.push(Self::key_vk_event(vk, ext, true));
+        }
+        for &button in buttons {
+            let up = match button {
+                MouseButton::Left => MOUSEEVENTF_LEFTUP,
+                MouseButton::Right => MOUSEEVENTF_RIGHTUP,
+                MouseButton::Middle => MOUSEEVENTF_MIDDLEUP,
+            };
+            seq.push(Self::mouse_event(0, 0, 0, up));
+        }
+        Self::dispatch_inputs(&seq)
+    }
+
+    fn release_held_inputs(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let (keys, buttons) = with_held_ledger(|ledger| ledger.build_release_plan(&[], &[]));
+            if keys.is_empty() && buttons.is_empty() {
+                return Ok(());
+            }
+            let result = Self::dispatch_release_plan(&keys, &buttons);
+            with_held_ledger(|ledger| {
+                confirm_release_on_success(ledger, &keys, &buttons, &result);
+            });
+            result
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for WinDriveActuator {
+    fn drop(&mut self) {
+        let _ = self.release_held_inputs();
+    }
 }
 
 pub fn read_clipboard_text() -> Result<String> {
@@ -386,20 +551,43 @@ impl InputActuator for WinDriveActuator {
                         0,
                         abs_flags | MOUSEEVENTF_LEFTDOWN,
                     )])?;
+                    with_held_ledger(|ledger| ledger.mark_mouse_down(MouseButton::Left));
                     std::thread::sleep(std::time::Duration::from_millis(16));
-                    for step in 1..=6 {
-                        let ix = a1 + ((a2 - a1) * step) / 6;
-                        let iy = b1 + ((b2 - b1) * step) / 6;
-                        Self::dispatch_inputs(&[Self::mouse_event(ix, iy, 0, abs_flags)])?;
-                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    let drag_result = (|| -> Result<()> {
+                        for step in 1..=6 {
+                            let ix = a1 + ((a2 - a1) * step) / 6;
+                            let iy = b1 + ((b2 - b1) * step) / 6;
+                            Self::dispatch_inputs(&[Self::mouse_event(ix, iy, 0, abs_flags)])?;
+                            std::thread::sleep(std::time::Duration::from_millis(4));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        Self::dispatch_inputs(&[Self::mouse_event(
+                            a2,
+                            b2,
+                            0,
+                            abs_flags | MOUSEEVENTF_LEFTUP,
+                        )])?;
+                        Ok(())
+                    })();
+                    if let Err(err) = drag_result {
+                        let cleanup_buttons =
+                            with_held_ledger(|ledger| drag_abort_release_plan(ledger).1);
+                        if cleanup_buttons.contains(&MouseButton::Left)
+                            && Self::dispatch_inputs(&[Self::mouse_event(
+                                0,
+                                0,
+                                0,
+                                MOUSEEVENTF_LEFTUP,
+                            )])
+                            .is_ok()
+                        {
+                            with_held_ledger(|ledger| {
+                                ledger.mark_mouse_up(MouseButton::Left);
+                            });
+                        }
+                        return Err(err);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                    Self::dispatch_inputs(&[Self::mouse_event(
-                        a2,
-                        b2,
-                        0,
-                        abs_flags | MOUSEEVENTF_LEFTUP,
-                    )])?;
+                    with_held_ledger(|ledger| ledger.mark_mouse_up(MouseButton::Left));
                 }
                 ParsedCommand::Scroll { x, y, dx, dy } => {
                     let (ax, ay) = map_xy(*x, *y);
@@ -427,6 +615,12 @@ impl InputActuator for WinDriveActuator {
                                 Self::key_vk_event(0x56, false, true),
                                 Self::key_vk_event(0xA2, false, true),
                             ]);
+                            if paste_res.is_err() {
+                                let _ = Self::dispatch_inputs(&[
+                                    Self::key_vk_event(0x56, false, true),
+                                    Self::key_vk_event(0xA2, false, true),
+                                ]);
+                            }
                             std::thread::sleep(std::time::Duration::from_millis(15));
                             if let Some(old_clip) = prev {
                                 let _ = write_clipboard_text(&old_clip);
@@ -460,25 +654,36 @@ impl InputActuator for WinDriveActuator {
                     for &(vk, ext) in vks.iter().rev() {
                         seq.push(Self::key_vk_event(vk, ext, true));
                     }
-                    Self::dispatch_inputs(&seq)?;
+                    if let Err(err) = Self::dispatch_inputs(&seq) {
+                        let mut release = Vec::with_capacity(vks.len());
+                        for &(vk, ext) in vks.iter().rev() {
+                            release.push(Self::key_vk_event(vk, ext, true));
+                        }
+                        let _ = Self::dispatch_inputs(&release);
+                        return Err(err);
+                    }
                 }
                 ParsedCommand::HoldKey { key } => {
                     let (vk, ext) = win_vk_for_key(key)
                         .ok_or_else(|| anyhow!("unknown Win32 virtual key {key:?}"))?;
                     Self::dispatch_inputs(&[Self::key_vk_event(vk, ext, false)])?;
+                    with_held_ledger(|ledger| ledger.mark_key_down(vk, ext));
                 }
                 ParsedCommand::ReleaseKey { key } => {
                     let (vk, ext) = win_vk_for_key(key)
                         .ok_or_else(|| anyhow!("unknown Win32 virtual key {key:?}"))?;
                     Self::dispatch_inputs(&[Self::key_vk_event(vk, ext, true)])?;
+                    with_held_ledger(|ledger| ledger.mark_key_up(vk, ext));
                 }
                 ParsedCommand::HoldMouse { button } => {
                     let (down, _) = btn_flags(*button);
                     Self::dispatch_inputs(&[Self::mouse_event(0, 0, 0, down)])?;
+                    with_held_ledger(|ledger| ledger.mark_mouse_down(*button));
                 }
                 ParsedCommand::ReleaseMouse { button } => {
                     let (_, up) = btn_flags(*button);
                     Self::dispatch_inputs(&[Self::mouse_event(0, 0, 0, up)])?;
+                    with_held_ledger(|ledger| ledger.mark_mouse_up(*button));
                 }
                 ParsedCommand::Wait { ms } => {
                     std::thread::sleep(std::time::Duration::from_millis(*ms as u64));
@@ -513,30 +718,25 @@ impl InputActuator for WinDriveActuator {
     fn release_all(&mut self, keys: &[String], buttons: &[MouseButton]) -> Result<()> {
         #[cfg(windows)]
         {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
-            };
-            let mut seq = Vec::new();
+            let mut extra_keys = Vec::with_capacity(keys.len());
             for k in keys {
                 if let Some((vk, ext)) = win_vk_for_key(k) {
-                    seq.push(Self::key_vk_event(vk, ext, true));
+                    extra_keys.push((vk, ext));
                 }
             }
-            for &b in buttons {
-                let up = match b {
-                    MouseButton::Left => MOUSEEVENTF_LEFTUP,
-                    MouseButton::Right => MOUSEEVENTF_RIGHTUP,
-                    MouseButton::Middle => MOUSEEVENTF_MIDDLEUP,
-                };
-                seq.push(Self::mouse_event(0, 0, 0, up));
-            }
-            Self::dispatch_inputs(&seq)?;
+            let (plan_keys, plan_buttons) =
+                with_held_ledger(|ledger| ledger.build_release_plan(&extra_keys, buttons));
+            let result = Self::dispatch_release_plan(&plan_keys, &plan_buttons);
+            with_held_ledger(|ledger| {
+                confirm_release_on_success(ledger, &plan_keys, &plan_buttons, &result);
+            });
+            result
         }
         #[cfg(not(windows))]
         {
             let _ = (keys, buttons);
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -551,5 +751,97 @@ mod tests {
         assert_eq!(win_vk_for_key("control"), Some((0xA2, false)));
         assert_eq!(win_vk_for_key("rightcontrol"), Some((0xA3, true)));
         assert!(win_vk_for_key("nonexistent").is_none());
+    }
+
+    #[test]
+    fn release_plan_releases_held_keys_in_lifo_order() {
+        let mut ledger = HeldInputLedger::new();
+        let control = win_vk_for_key("control").unwrap();
+        let shift = win_vk_for_key("shift").unwrap();
+
+        ledger.mark_key_down(control.0, control.1);
+        ledger.mark_key_down(shift.0, shift.1);
+
+        let (keys, buttons) = ledger.build_release_plan(&[], &[]);
+        assert_eq!(keys, vec![shift, control]);
+        assert!(buttons.is_empty());
+    }
+
+    #[test]
+    fn ledger_dedupes_held_inputs_and_merges_extras() {
+        let mut ledger = HeldInputLedger::new();
+        let control = win_vk_for_key("control").unwrap();
+        let shift = win_vk_for_key("shift").unwrap();
+        let option = win_vk_for_key("option").unwrap();
+        let space = win_vk_for_key("space").unwrap();
+
+        ledger.mark_key_down(control.0, control.1);
+        ledger.mark_key_down(control.0, control.1);
+        ledger.mark_key_down(shift.0, shift.1);
+        ledger.mark_mouse_down(MouseButton::Left);
+        ledger.mark_mouse_down(MouseButton::Left);
+        ledger.mark_mouse_down(MouseButton::Right);
+
+        assert_eq!(ledger.held_keys(), &[control, shift]);
+        assert_eq!(ledger.held_buttons(), &[MouseButton::Left, MouseButton::Right]);
+
+        let (keys, buttons) = ledger.build_release_plan(
+            &[control, option, option, space],
+            &[MouseButton::Left, MouseButton::Middle, MouseButton::Left],
+        );
+        assert_eq!(keys, vec![shift, control, option, space]);
+        assert_eq!(
+            buttons,
+            vec![MouseButton::Right, MouseButton::Left, MouseButton::Middle]
+        );
+
+        ledger.mark_key_up(control.0, control.1);
+        ledger.mark_mouse_up(MouseButton::Left);
+        assert_eq!(ledger.held_keys(), &[shift]);
+        assert_eq!(ledger.held_buttons(), &[MouseButton::Right]);
+    }
+
+    #[test]
+    fn failed_release_keeps_ledger_until_confirmed() {
+        let mut ledger = HeldInputLedger::new();
+        let control = win_vk_for_key("control").unwrap();
+        ledger.mark_key_down(control.0, control.1);
+        ledger.mark_mouse_down(MouseButton::Left);
+
+        let first_plan = ledger.build_release_plan(&[], &[]);
+        // A failed SendInput does not call confirm_released, so the ledger
+        // still knows what is held and a retry produces the same plan.
+        let failed: Result<()> = Err(anyhow!("SendInput failed"));
+        confirm_release_on_success(&mut ledger, &first_plan.0, &first_plan.1, &failed);
+        assert_eq!(ledger.held_keys(), &[control]);
+        assert_eq!(ledger.held_buttons(), &[MouseButton::Left]);
+        assert!(!ledger.is_empty());
+        assert_eq!(ledger.build_release_plan(&[], &[]), first_plan);
+
+        let succeeded: Result<()> = Ok(());
+        confirm_release_on_success(&mut ledger, &first_plan.0, &first_plan.1, &succeeded);
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn drag_abort_plan_always_releases_left_button() {
+        let mut ledger = HeldInputLedger::new();
+        let control = win_vk_for_key("control").unwrap();
+        ledger.mark_key_down(control.0, control.1);
+        ledger.mark_mouse_down(MouseButton::Left);
+
+        let (keys, buttons) = drag_abort_release_plan(&ledger);
+        assert_eq!(keys, vec![control]);
+        assert_eq!(buttons, vec![MouseButton::Left]);
+
+        ledger.confirm_released(&[], &buttons);
+        assert_eq!(ledger.held_buttons(), &[]);
+        assert_eq!(ledger.held_keys(), &[control]);
+
+        // Even if the down transition was not recorded, cleanup still emits
+        // the left-button-up release.
+        let missed_down = HeldInputLedger::new();
+        let (_, buttons) = drag_abort_release_plan(&missed_down);
+        assert_eq!(buttons, vec![MouseButton::Left]);
     }
 }
