@@ -267,7 +267,7 @@ def test_sdk_tools():
         ):
             tools = (await c.list_tools()).tools
             names = {t.name for t in tools}
-            assert len(tools) == 14 and all(
+            assert len(tools) == 15 and all(
                 t.description and t.inputSchema for t in tools
             )
             assert {

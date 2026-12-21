@@ -358,13 +358,14 @@ def test_voice_tts_config_mapping_env_and_toml(tmp_path, monkeypatch):
 
 
 def test_optional_neural_backends_fail_lazily_with_install_hints(monkeypatch):
+    monkeypatch.setitem(sys.modules, "kittenml", None)
     cases = [
-        ("local:supertonic", "supertonic"),
-        ("local:pocket", "pocket_tts"),
-        ("local:kittentts", "kittentts"),
-        ("local:kokoro", "kokoro_onnx"),
+        ("local:supertonic", "supertonic", "supertonic"),
+        ("local:pocket", "pocket_tts", "pocket-tts"),
+        ("local:kittentts", "kittentts", "kittenml"),
+        ("local:kokoro", "kokoro_onnx", "kokoro-onnx"),
     ]
-    for spec, module_name in cases:
+    for spec, module_name, expected_pkg in cases:
         monkeypatch.setitem(sys.modules, module_name, None)
         adapter = make_tts(spec)
         assert adapter is not None
@@ -373,4 +374,37 @@ def test_optional_neural_backends_fail_lazily_with_install_hints(monkeypatch):
             asyncio.run(adapter.synthesize("Hallo"))
         message = str(excinfo.value).lower()
         assert "pip install" in message
-        assert module_name.replace("_", "-") in message or module_name in message
+        assert expected_pkg in message or module_name in message
+
+
+def test_kittentts_mini_iris_alias_and_kittenml_module(monkeypatch):
+    import types
+
+    calls = []
+
+    class FakeKittenTTS:
+        sample_rate = 24000
+
+        def __init__(self, model_id):
+            calls.append(("init", model_id))
+
+        def generate(self, text, voice=""):
+            calls.append(("gen", text, voice))
+            return [0.0, 0.25, -0.25, 0.0]
+
+    fake_mod = types.ModuleType("kittenml")
+    fake_mod.KittenTTS = FakeKittenTTS
+    monkeypatch.setitem(sys.modules, "kittenml", fake_mod)
+
+    adapter = make_tts("local:kittentts:mini/Iris")
+    assert isinstance(adapter, tts_local.KittenTTS)
+    assert adapter.model == "KittenML/kitten-tts-2-mini"
+    assert adapter.voice == "Iris"
+
+    res = asyncio.run(adapter.synthesize("Oeffne Einstellungen"))
+    assert res.sample_rate == 24000
+    assert len(res.pcm24k) == 8
+    assert calls == [
+        ("init", "KittenML/kitten-tts-2-mini"),
+        ("gen", "Oeffne Einstellungen", "Iris"),
+    ]

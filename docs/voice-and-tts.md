@@ -104,27 +104,35 @@ Rules:
 
 ### Recommended natural German neural models (CPU-friendly, open)
 
-| Backend / model | Why choose it | Notes |
+| Backend / model | Spec | Why choose it |
 |---|---|---|
-| **Kyutai Pocket TTS v2** | Very natural German neural voices in a compact streaming model | Great default for CPU-only or shared-GPU laptops; open weights |
-| **Supertone Supertonic 3** | Fast on-device multilingual neural TTS with strong German cadence | Lightweight CPU/GPU options; no cloud key |
-| **KittenTTS 2 (Nano / Mini)** | Ultra-light tiny neural TTS for low-latency short status lines | Small footprint; ideal for HUD narration |
-| **Kokoro-82M** | Clean, expressive 82M parameter neural TTS | Easy to serve locally via an OpenAI-compatible `/v1/audio/speech` endpoint |
+| **KittenTTS 2 Mini + Iris** | `local:kittentts:mini/Iris` | `pip install kittenml`, `KittenML/kitten-tts-2-mini` (~48 MB ONNX, 0 MB VRAM, native German, calm `Iris` voice; also `nano` / `pico`) |
+| **Kokoro-82M** | `local:kokoro` or `local:http:...` | Expressive 82M Apache-2.0 neural TTS on CPU; easy to serve via `kokoro-fastapi` |
+| **Supertone Supertonic 3** | `local:supertonic` | Fast on-device ONNX multilingual TTS (31 languages incl. German) |
+| **Kyutai Pocket TTS v2** | `local:pocket` | Natural German neural voices + CPU voice cloning (~200 ms TTFB) |
 
-You can run any model through a local OpenAI-compatible server or use its native adapter. Exact spec names and optional flags for each installed backend live in `freefall.audio.tts_local` / its `make_tts` dispatcher.
+Example with **KittenTTS 2 Mini + Iris** (German):
+
+```powershell
+pip install kittenml
+$env:FREEFALL_VOICE_LANG = "de"
+$env:FREEFALL_TTS = "local:kittentts:mini/Iris"
+```
+
+You can also run any other model through a local OpenAI-compatible server or custom CLI without changing Freefall code.
 
 ### Universal adapters (any model or voice)
 
-- **OpenAI-compatible local server:** `local:http:<base_url>` — point at any local server exposing `POST /v1/audio/speech` (for example a Kokoro, Pocket TTS v2, Supertonic 3, or KittenTTS 2 wrapper). Example:
+- **OpenAI-compatible local server:** `local:http:<base_url>` — point at any local server exposing `POST /v1/audio/speech` (for example a Kokoro, Pocket TTS v2, Supertonic 3, Qwen3-TTS, or KittenTTS 2 wrapper). Example:
   ```powershell
   $env:FREEFALL_TTS = "local:http:http://127.0.0.1:8880/v1/audio/speech"
   ```
-- **Custom CLI:** `local:cmd:<command>` — run any command-line TTS binary; Freefall captures its audio, resamples to 24 kHz mono PCM16, and streams it to the client. Useful for bespoke voices, Piper alternatives, or a remote SSH/pipe bridge.
+- **Custom CLI:** `local:cmd:<command>` — run any command-line TTS binary; Freefall captures its audio, resamples to 24 kHz mono PCM16, and streams it to the client. Useful for bespoke voices or any future GitHub TTS project.
 
 ### Lightweight fallbacks (zero/minimal download)
 
-- **Piper** — fast CPU ONNX TTS with downloadable German voices (for example `de_DE-thorsten-high`); tiny memory footprint and works offline.
-- **Windows SAPI** — built into Windows (0 MB extra model download) via `System.Speech`; set `FREEFALL_TTS=sapi` for a zero-install fallback when you just need spoken status lines.
+- **Piper** (`local:piper`) — optional fast CPU ONNX TTS with downloadable German voices (for example `de_DE-thorsten-high`).
+- **Windows SAPI** (`local:windows`) — built into Windows (0 MB extra model download) via `System.Speech`, automatically preferring an installed German (`de-DE`) voice when `FREEFALL_VOICE_LANG=de`.
 
 ### How speech reaches the client
 

@@ -211,7 +211,7 @@ def test_two_readers_see_same_events_without_stealing():
                 assert len(explicitness["voice_events"]) == 2
 
                 tools = (await c1.list_tools()).tools
-                assert len(tools) == 14
+                assert len(tools) == 15
 
                 resource = await c1.read_resource("freefall://activity")
                 payload = json.loads(resource.contents[0].text)

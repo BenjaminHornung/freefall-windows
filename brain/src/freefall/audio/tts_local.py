@@ -516,10 +516,18 @@ def _looks_like_kitten_model(value: str) -> bool:
     )
 
 
+_KITTENTTS_MODEL_ALIASES: dict[str, str] = {
+    "pico": "KittenML/kitten-tts-2-pico",
+    "nano": "KittenML/kitten-tts-2-nano",
+    "mini": "KittenML/kitten-tts-2-mini",
+}
+
+
 class KittenTTS(_LocalTTSBase):
-    """Lazy KittenTTS 2 adapter (tiny ONNX voices, native German)."""
+    """Lazy KittenTTS 2 adapter (`pip install kittenml`, native German + English)."""
 
     backend = "local:kittentts"
+    default_voice = "Iris"
     default_sample_rate = TTS_SAMPLE_RATE_HZ
 
     def __init__(
@@ -535,29 +543,40 @@ class KittenTTS(_LocalTTSBase):
         model = os.environ.get("FREEFALL_KITTENTTS_MODEL", "").strip()
         chosen_voice = (voice or "").strip()
         if arg:
-            if _looks_like_kitten_model(arg):
+            tier, sep, rest = arg.partition("/")
+            if sep and tier.lower() in _KITTENTTS_MODEL_ALIASES:
+                model = _KITTENTTS_MODEL_ALIASES[tier.lower()]
+                if rest.strip():
+                    chosen_voice = rest.strip()
+            elif arg.lower() in _KITTENTTS_MODEL_ALIASES:
+                model = _KITTENTTS_MODEL_ALIASES[arg.lower()]
+            elif _looks_like_kitten_model(arg):
                 model = arg
             else:
                 chosen_voice = arg
+        if not model:
+            model = _KITTENTTS_MODEL_ALIASES["mini"]
         super().__init__(language=language, voice=chosen_voice, loader=loader, synth=synth)
         self.model = model
 
     def _load_backend(self) -> Any:
+        mod = None
         try:
-            import kittentts
-        except ImportError as exc:
-            raise TTSUnavailable(
-                "local:kittentts requires the optional 'kittentts' package "
-                "(KittenTTS 2 Pico/Nano/Mini ONNX voices, native German). "
-                "Install it with: pip install kittentts"
-            ) from exc
-        factory = getattr(kittentts, "KittenTTS", None) or getattr(
-            kittentts, "TTS", None
-        )
+            import kittenml as mod  # type: ignore[no-redef]
+        except ImportError:
+            try:
+                import kittentts as mod  # type: ignore[no-redef]
+            except ImportError as exc:
+                raise TTSUnavailable(
+                    "local:kittentts requires the optional 'kittenml' package "
+                    "(KittenTTS 2 Pico/Nano/Mini ONNX voices, native German). "
+                    "Install it with: pip install kittenml"
+                ) from exc
+        factory = getattr(mod, "KittenTTS", None) or getattr(mod, "TTS", None)
         if factory is None:
             raise TTSUnavailable(
-                "The installed 'kittentts' package does not expose KittenTTS(). "
-                "Update it with: pip install --upgrade kittentts"
+                "The installed 'kittenml' package does not expose KittenTTS(). "
+                "Update it with: pip install --upgrade kittenml"
             )
         try:
             try:
@@ -566,7 +585,7 @@ class KittenTTS(_LocalTTSBase):
                 if not self.model:
                     raise TTSUnavailable(
                         "local:kittentts needs a model id: pass "
-                        "local:kittentts:<model-or-voice> or set FREEFALL_KITTENTTS_MODEL."
+                        "local:kittentts:mini/Iris or set FREEFALL_KITTENTTS_MODEL."
                     ) from None
                 raise
         except TTSUnavailable:

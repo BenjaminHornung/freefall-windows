@@ -450,8 +450,8 @@ def test_mcp_14_tool_invariant_and_freefall_ui_plan_loop_forwarding(
             monkeypatch.setattr(sess, "verify_visual_assertion", fake_verify_visual)
 
             mcp = build(sess)
-            # Enforce the 14-tool MCP invariant (zero new top-level MCP tools).
-            assert len(mcp._tool_manager._tools) == 14
+            # Enforce the 15-tool MCP invariant (14 core + freefall_say).
+            assert len(mcp._tool_manager._tools) == 15
 
             ui_fn = mcp._tool_manager._tools["freefall_ui"].fn
             res = await ui_fn(

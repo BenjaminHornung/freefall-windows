@@ -167,4 +167,4 @@ def test_cli_headless_flags_and_14_mcp_tools():
     assert serve_args.headless is True
 
     server = build()
-    assert len(server._tool_manager._tools) == 14
+    assert len(server._tool_manager._tools) == 15
