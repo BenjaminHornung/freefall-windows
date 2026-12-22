@@ -208,6 +208,72 @@ impl NativeCrop {
     }
 }
 
+/// Scales a `[x, y, w, h]` dirty rect from `src` pixels to `dst` pixels by
+/// rounding outward (floor origin, ceil far edge) and clamping to `[0, dst]`.
+/// Returns `None` when the rect or dimensions are empty or do not intersect `src`.
+pub fn scale_rect_outward(rect: [i32; 4], src: (u32, u32), dst: (u32, u32)) -> Option<[i32; 4]> {
+    let [x, y, w, h] = rect;
+    if w <= 0 || h <= 0 || src.0 == 0 || src.1 == 0 || dst.0 == 0 || dst.1 == 0 {
+        return None;
+    }
+    let scale_span = |start: i32, len: i32, src_len: u32, dst_len: u32| -> Option<(i32, i32)> {
+        let src_max = i64::from(src_len);
+        let s0 = i64::from(start).clamp(0, src_max) as u64;
+        let s1 = i64::from(start)
+            .saturating_add(i64::from(len))
+            .clamp(0, src_max) as u64;
+        if s1 <= s0 {
+            return None;
+        }
+        let src_u = u64::from(src_len);
+        let dst_u = u64::from(dst_len);
+        let d0 = ((s0 * dst_u) / src_u).min(dst_u) as i32;
+        let d1 = ((s1 * dst_u + src_u - 1) / src_u).min(dst_u) as i32;
+        (d1 > d0).then_some((d0, d1 - d0))
+    };
+    let (ox, ow) = scale_span(x, w, src.0, dst.0)?;
+    let (oy, oh) = scale_span(y, h, src.1, dst.1)?;
+    Some([ox, oy, ow, oh])
+}
+
+/// Copies `height` rows of `row_bytes` bytes from a pitched buffer into `out`,
+/// reusing `out`'s existing capacity without zero-filling it first.
+pub fn copy_pitched_rows(
+    src: &[u8],
+    row_pitch: usize,
+    row_bytes: usize,
+    height: usize,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let total_bytes = row_bytes.saturating_mul(height);
+    if total_bytes == 0 {
+        return;
+    }
+    assert!(
+        row_pitch >= row_bytes,
+        "row_pitch ({row_pitch}) must be >= row_bytes ({row_bytes})"
+    );
+    let required_src = (height - 1)
+        .saturating_mul(row_pitch)
+        .saturating_add(row_bytes);
+    assert!(
+        src.len() >= required_src,
+        "pitched source too small: {} < {}",
+        src.len(),
+        required_src
+    );
+    out.reserve(total_bytes);
+    if row_pitch == row_bytes {
+        out.extend_from_slice(&src[..total_bytes]);
+    } else {
+        for y in 0..height {
+            let start = y * row_pitch;
+            out.extend_from_slice(&src[start..start + row_bytes]);
+        }
+    }
+}
+
 /// Maps `[x, y, w, h]` from wire-frame pixels to native capture pixels. The
 /// result always lies inside the native frame and is at least
 /// [`NATIVE_CROP_MIN_EDGE`] long where the frame allows it. `None` when the box
@@ -349,6 +415,21 @@ impl WinCapturer {
         {
             let _ = out;
             Ok(None)
+        }
+    }
+
+    /// Returns a finished frame buffer so DXGI capture can reuse its capacity
+    /// on the next frame instead of allocating and zero-filling a fresh one.
+    pub fn recycle_pixels(&mut self, buf: Vec<u8>) {
+        #[cfg(windows)]
+        {
+            if let Some(dxgi) = self.dxgi.as_mut() {
+                dxgi.recycle_pixels(buf);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = buf;
         }
     }
 
@@ -807,6 +888,7 @@ struct DxgiState {
     has_first_frame: bool,
     dirty_buf: Vec<windows::Win32::Foundation::RECT>,
     move_buf: Vec<windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT>,
+    spare: Vec<u8>,
 }
 
 #[cfg(windows)]
@@ -883,6 +965,7 @@ impl DxgiState {
                 has_first_frame: false,
                 dirty_buf: Vec::with_capacity(16),
                 move_buf: Vec::with_capacity(8),
+                spare: Vec::new(),
             })
         }
     }
@@ -989,6 +1072,12 @@ impl DxgiState {
         Ok(staging)
     }
 
+    fn recycle_pixels(&mut self, buf: Vec<u8>) {
+        if buf.capacity() > self.spare.capacity() {
+            self.spare = buf;
+        }
+    }
+
     /// Reads a CPU-readable BGRA texture into tightly packed rows.
     unsafe fn read_texture(
         &self,
@@ -1006,18 +1095,14 @@ impl DxgiState {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         self.context.Map(&resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         let row_bytes = (width as usize) * 4;
-        let total_bytes = row_bytes * (height as usize);
-        out.resize(total_bytes, 0);
-        let base = mapped.pData as *const u8;
-        if mapped.RowPitch as usize == row_bytes {
-            out.copy_from_slice(std::slice::from_raw_parts(base, total_bytes));
+        let height = height as usize;
+        let row_pitch = mapped.RowPitch as usize;
+        if height > 0 && row_bytes > 0 {
+            let src_len = (height - 1) * row_pitch + row_bytes;
+            let src = std::slice::from_raw_parts(mapped.pData as *const u8, src_len);
+            copy_pitched_rows(src, row_pitch, row_bytes, height, out);
         } else {
-            for (y, row) in out.chunks_exact_mut(row_bytes).enumerate() {
-                row.copy_from_slice(std::slice::from_raw_parts(
-                    base.add(y * (mapped.RowPitch as usize)),
-                    row_bytes,
-                ));
-            }
+            out.clear();
         }
         self.context.Unmap(&resource, 0);
         Ok(())
@@ -1125,23 +1210,14 @@ impl DxgiState {
                     (staging, NativeCopy::NotDownscaled)
                 };
 
-                let mut bgra = Vec::new();
-                self.read_texture(&read_tex, out_w, out_h, &mut bgra)?;
+                let mut bgra = std::mem::take(&mut self.spare);
+                if let Err(err) = self.read_texture(&read_tex, out_w, out_h, &mut bgra) {
+                    self.recycle_pixels(bgra);
+                    return Err(err);
+                }
 
-                let scaled_dirty = raw_dirty.map(|[dx, dy, dw, dh]| {
-                    if (out_w, out_h) == (desc.Width, desc.Height) {
-                        [dx, dy, dw, dh]
-                    } else {
-                        let sx = out_w as f64 / desc.Width.max(1) as f64;
-                        let sy = out_h as f64 / desc.Height.max(1) as f64;
-                        [
-                            (dx as f64 * sx).floor() as i32,
-                            (dy as f64 * sy).floor() as i32,
-                            ((dw as f64 * sx).ceil() as i32).max(1),
-                            ((dh as f64 * sy).ceil() as i32).max(1),
-                        ]
-                    }
-                });
+                let scaled_dirty = raw_dirty
+                    .and_then(|rect| scale_rect_outward(rect, (desc.Width, desc.Height), (out_w, out_h)));
                 Ok((bgra, out_w, out_h, scaled_dirty, native_copy))
             })();
 
@@ -1539,5 +1615,98 @@ mod tests {
             px[3] = 255;
         }
         assert!(!is_frame_all_black(&large_lit));
+    }
+
+    #[test]
+    fn scale_rect_outward_covers_edges_clamps_and_holds_property() {
+        assert_eq!(scale_rect_outward([1, 0, 2, 1], (4, 2), (2, 1)), Some([0, 0, 2, 1]));
+
+        let scaled_1366 =
+            scale_rect_outward([4, 0, 1, 1], (1920, 1080), (1366, 768)).expect("covers px 3");
+        assert!(
+            scaled_1366[0] <= 3 && 3 < scaled_1366[0] + scaled_1366[2],
+            "expected output pixel 3 inside {scaled_1366:?}"
+        );
+
+        assert_eq!(
+            scale_rect_outward([17, 29, 300, 140], (1920, 1080), (1920, 1080)),
+            Some([17, 29, 300, 140])
+        );
+        assert_eq!(
+            scale_rect_outward([1919, 1079, 1, 1], (1920, 1080), (960, 540)),
+            Some([959, 539, 1, 1])
+        );
+        assert_eq!(scale_rect_outward([10, 10, 0, 5], (100, 100), (50, 50)), None);
+        assert_eq!(scale_rect_outward([100, 0, 5, 5], (100, 100), (50, 50)), None);
+        assert_eq!(scale_rect_outward([0, 0, 5, 5], (0, 100), (50, 50)), None);
+        assert_eq!(scale_rect_outward([0, 0, 5, 5], (100, 100), (50, 0)), None);
+
+        // Exhaustive check across small sizes: every native pixel in `rect` maps
+        // strictly inside the returned scaled rect, and the rect stays within dst.
+        for src in 1..=64u32 {
+            for dst in 1..=64u32 {
+                let mut x = 0i32;
+                while x < src as i32 {
+                    let rem = src as i32 - x;
+                    let widths = [1, 2, rem.max(1)];
+                    for w in widths {
+                        let out = scale_rect_outward([x, 0, w, 1], (src, 1), (dst, 1))
+                            .expect("in-bounds rect must map to non-empty output");
+                        let [ox, oy, ow, oh] = out;
+                        assert!(ox >= 0 && ow >= 1 && ox + ow <= dst as i32);
+                        assert_eq!((oy, oh), (0, 1));
+                        for px in x..(x + w).min(src as i32) {
+                            let p0 = u64::from(px as u32) * u64::from(dst);
+                            let p1 = u64::from((px + 1) as u32) * u64::from(dst);
+                            assert!(u64::from(ox as u32) * u64::from(src) <= p0);
+                            assert!(p1 <= u64::from((ox + ow) as u32) * u64::from(src));
+                        }
+                        for dx in 0..dst {
+                            let mapped_src = ((u64::from(dx) * u64::from(src)) / u64::from(dst)) as i32;
+                            if mapped_src >= x && mapped_src < x + w {
+                                assert!(
+                                    ox <= dx as i32 && (dx as i32) < ox + ow,
+                                    "dx={dx} for src={src}->dst={dst} rect=[{x},0,{w},1] outside {out:?}"
+                                );
+                            }
+                        }
+
+                        // Mirror on the vertical axis to verify symmetric y math.
+                        let out_y = scale_rect_outward([0, x, 1, w], (1, src), (1, dst))
+                            .expect("in-bounds y rect must map to non-empty output");
+                        assert_eq!(out_y, [0, ox, 1, ow]);
+                    }
+                    x += if src <= 24 { 1 } else { 3 };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_pitched_rows_strips_padding_and_reuses_capacity() {
+        let tight: Vec<u8> = (0u8..24).collect();
+        let mut out = Vec::new();
+        copy_pitched_rows(&tight, 8, 8, 3, &mut out);
+        assert_eq!(out, tight);
+
+        let ptr = out.as_ptr();
+        let cap = out.capacity();
+        // Pitched source with 4 bytes of sentinel padding after each 8-byte row.
+        let pitched = vec![
+            10, 11, 12, 13, 14, 15, 16, 17, 0xEE, 0xEE, 0xEE, 0xEE,
+            20, 21, 22, 23, 24, 25, 26, 27, 0xEE, 0xEE, 0xEE, 0xEE,
+            30, 31, 32, 33, 34, 35, 36, 37,
+        ];
+        copy_pitched_rows(&pitched, 12, 8, 3, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                10, 11, 12, 13, 14, 15, 16, 17,
+                20, 21, 22, 23, 24, 25, 26, 27,
+                30, 31, 32, 33, 34, 35, 36, 37,
+            ]
+        );
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.capacity(), cap);
     }
 }

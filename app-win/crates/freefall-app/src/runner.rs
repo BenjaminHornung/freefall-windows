@@ -29,7 +29,7 @@ use freefall_core::traits::{
     WindowSummary,
 };
 use freefall_win_sys::capture::{
-    downscale_4ch_max_edge, encode_jpeg_append, LastNativeFrame, WinCapturer,
+    downscale_4ch_max_edge, encode_jpeg_append, scale_rect_outward, LastNativeFrame, WinCapturer,
 };
 #[cfg(windows)]
 use freefall_win_sys::capture::capture_gdi_region_raw;
@@ -1246,7 +1246,7 @@ struct CapturedWireFrame {
 
 #[derive(Debug, Clone)]
 struct LastFrameForOcr {
-    pixels: Vec<u8>,
+    pixels: Arc<[u8]>,
     width: u32,
     height: u32,
     is_bgra: bool,
@@ -2085,7 +2085,7 @@ async fn respond_ocr_query(
     let queried = tokio::task::spawn_blocking(move || {
         let fallback_ref = fallback
             .as_ref()
-            .map(|f| (f.pixels.as_slice(), f.width, f.height, f.is_bgra));
+            .map(|f| (&*f.pixels, f.width, f.height, f.is_bgra));
         worker.query(query.as_deref(), worker_rect, fallback_ref)
     })
     .await;
@@ -2478,6 +2478,7 @@ trait CaptureSource: Send {
     fn max_edge(&self) -> Option<u32>;
     fn quality(&self) -> u8;
     fn prepare_for_fresh_capture(&mut self) {}
+    fn recycle_pixels(&mut self, _buf: Vec<u8>) {}
 }
 
 impl CaptureSource for WinCapturer {
@@ -2504,6 +2505,10 @@ impl CaptureSource for WinCapturer {
     fn prepare_for_fresh_capture(&mut self) {
         WinCapturer::prepare_for_fresh_capture(self);
     }
+
+    fn recycle_pixels(&mut self, buf: Vec<u8>) {
+        WinCapturer::recycle_pixels(self, buf);
+    }
 }
 
 /// Replaces the crop source with the native pixels of `raw`, the capture behind
@@ -2517,12 +2522,24 @@ fn refresh_native_frame<C: CaptureSource>(
 ) {
     let mut pixels = slot.take().map(|frame| frame.pixels).unwrap_or_default();
     let (width, height) = match capturer.read_native_pixels(&mut pixels) {
-        Ok(Some(native_size)) => native_size,
+        Ok(Some(native_size)) => {
+            capturer.recycle_pixels(raw.pixels);
+            native_size
+        }
         Ok(None) => {
+            if pixels.capacity() > 0 {
+                capturer.recycle_pixels(pixels);
+            }
             pixels = raw.pixels;
             (raw.width, raw.height)
         }
-        Err(_) => return,
+        Err(_) => {
+            capturer.recycle_pixels(raw.pixels);
+            if pixels.capacity() > 0 {
+                capturer.recycle_pixels(pixels);
+            }
+            return;
+        }
     };
     *slot = Some(LastNativeFrame {
         pixels,
@@ -2640,6 +2657,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                     Err(_) => continue,
                 };
                 if !shared.activity.is_active() {
+                    capturer.recycle_pixels(raw.pixels);
                     continue;
                 }
 
@@ -2680,21 +2698,8 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                         (raw.pixels.as_slice(), raw.width, raw.height)
                     };
 
-                    let scaled_changed = gate_rect.map(|[cx, cy, cw, ch]| {
-                        // DXGI GPU downscaler already emitted scaled dirty rects in output space.
-                        if (send_w, send_h) == (raw.width, raw.height) {
-                            [cx, cy, cw, ch]
-                        } else {
-                            let sx = send_w as f64 / raw.width.max(1) as f64;
-                            let sy = send_h as f64 / raw.height.max(1) as f64;
-                            [
-                                (cx as f64 * sx).floor() as i32,
-                                (cy as f64 * sy).floor() as i32,
-                                ((cw as f64 * sx).ceil() as i32).max(1),
-                                ((ch as f64 * sy).ceil() as i32).max(1),
-                            ]
-                        }
-                    });
+                    let scaled_changed = gate_rect
+                        .and_then(|rect| scale_rect_outward(rect, (raw.width, raw.height), (send_w, send_h)));
 
                     let is_bgra = raw.format == PixelFormat::Bgra;
                     if gate_rect.is_some() {
@@ -2717,7 +2722,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                         {
                             let mut slot = shared.latest_raw_for_ocr.lock().unwrap();
                             *slot = Some(LastFrameForOcr {
-                                pixels: raw.pixels.clone(),
+                                pixels: Arc::from(raw.pixels.as_slice()),
                                 width: raw.width,
                                 height: raw.height,
                                 is_bgra,
@@ -2726,6 +2731,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                         }
                     }
                     if !shared.activity.is_active() {
+                        capturer.recycle_pixels(raw.pixels);
                         continue;
                     }
 
@@ -2771,7 +2777,11 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                             (send_w, send_h),
                             &mut native_slot,
                         );
+                    } else {
+                        capturer.recycle_pixels(raw.pixels);
                     }
+                } else {
+                    capturer.recycle_pixels(raw.pixels);
                 }
             }
         })
@@ -4912,14 +4922,15 @@ mod tests {
     fn click_region_verification_ignores_far_changes_and_flags_the_click_box() {
         let (w, h) = (160u32, 120u32);
         let frame = |pixels: Vec<u8>| LastFrameForOcr {
-            pixels,
+            pixels: Arc::from(pixels),
             width: w,
             height: h,
             is_bgra: true,
             screen_rect: Some([0, 0, w as i32, h as i32]),
         };
         let click = ScreenPoint { x: 80, y: 60 };
-        let base = frame(vec![40u8; (w * h * 4) as usize]);
+        let base_pixels = vec![40u8; (w * h * 4) as usize];
+        let base = frame(base_pixels.clone());
 
         assert_eq!(
             verify_click_region_changed(&base, &base, click),
@@ -4927,30 +4938,32 @@ mod tests {
         );
 
         // A distant repaint (blinking clock, playing video) is not local action.
-        let mut far = base.clone();
+        let mut far_pixels = base_pixels.clone();
         for y in 0..10usize {
             for x in 0..10usize {
                 let idx = (y * w as usize + x) * 4;
-                far.pixels[idx] = 255;
-                far.pixels[idx + 1] = 255;
-                far.pixels[idx + 2] = 255;
+                far_pixels[idx] = 255;
+                far_pixels[idx + 1] = 255;
+                far_pixels[idx + 2] = 255;
             }
         }
+        let far = frame(far_pixels);
         assert!(matches!(
             verify_click_region_changed(&base, &far, click),
             ClickRegionVerdict::Unchanged { .. }
         ));
 
         // A change inside the click box is exactly what a click should produce.
-        let mut near = base.clone();
+        let mut near_pixels = base_pixels;
         for y in 52usize..68 {
             for x in 72usize..88 {
                 let idx = (y * w as usize + x) * 4;
-                near.pixels[idx] = 220;
-                near.pixels[idx + 1] = 220;
-                near.pixels[idx + 2] = 220;
+                near_pixels[idx] = 220;
+                near_pixels[idx + 1] = 220;
+                near_pixels[idx + 2] = 220;
             }
         }
+        let near = frame(near_pixels);
         match verify_click_region_changed(&base, &near, click) {
             ClickRegionVerdict::Changed { mad } => assert!(mad > CLICK_VERIFY_MAD_THRESHOLD),
             other => panic!("expected a local change, got {other:?}"),
@@ -5384,6 +5397,111 @@ mod tests {
             .expect("fresh frame retained for OCR/click checks");
         assert_eq!(raw.pixels[0], 77, "first frame after unlock must be freshly captured");
         assert!(elapsed < Duration::from_millis(1000));
+        shared.stop();
+        handle.join().expect("capture thread exits");
+    }
+
+    struct RecyclingCaptureSource {
+        script: Arc<Mutex<VecDeque<u8>>>,
+        emitted_ptrs: Arc<Mutex<Vec<usize>>>,
+        recycled_ptrs: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl CaptureSource for RecyclingCaptureSource {
+        fn capture_raw_tick(&mut self, display_id: u32, _target_app: Option<&str>) -> Result<CaptureTick> {
+            let Some(gray) = self.script.lock().unwrap().pop_front() else {
+                return Ok(CaptureTick::Unchanged);
+            };
+            let side = 16u32;
+            let pixels = vec![gray; (side * side * 4) as usize];
+            self.emitted_ptrs.lock().unwrap().push(pixels.as_ptr() as usize);
+            Ok(CaptureTick::Frame(RawFrame {
+                width: side,
+                height: side,
+                format: PixelFormat::Bgra,
+                pixels,
+                display_id,
+                scale: 1.0,
+                region: Some([0, 0, side as i32, side as i32]),
+                windows: Some(Vec::new()),
+                os_changed_rect: None,
+            }))
+        }
+
+        fn capture_hwnd_raw(&mut self, _hwnd: isize) -> Result<RawFrame> {
+            Err(anyhow!("not used"))
+        }
+
+        fn read_native_pixels(&mut self, _out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+            Ok(None)
+        }
+
+        fn max_edge(&self) -> Option<u32> {
+            None
+        }
+
+        fn quality(&self) -> u8 {
+            72
+        }
+
+        fn recycle_pixels(&mut self, buf: Vec<u8>) {
+            self.recycled_ptrs.lock().unwrap().push(buf.as_ptr() as usize);
+        }
+    }
+
+    #[test]
+    fn changed_frames_recycle_previous_buffer_and_share_ocr_snapshot_arc() {
+        let activity = Arc::new(ActivityGate::new());
+        activity.set_session_connected(true);
+        let shared = mock_shared_capture(Arc::clone(&activity));
+        let script = Arc::new(Mutex::new(VecDeque::from([10u8])));
+        let emitted_ptrs = Arc::new(Mutex::new(Vec::new()));
+        let recycled_ptrs = Arc::new(Mutex::new(Vec::new()));
+        let handle = spawn_capture_thread(
+            RecyclingCaptureSource {
+                script: Arc::clone(&script),
+                emitted_ptrs: Arc::clone(&emitted_ptrs),
+                recycled_ptrs: Arc::clone(&recycled_ptrs),
+            },
+            Arc::clone(&shared),
+            SharedNativeFrame::default(),
+            Arc::new(OcrWorker::new()),
+            30.0,
+            false,
+        );
+
+        wait_for(
+            || shared.changed_seq.load(Ordering::Acquire) >= 1,
+            Duration::from_secs(2),
+        )
+        .expect("first frame published");
+        let seq1 = shared.changed_seq.load(Ordering::Acquire);
+        let first_ptr = *emitted_ptrs.lock().unwrap().first().expect("first buffer emitted");
+
+        script.lock().unwrap().push_back(220u8);
+        shared.trigger_now();
+        wait_for(
+            || shared.changed_seq.load(Ordering::Acquire) > seq1,
+            Duration::from_secs(2),
+        )
+        .expect("second changed frame published");
+        wait_for(
+            || !recycled_ptrs.lock().unwrap().is_empty(),
+            Duration::from_secs(2),
+        )
+        .expect("previous native buffer recycled after second changed frame");
+        assert!(
+            recycled_ptrs.lock().unwrap().contains(&first_ptr),
+            "replaced frame 1 buffer must be returned to recycle_pixels"
+        );
+
+        let snap1 = snapshot_click_frame(&shared).expect("first click snapshot");
+        let snap2 = snapshot_click_frame(&shared).expect("second click snapshot");
+        assert!(
+            Arc::ptr_eq(&snap1.pixels, &snap2.pixels),
+            "consecutive click snapshots without a new frame must share Arc storage"
+        );
+
         shared.stop();
         handle.join().expect("capture thread exits");
     }
