@@ -84,6 +84,8 @@ pub const MAX_AX_ELEMENTS: usize = 768;
 /// renderer child windows inside a bounded time budget.
 const MAX_WAKE_CHILDREN: usize = 3;
 const WAKE_CHILD_BUDGET_MS: u64 = 180;
+const WAKE_CHILD_RETRY_BACKOFF_MS: u64 = 2_000;
+const MAX_WAKE_BACKOFF_ENTRIES: usize = 256;
 
 /// UIAutomation action timeout HRESULT (`UIA_E_TIMEOUT`): the action may have
 /// already taken effect, so no keyboard/mouse fallback may run afterward.
@@ -286,7 +288,51 @@ fn wake_budget_allows(
     woken_children < max_children && elapsed_ms < budget_ms
 }
 
-/// Wakes `root` and its child windows unless they are in `woken` already.
+/// Tracks child windows whose wake-up timed out so subsequent UIA queries skip
+/// them for a short backoff instead of re-probing and starving later children.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct WakeRetryBackoff {
+    attempted: HashMap<isize, Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WakeRetryBackoff {
+    fn is_backed_off(&self, hwnd: isize, now: Instant, backoff: Duration) -> bool {
+        self.attempted
+            .get(&hwnd)
+            .is_some_and(|&at| now.saturating_duration_since(at) < backoff)
+    }
+
+    fn record_failure(&mut self, hwnd: isize, now: Instant, backoff: Duration) {
+        if self.attempted.len() >= MAX_WAKE_BACKOFF_ENTRIES {
+            self.prune(now, backoff);
+            if self.attempted.len() >= MAX_WAKE_BACKOFF_ENTRIES && !self.attempted.contains_key(&hwnd) {
+                if let Some(&oldest) = self
+                    .attempted
+                    .iter()
+                    .min_by_key(|(_, &at)| at)
+                    .map(|(k, _)| k)
+                {
+                    self.attempted.remove(&oldest);
+                }
+            }
+        }
+        self.attempted.insert(hwnd, now);
+    }
+
+    fn clear(&mut self, hwnd: isize) {
+        self.attempted.remove(&hwnd);
+    }
+
+    fn prune(&mut self, now: Instant, backoff: Duration) {
+        self.attempted
+            .retain(|_, &mut at| now.saturating_duration_since(at) < backoff);
+    }
+}
+
+/// Wakes `root` and its child windows unless they are in `woken` already or in
+/// retry backoff after a timed-out probe.
 ///
 /// WinUI3 and UWP apps mount the child window with their UI after the top-level
 /// window, so the children are checked even when `root` has been woken before.
@@ -296,24 +342,47 @@ fn wake_budget_allows(
 fn wake_window_and_new_children(
     root: isize,
     woken: &mut HashSet<isize>,
+    backoff: &mut WakeRetryBackoff,
+    list_children: impl FnOnce() -> Vec<isize>,
+    wake: impl FnMut(isize, Option<Duration>) -> bool,
+) {
+    wake_window_and_new_children_at(
+        root,
+        woken,
+        backoff,
+        Instant::now(),
+        list_children,
+        wake,
+    );
+}
+
+#[cfg(any(windows, test))]
+fn wake_window_and_new_children_at(
+    root: isize,
+    woken: &mut HashSet<isize>,
+    backoff: &mut WakeRetryBackoff,
+    now: Instant,
     list_children: impl FnOnce() -> Vec<isize>,
     mut wake: impl FnMut(isize, Option<Duration>) -> bool,
 ) {
     if root == 0 {
         return;
     }
+    let retry_backoff = Duration::from_millis(WAKE_CHILD_RETRY_BACKOFF_MS);
+    backoff.prune(now, retry_backoff);
     if !woken.contains(&root) && wake(root, None) {
         woken.insert(root);
     }
     let started = Instant::now();
-    let mut woken_children = 0usize;
+    let mut probed_children = 0usize;
     for child in list_children() {
-        if child == 0 || woken.contains(&child) {
+        if child == 0 || woken.contains(&child) || backoff.is_backed_off(child, now, retry_backoff)
+        {
             continue;
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if !wake_budget_allows(
-            woken_children,
+            probed_children,
             elapsed_ms,
             MAX_WAKE_CHILDREN,
             WAKE_CHILD_BUDGET_MS,
@@ -321,9 +390,12 @@ fn wake_window_and_new_children(
             break;
         }
         let remaining_ms = WAKE_CHILD_BUDGET_MS.saturating_sub(elapsed_ms).max(1);
-        woken_children += 1;
+        probed_children += 1;
         if wake(child, Some(Duration::from_millis(remaining_ms))) {
             woken.insert(child);
+            backoff.clear(child);
+        } else {
+            backoff.record_failure(child, now, retry_backoff);
         }
     }
 }
@@ -1651,6 +1723,7 @@ mod win_uia {
         observed_invalidation_gen: u64,
         resolved_root_hwnd: isize,
         woken_hwnds: HashSet<isize>,
+        wake_backoff: super::WakeRetryBackoff,
         cache_req: Option<IUIAutomationCacheRequest>,
         interactive_cond: Option<IUIAutomationCondition>,
     }
@@ -1678,6 +1751,7 @@ mod win_uia {
                 observed_invalidation_gen: 0,
                 resolved_root_hwnd: 0,
                 woken_hwnds: HashSet::new(),
+                wake_backoff: super::WakeRetryBackoff::default(),
                 cache_req,
                 interactive_cond,
             }
@@ -2329,6 +2403,7 @@ mod win_uia {
         super::wake_window_and_new_children(
             hwnd.0 as isize,
             &mut state.woken_hwnds,
+            &mut state.wake_backoff,
             || {
                 collect_prioritized_child_hwnds(hwnd)
                     .into_iter()
@@ -4597,11 +4672,13 @@ mod tests {
     fn child_mounted_after_the_first_wake_is_still_woken_once() {
         const ROOT: isize = 1;
         let mut woken = HashSet::new();
+        let mut backoff = WakeRetryBackoff::default();
         let mut wake_with_children = |children: &[isize]| {
             let mut messaged = Vec::new();
             wake_window_and_new_children(
                 ROOT,
                 &mut woken,
+                &mut backoff,
                 || children.to_vec(),
                 |hwnd, _| {
                     messaged.push(hwnd);
@@ -4617,6 +4694,42 @@ mod tests {
         assert!(wake_with_children(&[10]).is_empty());
         // The child limit applies to every query, not only to the first one.
         assert_eq!(wake_with_children(&[10, 11, 12, 13, 14]), [11, 12, 13]);
+    }
+
+    #[test]
+    fn timed_out_child_windows_back_off_without_starving_later_children() {
+        const ROOT: isize = 1;
+        let t0 = Instant::now();
+        let mut woken = HashSet::from([ROOT]);
+        let mut backoff = WakeRetryBackoff::default();
+        let children = [11, 12, 13, 14];
+        let mut run = |now: Instant| {
+            let mut messaged = Vec::new();
+            wake_window_and_new_children_at(
+                ROOT,
+                &mut woken,
+                &mut backoff,
+                now,
+                || children.to_vec(),
+                |hwnd, _| {
+                    messaged.push(hwnd);
+                    hwnd == 14
+                },
+            );
+            messaged
+        };
+
+        // First query hits MAX_WAKE_CHILDREN with 3 slow/timed-out children.
+        assert_eq!(run(t0), [11, 12, 13]);
+        // Immediate next query skips backed-off children so child 14 is woken.
+        assert_eq!(run(t0 + Duration::from_millis(100)), [14]);
+        // Still inside the 2 s backoff window: nothing is re-probed.
+        assert!(run(t0 + Duration::from_millis(WAKE_CHILD_RETRY_BACKOFF_MS - 1)).is_empty());
+        // Once backoff expires, timed-out children become eligible again.
+        assert_eq!(
+            run(t0 + Duration::from_millis(WAKE_CHILD_RETRY_BACKOFF_MS)),
+            [11, 12, 13]
+        );
     }
 
     #[test]

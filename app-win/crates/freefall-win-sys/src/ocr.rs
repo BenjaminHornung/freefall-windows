@@ -15,6 +15,31 @@ struct OcrJob {
     is_bgra: bool,
     pixels: Vec<u8>,
     frame_seq: u64,
+    epoch: u64,
+}
+
+fn process_ocr_job(
+    index: &Mutex<OcrIndex>,
+    clear_epoch: &AtomicU64,
+    job: OcrJob,
+    recognize: impl FnOnce(&[u8], u32, u32, bool) -> Result<Vec<OcrLine>>,
+) -> bool {
+    if clear_epoch.load(Ordering::Acquire) != job.epoch {
+        return false;
+    }
+    let Ok(lines) = recognize(&job.pixels, job.width, job.height, job.is_bgra) else {
+        return false;
+    };
+    let mut idx = index.lock().unwrap();
+    if clear_epoch.load(Ordering::Acquire) != job.epoch {
+        return false;
+    }
+    if let Some(rect) = job.patch_rect {
+        idx.replace_region(job.frame_seq, job.full_size, rect, lines);
+    } else {
+        idx.replace_all(job.frame_seq, job.full_size, lines);
+    }
+    true
 }
 
 /// Asynchronous dirty-rect Windows Offline OCR worker with a 1-slot latest-only queue.
@@ -64,20 +89,7 @@ impl OcrWorker {
                     guard.take()
                 };
                 if let Some(j) = job {
-                    let epoch = epoch_bg.load(Ordering::Acquire);
-                    if let Ok(lines) =
-                        recognize_pixels(&j.pixels, j.width, j.height, j.is_bgra)
-                    {
-                        let mut idx = idx_bg.lock().unwrap();
-                        if epoch_bg.load(Ordering::Acquire) != epoch {
-                            continue;
-                        }
-                        if let Some(rect) = j.patch_rect {
-                            idx.replace_region(j.frame_seq, j.full_size, rect, lines);
-                        } else {
-                            idx.replace_all(j.frame_seq, j.full_size, lines);
-                        }
-                    }
+                    process_ocr_job(&idx_bg, &epoch_bg, j, recognize_pixels);
                 }
                 }
             });
@@ -226,6 +238,7 @@ impl OcrWorker {
                 is_bgra,
                 pixels: buf,
                 frame_seq,
+                epoch: submit_epoch,
             });
             cv.notify_one();
             return;
@@ -807,6 +820,7 @@ mod tests {
                 is_bgra: true,
                 pixels: vec![0; 4 * 4 * 4],
                 frame_seq: 8,
+                epoch: 0,
             });
         }
         assert!(!worker.index.lock().unwrap().is_empty());
@@ -895,6 +909,7 @@ mod tests {
                 is_bgra: true,
                 pixels: Vec::with_capacity(expected + 4096),
                 frame_seq: 1,
+                epoch: 0,
             });
         }
         let cap_before = worker.slot.0.lock().unwrap().as_ref().unwrap().pixels.capacity();
@@ -920,5 +935,75 @@ mod tests {
         };
         assert_eq!(cap_after_2, cap_before);
         assert_eq!(seq_2, 3);
+    }
+
+    #[test]
+    fn stale_epoch_job_is_discarded_after_clear_even_if_taken_before_clear_finishes() {
+        let index = Mutex::new(OcrIndex::new());
+        let clear_epoch = AtomicU64::new(1);
+        let stale_job = OcrJob {
+            full_size: [640, 480],
+            patch_rect: None,
+            width: 2,
+            height: 2,
+            is_bgra: true,
+            pixels: vec![0; 2 * 2 * 4],
+            frame_seq: 42,
+            epoch: 0,
+        };
+        let make_line = |text: &str| OcrLine {
+            text: text.into(),
+            x: 10,
+            y: 10,
+            w: 100,
+            h: 20,
+            words: Vec::new(),
+        };
+
+        // Pre-clear job arriving after clear() bumped clear_epoch must not run or write.
+        let mut recognize_called = false;
+        let applied = process_ocr_job(&index, &clear_epoch, stale_job, |_, _, _, _| {
+            recognize_called = true;
+            Ok(vec![make_line("stale pre-clear secret")])
+        });
+        assert!(!applied);
+        assert!(!recognize_called);
+        assert!(index.lock().unwrap().is_empty());
+
+        // Job whose epoch matches at start but clear() runs during recognition must also be dropped.
+        let racing_job = OcrJob {
+            full_size: [640, 480],
+            patch_rect: None,
+            width: 2,
+            height: 2,
+            is_bgra: true,
+            pixels: vec![0; 2 * 2 * 4],
+            frame_seq: 43,
+            epoch: 1,
+        };
+        let applied = process_ocr_job(&index, &clear_epoch, racing_job, |_, _, _, _| {
+            clear_epoch.fetch_add(1, Ordering::AcqRel);
+            index.lock().unwrap().clear();
+            Ok(vec![make_line("stale mid-recognize secret")])
+        });
+        assert!(!applied);
+        assert!(index.lock().unwrap().is_empty());
+
+        // A job matching the current epoch updates the index normally.
+        let fresh_job = OcrJob {
+            full_size: [640, 480],
+            patch_rect: None,
+            width: 2,
+            height: 2,
+            is_bgra: true,
+            pixels: vec![0; 2 * 2 * 4],
+            frame_seq: 44,
+            epoch: 2,
+        };
+        let applied = process_ocr_job(&index, &clear_epoch, fresh_job, |_, _, _, _| {
+            Ok(vec![make_line("fresh post-clear text")])
+        });
+        assert!(applied);
+        assert!(!index.lock().unwrap().find("fresh post-clear text").is_empty());
     }
 }
