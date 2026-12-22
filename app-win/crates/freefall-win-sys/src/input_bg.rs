@@ -91,6 +91,12 @@ const UIA_E_TIMEOUT_HR: i32 = 0x8013_1505_u32 as i32;
 const UIA_ACTION_TIMEOUT_MESSAGE: &str =
     "UIA action timed out (outcome unknown; skipping fallback to avoid duplicate input)";
 
+/// How long a control may take to report `IsSelected` after `Select()`. Browsers
+/// apply the selection asynchronously, so the first read can still be `false`.
+const SELECT_CONFIRM_TIMEOUT: Duration = Duration::from_millis(250);
+const SELECT_CONFIRM_POLL: Duration = Duration::from_millis(25);
+const SELECT_NOT_APPLIED_PREFIX: &str = "select_not_applied:";
+
 fn is_uia_timeout_hr(hr: i32) -> bool {
     hr == UIA_E_TIMEOUT_HR
 }
@@ -195,6 +201,74 @@ fn await_invoke_outcome(
 
 fn uia_action_skips_fallback(message: &str) -> bool {
     message.starts_with("UIA action timed out")
+}
+
+/// Waits until a control reports itself as selected after `Select()`.
+///
+/// `read_selected` fails with the HRESULT of the UIA call. A control that cannot
+/// be read anymore has usually been replaced by its app, so the caller gets a
+/// `stale_state` error and has to query the tree again.
+#[cfg(any(windows, test))]
+fn confirm_selected(
+    timeout: Duration,
+    mut read_selected: impl FnMut() -> Result<bool, i32>,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match read_selected() {
+            Ok(true) => return Ok(()),
+            Ok(false) if Instant::now() < deadline => std::thread::sleep(SELECT_CONFIRM_POLL),
+            Ok(false) => {
+                return Err(anyhow!(
+                    "{SELECT_NOT_APPLIED_PREFIX} control still reports IsSelected=false after Select()"
+                ));
+            }
+            Err(hr) if is_uia_timeout_hr(hr) => return Err(uia_action_timeout_error()),
+            Err(hr) => {
+                return Err(anyhow!(
+                    "stale_state: IsSelected is unreadable after Select() (HRESULT {hr:#010x})"
+                ));
+            }
+        }
+    }
+}
+
+/// State that a control exposes through its toggle, selection and
+/// expand/collapse patterns. `None` means that the control does not report it.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, Default)]
+struct ControlState {
+    toggle: Option<&'static str>,
+    selected: Option<bool>,
+    expand_collapse: Option<&'static str>,
+}
+
+#[cfg(any(windows, test))]
+impl ControlState {
+    /// Label for `AxElement::state`.
+    fn label(&self) -> Option<&'static str> {
+        let selection = self
+            .selected
+            .map(|selected| if selected { "selected" } else { "unselected" });
+        self.toggle.or(selection).or(self.expand_collapse)
+    }
+
+    /// Label that fills an empty `AxElement::value`. An unselected control never
+    /// did that, and clients match on these values.
+    fn value_label(&self) -> Option<&'static str> {
+        let selection = (self.selected == Some(true)).then_some("selected");
+        self.toggle.or(selection).or(self.expand_collapse)
+    }
+
+    /// Fills an empty `value` and returns the label for `AxElement::state`.
+    fn apply_to(&self, value: &mut String) -> Option<String> {
+        if value.is_empty() {
+            if let Some(label) = self.value_label() {
+                *value = label.to_string();
+            }
+        }
+        self.label().map(ToString::to_string)
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1445,14 +1519,15 @@ mod win_uia {
     };
     use windows::Win32::UI::Accessibility::{
         AccessibleChildren, AccessibleObjectFromWindow, CUIAutomation, CUIAutomation8,
-        ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+        ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
         ExpandCollapseState_PartiallyExpanded, IAccessible, IUIAutomation, IUIAutomation2,
         IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
         IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
         ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-        ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Descendants,
+        ToggleState, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
+        TreeScope_Descendants,
         TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
         UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
         UIA_ControlTypePropertyId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
@@ -1858,9 +1933,10 @@ mod win_uia {
         }
     }
 
-    fn should_propagate_act_error(message: &str) -> bool {
+    pub(super) fn should_propagate_act_error(message: &str) -> bool {
         message.starts_with("protected_password_element:")
             || message.starts_with("stale_state:")
+            || message.starts_with(super::SELECT_NOT_APPLIED_PREFIX)
             || message.starts_with("value_read_only:")
             || message.starts_with("range_")
             || super::uia_action_skips_fallback(message)
@@ -1902,32 +1978,40 @@ mod win_uia {
             .map(format_range_value)
     }
 
-    unsafe fn toggle_readback(tp: &IUIAutomationTogglePattern) -> Option<String> {
-        let state = tp.CurrentToggleState().ok()?;
+    fn toggle_state_label(state: ToggleState) -> Option<&'static str> {
         if state == ToggleState_On {
-            Some("checked".to_string())
+            Some("checked")
         } else if state == ToggleState_Off {
-            Some("unchecked".to_string())
+            Some("unchecked")
         } else if state == ToggleState_Indeterminate {
-            Some("indeterminate".to_string())
+            Some("indeterminate")
         } else {
             None
         }
+    }
+
+    fn expand_collapse_state_label(state: ExpandCollapseState) -> Option<&'static str> {
+        if state == ExpandCollapseState_Expanded {
+            Some("expanded")
+        } else if state == ExpandCollapseState_Collapsed {
+            Some("collapsed")
+        } else if state == ExpandCollapseState_PartiallyExpanded {
+            Some("partially_expanded")
+        } else {
+            None
+        }
+    }
+
+    unsafe fn toggle_readback(tp: &IUIAutomationTogglePattern) -> Option<String> {
+        let state = tp.CurrentToggleState().ok()?;
+        toggle_state_label(state).map(ToString::to_string)
     }
 
     unsafe fn expand_collapse_readback(
         ep: &IUIAutomationExpandCollapsePattern,
     ) -> Option<String> {
         let state = ep.CurrentExpandCollapseState().ok()?;
-        if state == ExpandCollapseState_Expanded {
-            Some("expanded".to_string())
-        } else if state == ExpandCollapseState_Collapsed {
-            Some("collapsed".to_string())
-        } else if state == ExpandCollapseState_PartiallyExpanded {
-            Some("partially_expanded".to_string())
-        } else {
-            None
-        }
+        expand_collapse_state_label(state).map(ToString::to_string)
     }
 
     unsafe fn try_invoke_element(
@@ -2011,11 +2095,12 @@ mod win_uia {
                     UIA_SelectionItemPatternId,
                 )?;
                 sp.Select().map_err(map_uia_action_error)?;
-                let selected = sp
-                    .CurrentIsSelected()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false);
-                Ok(selected.then(|| "selected".to_string()))
+                super::confirm_selected(super::SELECT_CONFIRM_TIMEOUT, || {
+                    sp.CurrentIsSelected()
+                        .map(|selected| selected.as_bool())
+                        .map_err(|err| err.code().0)
+                })?;
+                Ok(Some("selected".to_string()))
             }
             "scroll" => {
                 let sp =
@@ -2369,6 +2454,7 @@ mod win_uia {
             }
 
             let mut patterns = Vec::new();
+            let mut control_state = super::ControlState::default();
             if used_cache {
                 if el
                     .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -2407,45 +2493,22 @@ mod win_uia {
                     el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 {
                     patterns.push("toggle".into());
-                    if !is_password && value.is_empty() {
-                        if let Ok(ts) = tp.CachedToggleState() {
-                            if ts == ToggleState_On {
-                                value = "checked".into();
-                            } else if ts == ToggleState_Off {
-                                value = "unchecked".into();
-                            } else if ts == ToggleState_Indeterminate {
-                                value = "indeterminate".into();
-                            }
-                        }
-                    }
+                    control_state.toggle = tp.CachedToggleState().ok().and_then(toggle_state_label);
                 }
                 if let Ok(sp) = el.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(
                     UIA_SelectionItemPatternId,
                 ) {
                     patterns.push("select".into());
-                    if !is_password && value.is_empty() {
-                        if let Ok(sel) = sp.CachedIsSelected() {
-                            if sel.as_bool() {
-                                value = "selected".into();
-                            }
-                        }
-                    }
+                    control_state.selected = sp.CachedIsSelected().ok().map(|b| b.as_bool());
                 }
                 if let Ok(ep) = el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
                 ) {
                     patterns.push("expand".into());
-                    if !is_password && value.is_empty() {
-                        if let Ok(es) = ep.CachedExpandCollapseState() {
-                            if es == ExpandCollapseState_Expanded {
-                                value = "expanded".into();
-                            } else if es == ExpandCollapseState_Collapsed {
-                                value = "collapsed".into();
-                            } else if es == ExpandCollapseState_PartiallyExpanded {
-                                value = "partially_expanded".into();
-                            }
-                        }
-                    }
+                    control_state.expand_collapse = ep
+                        .CachedExpandCollapseState()
+                        .ok()
+                        .and_then(expand_collapse_state_label);
                 }
                 if el
                     .GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
@@ -2454,6 +2517,11 @@ mod win_uia {
                     patterns.push("scroll".into());
                 }
             }
+            let state_label = if is_password {
+                None
+            } else {
+                control_state.apply_to(&mut value)
+            };
 
             let occluded = if !window_is_offscreen && w > 0 && h > 0 {
                 let cx = rect_r.left + w / 2;
@@ -2486,6 +2554,7 @@ mod win_uia {
                 title: name,
                 description: auto_id,
                 value,
+                state: state_label,
                 x: rect_r.left - rect[0],
                 y: rect_r.top - rect[1],
                 w,
@@ -2506,6 +2575,29 @@ mod win_uia {
             role_id,
             43 | 56 | 58 | 62 | 57 | 44 | 45 | 42 | 12 | 34 | 46 | 30 | 51 | 36 | 37 | 29 | 15
         )
+    }
+
+    /// MSAA only flags a state that is set. A missing flag does not tell an
+    /// unselected control from one that cannot be selected, so it stays unreported.
+    fn msaa_control_state(state_flags: u32) -> super::ControlState {
+        let has_flag = |flag: u32| (state_flags & flag) != 0;
+        super::ControlState {
+            toggle: if has_flag(STATE_SYSTEM_CHECKED) {
+                Some("checked")
+            } else if has_flag(STATE_SYSTEM_INDETERMINATE) {
+                Some("indeterminate")
+            } else {
+                None
+            },
+            selected: has_flag(STATE_SYSTEM_SELECTED).then_some(true),
+            expand_collapse: if has_flag(STATE_SYSTEM_EXPANDED) {
+                Some("expanded")
+            } else if has_flag(STATE_SYSTEM_COLLAPSED) {
+                Some("collapsed")
+            } else {
+                None
+            },
+        }
     }
 
     unsafe fn walk_msaa_node(
@@ -2578,19 +2670,11 @@ mod win_uia {
                 .unwrap_or_default();
 
             if !name.is_empty() || !value.is_empty() || !description.is_empty() || is_password {
-                if !is_password && value.is_empty() {
-                    if (state_flags & STATE_SYSTEM_CHECKED) != 0 {
-                        value = "checked".into();
-                    } else if (state_flags & STATE_SYSTEM_INDETERMINATE) != 0 {
-                        value = "indeterminate".into();
-                    } else if (state_flags & STATE_SYSTEM_SELECTED) != 0 {
-                        value = "selected".into();
-                    } else if (state_flags & STATE_SYSTEM_EXPANDED) != 0 {
-                        value = "expanded".into();
-                    } else if (state_flags & STATE_SYSTEM_COLLAPSED) != 0 {
-                        value = "collapsed".into();
-                    }
-                }
+                let state_label = if is_password {
+                    None
+                } else {
+                    msaa_control_state(state_flags).apply_to(&mut value)
+                };
                 let mut patterns = vec!["invoke".to_string()];
                 if matches!(role_id, 56 | 58 | 62) {
                     patterns.push("expand".into());
@@ -2639,6 +2723,7 @@ mod win_uia {
                     title: name,
                     description,
                     value,
+                    state: state_label,
                     x: x - rect[0],
                     y: y - rect[1],
                     w,
@@ -3650,6 +3735,7 @@ mod tests {
             title: title.to_string(),
             description: String::new(),
             value: String::new(),
+            state: None,
             x: 10,
             y: 20,
             w: 100,
@@ -4195,6 +4281,7 @@ mod tests {
             title: title.to_string(),
             description: String::new(),
             value: String::new(),
+            state: None,
             x,
             y,
             w,
@@ -4529,6 +4616,61 @@ mod tests {
         });
         assert!(await_invoke_outcome(&rx, GRACE, Duration::from_secs(5), || false).is_ok());
         slow_app.join().unwrap();
+    }
+
+    #[test]
+    fn control_state_is_reported_next_to_a_real_value() {
+        // Paint's brush split button: its own value used to hide the selection.
+        let mut value = "Pinsel".to_string();
+        let selected_brush = ControlState {
+            selected: Some(true),
+            expand_collapse: Some("collapsed"),
+            ..ControlState::default()
+        };
+        assert_eq!(selected_brush.apply_to(&mut value).as_deref(), Some("selected"));
+        assert_eq!(value, "Pinsel");
+
+        // An unselected item says so in `state`; `value` keeps what clients match on.
+        let mut value = String::new();
+        let unselected_tree_item = ControlState {
+            selected: Some(false),
+            expand_collapse: Some("collapsed"),
+            ..ControlState::default()
+        };
+        assert_eq!(unselected_tree_item.apply_to(&mut value).as_deref(), Some("unselected"));
+        assert_eq!(value, "collapsed");
+
+        let mut value = String::new();
+        assert_eq!(ControlState::default().apply_to(&mut value), None);
+        assert_eq!(value, "");
+    }
+
+    #[test]
+    fn select_succeeds_only_after_the_control_reports_itself_selected() {
+        const TIMEOUT: Duration = Duration::from_millis(60);
+        let error_of = |result: Result<bool, i32>| {
+            confirm_selected(TIMEOUT, || result)
+                .expect_err("an unconfirmed selection must not count as success")
+                .to_string()
+        };
+
+        let not_applied = error_of(Ok(false));
+        assert!(not_applied.starts_with(SELECT_NOT_APPLIED_PREFIX), "{not_applied}");
+        // Without this the act would continue with a posted click and report success.
+        #[cfg(windows)]
+        assert!(win_uia::should_propagate_act_error(&not_applied));
+
+        const UIA_E_ELEMENTNOTAVAILABLE_HR: i32 = 0x8004_0201_u32 as i32;
+        assert!(error_of(Err(UIA_E_ELEMENTNOTAVAILABLE_HR)).starts_with("stale_state:"));
+        assert!(uia_action_skips_fallback(&error_of(Err(UIA_E_TIMEOUT_HR))));
+
+        // Browsers apply the selection shortly after `Select()` returned.
+        let mut reads = 0;
+        let applied_late = confirm_selected(Duration::from_secs(5), || {
+            reads += 1;
+            Ok(reads == 3)
+        });
+        assert!(applied_late.is_ok());
     }
 
     #[test]

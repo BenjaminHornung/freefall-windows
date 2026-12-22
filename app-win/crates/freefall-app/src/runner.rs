@@ -1008,6 +1008,27 @@ fn capture_target_for_mode(mode: &str, target_app: Option<&str>) -> Option<Strin
     }
 }
 
+/// Makes the app that a Drive `launch` or `focus` brought to the front the target
+/// of later UIA queries. Returns the new target, or `None` when it stays as it is.
+fn retarget_drive_app(
+    config: &mut SessionRunConfig,
+    exe: &str,
+    shared_cap: &SharedCapture,
+    bg_act: &SharedBgActuator,
+) -> Option<String> {
+    let exe = exe.trim();
+    if config.mode != "drive" || exe.is_empty() {
+        return None;
+    }
+    config.target_app = Some(exe.to_string());
+    shared_cap.set_target_app(capture_target_for_mode(
+        &config.mode,
+        config.target_app.as_deref(),
+    ));
+    bg_act.invalidate_cache();
+    config.target_app.clone()
+}
+
 fn format_workspace_op_summary(op: &str, result: &Result<serde_json::Value>) -> String {
     match result {
         Ok(value) => {
@@ -4081,32 +4102,22 @@ pub async fn run_client_session_with_drive_options(
                                                 .await
                                                 .ok()
                                                 .flatten();
-                                                let pinned_target = if config.mode == "drive" {
-                                                    let candidate = settled
-                                                        .as_ref()
-                                                        .map(|w| w.exe.trim().to_string())
-                                                        .filter(|s| !s.is_empty())
-                                                        .or_else(|| {
-                                                            std::path::Path::new(&exe_str)
-                                                                .file_name()
-                                                                .and_then(|s| s.to_str())
-                                                                .map(|s| s.trim().to_string())
-                                                                .filter(|s| !s.is_empty())
-                                                        });
-                                                    if let Some(ref next) = candidate {
-                                                        config.target_app = Some(next.clone());
-                                                        shared_cap.set_target_app(
-                                                            capture_target_for_mode(
-                                                                &config.mode,
-                                                                config.target_app.as_deref(),
-                                                            ),
-                                                        );
-                                                        bg_act.invalidate_cache();
-                                                    }
-                                                    candidate
-                                                } else {
-                                                    None
-                                                };
+                                                let launched_exe = settled
+                                                    .as_ref()
+                                                    .map(|w| w.exe.as_str())
+                                                    .filter(|exe| !exe.trim().is_empty())
+                                                    .or_else(|| {
+                                                        std::path::Path::new(&exe_str)
+                                                            .file_name()
+                                                            .and_then(|name| name.to_str())
+                                                    })
+                                                    .unwrap_or_default();
+                                                let pinned_target = retarget_drive_app(
+                                                    &mut config,
+                                                    launched_exe,
+                                                    &shared_cap,
+                                                    &bg_act,
+                                                );
                                                 if let Some(w) = settled {
                                                     launched_hwnds.push(LaunchedWindow {
                                                         hwnd: w.id as isize,
@@ -4252,11 +4263,19 @@ pub async fn run_client_session_with_drive_options(
                                                         &shared_cap,
                                                         &bg_act,
                                                     );
-                                                focused_window_json(
+                                                let pinned_target = retarget_drive_app(
+                                                    &mut config,
+                                                    &window.exe,
+                                                    &shared_cap,
+                                                    &bg_act,
+                                                );
+                                                let mut data = focused_window_json(
                                                     &window,
                                                     display_id_now,
                                                     display_switched,
-                                                )
+                                                );
+                                                data["target_app"] = json!(pinned_target);
+                                                data
                                             })
                                         }
                                     }
@@ -4613,6 +4632,7 @@ mod tests {
             title: title.into(),
             description: description.into(),
             value: value.into(),
+            state: None,
             x,
             y,
             w,
@@ -5084,6 +5104,49 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         predicate().then(|| started.elapsed())
+    }
+
+    #[test]
+    fn drive_focus_retargets_uia_and_other_modes_keep_their_target() {
+        let shared_cap = mock_shared_capture(Arc::new(ActivityGate::new()));
+        let bg_act: SharedBgActuator = Arc::new(WinBackgroundActuator::new());
+        let session_on_word = |mode: &str| SessionRunConfig {
+            url: String::new(),
+            mode: mode.into(),
+            drive_consent: true,
+            approval_mode: None,
+            target_app: Some("winword.exe".into()),
+            keep_awake: false,
+            fps: 4.0,
+            max_edge: None,
+            initial_text: None,
+            activity: Arc::new(ActivityGate::new()),
+        };
+
+        let mut drive = session_on_word("drive");
+        let generation = bg_act.invalidation_generation();
+        assert_eq!(
+            retarget_drive_app(&mut drive, "mspaint.exe", &shared_cap, &bg_act).as_deref(),
+            Some("mspaint.exe")
+        );
+        assert_eq!(resolved_ui_target(drive.target_app.as_deref()), "mspaint.exe");
+        assert!(bg_act.invalidation_generation() > generation, "cached Paint tree may be old");
+        assert_eq!(
+            shared_cap.ctrl.0.lock().unwrap().target_app,
+            None,
+            "Drive must keep capturing the whole desktop"
+        );
+
+        // A window without a known exe must not clear the target.
+        assert_eq!(retarget_drive_app(&mut drive, " ", &shared_cap, &bg_act), None);
+        assert_eq!(drive.target_app.as_deref(), Some("mspaint.exe"));
+
+        let mut background = session_on_word("background");
+        assert_eq!(
+            retarget_drive_app(&mut background, "mspaint.exe", &shared_cap, &bg_act),
+            None
+        );
+        assert_eq!(background.target_app.as_deref(), Some("winword.exe"));
     }
 
     #[test]
@@ -5829,6 +5892,7 @@ mod settle_sampling_tests {
             title: "Als Tabelle formatieren".into(),
             description: String::new(),
             value: String::new(),
+            state: None,
             x: 914,
             y: 134,
             w: 60,
@@ -6077,6 +6141,7 @@ mod settle_sampling_tests {
             title: "Save".into(),
             description: String::new(),
             value: String::new(),
+            state: None,
             x: 914,
             y: 134,
             w: 60,

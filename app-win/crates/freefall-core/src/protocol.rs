@@ -106,6 +106,10 @@ pub struct AxElement {
     pub title: String,
     pub description: String,
     pub value: String,
+    /// Toggle, selection or expand/collapse state, e.g. `"selected"` or `"unchecked"`.
+    /// Reported separately because a control with its own `value` hides it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -861,6 +865,7 @@ mod tests {
                 title: "Save".to_string(),
                 description: String::new(),
                 value: String::new(),
+                state: None,
                 x: 10,
                 y: 20,
                 w: 30,
@@ -1007,6 +1012,7 @@ mod tests {
             "h": 40
         });
         let legacy: AxElement = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(legacy.state, None);
         assert_eq!(legacy.is_password, None);
         assert_eq!(legacy.occluded, None);
 
@@ -1016,11 +1022,13 @@ mod tests {
         assert_eq!(encoded, legacy_json);
 
         let flagged = AxElement {
+            state: Some("selected".to_string()),
             is_password: Some(true),
             occluded: Some(true),
             ..legacy
         };
         let encoded = serde_json::to_value(&flagged).unwrap();
+        assert_eq!(encoded["state"], json!("selected"));
         assert_eq!(encoded["is_password"], json!(true));
         assert_eq!(encoded["occluded"], json!(true));
         let decoded: AxElement = serde_json::from_value(encoded).unwrap();
