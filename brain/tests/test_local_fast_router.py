@@ -260,6 +260,29 @@ def test_fast_route_never_routes_destructive_intent(goal: str):
     assert try_fast_route(goal, elements) is None
 
 
+@pytest.mark.parametrize(
+    ("goal", "destructive", "harmless"),
+    [
+        ("click rows", "Delete rows", "Insert rows"),
+        ("open history", "Clear history", "Show history"),
+        ("click account", "Delete account", "Account details"),
+        ("klicke formular", "Formular absenden", "Formular drucken"),
+        # An exact id match carries no hint about what the control does either.
+        ("click e5", "Discard draft", "Save draft"),
+    ],
+)
+def test_fast_route_never_reaches_a_destructive_control_from_a_harmless_goal(
+    goal: str, destructive: str, harmless: str
+):
+    def route(title: str, description: str = ""):
+        element = {"id": "e5", "role": "Button", "title": title, "description": description}
+        return try_fast_route(goal, [element])
+
+    assert route(destructive) is None
+    assert route(harmless, description=destructive) is None
+    assert route(harmless).lines == ["click ui#e5"]
+
+
 def test_fast_route_click_fails_closed_on_ambiguity_and_unsafe_elements():
     assert try_fast_route("click Missing", [{"id": "e5", "title": "System"}]) is None
     # Duplicate exact titles are ambiguous -> fail closed.

@@ -209,10 +209,23 @@ def _line_is_interrupted(line: str) -> bool:
     )
 
 
+_QUOTED_TEXT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+# `<command> (<status>)`, optionally followed by ` [strategy=..., readback=...]`.
+_OK_STATUS_RE = re.compile(
+    r"\((?:ok|pointer (?:done|pressed))\b[^()]*\)(?: \[(?:strategy|attempts|readback)=.*\])?$"
+)
+_FAILED_STATUS_RE = re.compile(
+    r"\((?:failed|error|pointer (?:error|timeout|stopped|unavailable|not_found|impossible))\b"
+)
+
+
 def _line_has_step_error(line: str) -> bool:
     low = str(line or "").strip().lower()
+    # Drop quoted command text first, so that typed words never read as a status.
+    if _OK_STATUS_RE.search(_QUOTED_TEXT_RE.sub('""', low)):
+        return False
     return (
-        "(error:" in low
+        _FAILED_STATUS_RE.search(low) is not None
         or "error:" in low
         or "occluded" in low
         or "not_found" in low
@@ -1005,10 +1018,28 @@ async def run_local_microplanner_loop(
                         via="fast_router",
                     )
             else:
+                after_snap = await _get_snapshot()
+                state_changed = after_snap.state_tuple() != fast_snap.state_tuple()
+                fast_entry["state_changed"] = state_changed
                 last_done_gate = done_gate.evaluate(
                     verified_facts=lstc.verified_facts,
-                    extra_checks={"executed_step": True},
+                    extra_checks={"executed_step": True, "state_changed": state_changed},
                 )
+                if not last_done_gate["approved"]:
+                    return _finish(
+                        ok=True,
+                        status="escalated",
+                        action="escalate_cloud",
+                        reason="done_unverified_no_evidence",
+                        steps=[fast_entry],
+                        steps_executed=1,
+                        done_verified=False,
+                        ui_epoch=after_snap.ui_epoch,
+                        active_window=after_snap.active_window,
+                        available=True,
+                        steering=all_steering or None,
+                        via="fast_router",
+                    )
             return _finish(
                 ok=True,
                 status="done",
@@ -1138,7 +1169,11 @@ async def run_local_microplanner_loop(
         reason = str(getattr(plan_res, "reason", "") or "")
         available = bool(getattr(plan_res, "available", True))
 
-        if action == "batch" and req_min_conf is not None and confidence < req_min_conf:
+        if (
+            action in ("batch", "done")
+            and req_min_conf is not None
+            and confidence < req_min_conf
+        ):
             action = "escalate_cloud"
             plan_lines = []
             reason = "low_confidence"
@@ -1176,6 +1211,8 @@ async def run_local_microplanner_loop(
                         "executed_step": steps_executed > 0,
                         # A failed or vetoed last step contradicts the planner's claim.
                         "last_step_ok": (lstc.last_transition or {}).get("verdict") == "OK",
+                        # Steps without any visible effect prove nothing.
+                        "state_changed": any(s.get("state_changed") is True for s in steps),
                     },
                 )
             last_done_gate = gate_res

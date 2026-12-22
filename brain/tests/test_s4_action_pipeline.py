@@ -6,6 +6,7 @@ import json
 from io import BytesIO
 
 import httpx
+import pytest
 from PIL import Image
 
 from freefall.act.errors import REASON_HINTS, action_failure, error_message
@@ -17,6 +18,7 @@ from freefall.point.dexter import PointResult
 from freefall.point.grounder import GroundPointer
 from freefall.point.router import DualLanePointer
 from freefall.server import dispatch as dispatch_mod
+from freefall.server.local_fast_router import try_fast_route
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -428,6 +430,48 @@ def test_semantic_click_retry_cascade_uia_then_ocr_wins_without_dexter():
     # Zero-GPU OCR resolves the retry without waking Dexter or thrashing the GPU slot.
     assert dexter.calls == []
     assert ws.ocr_queries >= 1
+
+
+@pytest.mark.parametrize(
+    ("status", "click_line", "expected_commands"),
+    [
+        ("done", "click 60 70", ["click 60 70", 'type "hello"']),
+        ("error", None, []),
+        ("timeout", None, []),
+        ("impossible", None, []),
+    ],
+)
+def test_failed_point_line_stops_the_act_batch_before_typing(status, click_line, expected_commands):
+    async def run():
+        sess, ws = _remote_session()
+        sess.cfg.pointer = "auto"
+        sess.target_app = "Demo"
+        sess._pointer = _FakeGrounder(line=click_line, status=status)
+        try:
+            await sess.call(
+                "act", lines=['point "Click the name field"', 'type "hello"'], wait_change_ms=0
+            )
+        finally:
+            await sess.close()
+        return ws
+
+    assert asyncio.run(run()).commands == expected_commands
+
+
+def test_fast_routed_scroll_reaches_the_client_as_a_canonical_scroll():
+    async def run():
+        sess, ws = _remote_session()
+        try:
+            result = await sess.call(
+                "act", lines=try_fast_route("scroll down 400").lines, wait_change_ms=0
+            )
+        finally:
+            await sess.close()
+        return result, ws
+
+    result, ws = asyncio.run(run())
+    assert ws.commands == ["scroll 160 120 0 400"]
+    assert result == ["scroll down 400 (ok)"]
 
 
 def test_semantic_click_deny_stops_the_retry_cascade():

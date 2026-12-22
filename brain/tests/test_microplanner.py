@@ -157,6 +157,26 @@ def test_client_plan_min_confidence_override_applies_to_one_call_only() -> None:
     asyncio.run(_run())
 
 
+def test_client_plan_done_must_report_the_confidence_the_caller_asked_for() -> None:
+    async def _run() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            content = json.dumps({"action": "done", "lines": [], "reason": "goal_reached"})
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = MicroPlannerClient("http://127.0.0.1:8783", client=http)
+            request = dict(
+                active_window="Notepad", ui_epoch=1, a11y_tree=SAMPLE_TREE, task_goal="Save"
+            )
+            unspecified = await client.plan(**request)
+            requested = await client.plan(**request, min_confidence=0.5)
+
+        assert unspecified.action == "done"
+        assert (requested.action, requested.reason) == ("escalate_cloud", "low_confidence")
+
+    asyncio.run(_run())
+
+
 def test_client_plan_sends_grammar_and_handles_fallback_and_errors() -> None:
     async def _run() -> None:
         seen_chat_payloads: list[dict] = []
