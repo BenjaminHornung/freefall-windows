@@ -50,6 +50,9 @@ class FakeSession:
         )
         self._stop_generation = 0
 
+    def _cached_ax_elements(self) -> list[dict]:
+        return list(self.ax_elements)
+
     async def call(self, op: str, **kwargs):
         self.calls.append((op, kwargs))
         queue = self.responses.get(op)

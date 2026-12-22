@@ -13,7 +13,7 @@ import subprocess
 import sys
 import uuid
 from collections import deque
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from io import BytesIO
 
 from PIL import Image
@@ -43,7 +43,14 @@ from ..trace import (
     set_action_trace,
 )
 from ..types import Frame
-from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
+from .dispatch import (
+    DryRunOnly,
+    SessionBrain,
+    WireGate,
+    WireSink,
+    _ui_snapshot_of,
+    scripted,
+)
 from .lease import ActionLease, BusyVoiceError, LeaseBusyError
 from .ledger import ActivityLedger
 from .program import (
@@ -62,6 +69,8 @@ MODES = {"dry-run", "background", "drive"}
 # `window` ops that take the visible foreground. In Drive mode the native client
 # shows its pre-drive confirmation first, so these wait for the user.
 FOREGROUND_WINDOW_OPS = frozenset({"launch", "focus", "maximize", "restore"})
+# UIA content can change without any window event, so a cached tree also expires by age.
+AX_CACHE_TTL_S = 2.0
 POINTER_WARMUP_TIMEOUT_S = 1.5
 OBSERVE_DETAILS = ("brief", "normal", "full")
 LAZY_OCR_MIN_UIA_ELEMENTS = 10
@@ -952,6 +961,15 @@ def _ui_summary(elements: list[dict], limit: int = 32) -> list[dict]:
     return (actionable + other)[:limit]
 
 
+@dataclass(frozen=True, slots=True)
+class AxCacheBinding:
+    """The window, UI epoch and time that a cached UIA tree describes."""
+
+    root_hwnd: object | None
+    ui_epoch: int
+    captured_at: float
+
+
 def _is_noisy_window_event(event: dict) -> bool:
     """True for Windows OLE helper-window destroy churn unrelated to user UI."""
     if str(event.get("kind") or "").strip().lower() != "window_destroy":
@@ -1140,7 +1158,10 @@ class Session:
         self.media_seq = 0
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
-        self.ax_elements: list[dict] = []  # cached elements from the last ax.result
+        self._ax_elements: list[dict] = []  # elements from the last ax.result
+        self._ax_binding: AxCacheBinding | None = None
+        # Counts invalidations, so a walk that started before one never fills the cache.
+        self._ax_cache_generation: int = 0
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self._last_ax_state_id: str | None = None
         self._last_ax_root_hwnd = None
@@ -1310,9 +1331,10 @@ class Session:
             ):
                 # Never auto-learn a macro that touched a password/protected field.
                 return
-            if uia_elements and _ui_target_refs(cleaned) and not uia_selectors:
-                # A live UIA snapshot was available but none of the batch's UIA
-                # targets resolved: fail closed instead of storing an unguarded macro.
+            uia_expected = bool(uia_elements) or "ax.query" in self.capabilities
+            if uia_expected and _ui_target_refs(cleaned) and not uia_selectors:
+                # None of the batch's UIA targets resolved, or the UIA walk failed: fail
+                # closed instead of storing a macro unchecked for password fields.
                 return
             process_name = str(pre_process_name or "").strip()
             if not process_name:
@@ -2370,7 +2392,9 @@ class Session:
             case "window.event" | "ui.changed":
                 if not _is_noisy_window_event(d):
                     self.recent_events.append(dict(d))
-                    self._epoch_tracker.record_event(d)
+                    known_epoch = self._epoch_tracker.epoch
+                    if self._epoch_tracker.record_event(d) != known_epoch:
+                        self._invalidate_ax_cache()
                     self._signal_ui_event()
             case "voice.mode":
                 mode = str(d.get("mode") or "off").strip().lower()
@@ -2462,23 +2486,13 @@ class Session:
             out.append(_compact_value(desc))
         return out
 
-    async def _pointer_ui_snapshot(self, fresh: bool = False) -> tuple[tuple[str, str, str, str], ...] | None:
+    async def _pointer_ui_snapshot(self, fresh: bool = False) -> tuple[tuple[str, ...], ...] | None:
         """Compact UIA fingerprint for verifying clicks that update a remote control (e.g. Paint Color 1)."""
         try:
             elements = await self.ax_query(fresh=fresh)
         except Exception:
             return None
-        if not elements:
-            return None
-        return tuple(
-            (
-                str(e.get("id") or ""),
-                str(e.get("role") or ""),
-                str(e.get("title") or ""),
-                str(e.get("value") or ""),
-            )
-            for e in elements
-        )
+        return _ui_snapshot_of(elements)
 
     def pointer(self):
         """The pointer lane (Deixis/Holo + Dexter).
@@ -2799,7 +2813,62 @@ class Session:
             pass
         return await factory()
 
+    @property
+    def ax_elements(self) -> list[dict]:
+        """Elements of the last successful UIA walk, whatever window or age they have.
+
+        Use `_cached_ax_elements` to read them as the current UI state.
+        """
+        return self._ax_elements
+
+    @ax_elements.setter
+    def ax_elements(self, elements: list[dict]) -> None:
+        self._store_ax_elements(
+            elements,
+            ui_epoch=self._epoch_tracker.epoch,
+            captured_at=self.clock.now(),
+        )
+
+    def _store_ax_elements(
+        self, elements: list[dict], *, ui_epoch: int, captured_at: float
+    ) -> None:
+        """Cache a UIA tree together with the window, epoch and time it describes."""
+        self._ax_elements = elements
+        self._ax_binding = AxCacheBinding(
+            root_hwnd=self._last_ax_root_hwnd,
+            ui_epoch=ui_epoch,
+            captured_at=captured_at,
+        )
+
+    def _invalidate_ax_cache(self) -> None:
+        """Forget the cached UIA tree after a window switch or another UI change.
+
+        A prefetch for the current frame is dropped as well: the frame sequence does
+        not advance with the window, so `ax_query` would still serve the old tree.
+        """
+        self._ax_elements = []
+        self._ax_binding = None
+        self._ax_cache_generation += 1
+        self._drop_prefetch("ax")
+
+    def _ax_cache_is_current(self) -> bool:
+        """True while the cached tree still describes the window the session acts on."""
+        binding = self._ax_binding
+        if binding is None or binding.ui_epoch != self._epoch_tracker.epoch:
+            return False
+        if binding.root_hwnd != self._last_ax_root_hwnd:
+            return False
+        if self.clock.now() - binding.captured_at > AX_CACHE_TTL_S:
+            return False
+        # The client sends no event for changes inside a window, so a tree from before
+        # the last click or keystroke counts as outdated.
+        return not self.acted or self.acted[-1][0] <= binding.captured_at
+
     async def _ax_query_live(self, fresh: bool = False):
+        # Bound to the state before the walk: a window switch during the walk outdates it.
+        generation = self._ax_cache_generation
+        ui_epoch = self._epoch_tracker.epoch
+        started = self.clock.now()
         key = "ax_" + uuid.uuid4().hex
         reply = await self.request(key, "ax.query", 2.0, query_id=key, fresh=bool(fresh))
         if not reply or reply.get("error"):
@@ -2817,28 +2886,24 @@ class Session:
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         elements = [e for e in reply.get("elements", []) if isinstance(e, dict)]
-        self.ax_elements = elements
+        if generation == self._ax_cache_generation:
+            # The client may answer from its own cache and then reports the tree's age.
+            age_ms = reply.get("age_ms")
+            age_s = age_ms / 1000.0 if isinstance(age_ms, (int, float)) else 0.0
+            self._store_ax_elements(
+                elements,
+                ui_epoch=ui_epoch,
+                captured_at=min(started, self.clock.now() - age_s),
+            )
         return elements
 
     def _cached_ax_elements(self) -> list[dict]:
-        """Return the most recent cached UIA elements without issuing a query."""
-        cached = getattr(self, "ax_elements", None)
-        if isinstance(cached, list) and cached:
-            return list(cached)
-        entry = getattr(self, "_prefetch", {}).get("ax")
-        if entry is not None and entry[0] == self.ring.seq:
-            task = entry[1]
-            if task.done() and not task.cancelled():
-                try:
-                    result = task.result()
-                except Exception:
-                    result = None
-                if isinstance(result, dict):
-                    self._record_ax_query_result(result)
-                    result = result.get("elements")
-                if isinstance(result, list) and result:
-                    return [e for e in result if isinstance(e, dict)]
-        return []
+        """Return the cached UIA elements without a query, or [] once they are outdated.
+
+        They are bound to a window, a `ui_epoch` and a time (see `AxCacheBinding`), so
+        after an app switch the tree of the previous app is never returned.
+        """
+        return list(self._ax_elements) if self._ax_cache_is_current() else []
 
     def _record_ax_query_result(self, result):
         """Remember state-binding metadata and preserve it on dict results."""
@@ -2887,6 +2952,7 @@ class Session:
         if isinstance(state_id, str) and state_id.strip():
             payload["state_id"] = state_id.strip()
         reply = await self.request(key, "ax.act", 5.0, **payload)
+        self._invalidate_ax_cache()  # the action may have changed the UI, even on a timeout
         if not reply:
             return {"ok": False, "error": "ax.act timed out"}
         if not isinstance(reply, dict):
@@ -3405,6 +3471,37 @@ class Session:
         elif cdp_url:
             self._cdp.base_url = cdp_url.rstrip("/")
         return self._cdp
+
+    async def _window_op(self, sub: str, args: dict) -> dict:
+        """Run one `window` op on the connected client, or locally without one."""
+        if "window.op" in self.capabilities and not self.local:
+            key = "win_" + uuid.uuid4().hex
+            win_timeout = 60.0 if (self.mode == "drive" and sub in FOREGROUND_WINDOW_OPS) else 5.0
+            reply = await self.request(
+                key,
+                "window.op",
+                win_timeout,
+                req_id=key,
+                op=sub,
+                target=args.get("target"),
+                exe=args.get("exe"),
+                args=list(args.get("args") or []),
+                background=bool(args.get("background", True)),
+                display_id=args.get("display_id"),
+            )
+            if reply and reply.get("ok"):
+                if sub == "set_target":
+                    self.target_app = reply.get("data", {}).get("target_app")
+                elif sub == "launch":
+                    pinned = (reply.get("data") or {}).get("target_app")
+                    if pinned:
+                        self.target_app = pinned
+                elif sub == "set_display":
+                    did = reply.get("data", {}).get("display_id")
+                    if did is not None:
+                        self.display = did
+            return reply or {"ok": False, "error": "window.op timed out"}
+        return await self._local_window_op(sub, **args)
 
     async def _local_window_op(self, op: str, **args):
         if op == "set_target":
@@ -4847,6 +4944,10 @@ class Session:
                         getattr(self._epoch_tracker, "foreground_title", "") or ""
                     ).strip()
                     pre_elements = self._cached_ax_elements()
+                    if not pre_elements and _ui_target_refs(lines):
+                        # Macro learning checks these elements for password fields.
+                        queried = await self.ax_query()
+                        pre_elements = queried if isinstance(queried, list) else []
                     pre_uia_selectors = _selectors_for_lines(pre_elements, lines)
 
                 verify_timings: dict[str, float] = {}
@@ -5157,34 +5258,13 @@ class Session:
             case "window":
                 sub = str(args.get("subop") or "list")
                 await self._emit_narration("window", args)
-                if "window.op" in self.capabilities and not self.local:
-                    key = "win_" + uuid.uuid4().hex
-                    win_timeout = 60.0 if (self.mode == "drive" and sub in FOREGROUND_WINDOW_OPS) else 5.0
-                    reply = await self.request(
-                        key,
-                        "window.op",
-                        win_timeout,
-                        req_id=key,
-                        op=sub,
-                        target=args.get("target"),
-                        exe=args.get("exe"),
-                        args=list(args.get("args") or []),
-                        background=bool(args.get("background", True)),
-                        display_id=args.get("display_id"),
-                    )
-                    if reply and reply.get("ok"):
-                        if sub == "set_target":
-                            self.target_app = reply.get("data", {}).get("target_app")
-                        elif sub == "launch":
-                            pinned = (reply.get("data") or {}).get("target_app")
-                            if pinned:
-                                self.target_app = pinned
-                        elif sub == "set_display":
-                            did = reply.get("data", {}).get("display_id")
-                            if did is not None:
-                                self.display = did
-                    return reply or {"ok": False, "error": "window.op timed out"}
-                return await self._local_window_op(sub, **args)
+                try:
+                    return await self._window_op(sub, args)
+                finally:
+                    # Every op but `list` can change the target window or its UI, even
+                    # when it fails or times out.
+                    if sub != "list":
+                        self._invalidate_ax_cache()
             case "workspace":
                 sub = str(args.get("subop") or "status")
                 if self.mode == "drive" and sub in {"launch", "attach", "pip_open", "start"}:

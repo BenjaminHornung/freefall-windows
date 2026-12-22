@@ -297,7 +297,8 @@ def test_midbatch_wait_does_not_spin_on_ambiguous_step():
     assert len(result) == 2
     assert "strategy=uia" in result[0]
     assert "ambiguous" in result[1]
-    assert ws.ax_queries == 2
+    # One walk per step, plus one before the batch for the password check of macro learning.
+    assert ws.ax_queries == 3
     assert ws.fresh_queries == 0
     assert elapsed < 0.3
 

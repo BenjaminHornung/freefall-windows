@@ -230,6 +230,29 @@ def extract_act_failure_context(lines, results) -> dict | None:
     return None
 
 
+async def _current_ui_elements(session: "Session") -> list[dict]:
+    """Return the UIA elements of the window the session acts on now.
+
+    The session's cache answers only while it still describes that window. Without a
+    current one the tree is walked afresh, so a snapshot after an app switch never
+    shows the previous app. A failed walk yields no elements instead of old ones.
+    """
+    cached = session._cached_ax_elements()
+    if cached:
+        return cached
+    tracker = getattr(session, "_epoch_tracker", None)
+    epoch_before = getattr(tracker, "epoch", 0)
+    queried = await session.ax_query(fresh=True)
+    if getattr(tracker, "epoch", 0) != epoch_before:
+        # The window switched during the walk, so that tree may show the previous one.
+        queried = await session.ax_query(fresh=True)
+    if isinstance(queried, dict):
+        queried = queried.get("elements")
+    if not isinstance(queried, list):
+        return []
+    return [el for el in queried if isinstance(el, dict)]
+
+
 async def collect_state_snapshot(session: "Session", *, max_elements: int = 25) -> dict:
     """Return compact `{active_window, elements}` UI state, never raising."""
     try:
@@ -237,8 +260,13 @@ async def collect_state_snapshot(session: "Session", *, max_elements: int = 25) 
     except (TypeError, ValueError, OverflowError):
         limit = FAILURE_SNAPSHOT_ELEMENTS
 
+    try:
+        raw_elements = await _current_ui_elements(session)
+    except Exception:
+        raw_elements = []
+
+    # Read after the UIA walk, so the title belongs to the window of these elements.
     active_window = ""
-    raw_elements: list[dict] = []
     try:
         tracker = getattr(session, "_epoch_tracker", None)
         if tracker is not None:
@@ -255,27 +283,6 @@ async def collect_state_snapshot(session: "Session", *, max_elements: int = 25) 
             active_window = str(getattr(session, "target_app", "") or "").strip()
     except Exception:
         active_window = ""
-
-    try:
-        cached_getter = getattr(session, "_cached_ax_elements", None)
-        if callable(cached_getter):
-            cached = cached_getter()
-            if isinstance(cached, list):
-                raw_elements = [el for el in cached if isinstance(el, dict)]
-        if not raw_elements:
-            cached_attr = getattr(session, "ax_elements", None)
-            if isinstance(cached_attr, list):
-                raw_elements = [el for el in cached_attr if isinstance(el, dict)]
-        if not raw_elements:
-            ax_query = getattr(session, "ax_query", None)
-            if callable(ax_query):
-                queried = await ax_query(fresh=False)
-                if isinstance(queried, dict):
-                    queried = queried.get("elements")
-                if isinstance(queried, list):
-                    raw_elements = [el for el in queried if isinstance(el, dict)]
-    except Exception:
-        raw_elements = []
 
     elements: list[dict] = []
     if limit > 0 and raw_elements:
