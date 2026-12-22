@@ -74,6 +74,15 @@ SMALL_TARGET_CROP_MIN_PX = 320
 SMALL_TARGET_AGREE_PX = 9.0
 # A client without capture.crop support must not hold up the click.
 NATIVE_CROP_TIMEOUT_S = 1.0
+# From this long edge on, small controls are only a few model pixels wide.
+LARGE_IMAGE_MIN_PX = 800
+# An instruction that names a band at the top or bottom edge is first grounded on
+# that strip alone: one sharp probe instead of the full frame plus a zoom.
+TOP_STRIP_FRAC = 0.32
+TOP_STRIP_MAX_PX = 260
+BOTTOM_STRIP_FRAC = 0.16
+BOTTOM_STRIP_MAX_PX = 120
+STRIP_ACCEPT_MIN_CONF = 0.55
 
 CropBox = tuple[int, int, int, int]
 NativeCropFn = Callable[[CropBox], Awaitable[bytes | None]]
@@ -83,6 +92,16 @@ _SMALL_VISUAL_TARGET_RE = re.compile(
     r"handle|pixel|dot|tiny|small|klein|eck|corner|palette|pinsel|brush",
     re.IGNORECASE,
 )
+_TOP_BAND_RE = re.compile(
+    r"\bribbon|\b(?:tool|menu|tab|title)[\s-]?bar|\bpalette|\bcolou?r[\s-]+(?:swatch|circle)|"
+    r"farbfeld|farbpalette|symbolleiste|men(?:\u00fc|ue)leiste",
+    re.IGNORECASE,
+)
+_BOTTOM_BAND_RE = re.compile(
+    r"\b(?:task|status)[\s-]?bar|\bsystem[\s-]?tray|taskleiste|statusleiste", re.IGNORECASE
+)
+_AT_TOP_RE = re.compile(r"\b(?:top|oben|obere\w*)\b", re.IGNORECASE)
+_AT_BOTTOM_RE = re.compile(r"\b(?:bottom|unten|untere\w*)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -90,12 +109,14 @@ class GroundPointResult(PointResult):
     """PointResult with the clicked frame pixel for local change verification.
 
     The stage fields say what each grounding pass answered and how long it took,
-    for Stage 2 including its crop. They are also set on refusals; points and
-    ``shift_px`` are in frame pixels.
+    for the strip and Stage 2 including their crop. They are also set on refusals;
+    points and ``shift_px`` are in frame pixels.
     """
 
     x: int | None = None
     y: int | None = None
+    strip_ms: float | None = None
+    strip_point: tuple[int, int] | None = None
     stage1_ms: float | None = None
     stage1_point: tuple[int, int] | None = None
     stage2_ms: float | None = None
@@ -112,6 +133,16 @@ class _GroundCacheEntry:
     inference_ms: float
     saved_ms: float
     stored_at: float
+
+
+@dataclass
+class _CropAnswer:
+    """What the grounder answered for a crop, with its point in frame pixels."""
+
+    body: dict
+    confidence: float | None
+    point: tuple[int, int] | None
+    native: bool
 
 
 def _failure_result(status: str, detail: str) -> GroundPointResult:
@@ -426,7 +457,7 @@ def classify_direct_pace_decision(
     logprobs are available. Omitted/unknown dimensions are treated as large for
     direct helper calls.
     """
-    large_image = (width <= 0 and height <= 0) or max(width, height) >= 800
+    large_image = (width <= 0 and height <= 0) or max(width, height) >= LARGE_IMAGE_MIN_PX
     if large_image and _is_small_visual_target(instruction):
         return "zoom"
     if confidence < refuse_below:
@@ -450,6 +481,26 @@ def _zoom_crop_box(width: int, height: int, x: int, y: int, instruction: str) ->
     return left, top, crop_w, crop_h
 
 
+def _strip_crop(width: int, height: int, instruction: str) -> tuple[str, CropBox] | None:
+    """Return the ``cascade_stage`` name and crop box of the band the instruction names.
+
+    None when the frame is small or the instruction does not clearly mean one band:
+    it names none, both, or places it at the opposite edge ("the bottom toolbar").
+    """
+    if max(width, height) < LARGE_IMAGE_MIN_PX:
+        return None
+    text = str(instruction or "")
+    top_band = _TOP_BAND_RE.search(text) is not None
+    bottom_band = _BOTTOM_BAND_RE.search(text) is not None
+    if top_band and not bottom_band and not _AT_BOTTOM_RE.search(text):
+        strip_h = max(1, min(TOP_STRIP_MAX_PX, round(TOP_STRIP_FRAC * height)))
+        return "strip_top", (0, 0, width, strip_h)
+    if bottom_band and not top_band and not _AT_TOP_RE.search(text):
+        strip_h = max(1, min(BOTTOM_STRIP_MAX_PX, round(BOTTOM_STRIP_FRAC * height)))
+        return "strip_bottom", (0, height - strip_h, width, strip_h)
+    return None
+
+
 def _jpeg_size(jpeg: bytes) -> tuple[int, int]:
     with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
         return im.size
@@ -470,6 +521,28 @@ def _confidence(body: dict) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
+
+
+def _body_timings(body: dict) -> dict:
+    timings = body.get("timings")
+    return timings if isinstance(timings, dict) else {}
+
+
+def _note_ground_timings(trace, raw_timings: dict) -> None:
+    """Copy the grounder's own finite stage timings into the action trace."""
+    if trace is None:
+        return
+    timings = {}
+    for key in ("prep_ms", "prefill_ms", "decode_ms", "total_ms", "wake_ms"):
+        value = raw_timings.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
+            timings[key] = round(float(value), 2)
+    if timings:
+        trace.note(ground_timings=timings)
 
 
 async def probe(url: str, key: str | None = None, timeout: float = HEALTH_TIMEOUT_S) -> str:
@@ -822,6 +895,67 @@ class GroundPointer:
             logger.debug("native crop unavailable: %s", type(exc).__name__)
             return None
 
+    async def _ground_crop(
+        self, text: str, frame, crop_box: CropBox, native_crop_fn: NativeCropFn | None, trace
+    ) -> tuple[_CropAnswer | None, PointResult | None]:
+        """Ground ``text`` on one region of the frame, natively captured if possible."""
+        native_crop = await self._fetch_native_crop(
+            native_crop_fn or self.native_crop_fn, crop_box
+        )
+        if native_crop is not None:
+            crop_jpeg, (crop_w, crop_h) = native_crop
+        else:
+            crop_jpeg = crop_image_bytes(frame.jpeg, crop_box)
+            crop_w, crop_h = crop_box[2:]
+        payload = {
+            "instruction": text,
+            "image_jpeg_b64": base64.b64encode(crop_jpeg).decode("ascii"),
+            "min_confidence": self.min_confidence,
+        }
+        body, failure = await self._post_ground(payload, trace, width=crop_w, height=crop_h)
+        if failure is not None:
+            return None, failure
+        assert body is not None
+        crop_x = _coord(body, "x", crop_w)
+        crop_y = _coord(body, "y", crop_h)
+        point = None
+        if crop_x is not None and crop_y is not None:
+            # The answer is in pixels of the crop image. A native crop has more
+            # of them than its box has frame pixels, so scale back first.
+            full_x, full_y = crop_to_full(
+                crop_x * crop_box[2] / crop_w, crop_y * crop_box[3] / crop_h, crop_box
+            )
+            point = min(full_x, frame.width - 1), min(full_y, frame.height - 1)
+        return _CropAnswer(body, _confidence(body), point, native_crop is not None), None
+
+    async def _ground_strip(
+        self,
+        text: str,
+        frame,
+        crop_box: CropBox,
+        native_crop_fn: NativeCropFn | None,
+        stages: dict[str, float | tuple[int, int]],
+        trace,
+    ) -> _CropAnswer | None:
+        """Ground on the named band and return the answer only when it is safe to click.
+
+        On None the full frame decides, whatever went wrong here: a toolbar may just
+        as well be docked at the side or float, and a native strip of a 4K screen can
+        be too much for a server that still handles the smaller full frame.
+        """
+        started = time.perf_counter()
+        answer, failure = await self._ground_crop(text, frame, crop_box, native_crop_fn, trace)
+        stages["strip_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        if failure is not None or answer is None:
+            return None
+        if answer.body.get("found") is not True or answer.point is None:
+            return None
+        stages["strip_point"] = answer.point
+        required = max(self.min_confidence, STRIP_ACCEPT_MIN_CONF)
+        if answer.confidence is None or answer.confidence < required:
+            return None
+        return answer
+
     async def health(self) -> dict:
         """Return the parsed /v1/health JSON (falling back to llama-server /health)."""
         resp = await self._connection().get(
@@ -864,8 +998,8 @@ class GroundPointer:
         """Ground ``instruction`` on the newest frame and dispatch one click.
 
         ``native_crop_fn`` overrides :attr:`native_crop_fn` for this call. It
-        gets the Stage-2 crop box in frame pixels and returns that region as a
-        native-resolution JPEG, or ``None`` to zoom into the frame itself.
+        gets the strip or Stage-2 crop box in frame pixels and returns that region
+        as a native-resolution JPEG, or ``None`` to cut it out of the frame itself.
         """
         text = str(instruction).strip()
         if not text:
@@ -967,31 +1101,50 @@ class GroundPointer:
         t0: float,
         stages: dict[str, float | tuple[int, int]],
     ) -> PointResult:
-        """Run Stage 1, zoom into the frame when needed and click the agreed point.
+        """Try the named strip, else run Stage 1 and zoom in when needed; click the point.
 
         Fills ``stages`` with the stage fields of :class:`GroundPointResult` as
         they become known, so that every refusal keeps them as well.
         """
         trace = current_trace()
+        cascade_probes = 0
+        # The guard box is defined in full-frame pixels, so a guarded pointer keeps
+        # to the full frame first.
+        strip = (
+            _strip_crop(frame.width, frame.height, text)
+            if self.cascade_enabled and self.guard is None
+            else None
+        )
+        if strip is not None:
+            strip_stage, strip_box = strip
+            answer = await self._ground_strip(
+                text, frame, strip_box, native_crop_fn, stages, trace
+            )
+            cascade_probes += 1
+            if answer is not None:
+                raw_timings = _body_timings(answer.body)
+                _note_ground_timings(trace, raw_timings)
+                return await self._click_point(
+                    text,
+                    answer.point,
+                    answer.confidence,
+                    raw_timings,
+                    cascade_stage=strip_stage,
+                    cascade_probes=cascade_probes,
+                    dispatch=dispatch,
+                    cache_key=cache_key,
+                    t0=t0,
+                )
+
         stage1_started = time.perf_counter()
         body, failure = await self._post_ground(payload, trace)
         stages["stage1_ms"] = round((time.perf_counter() - stage1_started) * 1000.0, 1)
         if failure is not None:
             return failure
         assert body is not None
-        raw_timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
-        if trace is not None and raw_timings:
-            timings = {}
-            for key in ("prep_ms", "prefill_ms", "decode_ms", "total_ms", "wake_ms"):
-                value = raw_timings.get(key)
-                if (
-                    isinstance(value, (int, float))
-                    and not isinstance(value, bool)
-                    and math.isfinite(value)
-                ):
-                    timings[key] = round(float(value), 2)
-            if timings:
-                trace.note(ground_timings=timings)
+        cascade_probes += 1
+        raw_timings = _body_timings(body)
+        _note_ground_timings(trace, raw_timings)
         found = body.get("found")
         if not isinstance(found, bool):
             return _failure_result("error", "parse_error")
@@ -1025,7 +1178,6 @@ class GroundPointer:
             return _failure_result("error", "pace_refused")
 
         cascade_stage: str | None = None
-        cascade_probes = 1
         pace_code = raw_timings.get("pace_decision_code")
         is_zoom = body.get("pace_decision") == "zoom" or (
             isinstance(pace_code, (int, float))
@@ -1035,33 +1187,17 @@ class GroundPointer:
         if self.cascade_enabled and is_zoom:
             stage2_started = time.perf_counter()
             crop_box = _zoom_crop_box(frame.width, frame.height, x, y, text)
-            native_crop = await self._fetch_native_crop(
-                native_crop_fn or self.native_crop_fn, crop_box
-            )
-            if native_crop is not None:
-                zoom_stage = "stage1_native_zoom"
-                crop_jpeg, (detail_w, detail_h) = native_crop
-            else:
-                zoom_stage = "stage1_zoom"
-                crop_jpeg = crop_image_bytes(frame.jpeg, crop_box)
-                detail_w, detail_h = crop_box[2:]
-            detail_payload = {
-                "instruction": text,
-                "image_jpeg_b64": base64.b64encode(crop_jpeg).decode("ascii"),
-                "min_confidence": self.min_confidence,
-            }
-            detail_body, detail_failure = await self._post_ground(
-                detail_payload, trace, width=detail_w, height=detail_h
+            detail, detail_failure = await self._ground_crop(
+                text, frame, crop_box, native_crop_fn, trace
             )
             stages["stage2_ms"] = round((time.perf_counter() - stage2_started) * 1000.0, 1)
             if detail_failure is not None:
                 return detail_failure
-            assert detail_body is not None
-            cascade_probes = 2
-            detail_found = detail_body.get("found")
-            detail_conf = _confidence(detail_body)
-            detail_x = _coord(detail_body, "x", detail_w)
-            detail_y = _coord(detail_body, "y", detail_h)
+            assert detail is not None
+            cascade_probes += 1
+            zoom_stage = "stage1_native_zoom" if detail.native else "stage1_zoom"
+            detail_found = detail.body.get("found")
+            detail_conf = detail.confidence
             fallback_min_conf = (
                 DIRECT_LLAMA_STAGE1_FALLBACK_MIN_CONF
                 if self._direct_llama
@@ -1080,22 +1216,14 @@ class GroundPointer:
             elif (
                 not isinstance(detail_found, bool)
                 or detail_conf is None
-                or detail_x is None
-                or detail_y is None
+                or detail.point is None
             ):
                 if stage1_can_win:
                     cascade_stage = f"{zoom_stage}_fallback_stage1"
                 else:
                     return _failure_result("error", "cascade_disagreement")
             else:
-                # The answer is in pixels of the crop image. A native crop has more
-                # of them than its box has frame pixels, so scale back first.
-                rx, ry = crop_to_full(
-                    detail_x * crop_box[2] / detail_w,
-                    detail_y * crop_box[3] / detail_h,
-                    crop_box,
-                )
-                rx, ry = min(rx, frame.width - 1), min(ry, frame.height - 1)
+                rx, ry = detail.point
                 shift_px = math.hypot(rx - x, ry - y)
                 stages["stage2_point"] = (rx, ry)
                 stages["shift_px"] = round(shift_px, 1)
@@ -1116,9 +1244,41 @@ class GroundPointer:
                     cascade_stage = f"{zoom_stage}_fallback_stage1"
                 else:
                     return _failure_result("error", "cascade_disagreement")
-            if trace is not None:
-                trace.note(cascade_stage=cascade_stage, cascade_probes=cascade_probes)
 
+        return await self._click_point(
+            text,
+            (x, y),
+            confidence,
+            raw_timings,
+            cascade_stage=cascade_stage,
+            cascade_probes=cascade_probes,
+            dispatch=dispatch,
+            cache_key=cache_key,
+            t0=t0,
+        )
+
+    async def _click_point(
+        self,
+        text: str,
+        point: tuple[int, int],
+        confidence: float,
+        raw_timings: dict,
+        *,
+        cascade_stage: str | None,
+        cascade_probes: int,
+        dispatch: Callable[[str], Awaitable[bool]],
+        cache_key: tuple | None,
+        t0: float,
+    ) -> PointResult:
+        """Click the accepted frame point once and cache it.
+
+        ``cascade_stage`` names the strip or zoom that confirmed it, None for a
+        plain Stage-1 answer.
+        """
+        trace = current_trace()
+        if trace is not None and cascade_stage is not None:
+            trace.note(cascade_stage=cascade_stage, cascade_probes=cascade_probes)
+        x, y = point
         line = click_line(text, x, y)
         try:
             ok = await dispatch(line)

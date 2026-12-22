@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,16 @@ FAILED_STEP_STATUSES: frozenset[str] = frozenset(
 
 ON_FAIL_MODES: frozenset[str] = frozenset({"stop", "skip", "retry"})
 
+# When a step runs, judged by the step that ran before it. Only `on_fail="skip"` lets a
+# program go on after a failure, so the default also runs after such a passed-over step.
+WHEN_MODES: frozenset[str] = frozenset({"always", "on_prev_ok", "on_prev_fail"})
+DEFAULT_WHEN = "on_prev_ok"
+
+# What a step may expect of the desktop or of its own result once it has run.
+EXPECT_KEYS: frozenset[str] = frozenset(
+    {"active_window_contains", "ui_contains", "result_contains"}
+)
+
 # Lanes whose MCP tool calls its sub-operation `op` while `Session._call` reads `subop`.
 SUBOP_LANES: frozenset[str] = frozenset({"window", "ui", "browser", "clipboard"})
 
@@ -51,6 +62,9 @@ MAX_PROGRAM_STEPS = 100
 RETRY_DELAY_S = 0.12
 # Bounded wait for slower app repaints (e.g. Excel COM layout) before final_state="image".
 POST_MUTATION_FRAME_TIMEOUT_S = 0.50
+# The client pushes a window switch, and an app builds its UI, only after the step replied.
+EXPECT_TIMEOUT_S = 0.50
+EXPECT_POLL_S = 0.05
 FAILURE_SNAPSHOT_ELEMENTS = 25
 ACT_FAILURE_SNAPSHOT_ELEMENTS = 20
 
@@ -235,11 +249,13 @@ async def _current_ui_elements(session: "Session") -> list[dict]:
 
     The session's cache answers only while it still describes that window. Without a
     current one the tree is walked afresh, so a snapshot after an app switch never
-    shows the previous app. A failed walk yields no elements instead of old ones.
+    shows the previous app.
     """
-    cached = session._cached_ax_elements()
-    if cached:
-        return cached
+    return session._cached_ax_elements() or await _walk_ui_elements(session)
+
+
+async def _walk_ui_elements(session: "Session") -> list[dict]:
+    """Walk the UIA tree afresh. A failed walk yields no elements instead of old ones."""
     tracker = getattr(session, "_epoch_tracker", None)
     epoch_before = getattr(tracker, "epoch", 0)
     queried = await session.ax_query(fresh=True)
@@ -251,6 +267,22 @@ async def _current_ui_elements(session: "Session") -> list[dict]:
     if not isinstance(queried, list):
         return []
     return [el for el in queried if isinstance(el, dict)]
+
+
+def _active_window(session: "Session") -> str:
+    """Return the title of the foreground window, or the best known name for it."""
+    tracker = getattr(session, "_epoch_tracker", None)
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        state = {}
+    candidates = (
+        getattr(tracker, "foreground_title", ""),
+        getattr(tracker, "foreground_exe", ""),
+        state.get("active_window") or state.get("window"),
+        getattr(session, "target_app", ""),
+    )
+    names = (str(candidate or "").strip() for candidate in candidates)
+    return next((name for name in names if name), "")
 
 
 async def collect_state_snapshot(session: "Session", *, max_elements: int = 25) -> dict:
@@ -266,21 +298,8 @@ async def collect_state_snapshot(session: "Session", *, max_elements: int = 25) 
         raw_elements = []
 
     # Read after the UIA walk, so the title belongs to the window of these elements.
-    active_window = ""
     try:
-        tracker = getattr(session, "_epoch_tracker", None)
-        if tracker is not None:
-            active_window = str(getattr(tracker, "foreground_title", "") or "").strip()
-            if not active_window:
-                active_window = str(getattr(tracker, "foreground_exe", "") or "").strip()
-        if not active_window:
-            state = getattr(session, "state", None)
-            if isinstance(state, dict):
-                active_window = str(
-                    state.get("active_window") or state.get("window") or ""
-                ).strip()
-        if not active_window:
-            active_window = str(getattr(session, "target_app", "") or "").strip()
+        active_window = _active_window(session)
     except Exception:
         active_window = ""
 
@@ -374,8 +393,28 @@ def resolve_step_call(op: str, args: dict) -> tuple[str, dict]:
     return op, call_args
 
 
+def _validated_expect(index: int, expect: Any) -> dict[str, str]:
+    """Return a copy of a step's `expect`, or raise ValueError when it proves nothing."""
+    if not isinstance(expect, dict):
+        raise ValueError(f"step {index} expect must be an object")
+    unknown = [key for key in expect if key not in EXPECT_KEYS]
+    if unknown:
+        raise ValueError(
+            f"step {index} expect has unknown keys {unknown!r}; "
+            f"allowed keys: {', '.join(sorted(EXPECT_KEYS))}"
+        )
+    for key, text in expect.items():
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"step {index} expect {key} must be a non-empty string")
+    return dict(expect)
+
+
 def validate_program_steps(steps: Any, *, max_steps: Any = DEFAULT_MAX_STEPS) -> list[dict]:
-    """Return allowlisted `{op, args, label, on_fail}` steps or raise ValueError."""
+    """Return allowlisted `{op, args, label, on_fail}` steps or raise ValueError.
+
+    `expect` and a `when` other than the default are added only to steps that set
+    them, so a stored program macro still equals the same program saved again.
+    """
     if not isinstance(steps, (list, tuple)):
         raise ValueError("program steps must be a list")
     if isinstance(max_steps, bool):
@@ -417,9 +456,19 @@ def validate_program_steps(steps: Any, *, max_steps: Any = DEFAULT_MAX_STEPS) ->
             raise ValueError(
                 f"step {index} on_fail {on_fail!r} must be 'stop', 'skip' or 'retry'"
             )
-        normalized.append(
-            {"op": op, "args": dict(args), "label": label, "on_fail": on_fail}
-        )
+        when = raw.get("when")
+        if when is None:
+            when = DEFAULT_WHEN
+        if not isinstance(when, str) or when not in WHEN_MODES:
+            raise ValueError(
+                f"step {index} when {when!r} must be 'always', 'on_prev_ok' or 'on_prev_fail'"
+            )
+        step = {"op": op, "args": dict(args), "label": label, "on_fail": on_fail}
+        if when != DEFAULT_WHEN:
+            step["when"] = when
+        if raw.get("expect") is not None:
+            step["expect"] = _validated_expect(index, raw["expect"])
+        normalized.append(step)
     return normalized
 
 
@@ -440,13 +489,73 @@ def _is_user_halt(exc: BaseException) -> bool:
     )
 
 
-def _retry_call_args(lane: str, call_args: dict, result: Any, error: str) -> dict | None:
+def _contains(value: Any, text: str) -> bool:
+    return text.casefold() in str(value or "").casefold()
+
+
+def _element_contains(element: dict, text: str) -> bool:
+    """Match a UIA element by title or value, but never by the value of a password field."""
+    if _contains(element.get("title"), text):
+        return True
+    return element.get("is_password") is not True and _contains(element.get("value"), text)
+
+
+def _result_contains(result: Any, text: str) -> bool:
+    """Look for `text` in the JSON of a step result, either as is or JSON-escaped.
+
+    The escaped form finds quotes and the backslashes of a Windows path as well.
+    """
+    serialized = json.dumps(result, ensure_ascii=False, default=str)
+    return text in serialized or json.dumps(text, ensure_ascii=False)[1:-1] in serialized
+
+
+async def _screen_expect_error(session: "Session", expect: dict[str, str]) -> str | None:
+    """Return why the desktop does not match `expect` right now."""
+    ui_text = expect.get("ui_contains")
+    if ui_text is not None:
+        try:
+            elements = await _walk_ui_elements(session)
+        except Exception as exc:
+            return f"expect failed: UI query failed ({_exception_message(exc)})"
+        if not any(_element_contains(element, ui_text) for element in elements):
+            return f"expect failed: no UI element contains {ui_text!r}"
+    # Read last, because the next step sends its input to this window.
+    window_text = expect.get("active_window_contains")
+    if window_text is not None:
+        active_window = _active_window(session)
+        if not _contains(active_window, window_text):
+            return f"expect failed: active window {active_window!r} does not contain {window_text!r}"
+    return None
+
+
+async def _expect_error(session: "Session", expect: dict[str, str], result: Any) -> str | None:
+    """Return why a step that ran without an error still missed its `expect`.
+
+    The desktop gets a short time to catch up with the step; the result is final.
+    """
+    result_text = expect.get("result_contains")
+    if result_text is not None and not _result_contains(result, result_text):
+        return f"expect failed: step result does not contain {result_text!r}"
+    deadline = time.perf_counter() + EXPECT_TIMEOUT_S
+    while True:
+        error = await _screen_expect_error(session, expect)
+        if error is None or time.perf_counter() >= deadline:
+            return error
+        await asyncio.sleep(EXPECT_POLL_S)
+
+
+def _retry_call_args(
+    lane: str, call_args: dict, result: Any, error: str, *, expect_failed: bool
+) -> dict | None:
     """Return the kwargs for the `on_fail="retry"` attempt.
 
     None means that a retry could repeat something that already happened: a
     launch that timed out may still open its window, and an `act` without a known
-    failed line may already have sent its input.
+    failed line may already have sent its input. Both did happen when only the
+    `expect` of the step failed.
     """
+    if expect_failed and (lane == "act" or call_args.get("subop") == "launch"):
+        return None
     if call_args.get("subop") == "launch" and _TIMEOUT_RE.search(error):
         return None
     if lane != "act":
@@ -518,13 +627,17 @@ async def _wait_post_mutation_frame(
 
 
 def _remaining_steps(steps: list[dict], start: int) -> list[dict]:
-    """Summarize the steps from `start` on, which the program did not run."""
+    """Summarize the steps from `start` on, which the program did not run.
+
+    They keep `when` and `expect`, so sending them again does not drop a guard.
+    """
     return [
         {
             "index": index,
             "op": step["op"],
             "label": step["label"],
             "args": dict(step["args"]),
+            **{key: step[key] for key in ("when", "expect") if key in step},
         }
         for index, step in enumerate(steps[start:], start=start)
     ]
@@ -582,6 +695,19 @@ def _step_record(
     return record
 
 
+def _not_run_record(index: int, step: dict) -> dict:
+    """Record a step whose `when` did not apply, so it sent nothing."""
+    return {
+        "index": index,
+        "op": step["op"],
+        "label": step["label"],
+        "ok": True,
+        "skipped": True,
+        "result": None,
+        "ms": 0.0,
+    }
+
+
 async def run_program(
     session: "Session",
     steps,
@@ -595,6 +721,17 @@ async def run_program(
     Validates every step up front, retries/skips/stops according to each step's
     `on_fail`, and returns a full diagnostic snapshot on stop so the caller does
     not need a follow-up `observe` round-trip.
+
+    A step's `expect` is checked once it ran without an error:
+    `active_window_contains` and `ui_contains` (title or value of a UIA element)
+    ignore case, `result_contains` searches the JSON of the step result. An unmet
+    `expect` fails the step like any other error, so `on_fail` applies. A retry still
+    never repeats an `act` or a `launch` that already ran.
+
+    A step with `when="on_prev_fail"` runs only if the step that ran last failed and
+    was passed over with `on_fail="skip"`; otherwise it is recorded as `skipped`. That
+    allows a local recovery without another round-trip. `"on_prev_ok"` (default) and
+    `"always"` run whenever the program got this far.
 
     A user stop or a voice preemption always ends the program, whatever `on_fail`
     says: no further step or retry may send input after it.
@@ -613,6 +750,7 @@ async def run_program(
     results: list[dict] = []
     steps_ms = 0.0
     completed = 0
+    previous_failed = False  # outcome of the last step that ran, not of one left out
     # Newest frame when the last step that changes the screen replied; the final image
     # waits for a newer one. Only an `act` with `return_frame` clears it, because that
     # step already returned a frame from after its last command.
@@ -643,6 +781,13 @@ async def run_program(
                 },
             }
             return _attach_steering(yielded, session, delivered)
+        if (
+            step.get("when") == "on_prev_fail"
+            and not previous_failed
+            and session._stop_generation == stop_generation
+        ):
+            results.append(_not_run_record(index, step))
+            continue
         op = step["op"]
         lane, call_args = calls[index]
         label = step["label"]
@@ -654,6 +799,7 @@ async def run_program(
             attempt_started = time.perf_counter()
             raw_result = None
             error: str | None = None
+            expect_failed = False
             halted = session._stop_generation != stop_generation
             if halted:
                 error = INTERRUPTED_ERROR
@@ -669,13 +815,19 @@ async def run_program(
                     stale_frame_seq = _newest_frame_seq(session)
                 elif lane == "act":
                     stale_frame_seq = None
-            attempt_ms = _elapsed_ms(attempt_started)
-            steps_ms = round(steps_ms + attempt_ms, 1)
             if error is None:
                 error = _step_failure(
                     lane, raw_result, subop=str(call_args.get("subop") or "")
                 )
+            if error is None and "expect" in step:
+                error = await _expect_error(session, step["expect"], raw_result)
+                expect_failed = error is not None
+                if expect_failed and session._stop_generation != stop_generation:
+                    error, halted = INTERRUPTED_ERROR, True
+            attempt_ms = _elapsed_ms(attempt_started)
+            steps_ms = round(steps_ms + attempt_ms, 1)
             if error is None:
+                previous_failed = False
                 results.append(
                     _step_record(
                         index,
@@ -691,13 +843,16 @@ async def run_program(
                 completed += 1
                 break
             if on_fail == "retry" and attempt == 1 and not halted:
-                retry_args = _retry_call_args(lane, call_args, raw_result, error)
+                retry_args = _retry_call_args(
+                    lane, call_args, raw_result, error, expect_failed=expect_failed
+                )
                 if retry_args is not None:
                     call_args = retry_args
                     retried_lines = call_args["lines"] if lane == "act" else None
                     await asyncio.sleep(RETRY_DELAY_S)
                     continue
             if on_fail == "skip" and not halted:
+                previous_failed = True
                 results.append(
                     _step_record(
                         index,

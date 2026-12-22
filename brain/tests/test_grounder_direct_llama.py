@@ -19,7 +19,8 @@ from freefall.point.grounder import (
 )
 from freefall.types import Frame
 
-SWATCH = "Click the red color swatch in the Paint color palette"
+# A small target that names no toolbar band, so it is grounded on the full frame first.
+SWATCH = "Click the red Paint color"
 
 
 def _dummy_jpeg(w: int = 1000, h: int = 500) -> bytes:
