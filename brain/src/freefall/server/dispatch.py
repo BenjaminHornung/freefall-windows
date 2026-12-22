@@ -712,25 +712,65 @@ _POINT_CONTROL_NOUNS: frozenset[str] = frozenset({
 # Unquoted, these describe how a target looks: "the red button" is for the grounder.
 _POINT_COLOR_WORDS: frozenset[str] = frozenset({
     "red", "orange", "yellow", "green", "blue", "purple", "pink", "brown", "black",
-    "white", "gray", "grey",
-    "rot", "gelb", "grün", "gruen", "blau", "lila", "rosa", "braun", "schwarz", "weiß",
-    "weiss", "grau",
+    "white", "gray", "grey", "color", "colour", "swatch",
+    "rot", "rote", "rotes", "gelb", "gelbe", "grün", "gruen", "grüne", "blau", "blaue",
+    "lila", "rosa", "braun", "braune", "schwarz", "schwarze", "weiß", "weiss", "grau",
+    "farbe", "farbfeld",
 })
 _POINT_MENU_WORDS: frozenset[str] = frozenset({
     "open", "öffne", "oeffne", "menu", "menü", "menue",
 })
+# Bare labels (without an explicit "click " verb) stay out of UIA-first when
+# they look like non-click gestures, spatial relations, or multi-step phrases.
+_POINT_BARE_BLOCKED_WORDS: frozenset[str] = frozenset({
+    "drag", "ziehen", "ziehe", "scroll", "scrollen", "hover", "move", "bewege",
+    "double", "doubleclick", "doppel", "doppelklick", "right", "rightclick",
+    "rechts", "rechtsklick", "hold", "halte", "release", "draw", "zeichne",
+    "paint", "type", "enter", "close", "schließe", "schliesse", "check",
+    "uncheck", "resize", "swipe", "pinch", "zoom", "drop",
+    "next", "near", "beside", "above", "below", "under", "over", "between",
+    "inside", "outside", "from", "to", "into", "onto", "then", "and", "und",
+    "dann", "neben", "über", "ueber", "unter", "zwischen", "links", "oben",
+    "unten", "vor", "hinter", "nach", "von", "mit", "with", "at", "by", "on",
+    "top", "bottom", "left", "center", "middle", "corner",
+})
+_POINT_BARE_MAX_WORDS = 4
+
+
+def _bare_point_target(cleaned: str) -> str | None:
+    """Return a clean bare control label (e.g. ``"Speichern"``), or None if unsafe."""
+    if not cleaned or any(sep in cleaned for sep in (",", ";", "->", "=>")):
+        return None
+    target = cleaned.rstrip(" .!").strip()
+    if not target or not any(ch.isalpha() for ch in target):
+        return None
+    words = target.split()
+    if len(words) > _POINT_BARE_MAX_WORDS:
+        return None
+    unquoted = _POINT_QUOTED_RE.sub(" ", target)
+    tokens = re.findall(r"[a-zA-ZäöüÄÖÜß]+", unquoted.lower())
+    if any(tok in _POINT_BARE_BLOCKED_WORDS for tok in tokens):
+        return None
+    return target
 
 
 def _point_labels(instruction: str) -> list[str]:
     """Return the control labels a plain click instruction may name, most literal first.
 
-    Anything beyond "click <label>" yields no label and stays with the visual lanes:
-    other gestures, several steps, positions ("next to ...") and appearances.
+    Accepts both explicit click phrases (``"click Save"``) and short bare control
+    labels (``"Speichern"``, ``"Save button"``). Anything beyond one plain click
+    yields no label and stays with the visual lanes: other gestures, several
+    steps, positions ("next to ...") and appearances.
     """
-    match = _POINT_CLICK_RE.fullmatch(" ".join(str(instruction).split()))
-    if match is None:
-        return []
-    target = match["target"]
+    cleaned = " ".join(str(instruction).split())
+    match = _POINT_CLICK_RE.fullmatch(cleaned)
+    if match is not None:
+        target = match["target"]
+    else:
+        bare = _bare_point_target(cleaned)
+        if bare is None:
+            return []
+        target = bare
     quoted = _POINT_QUOTED_RE.findall(target)
     if quoted:
         other_words = re.findall(r"\w+", _POINT_QUOTED_RE.sub(" ", target).lower())

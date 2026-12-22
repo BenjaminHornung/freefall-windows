@@ -895,8 +895,42 @@ class GroundPointer:
             logger.debug("native crop unavailable: %s", type(exc).__name__)
             return None
 
+    def _crop_frame_local(
+        self, frame_jpeg: bytes, crop_box: CropBox, decoded_frame: list[Image.Image | None] | None
+    ) -> bytes:
+        """Crop ``crop_box`` from ``frame_jpeg``, decoding the full JPEG at most once per call."""
+        if decoded_frame is None:
+            return crop_image_bytes(frame_jpeg, crop_box)
+        rgb = decoded_frame[0]
+        if rgb is None:
+            with Image.open(BytesIO(frame_jpeg)) as img:
+                rgb = img.convert("RGB")
+                rgb.load()
+            decoded_frame[0] = rgb
+        bx, by, bw, bh = crop_box
+        left = max(0, min(rgb.width, int(bx)))
+        top = max(0, min(rgb.height, int(by)))
+        right = max(left, min(rgb.width, int(bx) + int(bw)))
+        bottom = max(top, min(rgb.height, int(by) + int(bh)))
+        if right <= left or bottom <= top:
+            return crop_image_bytes(frame_jpeg, crop_box)
+        cropped = rgb.crop((left, top, right, bottom))
+        try:
+            buf = BytesIO()
+            cropped.save(buf, format="JPEG", quality=85)
+            return buf.getvalue()
+        finally:
+            cropped.close()
+
     async def _ground_crop(
-        self, text: str, frame, crop_box: CropBox, native_crop_fn: NativeCropFn | None, trace
+        self,
+        text: str,
+        frame,
+        crop_box: CropBox,
+        native_crop_fn: NativeCropFn | None,
+        trace,
+        *,
+        decoded_frame: list[Image.Image | None] | None = None,
     ) -> tuple[_CropAnswer | None, PointResult | None]:
         """Ground ``text`` on one region of the frame, natively captured if possible."""
         native_crop = await self._fetch_native_crop(
@@ -905,7 +939,7 @@ class GroundPointer:
         if native_crop is not None:
             crop_jpeg, (crop_w, crop_h) = native_crop
         else:
-            crop_jpeg = crop_image_bytes(frame.jpeg, crop_box)
+            crop_jpeg = self._crop_frame_local(frame.jpeg, crop_box, decoded_frame)
             crop_w, crop_h = crop_box[2:]
         payload = {
             "instruction": text,
@@ -936,6 +970,8 @@ class GroundPointer:
         native_crop_fn: NativeCropFn | None,
         stages: dict[str, float | tuple[int, int]],
         trace,
+        *,
+        decoded_frame: list[Image.Image | None] | None = None,
     ) -> _CropAnswer | None:
         """Ground on the named band and return the answer only when it is safe to click.
 
@@ -944,7 +980,9 @@ class GroundPointer:
         be too much for a server that still handles the smaller full frame.
         """
         started = time.perf_counter()
-        answer, failure = await self._ground_crop(text, frame, crop_box, native_crop_fn, trace)
+        answer, failure = await self._ground_crop(
+            text, frame, crop_box, native_crop_fn, trace, decoded_frame=decoded_frame
+        )
         stages["strip_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
         if failure is not None or answer is None:
             return None
@@ -1063,18 +1101,13 @@ class GroundPointer:
             self.cache_misses += 1
             if trace is not None:
                 trace.note(cache_hit=False)
-        payload = {
-            "instruction": text,
-            "image_jpeg_b64": base64.b64encode(frame.jpeg).decode("ascii"),
-            "min_confidence": self.min_confidence,
-        }
         if trace is not None:
             trace.add_since("prep_ms", prep_mark)
         stages: dict[str, float | tuple[int, int]] = {}
         result = await self._ground_and_click(
             text,
             frame,
-            payload,
+            None,
             dispatch=dispatch,
             native_crop_fn=native_crop_fn,
             cache_key=cache_key,
@@ -1093,7 +1126,7 @@ class GroundPointer:
         self,
         text: str,
         frame,
-        payload: dict,
+        payload: dict | None,
         *,
         dispatch: Callable[[str], Awaitable[bool]],
         native_crop_fn: NativeCropFn | None,
@@ -1108,154 +1141,178 @@ class GroundPointer:
         """
         trace = current_trace()
         cascade_probes = 0
-        # The guard box is defined in full-frame pixels, so a guarded pointer keeps
-        # to the full frame first.
-        strip = (
-            _strip_crop(frame.width, frame.height, text)
-            if self.cascade_enabled and self.guard is None
-            else None
-        )
-        if strip is not None:
-            strip_stage, strip_box = strip
-            answer = await self._ground_strip(
-                text, frame, strip_box, native_crop_fn, stages, trace
+        decoded_frame: list[Image.Image | None] = [None]
+        try:
+            # The guard box is defined in full-frame pixels, so a guarded pointer keeps
+            # to the full frame first.
+            strip = (
+                _strip_crop(frame.width, frame.height, text)
+                if self.cascade_enabled and self.guard is None
+                else None
             )
-            cascade_probes += 1
-            if answer is not None:
-                raw_timings = _body_timings(answer.body)
-                _note_ground_timings(trace, raw_timings)
-                return await self._click_point(
+            if strip is not None:
+                strip_stage, strip_box = strip
+                answer = await self._ground_strip(
                     text,
-                    answer.point,
-                    answer.confidence,
-                    raw_timings,
-                    cascade_stage=strip_stage,
-                    cascade_probes=cascade_probes,
-                    dispatch=dispatch,
-                    cache_key=cache_key,
-                    t0=t0,
+                    frame,
+                    strip_box,
+                    native_crop_fn,
+                    stages,
+                    trace,
+                    decoded_frame=decoded_frame,
                 )
+                cascade_probes += 1
+                if answer is not None:
+                    raw_timings = _body_timings(answer.body)
+                    _note_ground_timings(trace, raw_timings)
+                    return await self._click_point(
+                        text,
+                        answer.point,
+                        answer.confidence,
+                        raw_timings,
+                        cascade_stage=strip_stage,
+                        cascade_probes=cascade_probes,
+                        dispatch=dispatch,
+                        cache_key=cache_key,
+                        t0=t0,
+                    )
 
-        stage1_started = time.perf_counter()
-        body, failure = await self._post_ground(payload, trace)
-        stages["stage1_ms"] = round((time.perf_counter() - stage1_started) * 1000.0, 1)
-        if failure is not None:
-            return failure
-        assert body is not None
-        cascade_probes += 1
-        raw_timings = _body_timings(body)
-        _note_ground_timings(trace, raw_timings)
-        found = body.get("found")
-        if not isinstance(found, bool):
-            return _failure_result("error", "parse_error")
-        if not found:
-            reason = str(body.get("reason") or "not_found").strip().lower()
-            if reason in (
-                "low_confidence",
-                "server_crashed",
-                "unavailable",
-                "timeout",
-                "parse",
-                "busy",
-                "pace_refused",
-            ):
-                return _failure_result("error", reason)
-            return _failure_result("error", "not_found")
-
-        confidence = _confidence(body)
-        if confidence is None:
-            return _failure_result("error", "parse_error")
-        x = _coord(body, "x", frame.width)
-        y = _coord(body, "y", frame.height)
-        if x is None or y is None:
-            return _failure_result("error", "parse_error")
-        stages["stage1_point"] = (x, y)
-        if confidence < self.min_confidence:
-            return _failure_result("error", "low_confidence")
-        # Too weak to click on its own; only a confident Stage 2 can still save it.
-        weak_stage1 = self._direct_llama and confidence < DEFAULT_DIRECT_REFUSE_BELOW
-        if body.get("pace_decision") == "refuse" or (weak_stage1 and not self.cascade_enabled):
-            return _failure_result("error", "pace_refused")
-
-        cascade_stage: str | None = None
-        pace_code = raw_timings.get("pace_decision_code")
-        is_zoom = body.get("pace_decision") == "zoom" or (
-            isinstance(pace_code, (int, float))
-            and not isinstance(pace_code, bool)
-            and float(pace_code) == 1.0
-        )
-        if self.cascade_enabled and is_zoom:
-            stage2_started = time.perf_counter()
-            crop_box = _zoom_crop_box(frame.width, frame.height, x, y, text)
-            detail, detail_failure = await self._ground_crop(
-                text, frame, crop_box, native_crop_fn, trace
+            if payload is None:
+                payload = {
+                    "instruction": text,
+                    "image_jpeg_b64": base64.b64encode(frame.jpeg).decode("ascii"),
+                    "min_confidence": self.min_confidence,
+                }
+            stage1_started = time.perf_counter()
+            body, failure = await self._post_ground(
+                payload, trace, width=frame.width, height=frame.height
             )
-            stages["stage2_ms"] = round((time.perf_counter() - stage2_started) * 1000.0, 1)
-            if detail_failure is not None:
-                return detail_failure
-            assert detail is not None
+            stages["stage1_ms"] = round((time.perf_counter() - stage1_started) * 1000.0, 1)
+            if failure is not None:
+                return failure
+            assert body is not None
             cascade_probes += 1
-            zoom_stage = "stage1_native_zoom" if detail.native else "stage1_zoom"
-            detail_found = detail.body.get("found")
-            detail_conf = detail.confidence
-            fallback_min_conf = (
-                DIRECT_LLAMA_STAGE1_FALLBACK_MIN_CONF
-                if self._direct_llama
-                else STAGE1_FALLBACK_MIN_CONF
-            )
-            # A small target is only a few pixels wide on the full frame, so even a
-            # confident Stage 1 is no reason to click where Stage 2 disagrees.
-            small_target = _is_small_visual_target(text)
-            agree_px = SMALL_TARGET_AGREE_PX if small_target else DEFAULT_AGREE_PX
-            stage1_can_win = not small_target and confidence >= fallback_min_conf
-            if detail_found is False:
-                if not small_target and confidence >= STAGE1_NOT_FOUND_OVERRIDE_CONF:
-                    cascade_stage = f"{zoom_stage}_fallback_stage1"
-                else:
-                    return _failure_result("error", "not_found")
-            elif (
-                not isinstance(detail_found, bool)
-                or detail_conf is None
-                or detail.point is None
-            ):
-                if stage1_can_win:
-                    cascade_stage = f"{zoom_stage}_fallback_stage1"
-                else:
-                    return _failure_result("error", "cascade_disagreement")
-            else:
-                rx, ry = detail.point
-                shift_px = math.hypot(rx - x, ry - y)
-                stages["stage2_point"] = (rx, ry)
-                stages["shift_px"] = round(shift_px, 1)
-                if weak_stage1 and detail_conf < ZOOM_REFINE_MIN_CONF:
-                    return _failure_result("error", "low_confidence")
-                if shift_px <= agree_px:
-                    x, y = rx, ry
-                    confidence = max(confidence, detail_conf)
-                    cascade_stage = zoom_stage
-                elif (
-                    shift_px <= MAX_ZOOM_REFINEMENT_PX
-                    and detail_conf >= max(self.min_confidence, ZOOM_REFINE_MIN_CONF)
+            raw_timings = _body_timings(body)
+            _note_ground_timings(trace, raw_timings)
+            found = body.get("found")
+            if not isinstance(found, bool):
+                return _failure_result("error", "parse_error")
+            if not found:
+                reason = str(body.get("reason") or "not_found").strip().lower()
+                if reason in (
+                    "low_confidence",
+                    "server_crashed",
+                    "unavailable",
+                    "timeout",
+                    "parse",
+                    "busy",
+                    "pace_refused",
                 ):
-                    x, y = rx, ry
-                    confidence = detail_conf
-                    cascade_stage = f"{zoom_stage}_refined"
-                elif stage1_can_win:
-                    cascade_stage = f"{zoom_stage}_fallback_stage1"
-                else:
-                    return _failure_result("error", "cascade_disagreement")
+                    return _failure_result("error", reason)
+                return _failure_result("error", "not_found")
 
-        return await self._click_point(
-            text,
-            (x, y),
-            confidence,
-            raw_timings,
-            cascade_stage=cascade_stage,
-            cascade_probes=cascade_probes,
-            dispatch=dispatch,
-            cache_key=cache_key,
-            t0=t0,
-        )
+            confidence = _confidence(body)
+            if confidence is None:
+                return _failure_result("error", "parse_error")
+            x = _coord(body, "x", frame.width)
+            y = _coord(body, "y", frame.height)
+            if x is None or y is None:
+                return _failure_result("error", "parse_error")
+            stages["stage1_point"] = (x, y)
+            if confidence < self.min_confidence:
+                return _failure_result("error", "low_confidence")
+            # Too weak to click on its own; only a confident Stage 2 can still save it.
+            weak_stage1 = self._direct_llama and confidence < DEFAULT_DIRECT_REFUSE_BELOW
+            if body.get("pace_decision") == "refuse" or (weak_stage1 and not self.cascade_enabled):
+                return _failure_result("error", "pace_refused")
+
+            cascade_stage: str | None = None
+            pace_code = raw_timings.get("pace_decision_code")
+            is_zoom = body.get("pace_decision") == "zoom" or (
+                isinstance(pace_code, (int, float))
+                and not isinstance(pace_code, bool)
+                and float(pace_code) == 1.0
+            )
+            if self.cascade_enabled and is_zoom:
+                stage2_started = time.perf_counter()
+                crop_box = _zoom_crop_box(frame.width, frame.height, x, y, text)
+                detail, detail_failure = await self._ground_crop(
+                    text,
+                    frame,
+                    crop_box,
+                    native_crop_fn,
+                    trace,
+                    decoded_frame=decoded_frame,
+                )
+                stages["stage2_ms"] = round((time.perf_counter() - stage2_started) * 1000.0, 1)
+                if detail_failure is not None:
+                    return detail_failure
+                assert detail is not None
+                cascade_probes += 1
+                zoom_stage = "stage1_native_zoom" if detail.native else "stage1_zoom"
+                detail_found = detail.body.get("found")
+                detail_conf = detail.confidence
+                fallback_min_conf = (
+                    DIRECT_LLAMA_STAGE1_FALLBACK_MIN_CONF
+                    if self._direct_llama
+                    else STAGE1_FALLBACK_MIN_CONF
+                )
+                # A small target is only a few pixels wide on the full frame, so even a
+                # confident Stage 1 is no reason to click where Stage 2 disagrees.
+                small_target = _is_small_visual_target(text)
+                agree_px = SMALL_TARGET_AGREE_PX if small_target else DEFAULT_AGREE_PX
+                stage1_can_win = not small_target and confidence >= fallback_min_conf
+                if detail_found is False:
+                    if not small_target and confidence >= STAGE1_NOT_FOUND_OVERRIDE_CONF:
+                        cascade_stage = f"{zoom_stage}_fallback_stage1"
+                    else:
+                        return _failure_result("error", "not_found")
+                elif (
+                    not isinstance(detail_found, bool)
+                    or detail_conf is None
+                    or detail.point is None
+                ):
+                    if stage1_can_win:
+                        cascade_stage = f"{zoom_stage}_fallback_stage1"
+                    else:
+                        return _failure_result("error", "cascade_disagreement")
+                else:
+                    rx, ry = detail.point
+                    shift_px = math.hypot(rx - x, ry - y)
+                    stages["stage2_point"] = (rx, ry)
+                    stages["shift_px"] = round(shift_px, 1)
+                    if weak_stage1 and detail_conf < ZOOM_REFINE_MIN_CONF:
+                        return _failure_result("error", "low_confidence")
+                    if shift_px <= agree_px:
+                        x, y = rx, ry
+                        confidence = max(confidence, detail_conf)
+                        cascade_stage = zoom_stage
+                    elif (
+                        shift_px <= MAX_ZOOM_REFINEMENT_PX
+                        and detail_conf >= max(self.min_confidence, ZOOM_REFINE_MIN_CONF)
+                    ):
+                        x, y = rx, ry
+                        confidence = detail_conf
+                        cascade_stage = f"{zoom_stage}_refined"
+                    elif stage1_can_win:
+                        cascade_stage = f"{zoom_stage}_fallback_stage1"
+                    else:
+                        return _failure_result("error", "cascade_disagreement")
+
+            return await self._click_point(
+                text,
+                (x, y),
+                confidence,
+                raw_timings,
+                cascade_stage=cascade_stage,
+                cascade_probes=cascade_probes,
+                dispatch=dispatch,
+                cache_key=cache_key,
+                t0=t0,
+            )
+        finally:
+            if decoded_frame[0] is not None:
+                decoded_frame[0].close()
 
     async def _click_point(
         self,

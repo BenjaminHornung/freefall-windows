@@ -21,6 +21,8 @@ KEY_CODES: dict[str, int] = {
     "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
     "f9": 101, "f10": 109, "f11": 103, "f12": 111,
     "volumeup": 72, "volumedown": 73, "mute": 74,
+    # numpad arithmetic (parity with Windows input_drive.rs)
+    "numpad_divide": 75, "numpad_multiply": 67, "numpad_add": 69, "numpad_subtract": 78,
     # modifiers
     "cmd": 55, "shift": 56, "option": 58, "control": 59, "fn": 63,
     "rightcmd": 54, "rightshift": 60, "rightoption": 61, "rightcontrol": 62,
@@ -39,6 +41,8 @@ ALIASES: dict[str, str] = {
     "spacebar": "space", "minus": "-", "equal": "=", "equals": "=", "comma": ",",
     "period": ".", "slash": "/", "backslash": "\\", "semicolon": ";", "quote": "'",
     "backtick": "`", "grave": "`", "plus": "=",
+    "divide": "numpad_divide", "multiply": "numpad_multiply",
+    "add": "numpad_add", "subtract": "numpad_subtract",
 }
 
 MODIFIER_FLAGS: dict[str, int] = {
@@ -104,6 +108,7 @@ WIN_VK_CODES: dict[str, int] = {
     "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "help": 0x2F, "capslock": 0x14,
     **{f"f{i}": 0x6F + i for i in range(1, 13)},
     "mute": 0xAD, "volumedown": 0xAE, "volumeup": 0xAF,
+    "numpad_divide": 0x6F, "numpad_multiply": 0x6A, "numpad_add": 0x6B, "numpad_subtract": 0x6D,
     "cmd": 0x5B, "rightcmd": 0x5C,
     "shift": 0xA0, "rightshift": 0xA1,
     "control": 0xA2, "rightcontrol": 0xA3,
