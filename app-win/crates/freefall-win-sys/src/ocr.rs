@@ -151,6 +151,7 @@ impl OcrWorker {
         if pixels.len() < expected {
             return;
         }
+        let submit_epoch = self.clear_epoch.load(Ordering::Acquire);
         let w_i = width as i32;
         let h_i = height as i32;
         let full_size = [w_i, h_i];
@@ -160,34 +161,75 @@ impl OcrWorker {
         };
 
         let (lock, cv) = &*self.slot;
-        let mut slot = lock.lock().unwrap();
-        // Merge with an unstarted pending job for the same frame geometry
-        // instead of silently dropping its dirty region.
-        let merged_patch = match slot.as_ref() {
-            Some(pending) if pending.full_size == full_size => {
-                merge_dirty_patch_rects(pending.patch_rect, incoming_patch, full_size)
+        let (mut merged_patch, mut buf) = {
+            let mut slot = lock.lock().unwrap();
+            if self.clear_epoch.load(Ordering::Acquire) != submit_epoch {
+                return;
             }
-            _ => incoming_patch,
+            // Take any unstarted pending job so pixel copying/cropping happens
+            // outside the slot lock without blocking clear() or the OCR worker.
+            match slot.take() {
+                Some(pending) => {
+                    let merged = if pending.full_size == full_size {
+                        merge_dirty_patch_rects(pending.patch_rect, incoming_patch, full_size)
+                    } else {
+                        incoming_patch
+                    };
+                    (merged, pending.pixels)
+                }
+                None => (incoming_patch, Vec::new()),
+            }
         };
-        let (patch_rect, pw, ph, patch_pixels) = if let Some(rect) = merged_patch {
-            let [x0, y0, pw_i, ph_i] = rect;
-            let pw = pw_i.max(0) as u32;
-            let ph = ph_i.max(0) as u32;
-            let crop = crop_4ch(pixels, width, height, x0.max(0) as u32, y0.max(0) as u32, pw, ph);
-            (Some(rect), pw, ph, crop)
-        } else {
-            (None, width, height, pixels[..expected].to_vec())
-        };
-        *slot = Some(OcrJob {
-            full_size,
-            patch_rect,
-            width: pw,
-            height: ph,
-            is_bgra,
-            pixels: patch_pixels,
-            frame_seq,
-        });
-        cv.notify_one();
+
+        loop {
+            let (patch_rect, pw, ph) = if let Some(rect) = merged_patch {
+                let [x0, y0, pw_i, ph_i] = rect;
+                let pw = pw_i.max(0) as u32;
+                let ph = ph_i.max(0) as u32;
+                crop_4ch_into(
+                    pixels,
+                    width,
+                    height,
+                    [x0.max(0) as u32, y0.max(0) as u32, pw, ph],
+                    &mut buf,
+                );
+                (Some(rect), pw, ph)
+            } else {
+                buf.clear();
+                buf.extend_from_slice(&pixels[..expected]);
+                (None, width, height)
+            };
+
+            let mut slot = lock.lock().unwrap();
+            if self.clear_epoch.load(Ordering::Acquire) != submit_epoch {
+                return;
+            }
+            if let Some(existing) = slot.as_ref() {
+                if existing.full_size == full_size {
+                    let combined =
+                        merge_dirty_patch_rects(existing.patch_rect, patch_rect, full_size);
+                    if combined != patch_rect {
+                        let existing = slot.take().unwrap();
+                        merged_patch = combined;
+                        if existing.pixels.capacity() > buf.capacity() {
+                            buf = existing.pixels;
+                        }
+                        continue;
+                    }
+                }
+            }
+            *slot = Some(OcrJob {
+                full_size,
+                patch_rect,
+                width: pw,
+                height: ph,
+                is_bgra,
+                pixels: buf,
+                frame_seq,
+            });
+            cv.notify_one();
+            return;
+        }
     }
 
     pub fn query(
@@ -357,6 +399,24 @@ pub fn merge_dirty_patch_rects(
     }
 }
 
+fn crop_4ch_into(pixels: &[u8], width: u32, height: u32, rect: [u32; 4], out: &mut Vec<u8>) {
+    let [x0, y0, crop_w, crop_h] = rect;
+    let cw = crop_w.min(width.saturating_sub(x0)) as usize;
+    let ch = crop_h.min(height.saturating_sub(y0)) as usize;
+    let stride = (width as usize) * 4;
+    let row_bytes = cw * 4;
+    let total = row_bytes * ch;
+    out.clear();
+    if total == 0 {
+        return;
+    }
+    out.reserve(total);
+    for row in 0..ch {
+        let src_off = ((y0 as usize) + row) * stride + (x0 as usize) * 4;
+        out.extend_from_slice(&pixels[src_off..src_off + row_bytes]);
+    }
+}
+
 fn crop_4ch(
     pixels: &[u8],
     src_w: u32,
@@ -366,16 +426,8 @@ fn crop_4ch(
     crop_w: u32,
     crop_h: u32,
 ) -> Vec<u8> {
-    let cw = crop_w.min(src_w.saturating_sub(x0)) as usize;
-    let ch = crop_h.min(src_h.saturating_sub(y0)) as usize;
-    let stride = (src_w as usize) * 4;
-    let row_bytes = cw * 4;
-    let mut out = vec![0u8; row_bytes * ch];
-    for row in 0..ch {
-        let src_off = ((y0 as usize) + row) * stride + (x0 as usize) * 4;
-        let dst_off = row * row_bytes;
-        out[dst_off..dst_off + row_bytes].copy_from_slice(&pixels[src_off..src_off + row_bytes]);
-    }
+    let mut out = Vec::new();
+    crop_4ch_into(pixels, src_w, src_h, [x0, y0, crop_w, crop_h], &mut out);
     out
 }
 
@@ -764,5 +816,109 @@ mod tests {
         assert!(idx.is_empty());
         assert!(idx.lines.is_empty());
         assert_eq!(idx.frame_size, [0, 0]);
+    }
+
+    #[test]
+    fn crop_4ch_into_matches_reference_crop_and_preserves_capacity() {
+        let (w, h) = (17u32, 13u32);
+        let pixel_at = |x: u32, y: u32| {
+            [(x * 13) as u8, (y * 19) as u8, ((x ^ y) * 7) as u8, 255]
+        };
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&pixel_at(x, y));
+            }
+        }
+        let expected_crop = |rect: [u32; 4]| {
+            let [x0, y0, cw, ch] = rect;
+            let x_end = x0.saturating_add(cw).min(w);
+            let y_end = y0.saturating_add(ch).min(h);
+            let mut expected = Vec::new();
+            for y in y0.min(h)..y_end {
+                for x in x0.min(w)..x_end {
+                    expected.extend_from_slice(&pixel_at(x, y));
+                }
+            }
+            expected
+        };
+
+        let rect1 = [3, 2, 7, 5];
+        let mut out = Vec::new();
+        crop_4ch_into(&pixels, w, h, rect1, &mut out);
+        assert_eq!(out, expected_crop(rect1));
+        assert_eq!(
+            crop_4ch(&pixels, w, h, rect1[0], rect1[1], rect1[2], rect1[3]),
+            out
+        );
+        let cap_before = out.capacity();
+        assert!(cap_before >= (7 * 5 * 4));
+
+        // Same-size rect at a different offset must overwrite every byte without reallocating.
+        let rect2 = [6, 5, 7, 5];
+        crop_4ch_into(&pixels, w, h, rect2, &mut out);
+        assert_eq!(out, expected_crop(rect2));
+        assert_eq!(out.capacity(), cap_before);
+
+        // Clipped edge rect matches reference and keeps capacity when smaller.
+        let clipped = [14, 10, 8, 9];
+        crop_4ch_into(&pixels, w, h, clipped, &mut out);
+        assert_eq!(out, expected_crop(clipped));
+        assert_eq!(out.capacity(), cap_before);
+
+        // Empty rect clears length without dropping capacity.
+        crop_4ch_into(&pixels, w, h, [0, 0, 0, 0], &mut out);
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    fn submit_frame_with_seq_reuses_pending_buffer_capacity() {
+        let worker = OcrWorker {
+            index: Arc::new(Mutex::new(OcrIndex::new())),
+            slot: Arc::new((Mutex::new(None), Condvar::new())),
+            stop: Arc::new(AtomicBool::new(true)),
+            clear_epoch: Arc::new(AtomicU64::new(0)),
+        };
+
+        let (w, h) = (16u32, 12u32);
+        let expected = (w * h * 4) as usize;
+        // Seed a larger pending capacity so allocating a fresh Vec for 16x12
+        // would produce a strictly smaller capacity and fail deterministically.
+        {
+            let (lock, _) = &*worker.slot;
+            *lock.lock().unwrap() = Some(OcrJob {
+                full_size: [w as i32, h as i32],
+                patch_rect: None,
+                width: w,
+                height: h,
+                is_bgra: true,
+                pixels: Vec::with_capacity(expected + 4096),
+                frame_seq: 1,
+            });
+        }
+        let cap_before = worker.slot.0.lock().unwrap().as_ref().unwrap().pixels.capacity();
+
+        let frame1 = vec![0x11u8; expected];
+        worker.submit_frame_with_seq(&frame1, w, h, true, None, 2);
+        let (cap_after_1, seq_1) = {
+            let guard = worker.slot.0.lock().unwrap();
+            let job = guard.as_ref().unwrap();
+            assert_eq!(job.pixels, frame1);
+            (job.pixels.capacity(), job.frame_seq)
+        };
+        assert_eq!(cap_after_1, cap_before);
+        assert_eq!(seq_1, 2);
+
+        let frame2 = vec![0x22u8; expected];
+        worker.submit_frame_with_seq(&frame2, w, h, true, None, 3);
+        let (cap_after_2, seq_2) = {
+            let guard = worker.slot.0.lock().unwrap();
+            let job = guard.as_ref().unwrap();
+            assert_eq!(job.pixels, frame2);
+            (job.pixels.capacity(), job.frame_seq)
+        };
+        assert_eq!(cap_after_2, cap_before);
+        assert_eq!(seq_2, 3);
     }
 }

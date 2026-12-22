@@ -136,12 +136,33 @@ impl LiveVadGate {
     }
 }
 
+#[cfg(any(windows, test))]
+fn drain_done_in_order(
+    order: &mut std::collections::VecDeque<usize>,
+    mut is_done: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
+    let mut ready = Vec::new();
+    for _ in 0..order.len() {
+        let Some(&index) = order.front() else {
+            break;
+        };
+        if !is_done(index) {
+            break;
+        }
+        order.pop_front();
+        order.push_back(index);
+        ready.push(index);
+    }
+    ready
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::mem::{size_of, transmute_copy};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
     use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
@@ -436,21 +457,26 @@ mod platform {
         mut resources: CaptureResources,
         tx: SyncSender<Vec<u8>>,
         running: Arc<AtomicBool>,
+        dropped_chunks: Arc<AtomicU64>,
     ) {
         let header_size = size_of::<WaveHdr>() as u32;
+        let mut buffer_order: VecDeque<usize> = (0..resources.headers.len()).collect();
         while running.load(Ordering::Relaxed) {
-            let mut processed_any = false;
-            for index in 0..resources.headers.len() {
+            // Drain strictly from the front so wraparound stalls never reorder PCM chunks.
+            let ready = drain_done_in_order(&mut buffer_order, |index| {
+                let header_ptr: *mut WaveHdr = &mut resources.headers[index];
+                let flags = unsafe { std::ptr::read_volatile(&(*header_ptr).dw_flags) };
+                flags & WHDR_DONE != 0
+            });
+            if ready.is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            for index in ready {
                 if !running.load(Ordering::Relaxed) {
                     break;
                 }
                 let header_ptr: *mut WaveHdr = &mut resources.headers[index];
-                let flags = unsafe { std::ptr::read_volatile(&(*header_ptr).dw_flags) };
-                if flags & WHDR_DONE == 0 {
-                    continue;
-                }
-                processed_any = true;
-
                 let recorded =
                     unsafe { std::ptr::read_volatile(&(*header_ptr).dw_bytes_recorded) } as usize;
                 let length = recorded.min(MIC_CHUNK_BYTES);
@@ -473,15 +499,14 @@ mod platform {
                 if let Some(chunk) = chunk {
                     match tx.try_send(chunk) {
                         Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Full(_)) => {
+                            dropped_chunks.fetch_add(1, Ordering::Relaxed);
+                        }
                         Err(TrySendError::Disconnected(_)) => {
                             running.store(false, Ordering::Relaxed);
                         }
                     }
                 }
-            }
-            if !processed_any {
-                std::thread::sleep(Duration::from_millis(2));
             }
         }
         running.store(false, Ordering::Relaxed);
@@ -490,6 +515,7 @@ mod platform {
     /// Handle to a running 16 kHz mono PCM16 microphone capture thread.
     pub struct PcmMicCapture {
         running: Arc<AtomicBool>,
+        dropped_chunks: Arc<AtomicU64>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -510,14 +536,17 @@ mod platform {
             let resources = CaptureResources::open(api)?;
             let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(MIC_CHANNEL_CAPACITY);
             let running = Arc::new(AtomicBool::new(true));
+            let dropped_chunks = Arc::new(AtomicU64::new(0));
             let thread_running = Arc::clone(&running);
+            let thread_dropped = Arc::clone(&dropped_chunks);
             let join = std::thread::Builder::new()
                 .name("freefall-mic-capture".to_string())
-                .spawn(move || capture_loop(resources, tx, thread_running))
+                .spawn(move || capture_loop(resources, tx, thread_running, thread_dropped))
                 .map_err(|err| anyhow!("failed to spawn microphone capture thread: {err}"))?;
             Ok((
                 Self {
                     running,
+                    dropped_chunks,
                     join: Some(join),
                 },
                 rx,
@@ -526,6 +555,10 @@ mod platform {
 
         pub fn is_running(&self) -> bool {
             self.running.load(Ordering::Relaxed) && self.join.is_some()
+        }
+
+        pub fn dropped_chunks(&self) -> u64 {
+            self.dropped_chunks.load(Ordering::Relaxed)
         }
 
         pub fn stop(&mut self) {
@@ -565,6 +598,10 @@ mod platform {
 
         pub fn is_running(&self) -> bool {
             false
+        }
+
+        pub fn dropped_chunks(&self) -> u64 {
+            0
         }
 
         pub fn stop(&mut self) {}
@@ -649,5 +686,28 @@ mod tests {
         }
         assert!(ended, "trailing silence must emit SpeechEnded");
         assert!(!vad.is_speaking());
+    }
+
+    #[test]
+    fn drain_done_in_order_enforces_strict_fifo_ordering() {
+        use std::collections::VecDeque;
+
+        // Wraparound stall: {6, 7, 0} are done in FIFO order ahead of {1..5}.
+        let mut order = VecDeque::from([6, 7, 0, 1, 2, 3, 4, 5]);
+        let drained = drain_done_in_order(&mut order, |idx| matches!(idx, 6 | 7 | 0));
+        assert_eq!(drained, vec![6, 7, 0]);
+        assert_eq!(order, VecDeque::from([1, 2, 3, 4, 5, 6, 7, 0]));
+
+        // Front not done while later indices are done: never skip ahead.
+        let mut stalled = VecDeque::from([0, 1, 2, 3]);
+        let drained = drain_done_in_order(&mut stalled, |idx| idx != 0);
+        assert!(drained.is_empty(), "expected empty drain, got {drained:?}");
+        assert_eq!(stalled, VecDeque::from([0, 1, 2, 3]));
+
+        // All 8 buffers done wraps cleanly in exact FIFO order without looping.
+        let mut full = VecDeque::from([0, 1, 2, 3, 4, 5, 6, 7]);
+        let drained = drain_done_in_order(&mut full, |_| true);
+        assert_eq!(drained, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(full, VecDeque::from([0, 1, 2, 3, 4, 5, 6, 7]));
     }
 }
