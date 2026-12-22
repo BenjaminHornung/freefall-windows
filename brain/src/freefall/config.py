@@ -68,6 +68,8 @@ FREEFALL_ENVS = {
     "FREEFALL_TTS_VOICE": "voice_tts_voice",
     "FREEFALL_TTS_CMD": "voice_tts_cmd",
     "FREEFALL_VOICE_LANG": "voice_lang",
+    "FREEFALL_VOICE_BRIDGE": "voice_bridge",
+    "FREEFALL_VOICE_BRIDGE_TARGET": "voice_bridge_target",
     "FREEFALL_APPROVAL_MODE": "approval_mode",
 }
 
@@ -121,6 +123,8 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "voice_lang",
         "voice_tts_voice",
         "voice_tts_cmd",
+        "voice_bridge",
+        "voice_bridge_target",
     }
 )
 
@@ -249,6 +253,8 @@ class Config:
     voice_lang: str = "de"
     voice_tts_voice: str = ""
     voice_tts_cmd: str = ""
+    voice_bridge: str = "auto"  # "off" | "auto" | "paseo" | "subscribe" | "http:<loopback>" | "cmd:<template>"
+    voice_bridge_target: str = ""  # optional Paseo agent ID or custom bridge target
     voice_backend: str = "claude-haiku"  # "claude-haiku" | "agy-hydrogen" | "pi-fast" | "fastlane-only"
     voice_cli_command: str = ""  # optional custom warm stream-CLI command template
     voice_hotkey: str = "ctrl+shift+space"
@@ -316,6 +322,10 @@ _VOICE_SECTION_ALIASES: dict[str, str] = {
     "voice_tts_voice": "voice_tts_voice",
     "tts_cmd": "voice_tts_cmd",
     "voice_tts_cmd": "voice_tts_cmd",
+    "bridge": "voice_bridge",
+    "voice_bridge": "voice_bridge",
+    "bridge_target": "voice_bridge_target",
+    "voice_bridge_target": "voice_bridge_target",
 }
 
 

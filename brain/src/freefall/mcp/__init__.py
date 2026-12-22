@@ -129,6 +129,41 @@ class Bridge:
         self.local = None
         self._voice_ledger_seq = 0
         self.is_shared_hub = False
+        self._voice_host_registered = False
+
+    async def register_voice_host_from_env(self) -> None:
+        """Best-effort bind of the current Paseo/host identity on the shared Hub."""
+        if self._voice_host_registered:
+            return
+        paseo_id = os.environ.get("PASEO_AGENT_ID", "").strip()
+        explicit_target = os.environ.get("FREEFALL_VOICE_BRIDGE_TARGET", "").strip()
+        host_name = os.environ.get("FREEFALL_VOICE_HOST", "").strip() or (
+            "paseo" if paseo_id else ""
+        )
+        if not (paseo_id or explicit_target):
+            return
+        path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
+        try:
+            reader, writer, token = await open_control_connection(path)
+        except (FileNotFoundError, ConnectionRefusedError, OSError):
+            return
+        try:
+            payload = {
+                "op": "register_voice_host",
+                "host": host_name or "mcp",
+                "target": explicit_target or paseo_id,
+                "paseo_agent_id": paseo_id,
+            }
+            if token is not None:
+                payload["token"] = token
+            writer.write(json.dumps(payload).encode() + b"\n")
+            await writer.drain()
+            await asyncio.wait_for(reader.readline(), timeout=2.0)
+            self._voice_host_registered = True
+        except Exception:
+            pass
+        finally:
+            writer.close()
 
     async def close(self):
         if self.local:
@@ -136,6 +171,8 @@ class Bridge:
             self.local = None
 
     async def call(self, op, **args):
+        if not self._voice_host_registered:
+            await self.register_voice_host_from_env()
         path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
         try:
             reader, writer, token = await open_control_connection(path)
@@ -186,6 +223,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @asynccontextmanager
     async def lifespan(server):
+        reg = getattr(bridge, "register_voice_host_from_env", None)
+        if callable(reg):
+            try:
+                await reg()
+            except Exception:
+                pass
         try:
             yield {}
         finally:

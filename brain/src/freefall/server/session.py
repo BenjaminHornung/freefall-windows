@@ -79,7 +79,7 @@ _HARD_STOP_STEER = re.compile(
 )
 # `freefall ledger` and `freefall steer` reach `Session.call` from a terminal, so they
 # do not mean that an MCP host drives the session.
-CLI_OPS = frozenset({"ledger", "steer"})
+CLI_OPS = frozenset({"ledger", "steer", "register_voice_host"})
 VOICE_MEDIA_KIND = 3
 CHUNK_BYTES = 9600  # 200 ms @ 24 kHz mono PCM16
 HUD_TEXT_MAX = 240
@@ -1043,7 +1043,17 @@ class SessionGate(WireGate):
 
 
 class Session:
-    def __init__(self, cfg, ws=None, *, ledger=None, lease=None, stt_factory=None):
+    def __init__(
+        self,
+        cfg,
+        ws=None,
+        *,
+        ledger=None,
+        lease=None,
+        stt_factory=None,
+        voice_bus=None,
+        voice_host_registry=None,
+    ):
         self.ws = ws
         self.local = ws is None
         self.cfg = cfg
@@ -1081,6 +1091,12 @@ class Session:
         # Set by the first MCP call: from then on speech corrects the MCP host's run
         # instead of starting the brain's own planner.
         self._mcp_driven = False
+        self._active_mcp_calls: int = 0
+        self._voice_bus = voice_bus
+        self._voice_host_registry: dict = (
+            voice_host_registry if voice_host_registry is not None else {}
+        )
+        self._voice_bridge_override = None
         self._active_batch: dict | None = None
         self._last_batch: dict | None = None
         from ..safety.gate import normalize_approval_mode
@@ -2104,11 +2120,124 @@ class Session:
             except Exception as exc:
                 self.last_error = f"stt close: {type(exc).__name__}: {exc}"[:300]
 
+    def _has_external_voice_host(self) -> bool:
+        if self._voice_bridge_override is not None:
+            return True
+        if self._voice_bus is not None and self._voice_bus.has_live_clients():
+            return True
+        if self._voice_host_registry.get("target") or self._voice_host_registry.get("paseo_agent_id"):
+            return True
+        if str(getattr(self.cfg, "voice_bridge_target", "") or "").strip():
+            return True
+        spec = str(getattr(self.cfg, "voice_bridge", "auto") or "").strip().lower()
+        return spec not in ("", "auto", "off", "none", "disabled", "false", "0")
+
+    def _resolve_voice_bridge_target(self) -> str:
+        registered = (
+            str(self._voice_host_registry.get("target") or "").strip()
+            or str(self._voice_host_registry.get("paseo_agent_id") or "").strip()
+        )
+        if registered:
+            return registered
+        configured = str(getattr(self.cfg, "voice_bridge_target", "") or "").strip()
+        if configured:
+            return configured
+        spec = str(getattr(self.cfg, "voice_bridge", "auto") or "").strip().lower()
+        if spec == "paseo":
+            return os.environ.get("PASEO_AGENT_ID", "").strip()
+        return ""
+
+    async def _push_voice_to_host(self, text: str, *, stop: bool = False):
+        from .voice_bridge import VoiceDeliveryResult, VoiceUtterance, make_voice_bridge
+
+        adapter = self._voice_bridge_override
+        if adapter is None:
+            spec = str(getattr(self.cfg, "voice_bridge", "auto") or "auto")
+            try:
+                adapter = make_voice_bridge(
+                    spec,
+                    self.cfg,
+                    subscriber_bus=self._voice_bus,
+                )
+            except Exception as exc:
+                return VoiceDeliveryResult(
+                    delivered=False,
+                    backend="error",
+                    error=f"{type(exc).__name__}: {exc}"[:240],
+                )
+        if adapter is None:
+            return VoiceDeliveryResult(
+                delivered=False,
+                backend="off",
+                detail="voice bridge disabled",
+            )
+        utterance = VoiceUtterance.create(
+            text,
+            mode="interrupt" if stop else "steer",
+            stop=stop,
+        )
+        target = self._resolve_voice_bridge_target()
+        try:
+            return await adapter.deliver(utterance, target=target)
+        except Exception as exc:
+            return VoiceDeliveryResult(
+                delivered=False,
+                backend=getattr(adapter, "name", "unknown"),
+                target=target,
+                error=f"{type(exc).__name__}: {exc}"[:240],
+            )
+
+    def _remove_delivered_steer(self, queued_text: str) -> None:
+        """Remove one just-delivered utterance from _pending_steer to prevent duplicates."""
+        for idx in range(len(self._pending_steer) - 1, -1, -1):
+            if self._pending_steer[idx] == queued_text:
+                del self._pending_steer[idx]
+                return
+
+    async def _route_voice_utterance(
+        self,
+        text: str,
+        *,
+        allow_local_start: bool = True,
+    ):
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return None
+        in_flight = (
+            self._active_mcp_calls > 0
+            or bool(self._active_batch)
+            or (self.job is not None and not self.job.done())
+        )
+        if in_flight:
+            await self.steer(cleaned, mode="auto")
+            return None
+        if self._mcp_driven or self._has_external_voice_host() or not allow_local_start:
+            is_stop = bool(_HARD_STOP_STEER.search(cleaned[:500]))
+            steer_res = await self.steer(cleaned, mode="auto")
+            queued_text = str(steer_res.get("steered") or cleaned[:500])
+            delivery = await self._push_voice_to_host(queued_text, stop=is_stop)
+            if delivery.delivered:
+                self._remove_delivered_steer(queued_text)
+                try:
+                    await self.emit(
+                        "voice.state",
+                        state="idle",
+                        detail=f'Gesendet via {delivery.backend} ({delivery.target}): "{queued_text}"'[:240],
+                    )
+                except Exception:
+                    logger.debug("voice.state delivery emit failed", exc_info=True)
+            return delivery
+        await self.start(cleaned)
+        return None
+
     async def listen(self, pcm):
         """Transcribe one utterance and act on it.
 
-        While an MCP host drives the session or a job runs, the utterance steers that
-        run. Otherwise it starts a task for the brain's own planner.
+        While an MCP tool call or local job is in flight, the utterance returns
+        in-band via ``steering``. When the host is idle or between tool calls,
+        a connected subscriber (Pi/Claude/Codex) or Paseo bridge delivers it
+        directly without duplicating it in ``_pending_steer``. Otherwise it
+        starts a task for the brain's own planner.
         """
         try:
             stt = await self.stt()
@@ -2119,10 +2248,7 @@ class Session:
                 except Exception:
                     logger.debug("user HUD say failed", exc_info=True)
                 self.record_voice_utterance(text.strip())
-                if self._mcp_driven or (self.job is not None and not self.job.done()):
-                    await self.steer(text, mode="auto")
-                else:
-                    await self.start(text)
+                await self._route_voice_utterance(text.strip(), allow_local_start=True)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit(
@@ -3819,9 +3945,13 @@ class Session:
                 except Exception:
                     logger.debug("user HUD say failed", exc_info=True)
             steered = False
+            delivery = None
             if result.kind == "handoff" and result.utterance:
                 try:
-                    await self.steer(result.utterance, mode="auto")
+                    delivery = await self._route_voice_utterance(
+                        result.utterance,
+                        allow_local_start=False,
+                    )
                     steered = True
                 except Exception:
                     pass
@@ -3830,13 +3960,19 @@ class Session:
                 detail = f"{result.utterance or result.kind}: {result.error}"
             elif result.utterance:
                 if steered:
-                    active_mcp = bool(self._active_batch or (self.job and not self.job.done()))
-                    if active_mcp:
+                    active_mcp = bool(
+                        self._active_mcp_calls > 0
+                        or self._active_batch
+                        or (self.job and not self.job.done())
+                    )
+                    if delivery is not None and delivery.delivered:
+                        detail = f'Gesendet via {delivery.backend} ({stt_ms} ms): "{result.utterance}"'
+                    elif active_mcp:
                         detail = f'Steer -> Agent ({stt_ms} ms): "{result.utterance}"'
                     else:
                         detail = (
                             f'Gehoert ({stt_ms} ms): "{result.utterance}" '
-                            "(Steer queued · fuer Direkt-Ausfuehrung Claude Haiku / AGY / Pi waehlen)"
+                            "(Steer queued · fuer Push Paseo/Pi/Bridge verbinden)"
                         )
                 else:
                     detail = f'"{result.utterance}" -> {result.kind} ({stt_ms} ms STT)'
@@ -3909,9 +4045,15 @@ class Session:
 
     async def call(self, op, **args):
         """Run one op for the MCP host or the CLI, the entry point of both."""
-        if op not in CLI_OPS:
+        is_mcp_op = op not in CLI_OPS
+        if is_mcp_op:
             self._mcp_driven = True
-        return await self._call_leased(op, **args)
+            self._active_mcp_calls += 1
+        try:
+            return await self._call_leased(op, **args)
+        finally:
+            if is_mcp_op:
+                self._active_mcp_calls = max(0, self._active_mcp_calls - 1)
 
     async def _call_leased(self, op, **args):
         """Run one op under the action lease its lane needs and record it."""
@@ -4458,6 +4600,26 @@ class Session:
             case "stop":
                 await self.stop()
                 return dict(stopped=True)
+            case "register_voice_host":
+                from .voice_bridge import validate_target_id
+
+                clean_host = str(args.get("host") or "").strip()[:64]
+                raw_target = str(args.get("target") or args.get("paseo_agent_id") or "").strip()
+                clean_target = validate_target_id(raw_target) if raw_target else ""
+                if clean_host:
+                    self._voice_host_registry["host"] = clean_host
+                if clean_target:
+                    self._voice_host_registry["target"] = clean_target
+                if args.get("paseo_agent_id"):
+                    self._voice_host_registry["paseo_agent_id"] = validate_target_id(
+                        str(args.get("paseo_agent_id")).strip()
+                    )
+                self._voice_host_registry["updated_at"] = round(time.time(), 3)
+                return {
+                    "ok": True,
+                    "registered": dict(self._voice_host_registry),
+                    "subscribers": self._voice_bus.status() if self._voice_bus is not None else {},
+                }
             case "steer":
                 return await self.steer(
                     str(args.get("text") or ""),

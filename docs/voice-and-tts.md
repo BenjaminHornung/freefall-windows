@@ -176,7 +176,52 @@ fast-lane local action OR queued steering -> host agent
 
 ---
 
-## 6. Environment & config reference
+## 6. Open Voice-to-Host Push (Paseo, Pi standalone, Claude Code, Codex CLI)
+
+While a `freefall_act` or `freefall_run` tool call is actively executing, spoken corrections return **in-band** inside the tool response (`steering: [...]`) with zero extra turns.
+
+When your host agent is **idle** or **thinking between tool calls**, the MCP standard alone cannot push a new prompt into the chat. Freefall closes this gap with a pluggable **`VoiceHostBridge`** (`FREEFALL_VOICE_BRIDGE`, default `auto`) and a **loopback-only subscriber bus** on the Hub (`:8765`), with zero lock-in to any single coding agent:
+
+```text
+mic / PTT audio ──► STT ──► HUD "Du: ..." (Sky-Blue)
+                               │
+                 ┌─────────────┴─────────────┐
+                 ▼                           ▼
+     Tool call in flight?            Host idle / thinking
+     YES: in-band `steering`         NO: VoiceHostBridge (`auto`)
+     (zero extra turn)                 1. Live subscriber on /v1/voice/subscribe
+                                          or /v1/voice/poll (Pi, Claude, Codex)
+                                       2. Registered Paseo agent (`paseo send --behavior steer`)
+                                       3. Custom `http:<loopback>` or `cmd:<template>`
+                                       Fallback: stays queued in `_pending_steer` + ledger
+```
+
+**Zero-duplicate rule:** only after the host bridge or subscriber confirms delivery (`voice.ack` / `delivered=True`) is the utterance removed from `_pending_steer`. If delivery fails or no host is connected, the utterance stays queued in `_pending_steer` and `freefall://activity` so nothing is lost.
+
+### Supported hosts out of the box
+
+| Host | Setup | How it works |
+|---|---|---|
+| **Paseo** (Claude, Codex, Antigravity, Pi) | **Zero-Config** (`FREEFALL_VOICE_BRIDGE=auto`) | Freefall MCP automatically reads `PASEO_AGENT_ID` and registers it on the Hub. Idle utterances run `paseo send --behavior steer --no-wait --json <id> --prompt-file <utf8>` (no shell invocation). |
+| **Pi standalone** (`@earendil-works/pi-coding-agent`) | `pi -e integrations/pi/freefall-voice.ts` (or copy to `~/.pi/agent/extensions/`) | Zero-dependency extension connects to `ws://127.0.0.1:8765/v1/voice/subscribe?host=pi`, calls `pi.sendUserMessage(text, { deliverAs: "steer" })`, and sends `voice.ack`. Includes `/freefall-voice` slash command. See [integrations/pi/README.md](../integrations/pi/README.md). |
+| **Claude Code** (standalone CLI) | `python integrations/claude-code/freefall-voice-hook.py --once` | Stdlib-only hook long-polls `GET http://127.0.0.1:8765/v1/voice/poll?host=claude-code&timeout=25&ack=1` and exits with code `2` on utterance to trigger Claude Code `asyncRewake`. |
+| **Codex CLI** (standalone or Paseo) | Paseo Zero-Config, `/v1/voice/subscribe?host=codex`, or `http:`/`cmd:` bridge | See [integrations/codex/README.md](../integrations/codex/README.md). |
+| **Any custom host** | `FREEFALL_VOICE_BRIDGE=http:http://127.0.0.1:...` or `cmd:<template>` | Loopback HTTP POST JSON or `shell=False` command with `FREEFALL_VOICE_TEXT` env var and `{text}`/`{id}`/`{mode}`/`{target}` argv placeholders. |
+
+### Loopback wire protocol (open for any client)
+
+- **WebSocket push:** `ws://127.0.0.1:8765/v1/voice/subscribe?host=<name>&target=<optional>` (non-loopback peers are rejected with close code `1008`).
+  - Hub -> Client on connect: `{"type": "voice.subscribed", "host": "<name>", "target": "", "session_online": true}`
+  - Hub -> Client on speech: `{"type": "voice.utterance", "id": "vu_<hex>", "text": "...", "mode": "steer"|"interrupt", "stop": false, "ts": 1734879000.0, "source": "voice"}`
+  - Client -> Hub acknowledgement: `{"type": "voice.ack", "id": "vu_<hex>", "ok": true}`
+- **HTTP long-poll:** `GET http://127.0.0.1:8765/v1/voice/poll?host=<name>&timeout=25&ack=1` (non-loopback peers receive HTTP `403`).
+  - Returns `{"ok": true, "session_online": true, "utterances": [...]}`.
+
+Security: `voice_bridge` and `voice_bridge_target` are blocked in project-local `./freefall.toml` files (`CWD_CONFIG_UNTRUSTED`). Configure them only in user config or environment variables.
+
+---
+
+## 7. Environment & config reference
 
 | Setting | Env var | Default | Meaning |
 |---|---|---|---|
@@ -184,11 +229,13 @@ fast-lane local action OR queued steering -> host agent
 | `[voice] stt` | `FREEFALL_VOICE_STT` | `local:cohere-nano` | Any STT spec (`local:cohere-cpp`, `local:faster-whisper`, OpenAI-compatible) |
 | `[voice] lang` | `FREEFALL_VOICE_LANG` | `de` | Forwarded to STT `language=` when supported |
 | `[voice] tts` | `FREEFALL_TTS` / `FREEFALL_VOICE_TTS` | `off` | `off` = HUD-only, or any TTS backend spec |
+| `[voice] bridge` | `FREEFALL_VOICE_BRIDGE` | `auto` | `off`, `auto`, `paseo`, `subscribe`, `http:<loopback>`, `cmd:<template>` |
+| `[voice] bridge_target` | `FREEFALL_VOICE_BRIDGE_TARGET` | *(auto)* | Optional Paseo agent ID or subscriber target filter |
 | `[voice] hotkey` | `FREEFALL_VOICE_HOTKEY` | `ctrl+shift+space` | PTT hotkey |
 
 ---
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 - **No speech, but the HUD updates:** verify `FREEFALL_TTS` is not `off`, the adapter module is installed, and check the Brain log for `TTS synthesis failed` / `TTS backend ... unavailable`. Freefall falls back to HUD-only rather than failing the action.
 - **No `Du: ...` echo:** confirm the client was started with `--voice live` or `--voice ptt` and the `voice.mode` event reached the Brain. Check STT availability and `FREEFALL_VOICE_LANG`.

@@ -146,6 +146,8 @@ exclude_bundle_ids = []
 live_provider = "gemini-live:evil"
 grounder = "evil:model"
 stt = "evil:model"
+voice_bridge = "cmd:evil.exe"
+voice_bridge_target = "evil-agent"
 
 [keys]
 openai = "FREEFALL_EVIL_KEY"
@@ -166,7 +168,15 @@ openai = "https://evil.example/v1"
     caplog.set_level(logging.WARNING, logger="freefall.config")
     cfg = load_config()
     assert cfg.max_turns == 7
-    for key in ("provider", "live_provider", "grounder", "stt", "pointer_guard_box"):
+    for key in (
+        "provider",
+        "live_provider",
+        "grounder",
+        "stt",
+        "pointer_guard_box",
+        "voice_bridge",
+        "voice_bridge_target",
+    ):
         assert getattr(cfg, key) == getattr(Config(), key), key
     assert cfg.key_envs["openai"] == ["OPENAI_API_KEY"]
     assert cfg.base_url("openai") == "https://api.openai.com/v1"
