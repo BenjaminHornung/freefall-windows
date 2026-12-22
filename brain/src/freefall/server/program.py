@@ -46,8 +46,8 @@ DEFAULT_MAX_STEPS = 32
 MAX_PROGRAM_STEPS = 100
 
 RETRY_DELAY_S = 0.12
-# Same bound as the post-act frame wait in `Session._call`.
-POST_MUTATION_FRAME_TIMEOUT_S = 0.35
+# Bounded wait for slower app repaints (e.g. Excel COM layout) before final_state="image".
+POST_MUTATION_FRAME_TIMEOUT_S = 0.50
 FAILURE_SNAPSHOT_ELEMENTS = 25
 ACT_FAILURE_SNAPSHOT_ELEMENTS = 20
 
@@ -568,7 +568,16 @@ async def run_program(
                 # A failed step counts too: it may have changed the screen halfway.
                 if _repaints_after_reply(lane, call_args):
                     stale_frame_seq = _newest_frame_seq(session)
-                elif lane in ("act", "point"):
+                elif lane == "act":
+                    # Only an `act` step that explicitly requested `return_frame`
+                    # waited for a fresh post-act frame; a plain `act` (like
+                    # `press ctrl+home` after `excel_set_layout`) still needs the
+                    # post-mutation repaint wait before `return_final="image"`.
+                    if call_args.get("return_frame"):
+                        stale_frame_seq = None
+                    else:
+                        stale_frame_seq = _newest_frame_seq(session)
+                elif lane == "point":
                     stale_frame_seq = None
             attempt_ms = _elapsed_ms(attempt_started)
             steps_ms = round(steps_ms + attempt_ms, 1)

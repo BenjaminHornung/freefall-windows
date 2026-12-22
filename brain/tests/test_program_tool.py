@@ -808,11 +808,20 @@ _WRITE = {"op": "office", "args": {"subop": "excel_write_range", "start_cell": "
         ([_WRITE, {"op": "office", "args": {"op": "excel_apply_theme", "theme": "Office"}}], True),
         ([{"op": "window", "args": {"op": "maximize", "target": "Excel"}}], True),
         ([_WRITE, {"op": "say", "args": {"text": "done"}}], True),
+        ([_WRITE, {"op": "act", "args": {"lines": ["press ctrl+home"]}}], True),
         ([{"op": "office", "args": {"subop": "excel_read_range", "cell_range": "A1"}}], False),
         ([{"op": "window", "args": {"op": "list"}}], False),
-        ([_WRITE, {"op": "act", "args": {"lines": ["press ctrl+home"]}}], False),
+        ([_WRITE, {"op": "act", "args": {"lines": ["press ctrl+home"], "return_frame": "image"}}], False),
     ],
-    ids=["office", "window", "office-then-say", "office-read", "window-list", "office-then-act"],
+    ids=[
+        "office",
+        "window",
+        "office-then-say",
+        "office-then-blind-act",
+        "office-read",
+        "window-list",
+        "office-then-framed-act",
+    ],
 )
 def test_final_image_shows_the_screen_after_an_office_or_window_change(steps, waits):
     sess = _PaintingSession()

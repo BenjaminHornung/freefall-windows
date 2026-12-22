@@ -10,6 +10,12 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// restoring too early can paste the old clipboard text instead.
 const FAST_PASTE_RESTORE_DELAY_MS: u64 = 75;
 
+/// Pause between consecutive `KEYEVENTF_UNICODE` characters in `type` commands.
+/// Windows 11 WinUI3 apps (Notepad, Paint dialogs) overwrite earlier characters
+/// in the queue when all `KEYEVENTF_UNICODE` pairs arrive in one `SendInput`
+/// batch on the same tick.
+const UNICODE_KEY_PACE_MS: u64 = 4;
+
 // Pacing of `stroke` and `drag`. WinUI3 apps such as Win11 Paint process input
 // once per UI frame (16.7 ms at 60 Hz), so every settle around a button
 // transition must outlast a whole frame.
@@ -127,6 +133,16 @@ impl HeldInputLedger {
         self.held_keys.retain(|key| !keys.contains(key));
         self.held_buttons.retain(|button| !buttons.contains(button));
     }
+}
+
+/// Splits `text` into per-character UTF-16 code-unit groups so BMP characters
+/// are sent one at a time and astral characters stay together as one surrogate
+/// pair in a single `SendInput` call.
+fn unicode_codepoint_units(text: &str) -> Vec<Vec<u16>> {
+    let mut buf = [0u16; 2];
+    text.chars()
+        .map(|ch| ch.encode_utf16(&mut buf).to_vec())
+        .collect()
 }
 
 /// Compute adaptive interpolation steps for a pointer drag or held-mouse stroke
@@ -796,11 +812,23 @@ impl InputActuator for WinDriveActuator {
                         false
                     };
                     if !pasted {
-                        let mut seq = Vec::with_capacity(text.len() * 2);
-                        for unit in text.encode_utf16() {
-                            seq.extend_from_slice(&Self::key_unicode_pair(unit));
+                        let start_generation = crate::hooks::interrupt_generation();
+                        let groups = unicode_codepoint_units(text);
+                        for (index, units) in groups.iter().enumerate() {
+                            if crate::hooks::interrupt_generation() != start_generation {
+                                return Err(anyhow!("type interrupted by user input"));
+                            }
+                            let mut seq = Vec::with_capacity(units.len() * 2);
+                            for &unit in units {
+                                seq.extend_from_slice(&Self::key_unicode_pair(unit));
+                            }
+                            Self::dispatch_inputs(&seq)?;
+                            if index + 1 < groups.len() {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    UNICODE_KEY_PACE_MS,
+                                ));
+                            }
                         }
-                        Self::dispatch_inputs(&seq)?;
                     }
                 }
                 ParsedCommand::Press { keys } => {
@@ -1131,5 +1159,20 @@ mod tests {
         assert_eq!(drag_step_count_px(-120.0, -160.0), 25);
         assert_eq!(drag_step_count_px(1200.0, 800.0), 48);
         assert_eq!(drag_step_count_px(f64::NAN, 10.0), 6);
+    }
+
+    /// Win11 WinUI3 apps (Notepad, Paint) garbled short strings such as
+    /// `"abc 12345"` -> `"abc 55555"` when all Unicode code units were sent in
+    /// one `SendInput` batch without pacing between characters.
+    #[test]
+    fn unicode_typing_paces_each_character_and_keeps_surrogate_pairs_atomic() {
+        assert!(UNICODE_KEY_PACE_MS >= 2);
+        let groups = unicode_codepoint_units("Ä€5😀");
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0], vec!['Ä' as u16]);
+        assert_eq!(groups[1], vec!['€' as u16]);
+        assert_eq!(groups[2], vec!['5' as u16]);
+        // Astral emoji stays together as a 2-unit surrogate pair.
+        assert_eq!(groups[3].len(), 2);
     }
 }
