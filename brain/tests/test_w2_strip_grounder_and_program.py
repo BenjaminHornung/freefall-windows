@@ -287,3 +287,45 @@ def test_default_when_leaves_stored_programs_unchanged():
     assert validate_program_steps([{**TYPE, "when": "on_prev_ok"}]) == [
         {"op": "act", "args": TYPE["args"], "label": "", "on_fail": "stop"}
     ]
+
+
+def test_echopath_hardening_for_word_literals_conditional_focus_and_expect_placeholders(tmp_path):
+    from freefall.server.echopath import EchoPathStore, bind_program_steps
+
+    store = EchoPathStore(tmp_path / "macros.json")
+
+    # 1) Word COM literal text/find/replace inputs must require {{placeholders}}.
+    for subop, args in (
+        ("word_append_paragraph", {"subop": "word_append_paragraph", "paragraphs": ["Geheim"]}),
+        ("word_find_replace", {"subop": "word_find_replace", "find": "Kunde", "replace": "Neu"}),
+    ):
+        with pytest.raises(ValueError, match="placeholder"):
+            store.save_program(
+                name=f"Word {subop}",
+                steps=[{"op": "office", "args": args}],
+            )
+
+    # 2) window focus with when='on_prev_fail' must be rejected as a focus proof.
+    with pytest.raises(ValueError, match="on_prev_fail"):
+        store.save_program(
+            name="Conditional focus rejected",
+            steps=[
+                {"op": "window", "args": {"op": "focus", "target": "Word"}, "when": "on_prev_fail"},
+                {"op": "act", "args": {"lines": ["press ctrl+s"]}},
+            ],
+        )
+
+    # 3) {{param}} placeholders inside step.expect are discovered and bound cleanly.
+    macro = store.save_program(
+        name="Focus app with expect placeholder",
+        steps=[
+            {
+                "op": "window",
+                "args": {"op": "focus", "target": "{{app}}"},
+                "expect": {"active_window_contains": "{{app}}"},
+            }
+        ],
+    )
+    assert "app" in macro.flexible_params
+    bound = bind_program_steps(macro.steps, {"app": "Paint"})
+    assert bound[0]["expect"] == {"active_window_contains": "Paint"}

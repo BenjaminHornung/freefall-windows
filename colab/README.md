@@ -1,8 +1,21 @@
-# Freefall Colab Training: Grounder v3 + Micro-Planner v5
+# Freefall Colab Training: Grounder v4 Clean + Grounder v3 + Micro-Planner v5
 
-Train the portable Freefall models on Google Colab **L4** or **A100** (`bf16` required, `sm_80+`; T4 is refused). The Grounder v3 and Micro-Planner v5 notebooks run with `dataloader_num_workers=0` and Drive checkpoints so a disconnect can be resumed with **Run All**.
+Train the portable Freefall models on Google Colab **L4** or **A100** (`bf16` required, `sm_80+`; T4 is refused). All notebooks run with `dataloader_num_workers=0` and Drive checkpoints so a disconnect can be resumed with **Run All**.
 
-## 1. Grounder v3 - Native-Crop (Current Recommended Grounder)
+## 1. Grounder v4 - Clean Data & Real-Desktop Gate (Recommended for Next Run)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v4_clean.ipynb)
+
+- **Notebook:** `colab/freefall_grounder_v4_clean.ipynb`
+- **Colab Direct Link:** https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v4_clean.ipynb
+- **Key v4 upgrades over v3:**
+  - Filters out broken ScaleCUA sub-sources (`windows_cropping` and `windows_aug`) from both train and eval (`EXCLUDE_SCALECUA_SUBSOURCES`).
+  - Rebalanced data mix (40% harvested Windows traces + 25% GroundCUA + 20% clean ScaleCUA + 15% synthetic, automatically rescaled to 100% when no harvested zip is present).
+  - Short natural UI instructions alongside descriptive prompts, plus sibling hard negatives and visible German Office/Paint controls.
+  - Honest eval gate judged strictly on **Real Desktop** cases (separate from synthetic scores), with SFT evaluated first and GRPO opt-in only when it beats SFT on paired cases.
+  - Matches runtime `--image-min-tokens 256` in the GGUF smoke check and preserves all A100/L4 OOM fixes (`completion_only_sft_loss` with `logits_to_keep`).
+
+## 1b. Grounder v3 - Native-Crop (Deployed Baseline)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v3_native_crop.ipynb)
 
@@ -44,9 +57,9 @@ python scripts/harvest_gui_traces.py `
   --preserve-native `
   --zip
 
-# Live via Freefall Bridge
+# Live via Freefall Hub Bridge (requires a running freefall serve + connected app)
 python scripts/harvest_gui_traces.py `
-  --bridge-url http://127.0.0.1:8765 `
+  --live `
   --num-frames 50 `
   --interval 1.0 `
   --output-dir <harvested-traces-dir> `

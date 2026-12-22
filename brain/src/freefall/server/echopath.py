@@ -51,7 +51,7 @@ _PROGRAM_LITERAL_INPUTS: dict[tuple[str, str], tuple[str, ...]] = {
     ("clipboard", "write"): ("text",),
     ("browser", "fill"): ("text",),
     ("ui", "act"): ("value",),
-    ("ui", "office"): ("rows", "values", "data", "text"),
+    ("ui", "office"): ("rows", "values", "data", "text", "paragraphs", "find", "replace"),
 }
 _RAW_COORD_VERBS: frozenset[str] = frozenset(
     {"click", "double", "move", "drag", "stroke", "scroll"}
@@ -331,7 +331,8 @@ def _program_placeholders(steps: Sequence[Mapping[str, Any]]) -> set[str]:
     return {
         name
         for step in steps
-        for _key, text in _iter_scalars(step.get("args"))
+        for section in (step.get("args"), step.get("expect"))
+        for _key, text in _iter_scalars(section)
         for name in _PROGRAM_PLACEHOLDER_RE.findall(text)
     }
 
@@ -345,7 +346,7 @@ def _program_focuses_own_window(steps: Sequence[Mapping[str, Any]]) -> bool:
     for step in steps:
         lane, call_args = resolve_step_call(step["op"], step["args"])
         subop = call_args.get("subop")
-        if lane == "window" and subop == "focus":
+        if lane == "window" and subop == "focus" and step.get("when") != "on_prev_fail":
             return True
         if lane in ("act", "point") or (lane == "ui" and subop != "office"):
             return False
@@ -468,6 +469,13 @@ def bind_program_steps(
             )
             for key, value in (step.get("args") or {}).items()
         }
+        if isinstance(step.get("expect"), Mapping):
+            bound["expect"] = _bind_program_value(
+                dict(step["expect"]),
+                supplied,
+                key="expect",
+                command_text=False,
+            )
         if _program_control_fields(bound) != _program_control_fields(step):
             raise ValueError("Parameters cannot change the control fields of a program step")
         bound_steps.append(bound)
@@ -1046,8 +1054,10 @@ class EchoPathStore:
         subop = str(call_args.get("subop") or "")
         if lane == "ui" and subop in ("macro", "plan"):
             return "a program macro cannot nest macro or plan steps"
-        if lane == "window" and subop in ("focus", "launch") and step["on_fail"] == "skip":
-            return "window focus/launch must not use on_fail='skip'"
+        if lane == "window" and subop in ("focus", "launch") and (
+            step["on_fail"] == "skip" or step.get("when") == "on_prev_fail"
+        ):
+            return "window focus/launch must not use on_fail='skip' or when='on_prev_fail'"
         if lane == "browser" and subop == "eval":
             return "a program macro cannot store browser eval scripts"
         if lane == "act":
