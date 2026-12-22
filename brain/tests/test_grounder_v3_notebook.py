@@ -14,6 +14,7 @@ import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from PIL import Image, ImageDraw, ImageFont, JpegImagePlugin
@@ -420,6 +421,114 @@ def test_resume_ignores_checkpoints_that_were_cut_off_mid_write(nb, tmp_path) ->
 
     nb.prune_checkpoints(tmp_path / "sft", "checkpoint-", keep=2)
     assert sorted(p.name for p in (tmp_path / "sft").iterdir()) == ["checkpoint-100", "checkpoint-150"]
+
+
+def _stage_runner(nb, cell_id: str, stage: str, ckpt_dir: Path, **stubs):
+    """Return `run(fingerprint)`: a training cell without its model setup, so save_adapter,
+    the stage function (unless stubbed) and the resume code after it."""
+    body = ast.parse(CODE_CELLS[cell_id]).body
+    names = [getattr(node, "name", None) for node in body]
+    stage_index = names.index(stage)
+    kept = [node for node, name in zip(body, names) if name == "save_adapter" or (name == stage and stage not in stubs)]
+    code = compile(ast.Module(kept + body[stage_index + 1:], []), f"<{cell_id}>", "exec")
+
+    def run(fingerprint: str) -> None:
+        exec(code, {
+            **vars(nb), "CKPT_DIR": ckpt_dir, "SFT_DIR": ckpt_dir / "sft", "SFT_FINAL_DIR": ckpt_dir / "sft_final_adapter",
+            "GRPO_FINAL_DIR": ckpt_dir / "grpo_final_adapter", "DATA_FINGERPRINT": fingerprint, "free_gpu_memory": lambda label: None, **stubs,
+        })
+
+    return run
+
+
+def test_sft_resumes_after_a_disconnect_but_never_on_other_data(nb, tmp_path, capsys) -> None:
+    ckpt_dir = tmp_path / "checkpoints"
+    trainings: list[str | None] = []
+
+    class DisconnectingTrainer:
+        """The first two trainings stop after checkpoint 50, every later one finishes."""
+
+        def __init__(self, *, args, **_kwargs):
+            self.output_dir = Path(args.output_dir)
+
+        def train(self, resume_from_checkpoint):
+            trainings.append(resume_from_checkpoint and Path(resume_from_checkpoint).name)
+            checkpoint = self.output_dir / "checkpoint-50"
+            checkpoint.mkdir(parents=True, exist_ok=True)
+            (checkpoint / "trainer_state.json").write_text("{}", encoding="utf-8")
+            if len(trainings) <= 2:
+                raise ConnectionError("Colab disconnected")
+            return SimpleNamespace(global_step=100, training_loss=0.1)
+
+    model = MagicMock()
+    model.save_pretrained = lambda folder: (Path(folder) / "adapter_model.safetensors").write_bytes(b"weights")
+    settings = ("NUM_EPOCHS", "SFT_SAVE_STEPS", "SFT_LR", "VISION_LR", "UNFREEZE_VISION_BLOCKS", "SEED")
+    run_sft_cell = _stage_runner(
+        nb, "sft", "run_sft", ckpt_dir, **_top_level("config", *settings), BASE_MODEL="base", END_OF_TURN="", train_records=[],
+        torch=MagicMock(**{"cuda.get_device_properties.return_value.total_memory": 40e9}), load_vlm=lambda ref: model,
+        discover_hybrid_lora_targets=lambda *_args, **_kwargs: SimpleNamespace(target_modules=()), LoraConfig=MagicMock(),
+        get_peft_model=lambda *_args: model, LazyGrounderDataset=lambda records: [{"completion": "answer"}] * 2,
+        collate_completion_only=MagicMock(), tokenizer=MagicMock(**{"decode.return_value": "answer"}), build_param_groups=MagicMock(),
+        TrainingArguments=lambda **kwargs: SimpleNamespace(**kwargs), Trainer=DisconnectingTrainer, PruneDriveCheckpoints=MagicMock(),
+    )
+    marker = ckpt_dir / "sft_final_adapter" / nb.COMPLETE_MARKER
+
+    with pytest.raises(ConnectionError):
+        run_sft_cell("data-old")
+    with pytest.raises(ConnectionError):
+        run_sft_cell("data-a")
+    assert trainings == [None, None], "a half-finished stage never continues on other data"
+    assert "WARNING" in capsys.readouterr().out
+    run_sft_cell("data-a")
+    assert trainings[2:] == ["checkpoint-50"], "the same data continues where the disconnect happened"
+    assert json.loads(marker.read_text(encoding="utf-8")) == {"data_fingerprint": "data-a", "step": 100}
+    run_sft_cell("data-a")
+    assert len(trainings) == 3, "a finished stage on the same data is skipped"
+    assert "WARNING" not in capsys.readouterr().out
+
+    run_sft_cell("data-b")
+    assert trainings[3:] == [None], "a finished stage on other data is trained again from scratch"
+    assert "WARNING" in capsys.readouterr().out
+    assert json.loads(marker.read_text(encoding="utf-8"))["data_fingerprint"] == "data-b"
+    kept = tmp_path / "checkpoints-other-data-2" / "sft_final_adapter" / nb.COMPLETE_MARKER
+    assert json.loads(kept.read_text(encoding="utf-8"))["data_fingerprint"] == "data-a", "the old run is kept"
+
+    nb.mark_complete(ckpt_dir / "sft_final_adapter", step=100)  # written by an older notebook
+    run_sft_cell("data-b")
+    assert trainings[4:] == [None] and (tmp_path / "checkpoints-other-data-3").is_dir()
+
+
+def test_grpo_is_skipped_only_when_it_was_trained_on_the_current_data(nb, tmp_path) -> None:
+    trained: list[str] = []
+    run_grpo_cell = _stage_runner(nb, "grpo", "run_grpo", tmp_path / "checkpoints", run_grpo=lambda: trained.append("grpo"))
+    for name in ("sft_final_adapter", "grpo_final_adapter"):
+        folder = tmp_path / "checkpoints" / name
+        folder.mkdir(parents=True)
+        (folder / "adapter_model.safetensors").write_bytes(b"weights")
+        nb.mark_complete(folder, data_fingerprint="data-a")
+
+    run_grpo_cell("data-a")
+    assert trained == []
+    with pytest.raises(RuntimeError, match="Run the SFT cell again"):
+        run_grpo_cell("data-b")
+    assert trained == [], "GRPO must not start on an SFT adapter of other data"
+
+
+def test_data_fingerprint_changes_with_settings_split_and_records(nb) -> None:
+    records = [{"id": f"r{i}", "screenshot_sha256": f"sha{i}"} for i in range(4)]
+    settings = {"total_samples": 4, "val_ratio": 0.25, "negative_ratio": 0.18}
+    fingerprint = nb.compute_data_fingerprint(records[:3], records[3:], **settings)
+    assert fingerprint == nb.compute_data_fingerprint(json.loads(json.dumps(records[:3])), records[3:], **settings)
+
+    other_image = [{**records[0], "screenshot_sha256": "changed"}, *records[1:3]]
+    other_id = [{**records[0], "id": "changed"}, *records[1:3]]
+    changed = [
+        nb.compute_data_fingerprint(records[:3], records[3:], **{**settings, "val_ratio": 0.12}),
+        nb.compute_data_fingerprint(records[:2], records[2:], **settings),
+        nb.compute_data_fingerprint(other_image, records[3:], **settings),
+        nb.compute_data_fingerprint(other_id, records[3:], **settings),
+    ]
+    assert len({fingerprint, *changed}) == 5
 
 
 def test_training_keeps_the_colab_safe_settings(monkeypatch) -> None:

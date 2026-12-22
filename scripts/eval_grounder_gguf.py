@@ -17,6 +17,10 @@ verified-absent negative cases. Supported sources:
   every annotation of that screenshot.
 * auto: cached/reachable ScreenSpot-v2 supplemented with synthetic
   small-target and German-umlaut native-resolution cases.
+
+By default both stages see the native-resolution image. --wire-native-crop
+feeds the images the way the live runtime does: Stage 1 gets the downscaled
+wire frame, Stage 2 a native-resolution crop like capture.crop returns.
 """
 
 from __future__ import annotations
@@ -45,7 +49,7 @@ _BRAIN_SRC = _REPO_ROOT / "brain" / "src"
 if _BRAIN_SRC.is_dir() and str(_BRAIN_SRC) not in sys.path:
     sys.path.insert(0, str(_BRAIN_SRC))
 
-from freefall.point.grounder import GroundPointer  # noqa: E402
+from freefall.point.grounder import CropBox, GroundPointer, NativeCropFn  # noqa: E402
 from freefall.types import Frame  # noqa: E402
 
 # The ticket names this class GrounderPointer; the live implementation is
@@ -59,6 +63,13 @@ DEFAULT_N_NEGATIVE = 150
 MANIFEST_FILENAME = "manifest.jsonl"
 META_FILENAME = "manifest_meta.json"
 MANIFEST_VERSION = 1
+
+FRAME_JPEG_QUALITY = 88
+# Runtime values: client default --max-edge with JPEG q72 (runner.rs), and the
+# quality `Session.capture_crop` requests from capture.crop.
+WIRE_MAX_EDGE = 1366
+WIRE_JPEG_QUALITY = 72
+NATIVE_CROP_JPEG_QUALITY = 88
 
 SYNTHETIC_RESOLUTIONS: tuple[tuple[int, int], ...] = ((1366, 854), (1920, 1200))
 SCREENSPOT_DATASETS: tuple[tuple[str, str, str], ...] = (
@@ -1598,33 +1609,90 @@ class _SingleFrameRing:
         return self.frame
 
 
-def _encode_frame_jpeg(path: Path, *, quality: int = 88) -> tuple[int, int, bytes]:
+@dataclass(frozen=True)
+class _EvalImage:
+    """One screenshot as Stage 1 sees it, plus its native size."""
+
+    width: int
+    height: int
+    jpeg: bytes
+    native_width: int
+    native_height: int
+
+    def to_native_px(self, x: float, y: float) -> tuple[float, float]:
+        """Map a clicked frame pixel to native pixels like the client (mapping.rs)."""
+        return (
+            (x + 0.5) * self.native_width / self.width,
+            (y + 0.5) * self.native_height / self.height,
+        )
+
+
+# Keyed by (image path, wire mode).
+ImageCache = dict[tuple[str, bool], _EvalImage]
+
+
+def _encode_jpeg(image: Image.Image, quality: int) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=quality)
+    return buffer.getvalue()
+
+
+def _load_eval_image(path: Path, *, wire: bool) -> _EvalImage:
     with Image.open(path) as img:
-        rgb = img.convert("RGB")
-        width, height = rgb.size
-        buffer = io.BytesIO()
-        rgb.save(buffer, format="JPEG", quality=quality)
-    return width, height, buffer.getvalue()
+        frame = img.convert("RGB")
+    native_width, native_height = frame.size
+    if wire:
+        scale = min(1.0, WIRE_MAX_EDGE / max(native_width, native_height))
+        if scale < 1.0:
+            wire_size = (
+                max(1, round(native_width * scale)),
+                max(1, round(native_height * scale)),
+            )
+            frame = frame.resize(wire_size, Image.Resampling.BILINEAR)
+    jpeg = _encode_jpeg(frame, WIRE_JPEG_QUALITY if wire else FRAME_JPEG_QUALITY)
+    return _EvalImage(frame.width, frame.height, jpeg, native_width, native_height)
 
 
-def _record_frame(
-    record: Mapping[str, Any],
-    dataset_dir: Path | None,
-    image_cache: dict[str, tuple[int, int, bytes]],
-) -> Frame:
+def _native_crop_fn(path: Path, wire_size: tuple[int, int]) -> NativeCropFn:
+    """Stand-in for capture.crop: cut a wire-frame box out of the native screenshot."""
+
+    def to_native(edge: int, wire_len: int, native_len: int) -> int:
+        # Both edges are rounded on their own, like project_wire_span in capture.rs.
+        return (max(0, min(edge, wire_len)) * native_len + wire_len // 2) // wire_len
+
+    async def crop(box: CropBox) -> bytes | None:
+        x, y, w, h = box
+        with Image.open(path) as img:
+            native_w, native_h = img.size
+            native_box = (
+                to_native(x, wire_size[0], native_w),
+                to_native(y, wire_size[1], native_h),
+                to_native(x + w, wire_size[0], native_w),
+                to_native(y + h, wire_size[1], native_h),
+            )
+            cropped = img.convert("RGB").crop(native_box)
+        return _encode_jpeg(cropped, NATIVE_CROP_JPEG_QUALITY)
+
+    return crop
+
+
+def _record_image_path(record: Mapping[str, Any], dataset_dir: Path | None) -> Path:
     image = str(record.get("image") or "")
     if not image:
         raise ValueError(f"record {record.get('id', '?')!r} has no image")
     path = Path(image)
     if not path.is_absolute():
         path = (dataset_dir or Path.cwd()) / path
-    key = str(path.resolve())
+    return path.resolve()
+
+
+def _cached_eval_image(path: Path, image_cache: ImageCache, *, wire: bool) -> _EvalImage:
+    key = (str(path), wire)
     cached = image_cache.get(key)
     if cached is None:
-        cached = _encode_frame_jpeg(path)
+        cached = _load_eval_image(path, wire=wire)
         image_cache[key] = cached
-    width, height, jpeg = cached
-    return Frame(t=0.0, width=width, height=height, jpeg=jpeg)
+    return cached
 
 
 def _result_field(result: Any, name: str, default: Any = None) -> Any:
@@ -1660,6 +1728,22 @@ def _is_parse_error(result: Any) -> bool:
         detail in ("parse_error", "parse")
         or detail.startswith("parse_error")
         or reason_code == "parse_error"
+    )
+
+
+_SERVER_ERROR_DETAILS = frozenset({"busy", "server_crashed", "timeout", "unavailable"})
+
+
+def _is_server_error(result: Any) -> bool:
+    """True when the model gave no answer: transport failure, HTTP error or dead server."""
+    if _is_success(result):
+        return False
+    status = str(_result_field(result, "status", "") or "").lower()
+    detail = str(_result_field(result, "detail", "") or "").strip().lower()
+    return (
+        status == "timeout"
+        or detail in _SERVER_ERROR_DETAILS
+        or detail.startswith(("error:", "http_"))
     )
 
 
@@ -1706,7 +1790,8 @@ async def _evaluate_once(
     *,
     dataset_dir: Path | None,
     cascade: bool | None,
-    image_cache: dict[str, tuple[int, int, bytes]],
+    image_cache: ImageCache,
+    wire_native_crop: bool,
 ) -> dict[str, Any]:
     if cascade is not None and hasattr(pointer, "cascade_enabled"):
         try:
@@ -1715,8 +1800,16 @@ async def _evaluate_once(
             pass
     cases: list[dict[str, Any]] = []
     for record in records:
-        frame = _record_frame(record, dataset_dir, image_cache)
-        ring = _SingleFrameRing(frame)
+        image_path = _record_image_path(record, dataset_dir)
+        image = _cached_eval_image(image_path, image_cache, wire=wire_native_crop)
+        ring = _SingleFrameRing(
+            Frame(t=0.0, width=image.width, height=image.height, jpeg=image.jpeg)
+        )
+        point_kwargs: dict[str, Any] = {}
+        if wire_native_crop:
+            point_kwargs["native_crop_fn"] = _native_crop_fn(
+                image_path, (image.width, image.height)
+            )
         dispatched: list[str] = []
 
         async def dispatch(line: str) -> bool:
@@ -1729,6 +1822,7 @@ async def _evaluate_once(
             str(record.get("instruction") or ""),
             frames=ring,
             dispatch=dispatch,
+            **point_kwargs,
         )
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         probes = _read_probe_count(pointer, result)
@@ -1739,6 +1833,8 @@ async def _evaluate_once(
         parse_error = _is_parse_error(result)
         x = _result_field(result, "x") if success else None
         y = _result_field(result, "y") if success else None
+        if success and wire_native_crop:
+            x, y = image.to_native_px(x, y)  # boxes are in native pixels
         is_negative = bool(record.get("is_negative"))
         bbox = record.get("bbox")
         if is_negative:
@@ -1776,6 +1872,7 @@ async def _evaluate_once(
                 "success": success,
                 "refused": refused,
                 "parse_error": parse_error,
+                "server_error": _is_server_error(result),
                 "hit": hit,
                 "correct": correct,
                 "latency_ms": elapsed_ms,
@@ -1795,22 +1892,37 @@ async def evaluate_manifest(
     dataset_dir: str | Path | None = None,
     cascade: bool | None = None,
     compare_cascade: bool = False,
-    image_cache: dict[str, tuple[int, int, bytes]] | None = None,
+    image_cache: ImageCache | None = None,
+    wire_native_crop: bool = False,
 ) -> dict[str, Any]:
     """Evaluate records with pointer and return honest metrics.
 
     When compare_cascade is True both single-shot and 2-stage zoom-crop runs
     are executed on the exact same records and a zoom_delta summary is
     returned alongside single and cascade result bundles.
+
+    wire_native_crop simulates the live runtime input: Stage 1 sees the
+    downscaled wire frame, Stage 2 a crop of the native screenshot. Reported
+    points are native pixels in both modes.
     """
     dataset_path = Path(dataset_dir) if dataset_dir is not None else None
     cache = image_cache if image_cache is not None else {}
     if compare_cascade:
         single = await _evaluate_once(
-            records, pointer, dataset_dir=dataset_path, cascade=False, image_cache=cache
+            records,
+            pointer,
+            dataset_dir=dataset_path,
+            cascade=False,
+            image_cache=cache,
+            wire_native_crop=wire_native_crop,
         )
         cascade_result = await _evaluate_once(
-            records, pointer, dataset_dir=dataset_path, cascade=True, image_cache=cache
+            records,
+            pointer,
+            dataset_dir=dataset_path,
+            cascade=True,
+            image_cache=cache,
+            wire_native_crop=wire_native_crop,
         )
         return {
             "single": single,
@@ -1823,6 +1935,7 @@ async def evaluate_manifest(
         dataset_dir=dataset_path,
         cascade=cascade,
         image_cache=cache,
+        wire_native_crop=wire_native_crop,
     )
 
 
@@ -1847,8 +1960,11 @@ def summarize_cases(cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     pos_total = len(positives)
     neg_total = len(negatives)
     true_negatives = sum(1 for c in negatives if c.get("refused"))
+    # Only a returned click point is an accept; an unanswered case is an error.
+    false_accepts = sum(1 for c in negatives if c.get("success") is True)
     false_refusals = sum(1 for c in positives if c.get("refused"))
     parse_errors = sum(1 for c in cases if c.get("parse_error"))
+    server_errors = sum(1 for c in cases if c.get("server_error"))
     latencies = [float(c.get("latency_ms", 0.0)) for c in cases]
     zoom_triggers = sum(1 for c in cases if c.get("zoom_triggered"))
 
@@ -1890,7 +2006,8 @@ def summarize_cases(cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "false_refusals": false_refusals,
         "refused_positives": false_refusals,
         "true_negatives": true_negatives,
-        "false_accepts": neg_total - true_negatives,
+        "false_accepts": false_accepts,
+        "error_count": server_errors,
         "click_in_box_accuracy": accuracy,
         "accuracy": accuracy,
         "click_in_box_wilson_ci": [acc_lo, acc_hi],
@@ -2009,7 +2126,8 @@ def _format_metrics(metrics: Mapping[str, Any], indent: str = "  ") -> list[str]
     )
     lines.append(
         f"{indent}Absent Refusal Rate:   {float(metrics.get('absent_refusal_rate', 0.0)):.4f} "
-        f"({metrics.get('true_negatives', 0)}/{metrics.get('negative_total', 0)})"
+        f"({metrics.get('true_negatives', 0)}/{metrics.get('negative_total', 0)}, "
+        f"{metrics.get('false_accepts', 0)} false accepts)"
     )
     lines.append(
         f"{indent}False Refusal Rate:    {float(metrics.get('false_refusal_rate', 0.0)):.4f} "
@@ -2018,6 +2136,10 @@ def _format_metrics(metrics: Mapping[str, Any], indent: str = "  ") -> list[str]
     lines.append(
         f"{indent}JSON Parse Rate:       {float(metrics.get('json_parse_rate', 0.0)):.4f} "
         f"({metrics.get('parse_error_count', 0)} parse errors)"
+    )
+    lines.append(
+        f"{indent}Server Errors:         {metrics.get('error_count', 0)}"
+        f"/{metrics.get('total_cases', 0)}"
     )
     lines.append(
         f"{indent}Latency p50 / p95:     {float(metrics.get('latency_p50_ms', 0.0)):.1f} ms / "
@@ -2055,6 +2177,10 @@ def format_report(report: Mapping[str, Any]) -> str:
         f"({meta.get('positive_cases')} positive, {meta.get('negative_cases')} negative)",
         f"Limit: {meta.get('limit')} | Seed: {meta.get('seed')}",
     ]
+    if meta.get("wire_native_crop"):
+        lines.append(
+            f"Input: wire frame (max edge {WIRE_MAX_EDGE}, q{WIRE_JPEG_QUALITY}) + native crop"
+        )
     primary = report.get("primary") or {}
     if "single" in primary and "cascade" in primary:
         lines.append("")
@@ -2133,7 +2259,8 @@ async def _run_url(
     timeout_s: float,
     min_confidence: float,
     key: str | None,
-    image_cache: dict[str, tuple[int, int, bytes]],
+    image_cache: ImageCache,
+    wire_native_crop: bool,
 ) -> dict[str, Any]:
     pointer = _build_pointer(
         url,
@@ -2156,6 +2283,7 @@ async def _run_url(
                 dataset_dir=dataset_dir,
                 compare_cascade=True,
                 image_cache=image_cache,
+                wire_native_crop=wire_native_crop,
             )
             single = pair["single"]
             cascade_res = pair["cascade"]
@@ -2181,6 +2309,7 @@ async def _run_url(
             dataset_dir=dataset_dir,
             cascade=cascade,
             image_cache=image_cache,
+            wire_native_crop=wire_native_crop,
         )
         return {
             "url": url,
@@ -2190,6 +2319,18 @@ async def _run_url(
         }
     finally:
         await pointer.close()
+
+
+def _report_error_count(report: Mapping[str, Any]) -> int:
+    """Count unanswered cases over every run in the report."""
+    total = 0
+    for key in ("primary", "compare"):
+        result = report.get(key)
+        if not result:
+            continue
+        runs = (result["single"], result["cascade"]) if "single" in result else (result,)
+        total += sum(int(run["metrics"]["error_count"]) for run in runs)
+    return total
 
 
 async def _run_cli(args: argparse.Namespace) -> int:
@@ -2205,7 +2346,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
     )
     if args.limit and args.limit > 0:
         records = records[: int(args.limit)]
-    image_cache: dict[str, tuple[int, int, bytes]] = {}
+    image_cache: ImageCache = {}
     primary = await _run_url(
         args.url,
         records,
@@ -2216,6 +2357,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         min_confidence=args.min_confidence,
         key=args.key,
         image_cache=image_cache,
+        wire_native_crop=args.wire_native_crop,
     )
     meta = _manifest_meta(dataset_dir)
     report: dict[str, Any] = {
@@ -2228,6 +2370,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             "positive_cases": sum(1 for r in records if not r.get("is_negative")),
             "negative_cases": sum(1 for r in records if r.get("is_negative")),
             "compare_cascade": bool(args.compare_cascade),
+            "wire_native_crop": bool(args.wire_native_crop),
             "url": args.url,
             "compare_url": args.compare_url,
             "manifest_sha256": meta.get("manifest_sha256") if meta else None,
@@ -2245,6 +2388,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             min_confidence=args.min_confidence,
             key=args.key,
             image_cache=image_cache,
+            wire_native_crop=args.wire_native_crop,
         )
         if args.compare_cascade:
             compare["delta"] = compare_metric_sets(
@@ -2267,6 +2411,14 @@ async def _run_cli(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
     print(format_report(report))
+    error_count = _report_error_count(report)
+    if error_count and not args.allow_errors:
+        print(
+            f"ERROR: the Grounder server gave no answer for {error_count} case(s), so these "
+            "metrics are not valid. Pass --allow-errors to exit 0 anyway.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -2313,6 +2465,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--compare-cascade",
         action="store_true",
         help="Run both single-shot and 2-stage cascade on the exact same manifest.",
+    )
+    parser.add_argument(
+        "--wire-native-crop",
+        action="store_true",
+        help=(
+            f"Simulate the live runtime: Stage 1 sees the wire frame (max edge {WIRE_MAX_EDGE}, "
+            f"JPEG q{WIRE_JPEG_QUALITY}), Stage 2 a crop of the native screenshot."
+        ),
+    )
+    parser.add_argument(
+        "--allow-errors",
+        action="store_true",
+        help="Exit 0 even if the Grounder server failed on some cases (default: exit 1).",
     )
     parser.add_argument(
         "--limit",

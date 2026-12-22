@@ -101,6 +101,8 @@ class _FakeListObjects(list):
         self._sheet = sheet
 
     def Add(self, _src_type, rng: _FakeRange, _link, _has_headers: int):
+        if any(table.Range.Address.replace("$", "") == rng.Address for table in self):
+            raise RuntimeError("Tabelle ueberlappt")  # Excel allows one table per cell.
         list_obj = SimpleNamespace(
             Name=f"Table{len(self) + 1}",
             Range=rng,
@@ -247,6 +249,53 @@ def test_excel_format_table_accepts_optional_table_name():
     assert bad_name["code"] == "invalid_args"
 
 
+def _format_table(excel: _FakeExcelApp, cell_range: str, style: str, **kwargs) -> dict:
+    return _adapter_for(excel).execute(
+        "excel_format_table", cell_range=cell_range, style_name=style, **kwargs
+    )
+
+
+@pytest.mark.parametrize(
+    ("cell_range", "table_name"),
+    [(" $a$1:$D$11 ", None), ("Sales!A1:D11", None), ("A1:D12", "SALESTABLE")],
+    ids=["same-range", "sheet-prefix", "same-name"],
+)
+def test_excel_format_table_restyles_the_existing_table(cell_range, table_name):
+    excel = _FakeExcelApp()
+    created = _format_table(excel, "A1:D11", "TableStyleMedium2", table_name="SalesTable")
+    assert created["ok"] is True
+    assert created["reused_existing"] is False
+    (table,) = excel.sales.ListObjects
+    table.Range.Address = "$A$1:$D$11"  # Excel reports absolute addresses.
+    table.ShowAutoFilter = False
+
+    res = _format_table(excel, cell_range, "TableStyleMedium3", table_name=table_name)
+
+    assert res["ok"] is True, res
+    assert res["reused_existing"] is True
+    assert res["range"] == "$A$1:$D$11"
+    assert list(excel.sales.ListObjects) == [table]
+    assert table.TableStyle == "TableStyleMedium3"
+    assert table.ShowAutoFilter is True
+
+
+def test_excel_format_table_never_restyles_an_unrelated_table():
+    excel = _FakeExcelApp()
+    _format_table(excel, "A1:D11", "TableStyleMedium2")
+    (sales_table,) = excel.sales.ListObjects
+
+    other_range = _format_table(excel, "F1:G4", "TableStyleMedium3", table_name="Costs")
+    # The same cells on another sheet are another table.
+    other_sheet = _format_table(excel, "Summary!A1:D11", "TableStyleMedium3")
+
+    for res in (other_range, other_sheet):
+        assert res["ok"] is True, res
+        assert res["reused_existing"] is False
+    assert sales_table.TableStyle == "TableStyleMedium2"
+    assert len(excel.sales.ListObjects) == 2
+    assert [table.TableStyle for table in excel.summary.ListObjects] == ["TableStyleMedium3"]
+
+
 # ---------------------------------------------------------------------------
 # Layout
 # ---------------------------------------------------------------------------
@@ -306,15 +355,15 @@ def test_excel_set_layout_supports_list_and_letter_widths_and_range_alias():
     dict_res = adapter.execute(
         "excel_set_layout",
         range="A1:C3",
-        column_widths={"a": 40, "B": 40, "C": 12},
+        column_widths={"a": 40, "2": 40, 3: 12, "XFD": 9, 16384: 10},
         auto_fit_rows=True,
         sheet="Summary",
     )
     assert dict_res["ok"] is True
     assert dict_res["sheet"] == "Summary"
     assert dict_res["range"] == "A1:C3"
-    assert dict_res["column_widths"] == {"A": 40.0, "B": 40.0, "C": 12.0}
-    assert excel.summary.column_widths_by_letter == {"A": 40.0, "B": 40.0, "C": 12.0}
+    assert dict_res["column_widths"] == {"A": 40.0, "B": 40.0, "C": 12.0, "XFD": 10.0}
+    assert excel.summary.column_widths_by_letter == dict_res["column_widths"]
     assert excel.summary.autofit_row_calls == ["A1:C3"]
     assert excel.sales.autofit_row_calls == []
     assert excel.ActiveWorkbook.save_calls == []
@@ -344,8 +393,11 @@ def test_excel_set_layout_rejects_invalid_range_widths_and_font_size():
         {"column_widths": [20, 0]},
         {"column_widths": [20, float("inf")]},
         {"column_widths": {"A": 40, "B": -1}},
-        {"column_widths": {"1": 40}},
         {"column_widths": "A"},
+        *(
+            {"column_widths": {key: 40}}
+            for key in ("", "0", "-1", "16385", "XFE", "ZZZZ", "A1", 0, 16385, True, 1.0, None)
+        ),
     ]
     for kwargs in invalid_kwargs:
         res = adapter.execute("excel_set_layout", cell_range="A1:C3", **kwargs)
@@ -381,7 +433,7 @@ def test_excel_copy_range_uses_copy_picture_bitmap_and_cells_modes():
     assert cells["range"] == "A1:B2"
     assert cells["as_picture"] is False
     assert cells["copied_as"] == "cells"
-    assert cells["clipboard_trusted"] is True
+    assert cells["clipboard_trusted"] is False
     assert cells["saved"] is False
     assert excel.sales.copy_calls == ["A1:B2"]
     assert excel.sales.copy_picture_calls == [("A1:C3", 1, 2)]
@@ -398,7 +450,7 @@ def test_excel_copy_range_falls_back_to_cells_when_copy_picture_fails():
     assert res["ok"] is True
     assert res["as_picture"] is True
     assert res["copied_as"] == "cells_fallback"
-    assert res["clipboard_trusted"] is True
+    assert res["clipboard_trusted"] is False
     assert excel.sales.copy_picture_calls == [("A1:C3", 1, 2)]
     assert excel.sales.copy_calls == ["A1:C3"]
     assert excel.ActiveWorkbook.save_calls == []

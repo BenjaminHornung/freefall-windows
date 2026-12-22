@@ -12,6 +12,7 @@ import httpx
 import pytest
 from PIL import Image
 
+from freefall.capture.ring import FrameRing
 from freefall.config import Config
 from freefall.mcp import build
 from freefall.point.dexter import PointResult
@@ -769,3 +770,53 @@ def test_freefall_run_returns_step_images_as_image_content():
     assert images == ["T0JTRVJWRQ==", "QUNU", "RklOQUw="]
     assert not any(image in content[0].text for image in images)
     assert json.loads(content[0].text)["results"][0]["result"]["seq"] == 1
+
+
+class _RepaintOnWaitRing(FrameRing):
+    """The app repaints only after the program started to wait for it."""
+
+    def capture(self) -> None:
+        self.push(Frame(b"jpeg", 1366, 854, 0.0))
+
+    async def wait_for(self, predicate, timeout, poll=0.015):
+        asyncio.get_running_loop().call_soon(self.capture)
+        return await super().wait_for(predicate, timeout)
+
+
+class _PaintingSession(FakeSession):
+    """Office and window steps also stream one frame that still shows the old screen."""
+
+    def __init__(self):
+        super().__init__()
+        self.ring = _RepaintOnWaitRing()
+        self.ring.capture()
+
+    async def call(self, op: str, **kwargs):
+        if op == "observe":
+            return {"seq": self.ring.newest().seq}
+        if op in ("ui", "window"):
+            self.ring.capture()
+        return await super().call(op, **kwargs)
+
+
+_WRITE = {"op": "office", "args": {"subop": "excel_write_range", "start_cell": "A1", "rows": [[1]]}}
+
+
+@pytest.mark.parametrize(
+    ("steps", "waits"),
+    [
+        ([_WRITE, {"op": "office", "args": {"op": "excel_apply_theme", "theme": "Office"}}], True),
+        ([{"op": "window", "args": {"op": "maximize", "target": "Excel"}}], True),
+        ([_WRITE, {"op": "say", "args": {"text": "done"}}], True),
+        ([{"op": "office", "args": {"subop": "excel_read_range", "cell_range": "A1"}}], False),
+        ([{"op": "window", "args": {"op": "list"}}], False),
+        ([_WRITE, {"op": "act", "args": {"lines": ["press ctrl+home"]}}], False),
+    ],
+    ids=["office", "window", "office-then-say", "office-read", "window-list", "office-then-act"],
+)
+def test_final_image_shows_the_screen_after_an_office_or_window_change(steps, waits):
+    sess = _PaintingSession()
+    res = asyncio.run(run_program(sess, steps, return_final="image"))
+    assert res["ok"] is True
+    last_old_frame = 1 + sum(step["op"] in ("office", "window") for step in steps)
+    assert res["final_state"]["seq"] == last_old_frame + waits

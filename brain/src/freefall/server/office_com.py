@@ -53,6 +53,7 @@ MUTATING_OFFICE_OPS: frozenset[str] = frozenset(
 )
 
 MAX_CELLS = 5000
+MAX_COLUMNS = 16384  # XFD
 MAX_FORMULA_CELLS = 500
 MAX_FORMULA_CHARS = 8192
 MAX_WORD_PARAGRAPHS = 200
@@ -133,6 +134,7 @@ _RANGE_RE = re.compile(
 _SHEET_PREFIX_RE = re.compile(r"^(?:'([^']+)'|([A-Za-z0-9_.\- ]+))!(.+)$")
 _STYLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
 _COLUMN_LETTER_RE = re.compile(r"^[A-Za-z]{1,3}$")
+_COLUMN_INDEX_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 
 
 def _col_to_index(col: str) -> int:
@@ -150,6 +152,25 @@ def _index_to_col(idx: int) -> str:
         idx, rem = divmod(idx - 1, 26)
         chars.append(chr(ord("A") + rem))
     return "".join(reversed(chars))
+
+
+def _column_key_label(key: Any) -> str | None:
+    """Return the column label for a label or 1-based index key, else None."""
+    if isinstance(key, bool):
+        return None
+    if isinstance(key, int):
+        index = key
+    elif isinstance(key, str):
+        text = key.strip()
+        if _COLUMN_INDEX_RE.fullmatch(text):
+            index = int(text)
+        elif _COLUMN_LETTER_RE.fullmatch(text):
+            index = _col_to_index(text)
+        else:
+            return None
+    else:
+        return None
+    return _index_to_col(index) if 1 <= index <= MAX_COLUMNS else None
 
 
 def _parse_cell(cell: str) -> tuple[int, int]:
@@ -397,6 +418,27 @@ def _resolve_worksheet(
     if ws is None:
         return None, _error("no_active_sheet", "No active Excel worksheet", op=op)
     return ws, None
+
+
+def _find_list_object(ws: Any, cell_range: str, table_name: str) -> Any | None:
+    """Return the worksheet table that covers exactly ``cell_range`` or has ``table_name``.
+
+    The exact range wins, so a call never restyles another table than the one it
+    points at just because the requested name is already taken.
+    """
+    target = _parse_range(cell_range)
+    named: Any | None = None
+    for list_obj in _iter_collection(getattr(ws, "ListObjects", None)):
+        address = getattr(getattr(list_obj, "Range", None), "Address", None)
+        try:
+            if _parse_range(address) == target:
+                return list_obj
+        except ValueError:
+            pass  # An unreadable address can still match by name.
+        name = str(getattr(list_obj, "Name", "") or "")
+        if named is None and table_name and name.casefold() == table_name.casefold():
+            named = list_obj
+    return named
 
 
 def _worksheet_used_dims(ws: Any) -> tuple[int, int]:
@@ -774,10 +816,15 @@ class OfficeComAdapter:
         has_headers: bool = True,
         table_name: str | None = None,
     ) -> dict[str, Any]:
-        """Create a ListObject table, apply ``style_name``, and ensure autofilter."""
+        """Create or restyle a ListObject table and ensure autofilter.
+
+        Excel refuses a second table on the same cells, so an existing table with
+        this range or ``table_name`` is reused instead of added again.
+        """
         op = "excel_format_table"
+        range_sheet, a1_range = _split_sheet_prefix(cell_range)
         try:
-            count = _range_cell_count(cell_range)
+            count = _range_cell_count(a1_range)
         except ValueError as exc:
             return _error("invalid_range", str(exc), op=op)
         if count > MAX_CELLS:
@@ -798,22 +845,23 @@ class OfficeComAdapter:
         if err is not None:
             return err
         wb = getattr(app, "ActiveWorkbook", None)
-        ws = (getattr(wb, "ActiveSheet", None) if wb is not None else None) or getattr(
-            app, "ActiveSheet", None
-        )
-        if ws is None:
-            return _error("no_active_sheet", "No active Excel worksheet", op=op)
+        # The table lookup ignores the prefix, so it must search the named sheet.
+        ws, err = _resolve_worksheet(app, wb, range_sheet, op)
+        if err is not None:
+            return err
 
-        xl_src_range = 1
-        xl_yes = 1
-        xl_no = 2
-        rng = ws.Range(cell_range.strip())
-        list_obj = ws.ListObjects.Add(
-            xl_src_range,
-            rng,
-            None,
-            xl_yes if has_headers else xl_no,
-        )
+        list_obj = _find_list_object(ws, a1_range, table_name_clean)
+        reused_existing = list_obj is not None
+        if list_obj is None:
+            xl_src_range = 1
+            xl_yes = 1
+            xl_no = 2
+            list_obj = ws.ListObjects.Add(
+                xl_src_range,
+                ws.Range(a1_range),
+                None,
+                xl_yes if has_headers else xl_no,
+            )
         list_obj.TableStyle = style_clean
         list_obj.ShowAutoFilter = True
         if table_name_clean:
@@ -830,10 +878,11 @@ class OfficeComAdapter:
             "ok": True,
             "op": op,
             "table_name": str(getattr(list_obj, "Name", "")),
-            "range": str(getattr(getattr(list_obj, "Range", None), "Address", cell_range.strip())),
+            "range": str(getattr(getattr(list_obj, "Range", None), "Address", a1_range)),
             "style": style_clean,
             "has_headers": bool(has_headers),
             "autofilter": bool(getattr(list_obj, "ShowAutoFilter", True)),
+            "reused_existing": reused_existing,
         }
 
     def excel_set_layout(
@@ -885,11 +934,11 @@ class OfficeComAdapter:
             if isinstance(column_widths, dict):
                 width_map: dict[str, float] = {}
                 for raw_key, raw_width in column_widths.items():
-                    col_key = str(raw_key).strip().upper()
-                    if not _COLUMN_LETTER_RE.fullmatch(col_key):
+                    col_key = _column_key_label(raw_key)
+                    if col_key is None:
                         return _error(
                             "invalid_args",
-                            f"invalid column key {raw_key!r}",
+                            f"invalid column key {raw_key!r}; expected A..XFD or 1..{MAX_COLUMNS}",
                             op=op,
                         )
                     width = _bounded_float(raw_width, 1.0, 255.0)
@@ -1026,7 +1075,8 @@ class OfficeComAdapter:
             "range": str(getattr(rng, "Address", a1_range)),
             "as_picture": picture,
             "copied_as": copied_as,
-            "clipboard_trusted": True,
+            # Copied cells are unchecked workbook text; a picture carries none.
+            "clipboard_trusted": copied_as == "bitmap",
             "saved": False,
         }
 

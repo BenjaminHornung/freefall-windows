@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 from PIL import Image, ImageDraw
 
@@ -452,3 +455,101 @@ def test_harvest_gui_traces_preserves_native_pixel_size_and_box_px(tmp_path: Pat
     assert legacy_office["box_px"] == [100, 80, 140, 110]
     with Image.open(out_legacy / legacy_office["image"]) as saved:
         assert saved.size == (960, 600)
+
+
+def _mock_grounder(monkeypatch, answer) -> None:
+    """Let the real runtime talk to `answer(request_body) -> httpx.Response`."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(200, json={"status": "ok"})
+        return answer(json.loads(request.content))
+
+    def build_pointer(url, *, cascade, timeout_s, min_confidence, key):
+        return ege.RecordingGroundPointer(
+            url,
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+            min_confidence=min_confidence,
+            cache_enabled=False,
+            cascade_enabled=cascade,
+        )
+
+    monkeypatch.setattr(ege, "_build_pointer", build_pointer)
+
+
+_REFUSAL = httpx.Response(200, json={"found": False, "reason": "not_found"})
+_CLICK = httpx.Response(200, json={"found": True, "x": 5, "y": 5, "confidence": 0.9})
+_BROKEN = httpx.Response(500)
+
+
+@pytest.mark.parametrize(
+    ("replies", "extra_args", "exit_code"),
+    [
+        ([_REFUSAL, _CLICK, _REFUSAL], [], 0),
+        ([_REFUSAL, _CLICK, _BROKEN], [], 1),
+        ([_REFUSAL, _CLICK, _BROKEN], ["--allow-errors"], 0),
+        # The baseline server broke: its half of the comparison is worthless.
+        ([_REFUSAL] * 3 + [_BROKEN] * 3, ["--compare-url", "http://127.0.0.1:8772"], 1),
+    ],
+    ids=["answered", "broken", "allow-errors", "broken-baseline"],
+)
+def test_cli_reports_server_errors_instead_of_false_accepts(
+    monkeypatch, tmp_path: Path, replies, extra_args, exit_code
+) -> None:
+    pending = iter(replies)
+    _mock_grounder(monkeypatch, lambda _body: next(pending))
+    out = tmp_path / "report.json"
+    argv = ["--source", "synthetic", "--n-positive", "0", "--n-negative", "3"]
+    argv += ["--dataset-dir", str(tmp_path / "data"), "--out", str(out), *extra_args]
+
+    assert ege.main(argv) == exit_code
+
+    metrics = json.loads(out.read_text(encoding="utf-8"))["primary"]["metrics"]
+    primary = replies[:3]
+    assert metrics["true_negatives"] == primary.count(_REFUSAL)
+    assert metrics["false_accepts"] == primary.count(_CLICK)
+    assert metrics["error_count"] == primary.count(_BROKEN)
+
+
+@pytest.mark.parametrize(
+    ("wire", "stage1_size"), [(False, (1920, 1200)), (True, (1366, 854))], ids=["native", "wire"]
+)
+def test_wire_native_crop_feeds_the_stages_like_the_runtime(
+    monkeypatch, tmp_path: Path, wire, stage1_size
+) -> None:
+    left, top = 1500, 900
+    screenshot = Image.new("RGB", (1920, 1200), (245, 245, 245))
+    ImageDraw.Draw(screenshot).rectangle((left, top, left + 17, top + 17), fill=(220, 0, 0))
+    screenshot.save(tmp_path / "scene.png")
+    record = {
+        "id": "swatch",
+        "image": "scene.png",
+        "instruction": "Red color swatch",
+        "is_negative": False,
+        "bbox": [left, top, 18, 18],
+    }
+    seen: list[tuple[int, int]] = []
+
+    def answer(body: dict) -> httpx.Response:
+        image = Image.open(io.BytesIO(base64.b64decode(body["image_jpeg_b64"]))).convert("RGB")
+        seen.append(image.size)
+        red = image.getchannel("G").point(lambda value: 255 if value < 100 else 0).getbbox()
+        x, y = (red[0] + red[2]) // 2, (red[1] + red[3]) // 2
+        if len(seen) == 1:  # Stage 1 is unsure and misses the swatch.
+            return httpx.Response(
+                200, json={"found": True, "x": x + 20, "y": y, "confidence": 0.5, "pace_decision": "zoom"}
+            )
+        return httpx.Response(200, json={"found": True, "x": x, "y": y, "confidence": 0.95})
+
+    _mock_grounder(monkeypatch, answer)
+    pointer = ege._build_pointer("http://127.0.0.1:8771", cascade=True, timeout_s=5, min_confidence=0.0, key=None)
+    result = asyncio.run(
+        ege.evaluate_manifest([record], pointer, dataset_dir=tmp_path, cascade=True, wire_native_crop=wire)
+    )
+
+    assert seen[0] == stage1_size
+    # 40 % of the screen in native pixels, however small the wire frame is.
+    assert seen[1] == (pytest.approx(768, abs=2), pytest.approx(480, abs=2))
+    (case,) = result["cases"]
+    assert case["hit"] is True, (case["x"], case["y"])
+    assert (case["x"], case["y"]) == (pytest.approx(left + 9, abs=2), pytest.approx(top + 9, abs=2))
