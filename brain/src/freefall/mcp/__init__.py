@@ -19,6 +19,7 @@ from ..config import load_config
 from ..server import Session, socket_path
 from ..server.ipc import open_control_connection
 from ..server.lease import BusyVoiceError
+from ..server.office_com import ALLOWLIST_OPS
 from ..server.program import normalize_return_frame, normalize_subop_args
 from ..server.session import point_command_line
 from .headless import HeadlessManager, is_headless_env, resolve_headless_mode
@@ -28,6 +29,16 @@ Mode = Literal["dry-run", "background", "drive"]
 ReturnFrame = Annotated[
     bool | Literal["diff", "image", "text", "auto"], BeforeValidator(normalize_return_frame)
 ]
+
+_OFFICE_SUBOPS_DESC = "|".join(f"'{op}'" for op in sorted(ALLOWLIST_OPS))
+_FREEFALL_UI_DESCRIPTION = (
+    "Zero-GPU X-Ray UI Automation (with optional state_id from op='tree' for fail-closed state binding), "
+    "offline OCR (find_text), "
+    f"scoped WinCOM Office ops (op='office', params={{'subop':{_OFFICE_SUBOPS_DESC}, ...}}), "
+    "EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay'|'auto_replay', ...}), "
+    "cross-app program macros (op='macro', params={'subop':'save_program','name':'<goal>','steps':[<freefall_run steps with {{param}} placeholders>]} then {'subop':'replay_program','macro_id':'...','params':{...}}; typed text must be a placeholder), "
+    "and local Micro-Planner / 0-LLM Fast-Router single-step or multi-step fast-loop execution (op='plan', query='<goal>', params={'execute': False, 'loop': False, 'use_fast_router': True, 'max_steps': 5, 'done_visual': '...', 'stagnation_limit': 2, 'min_confidence': ..., 'verify_inline': ..., 'fresh': ..., 'max_elements': ...})."
+)
 
 
 def _compact_act_line(line: str) -> str:
@@ -385,6 +396,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     ):
         """Run a multi-step command batch in one turn to minimize LLM roundtrips and vision quota.
         Bundle related steps together: click ui:"Name", click text:"Label", type "text", clipboard "A\\tB\\n1\\t2", press ctrl+v, focus "Word", stroke 100 120 180 150 240 120 (multi-point freehand draw/curve in Paint), wait_settle 120 1500, expect window:"Word" 5000, expect visual:"Orange header && filter arrows visible" 4000, point "Click Save".
+        For arithmetic keys, use press numpad_divide, numpad_multiply, numpad_add, or numpad_subtract (avoids German-keyboard Shift combos and stops Excel from treating plain '/' as the Lotus menu key).
         Semantic clicks (click ui:"..." / click text:"...") self-heal locally via UIA -> OCR -> local Deixis-0.8B (~150 ms, 0 cloud tokens), so prefer them over guessing pixel coordinates.
         Compound visual assertions separated by `&&` are verified in one single local d1-2B forward pass (0 cloud vision tokens).
         Pass base_epoch from freefall_observe to abort cleanly before destructive steps if an unexpected popup shifts the UI epoch during deliberation.
@@ -451,7 +463,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Run a multi-lane program in ONE cloud round-trip.
 
         Batch mixed lanes instead of paying a model round-trip per lane: `window` (list/launch/focus/maximize/restore), `ui` (tree/act/office/macro/plan), `office` (shorthand for ui office), `act` (keyboard/mouse/stroke/point DSL lines), `browser` (CDP DOM), `point` (pointer lane), `say` (HUD/TTS), `observe` (screen/OCR/UIA), `clipboard` (read/write), and `read`.
-        Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry", "when": "on_prev_ok"|"on_prev_fail"|"always", "expect": {"active_window_contains": "...", "ui_contains": "...", "result_contains": "..."}}. Steps run sequentially via their lane args. Name a lane's sub-operation `op` or `subop`, e.g. {"op":"window","args":{"op":"focus","target":"Excel"}} or {"op":"office","args":{"subop":"excel_write_range","start_cell":"A1","rows":[["A","B"]]}}.
+        Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry", "when": "on_prev_ok"|"on_prev_fail"|"always", "expect": {"active_window_contains": "...", "ui_contains": "...", "result_contains": "..."}}. Steps run sequentially via their lane args. Name a lane's sub-operation `op` or `subop`, e.g. {"op":"window","args":{"op":"focus","target":"Excel"}} or {"op":"office","args":{"subop":"excel_write_range","start_cell":"A1","rows":[["A","B"]]}}. For 3 or more consecutive Office COM ops, prefer `office_batch` ({"op":"office","args":{"subop":"office_batch","ops":[...],"sheet":"...","stop_on_error":true}}) to reuse one COM attach per app.
         A `window` focus that does not reach the foreground fails its step, so by default the program stops before typing into another window. `launch` does not prove the foreground: add a focus step before `act`. To maximize, use {"op":"window","args":{"op":"maximize","target":"Paint"}}, never `press win+up` (it opens Snap Assist and loses the focus).
         `on_fail="retry"` retries once after 120 ms, `"skip"` continues past a failure, and `"stop"` (default) halts immediately and returns failed_step_index, failed_step, remaining_steps, results, state and timings for diagnosis without a follow-up observe. An `act` retry resumes at the failed line (see retried_lines) and never repeats lines that ran; a `launch` that timed out is not retried. A user stop or voice action halts the program whatever on_fail says.
         On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Images from steps and final_state follow the JSON as image content, in the order of their "[image attached]" notes. Unknown/disallowed ops or programs over max_steps (at most 100) are rejected before any step executes.
@@ -482,7 +494,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         lane: Literal["auto", "ground", "dexter"] = "auto",
     ):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane.
-        lane=auto checks unambiguous UIA controls (with DE/EN aliases) first (~94 ms), then routes visual clicks to Ground (with strip_top/strip_bottom single-probe fast path for ribbons/palettes/taskbars) and drags/servo to Dexter; lane=ground|dexter overrides.
+        lane=auto resolves unambiguous UIA controls (including bare labels like "Speichern" or "Save", with DE/EN aliases) UIA-first (~94 ms) before falling back to the visual Grounder (with strip_top/strip_bottom single-probe fast path for ribbons/palettes/taskbars), and routes drags/servo to Dexter; lane=ground|dexter overrides.
         For multi-step workflows, prefer putting `point "..."` lines inside a bundled `freefall_act` call.
         The response reports ok, status, lane, latency_ms, cascade_stage (strip_top, strip_bottom, stage1_native_zoom, stage1_zoom_refined, or null) and cascade_probes."""
         t0 = time.perf_counter()
@@ -508,7 +520,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return content
 
-    @m.tool()
+    @m.tool(description=_FREEFALL_UI_DESCRIPTION)
     async def freefall_ui(
         op: Literal["tree", "act", "find_text", "office", "macro", "plan"] = "tree",
         id: str | None = None,
@@ -535,7 +547,6 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         state_id: str | None = None,
         params: dict | None = None,
     ):
-        """Zero-GPU X-Ray UI Automation (with optional state_id from op='tree' for fail-closed state binding), offline OCR (find_text), scoped WinCOM Office ops (op='office', params={'subop':'excel_inspect'|'excel_read_range'|'excel_write_range'|'excel_format_table'|'excel_set_layout'|'excel_copy_range'|'word_inspect'|'word_read_text'|'word_insert_text'|'word_append_paragraph'|'word_format_paragraph'|'word_insert_table'|'word_find_replace'|'word_export_pdf', ...}), EchoPath macro replay (op='macro', params={'subop':'list'|'match'|'save'|'replay'|'auto_replay', ...}), cross-app program macros (op='macro', params={'subop':'save_program','name':'<goal>','steps':[<freefall_run steps with {{param}} placeholders>]} then {'subop':'replay_program','macro_id':'...','params':{...}}; typed text must be a placeholder), and local Micro-Planner / 0-LLM Fast-Router single-step or multi-step fast-loop execution (op='plan', query='<goal>', params={'execute': False, 'loop': False, 'use_fast_router': True, 'max_steps': 5, 'done_visual': '...', 'stagnation_limit': 2, 'min_confidence': ..., 'verify_inline': ..., 'fresh': ..., 'max_elements': ...})."""
         t0 = time.perf_counter()
         if op in ("office", "macro"):
             call_params = normalize_subop_args(params or {})

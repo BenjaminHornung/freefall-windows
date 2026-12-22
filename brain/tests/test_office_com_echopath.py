@@ -125,6 +125,7 @@ def test_office_com_allowlist_refuses_unknown_and_unsafe_ops():
             "word_insert_table",
             "word_find_replace",
             "word_export_pdf",
+            "office_batch",
         }
     )
     for bad_op in ("excel_save_as", "run_vba", "execute_macro", "unknown_op"):
