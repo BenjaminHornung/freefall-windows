@@ -48,8 +48,7 @@ _BRAIN_SRC = _REPO_ROOT / "brain" / "src"
 if _BRAIN_SRC.is_dir() and str(_BRAIN_SRC) not in sys.path:
     sys.path.insert(0, str(_BRAIN_SRC))
 
-from freefall.point.ground_cascade import compute_shift_crop  # noqa: E402
-from freefall.point.grounder import SMALL_TARGET_CROP_FRAC, SMALL_TARGET_CROP_MIN_PX  # noqa: E402
+from freefall.point.grounder import _zoom_crop_box  # noqa: E402
 from freefall.server.trace_export import redact_secrets, redact_structure  # noqa: E402
 
 TARGET_WIDTH = 960
@@ -78,6 +77,7 @@ _SHORTCUT_KEYS = r"(?:Strg|Ctrl|Alt|Umschalt|Shift|Win)"
 _SHORTCUT_SUFFIX = re.compile(
     rf"\s*(?:\((?:{_SHORTCUT_KEYS}\+[^()]*|F\d{{1,2}})\)|\b{_SHORTCUT_KEYS}\+\S+)$", re.IGNORECASE
 )
+_WINDOW_TITLE_SEP = re.compile(r"\s+[-\u2013\u2014|]\s+")
 
 
 class HubOfflineError(RuntimeError):
@@ -125,6 +125,7 @@ def load_eval_hashes(path: str | Path | None) -> tuple[set[str], set[str]]:
     raw = p.read_text(encoding="utf-8").strip()
     if not raw:
         return sha_set, dhash_set
+    manifest_dir = p.parent
 
     def _collect(item: Any) -> None:
         if isinstance(item, str):
@@ -134,12 +135,23 @@ def load_eval_hashes(path: str | Path | None) -> tuple[set[str], set[str]]:
             elif len(val) == 16:
                 dhash_set.add(val)
         elif isinstance(item, Mapping):
+            has_dhash = False
             for k in ("sha256", "image_sha256"):
                 if k in item and item[k]:
                     sha_set.add(str(item[k]).strip().lower())
             for k in ("dhash", "phash", "image_dhash"):
                 if k in item and item[k]:
                     dhash_set.add(str(item[k]).strip().lower())
+                    has_dhash = True
+            if not has_dhash and item.get("image"):
+                img_path = Path(str(item["image"]))
+                if not img_path.is_absolute():
+                    img_path = manifest_dir / img_path
+                if img_path.is_file():
+                    with Image.open(img_path) as img:
+                        img_sha, img_dhash = compute_image_hashes(img)
+                    sha_set.add(img_sha)
+                    dhash_set.add(img_dhash)
         elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
             for sub in item:
                 _collect(sub)
@@ -344,7 +356,11 @@ def _add_short_instructions(candidates: list[dict[str, Any]]) -> None:
         cand["short_instruction"] = short_prompt(cand["label"])
         by_name[(cand["short_instruction"] or cand["label"]).casefold()].append(cand)
     for same_name in by_name.values():
-        is_unique = all(_boxes_overlap(same_name[0]["bbox"], other["bbox"]) for other in same_name[1:])
+        is_unique = all(
+            _boxes_overlap(same_name[i]["bbox"], same_name[j]["bbox"])
+            for i in range(len(same_name))
+            for j in range(i + 1, len(same_name))
+        )
         for cand in same_name:
             cand["name_is_unique"] = is_unique
             if not is_unique:
@@ -370,6 +386,12 @@ def collect_visible_labels(frame: Mapping[str, Any]) -> list[str]:
 
 def _normalize_label(label: str) -> str:
     return " ".join(label.casefold().split())
+
+
+def window_group(process_name: str, window_title: str) -> str:
+    """Split group key matching the notebook rule: keep app name, drop document title."""
+    window = _WINDOW_TITLE_SEP.split(window_title.strip())[-1]
+    return f"{_normalize_label(process_name)}|{_normalize_label(window)}"
 
 
 def label_is_visible(label: str, visible: Collection[str]) -> bool:
@@ -503,7 +525,8 @@ def synthesize_modal_occlusion(
     modal_h = max(140, (y2 - y1) + 90)
     mx1 = _clamp(cx - modal_w // 2, 8, max(8, w - modal_w - 8))
     my1 = _clamp(cy - modal_h // 2, 8, max(8, h - modal_h - 8))
-    mx2 = _clamp(max(mx1 + modal_w, x2 + 12), mx1 + 80, w - 8)
+    max_mx2 = w if x2 >= w - 8 else w - 8
+    mx2 = _clamp(max(mx1 + modal_w, x2 + 12), mx1 + 80, max_mx2)
     my2 = _clamp(max(my1 + modal_h, y2 + 12), my1 + 60, h - 8)
 
     # Subtle neutral palette (light or dark) so no language/app bias is introduced
@@ -704,13 +727,16 @@ def _allocate_negative_counts(total_neg: int) -> dict[str, int]:
     return counts
 
 
-def _zoom_crop_around(image: Image.Image, bbox_norm: Sequence[int]) -> tuple[int, int, int, int]:
+def _zoom_crop_around(
+    image: Image.Image,
+    bbox_norm: Sequence[int],
+    instruction: str = "",
+) -> tuple[int, int, int, int]:
     """Corners of the Stage-2 zoom crop the runtime Grounder would cut around this control."""
     width, height = image.size
-    frac = min(1.0, max(SMALL_TARGET_CROP_FRAC, SMALL_TARGET_CROP_MIN_PX / min(width, height)))
     center_x = (bbox_norm[0] + bbox_norm[2]) * width / 2000.0
     center_y = (bbox_norm[1] + bbox_norm[3]) * height / 2000.0
-    left, top, crop_w, crop_h = compute_shift_crop(width, height, center_x, center_y, crop_frac=frac)
+    left, top, crop_w, crop_h = _zoom_crop_box(width, height, center_x, center_y, instruction)
     return left, top, left + crop_w, top + crop_h
 
 
@@ -791,12 +817,19 @@ def harvest_frames(
         if raw_img is None:
             continue
         orig_w, orig_h = raw_img.size
-        saved_img = raw_img.convert("RGB") if preserve_native else resize_screenshot(raw_img)
-        sha256_hex, dhash_hex = compute_image_hashes(saved_img)
-
-        if is_eval_duplicate(sha256_hex, dhash_hex, eval_sha256, eval_dhashes):
+        raw_sha256, raw_dhash = compute_image_hashes(raw_img)
+        if is_eval_duplicate(raw_sha256, raw_dhash, eval_sha256, eval_dhashes):
             dedup_eval_skipped += 1
             continue
+        if preserve_native:
+            saved_img = raw_img.convert("RGB")
+            sha256_hex, dhash_hex = raw_sha256, raw_dhash
+        else:
+            saved_img = resize_screenshot(raw_img)
+            sha256_hex, dhash_hex = compute_image_hashes(saved_img)
+            if is_eval_duplicate(sha256_hex, dhash_hex, eval_sha256, eval_dhashes):
+                dedup_eval_skipped += 1
+                continue
 
         process_name = _clean_text(frame.get("process_name") or "unknown.exe")
         window_title = _clean_text(frame.get("window_title") or "")
@@ -818,7 +851,7 @@ def harvest_frames(
             "dhash": dhash_hex,
             "process_name": process_name,
             "window_title": window_title,
-            "split_group": f"{process_name}|{window_title}".casefold(),
+            "split_group": window_group(process_name, window_title),
             "candidates": candidates,
             "visible_labels": visible_labels,
             "visible_keys": {_normalize_label(label) for label in visible_labels},
@@ -885,9 +918,11 @@ def harvest_frames(
     for idx, (dst_f, cand) in enumerate(tab_swap_pairs[: neg_plan["tab_swap"]]):
         view, image, rel_img = "full", dst_f["image"], dst_f["rel_img"]
         sha256_hex, dhash_hex = dst_f["sha256"], dst_f["dhash"]
-        if idx % 2:
+        anchor = rng.choice(dst_f["candidates"]) if idx % 2 else None
+        picked = _pick_instruction(cand, rng)
+        if anchor is not None:
             view = "native_crop"
-            image = dst_f["image"].crop(_zoom_crop_around(dst_f["image"], rng.choice(dst_f["candidates"])["bbox"]))
+            image = dst_f["image"].crop(_zoom_crop_around(dst_f["image"], anchor["bbox"], picked["instruction"]))
             sha256_hex, dhash_hex = compute_image_hashes(image)
             if is_eval_duplicate(sha256_hex, dhash_hex, eval_sha256, eval_dhashes):
                 continue
@@ -904,7 +939,7 @@ def harvest_frames(
                 "window_title": dst_f["window_title"],
                 "split_group": dst_f["split_group"],
                 "view": view,
-                **_pick_instruction(cand, rng),
+                **picked,
                 "role": cand["role"],
                 "label": cand["label"],
                 "source": cand["source"],
@@ -923,6 +958,8 @@ def harvest_frames(
     inpaint_pool: list[tuple[dict[str, Any], dict[str, Any], tuple[int, int, int, int], list[int]]] = []
     for pf in processed_frames:
         for cand in pf["candidates"]:
+            if not cand.get("name_is_unique", False):
+                continue
             if preserve_native and cand.get("box_px"):
                 box_px = tuple(int(v) for v in cand["box_px"])
             else:
@@ -972,6 +1009,8 @@ def harvest_frames(
     modal_pool: list[tuple[dict[str, Any], dict[str, Any], tuple[int, int, int, int], list[int]]] = []
     for pf in processed_frames:
         for cand in pf["candidates"]:
+            if not cand.get("name_is_unique", False):
+                continue
             if preserve_native and cand.get("box_px"):
                 box_px = tuple(int(v) for v in cand["box_px"])
             else:

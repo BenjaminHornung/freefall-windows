@@ -324,7 +324,7 @@ def test_same_app_negatives_never_name_something_on_the_screenshot(tmp_path: Pat
     assert {row["prompt_style"] for row in negatives} == {"descriptive", "short"}, "a short prompt must not reveal the answer"
     for row in negatives:
         with Image.open(tmp_path / row["image"]) as image:
-            assert image.size == (row["width"], row["height"]) == ((960, 600) if row["view"] == "full" else (512, 320))
+            assert image.size == (row["width"], row["height"]) == ((960, 600) if row["view"] == "full" else (480, 300))
 
 
 def test_a_window_is_never_in_train_and_val(tmp_path: Path) -> None:
@@ -470,3 +470,124 @@ def test_colab_notebook_valid_nbformat4_and_ast_parse() -> None:
         "runtime.unassign()",
     ):
         assert marker in grpo_text, f"Missing marker in GRPO resume notebook: {marker}"
+
+
+@pytest.mark.parametrize(
+    ("size", "instruction"),
+    [
+        ((1920, 1080), "Fett"),
+        ((1920, 1080), "icon"),
+        ((1366, 768), "Fett"),
+        ((1366, 768), "icon"),
+    ],
+)
+def test_zoom_crop_around_matches_runtime_grounder(size: tuple[int, int], instruction: str) -> None:
+    from freefall.point.grounder import _zoom_crop_box
+
+    width, height = size
+    img = Image.new("RGB", size, (240, 240, 240))
+    bbox_norm = [400, 300, 440, 340]
+    cx = (bbox_norm[0] + bbox_norm[2]) * width / 2000.0
+    cy = (bbox_norm[1] + bbox_norm[3]) * height / 2000.0
+    left, top, crop_w, crop_h = _zoom_crop_box(width, height, cx, cy, instruction)
+    assert hgt._zoom_crop_around(img, bbox_norm, instruction) == (left, top, left + crop_w, top + crop_h)
+
+
+def test_load_eval_hashes_computes_dhash_from_relative_image_and_catches_raw_frame(tmp_path: Path) -> None:
+    import hashlib
+
+    eval_dir = tmp_path / "eval"
+    img_dir = eval_dir / "images"
+    img_dir.mkdir(parents=True)
+    eval_png = _make_screenshot(
+        img_dir / "sample.png",
+        size=(1366, 854),
+        bg=(25, 35, 50),
+        boxes=[((100, 80, 160, 120), (220, 60, 40)), ((700, 400, 900, 520), (40, 180, 220))],
+    )
+    file_sha = hashlib.sha256(eval_png.read_bytes()).hexdigest()
+    manifest = eval_dir / "manifest.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "legacy_0", "image": "images/sample.png", "image_sha256": file_sha}) + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "harvest"
+    frames = [
+        {
+            "process_name": "app.exe",
+            "window_title": "Eval Shot",
+            "screenshot": str(eval_png),
+            "ui_elements": [{"name": "Run", "role": "Button", "bbox": [100, 80, 160, 120]}],
+        }
+    ]
+    result = hgt.harvest_frames(frames, out_dir, eval_hashes_path=manifest, neg_ratio=0.0, val_ratio=0.0)
+    assert result["eval_duplicates_skipped"] == 1
+    assert result["positive_records"] == 0
+
+
+def test_duplicate_ok_buttons_and_pairwise_overlap_skip_inpaint_and_modal_negatives(tmp_path: Path) -> None:
+    # A overlaps B and C, while B and C are disjoint: pairwise check must mark all non-unique.
+    candidates = [
+        {"label": "OK", "bbox": [100, 100, 300, 140]},
+        {"label": "OK", "bbox": [110, 100, 140, 140]},
+        {"label": "OK", "bbox": [260, 100, 290, 140]},
+    ]
+    hgt._add_short_instructions(candidates)
+    assert all(c["name_is_unique"] is False and c["short_instruction"] is None for c in candidates)
+
+    # Frame with two disjoint "OK" buttons must never emit erased_inpaint/modal_occlusion labeled "OK".
+    shot = _make_screenshot(
+        tmp_path / "dupes.png",
+        size=(960, 600),
+        boxes=[
+            ((100, 100, 136, 130), (200, 30, 30)),
+            ((400, 100, 436, 130), (200, 30, 30)),
+            ((650, 100, 686, 130), (30, 160, 60)),
+        ],
+    )
+    frames = [
+        {
+            "process_name": "dialog.exe",
+            "window_title": "Confirm",
+            "screenshot": str(shot),
+            "ui_elements": [
+                {"name": "OK", "role": "Button", "bbox": [100, 100, 136, 130]},
+                {"name": "OK", "role": "Button", "bbox": [400, 100, 436, 130]},
+                {"name": "Cancel", "role": "Button", "bbox": [650, 100, 686, 130]},
+            ],
+        }
+    ]
+    out_dir = tmp_path / "out_dupes"
+    hgt.harvest_frames(frames, out_dir, neg_ratio=5.0, val_ratio=0.0, seed=9)
+    rows = _rows(out_dir)
+    ok_false_negs = [
+        r for r in rows if r["negative_type"] in ("erased_inpaint", "modal_occlusion") and r["label"] == "OK"
+    ]
+    assert ok_false_negs == []
+    assert any(r["negative_type"] == "erased_inpaint" and r["label"] == "Cancel" for r in rows)
+    assert any(r["negative_type"] == "modal_occlusion" and r["label"] == "Cancel" for r in rows)
+
+
+def test_modal_occlusion_fully_covers_right_edge_target() -> None:
+    target_color = (220, 20, 20)
+    box = (930, 200, 960, 230)
+    img = Image.new("RGB", (960, 600), (240, 240, 240))
+    ImageDraw.Draw(img).rectangle((box[0], box[1], box[2] - 1, box[3] - 1), fill=target_color)
+
+    occluded = hgt.synthesize_modal_occlusion(img, box)
+    for y in range(box[1], box[3]):
+        for x in range(box[0], box[2]):
+            assert occluded.getpixel((x, y)) != target_color, f"right-edge pixel ({x}, {y}) stayed uncovered"
+
+
+def test_split_group_strips_document_name(tmp_path: Path) -> None:
+    frames = [
+        _app_frame(1, "WINWORD.EXE", "Bericht.docx - Word", ["Fett"]),
+        _app_frame(2, "winword.exe", "Dokument1 - Word", ["Kursiv"]),
+        _app_frame(3, "WINWORD.EXE", "Speichern unter", ["Abbrechen"]),
+    ]
+    hgt.harvest_frames(frames, tmp_path, val_ratio=0.0, neg_ratio=0.0)
+    groups = {row["window_title"]: row["split_group"] for row in _rows(tmp_path)}
+    assert groups["Bericht.docx - Word"] == groups["Dokument1 - Word"]
+    assert groups["Speichern unter"] != groups["Bericht.docx - Word"]

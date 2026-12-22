@@ -30,6 +30,7 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import math
 import random
 import sys
@@ -55,6 +56,7 @@ from freefall.types import Frame  # noqa: E402
 # The ticket names this class GrounderPointer; the live implementation is
 # GroundPointer. Expose the alias so callers can use either spelling.
 GrounderPointer = GroundPointer
+logger = logging.getLogger(__name__)
 
 DEFAULT_DATASET_DIR = Path(r"C:\IFI_SourceCode\tmp\grounder-eval-400")
 DEFAULT_URL = "http://127.0.0.1:8771"
@@ -180,6 +182,21 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def compute_image_dhash(img: Image.Image) -> str:
+    """Compute 64-bit hex dHash (9x8 grayscale horizontal gradients)."""
+    rgb = img.convert("RGB")
+    gray = rgb.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    pixels = list(
+        gray.get_flattened_data() if hasattr(gray, "get_flattened_data") else gray.getdata()
+    )
+    bits = 0
+    for row in range(8):
+        offset = row * 9
+        for col in range(8):
+            bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
+    return f"{bits:016x}"
 
 
 def deduplicate_by_image_hash(samples: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -883,6 +900,7 @@ def _make_positive_record(
     present_labels: Sequence[str],
     image_rel: str,
     image_sha256: str,
+    image_dhash: str | None = None,
     source: str = "synthetic",
 ) -> dict[str, Any]:
     bx, by, bw, bh = bbox
@@ -891,6 +909,7 @@ def _make_positive_record(
         "source": source,
         "image": image_rel,
         "image_sha256": image_sha256,
+        "image_dhash": image_dhash,
         "width": width,
         "height": height,
         "instruction": instruction,
@@ -917,6 +936,7 @@ def _make_negative_record(
     present_labels: Sequence[str],
     image_rel: str,
     image_sha256: str,
+    image_dhash: str | None = None,
     source: str = "synthetic",
 ) -> dict[str, Any]:
     return {
@@ -924,6 +944,7 @@ def _make_negative_record(
         "source": source,
         "image": image_rel,
         "image_sha256": image_sha256,
+        "image_dhash": image_dhash,
         "width": width,
         "height": height,
         "instruction": instruction,
@@ -987,6 +1008,7 @@ def _generate_synthetic_cases(
             )
             bbox = boxes[target_index]
             image_rel, image_sha = _save_synthetic_image(img, dataset_dir, case_id)
+            image_dhash = compute_image_dhash(img)
             if image_sha in seen_hashes:
                 raise RuntimeError(f"synthetic image hash collision for {case_id}")
             seen_hashes.add(image_sha)
@@ -1004,6 +1026,7 @@ def _generate_synthetic_cases(
                     present_labels=present_labels,
                     image_rel=image_rel,
                     image_sha256=image_sha,
+                    image_dhash=image_dhash,
                 )
             )
         else:
@@ -1038,6 +1061,7 @@ def _generate_synthetic_cases(
             if neg_label is None:
                 raise RuntimeError("could not find a verified-absent negative label")
             image_rel, image_sha = _save_synthetic_image(img, dataset_dir, case_id)
+            image_dhash = compute_image_dhash(img)
             if image_sha in seen_hashes:
                 raise RuntimeError(f"synthetic image hash collision for {case_id}")
             seen_hashes.add(image_sha)
@@ -1053,6 +1077,7 @@ def _generate_synthetic_cases(
                     present_labels=present_labels,
                     image_rel=image_rel,
                     image_sha256=image_sha,
+                    image_dhash=image_dhash,
                 )
             )
     return records
@@ -1181,28 +1206,82 @@ def _extract_image_url(cell: Any) -> str | None:
     return None
 
 
-def _normalize_bbox_xywh(raw: Any, width: int, height: int) -> list[int] | None:
+_VALID_BBOX_FORMATS = frozenset({"px_xywh", "norm_xyxy", "norm_xywh"})
+
+
+def _normalize_bbox_xywh(
+    raw: Any,
+    width: int,
+    height: int,
+    *,
+    bbox_format: str | None = None,
+    stats: dict[str, int] | None = None,
+) -> list[int] | None:
+    is_xyxy_dict = False
     if isinstance(raw, Mapping):
         if all(k in raw for k in ("x", "y", "w", "h")):
-            x, y, w, h = (float(raw[k]) for k in ("x", "y", "w", "h"))
+            raw_vals = tuple(float(raw[k]) for k in ("x", "y", "w", "h"))
         elif all(k in raw for k in ("x", "y", "width", "height")):
-            x, y = float(raw["x"]), float(raw["y"])
-            w, h = float(raw["width"]), float(raw["height"])
+            raw_vals = (
+                float(raw["x"]),
+                float(raw["y"]),
+                float(raw["width"]),
+                float(raw["height"]),
+            )
         elif all(k in raw for k in ("x1", "y1", "x2", "y2")):
-            x1, y1, x2, y2 = (float(raw[k]) for k in ("x1", "y1", "x2", "y2"))
-            x, y, w, h = x1, y1, x2 - x1, y2 - y1
+            raw_vals = tuple(float(raw[k]) for k in ("x1", "y1", "x2", "y2"))
+            is_xyxy_dict = True
         else:
             return None
     elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and len(raw) == 4:
-        x, y, w, h = (float(v) for v in raw)
+        raw_vals = tuple(float(v) for v in raw)
     else:
         return None
-    if not all(math.isfinite(v) for v in (x, y, w, h)):
+    if not all(math.isfinite(v) for v in raw_vals):
         return None
-    x_i = int(round(x))
-    y_i = int(round(y))
-    w_i = int(round(w))
-    h_i = int(round(h))
+    fmt = str(bbox_format).strip().lower() if bbox_format is not None else ""
+    if (fmt and fmt not in _VALID_BBOX_FORMATS) or (
+        all(v <= 1.0 for v in raw_vals) and fmt not in _VALID_BBOX_FORMATS
+    ):
+        logger.warning(
+            "Skipping bbox %r with missing or unknown bbox_format=%r (image %dx%d)",
+            raw,
+            bbox_format,
+            width,
+            height,
+        )
+        if stats is not None:
+            stats["skipped_bbox_format"] = stats.get("skipped_bbox_format", 0) + 1
+        return None
+
+    if fmt == "norm_xyxy":
+        x1, y1, x2, y2 = raw_vals
+        if x2 <= x1 or y2 <= y1:
+            return None
+        x_i = int(round(x1 * width))
+        y_i = int(round(y1 * height))
+        w_i = int(round(x2 * width)) - x_i
+        h_i = int(round(y2 * height)) - y_i
+    elif fmt == "norm_xywh":
+        if is_xyxy_dict:
+            x1, y1, x2, y2 = raw_vals
+            x, y, w, h = x1, y1, x2 - x1, y2 - y1
+        else:
+            x, y, w, h = raw_vals
+        x_i = int(round(x * width))
+        y_i = int(round(y * height))
+        w_i = int(round(w * width))
+        h_i = int(round(h * height))
+    else:
+        if is_xyxy_dict:
+            x1, y1, x2, y2 = raw_vals
+            x, y, w, h = x1, y1, x2 - x1, y2 - y1
+        else:
+            x, y, w, h = raw_vals
+        x_i = int(round(x))
+        y_i = int(round(y))
+        w_i = int(round(w))
+        h_i = int(round(h))
     if w_i <= 0 or h_i <= 0:
         return None
     if x_i >= width or y_i >= height:
@@ -1261,6 +1340,7 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
     images_dir = cache_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     groups_by_sha: dict[str, dict[str, Any]] = {}
+    bbox_stats = {"skipped_bbox_format": 0}
     for image_url, rows in rows_by_url.items():
         try:
             raw_bytes = _http_get_bytes(image_url, timeout_s)
@@ -1270,6 +1350,7 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 rgb = img.convert("RGB")
                 width, height = rgb.size
+                image_dhash = compute_image_dhash(rgb)
                 out_path = images_dir / f"{_sha256_bytes(raw_bytes)[:24]}.png"
                 if not out_path.exists():
                     rgb.save(out_path, format="PNG")
@@ -1282,6 +1363,7 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
             group = {
                 "image": rel,
                 "image_sha256": sha,
+                "image_dhash": image_dhash,
                 "width": width,
                 "height": height,
                 "annotations": [],
@@ -1293,7 +1375,13 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
             label = " ".join(str(raw_label or "").split())
             if not label or _norm_label(label) in seen_labels:
                 continue
-            bbox = _normalize_bbox_xywh(row.get("bbox"), width, height)
+            bbox = _normalize_bbox_xywh(
+                row.get("bbox"),
+                width,
+                height,
+                bbox_format=row.get("bbox_format"),
+                stats=bbox_stats,
+            )
             if bbox is None:
                 continue
             category = str(
@@ -1311,6 +1399,11 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
                 }
             )
             seen_labels.add(_norm_label(label))
+    if bbox_stats["skipped_bbox_format"]:
+        logger.warning(
+            "ScreenSpot download skipped %d annotation(s) due to missing/unknown bbox_format",
+            bbox_stats["skipped_bbox_format"],
+        )
     groups = [g for g in groups_by_sha.values() if g["annotations"]]
     if not groups:
         raise RuntimeError("ScreenSpot download produced no valid image+bbox groups")
@@ -1381,9 +1474,13 @@ def build_screenspot_records(
             continue
         width = int(group.get("width") or 0)
         height = int(group.get("height") or 0)
-        if width <= 0 or height <= 0:
+        dhash = str(group.get("image_dhash") or "").strip().lower()
+        if width <= 0 or height <= 0 or not dhash:
             with Image.open(dataset_dir / str(group["image"])) as img:
-                width, height = img.size
+                if width <= 0 or height <= 0:
+                    width, height = img.size
+                if not dhash:
+                    dhash = compute_image_dhash(img)
         label = str(ann.get("label") or "").strip()
         if not label:
             continue
@@ -1404,6 +1501,7 @@ def build_screenspot_records(
                 present_labels=present,
                 image_rel=str(group["image"]),
                 image_sha256=str(group["image_sha256"]),
+                image_dhash=dhash,
                 source="screenspot",
             )
         )
@@ -1432,9 +1530,13 @@ def build_screenspot_records(
             continue
         width = int(group.get("width") or 0)
         height = int(group.get("height") or 0)
-        if width <= 0 or height <= 0:
+        dhash = str(group.get("image_dhash") or "").strip().lower()
+        if width <= 0 or height <= 0 or not dhash:
             with Image.open(dataset_dir / str(group["image"])) as img:
-                width, height = img.size
+                if width <= 0 or height <= 0:
+                    width, height = img.size
+                if not dhash:
+                    dhash = compute_image_dhash(img)
         lang = _detect_lang(neg_label)
         category = str(annotations[0].get("category") or "screenspot")
         case_id = f"ss_neg_{negatives:05d}"
@@ -1450,6 +1552,7 @@ def build_screenspot_records(
                 present_labels=present,
                 image_rel=str(group["image"]),
                 image_sha256=sha,
+                image_dhash=dhash,
                 source="screenspot",
             )
         )
