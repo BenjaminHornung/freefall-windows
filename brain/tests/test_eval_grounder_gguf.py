@@ -524,7 +524,7 @@ def test_wire_native_crop_feeds_the_stages_like_the_runtime(
     record = {
         "id": "swatch",
         "image": "scene.png",
-        "instruction": "Red color swatch",
+        "instruction": "Red Paint color",
         "is_negative": False,
         "bbox": [left, top, 18, 18],
     }
