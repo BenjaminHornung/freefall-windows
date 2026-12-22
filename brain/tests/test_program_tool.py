@@ -668,7 +668,7 @@ def test_user_stop_and_voice_end_the_program_whatever_on_fail_says(source, momen
             {"op": "act", "args": {"lines": ["press enter"]}, "on_fail": on_fail},
             {"op": "act", "args": {"lines": ["press delete"]}, "on_fail": on_fail},
         ]
-        res = await run_program(sess, steps, return_final="none")
+        res = await run_program(sess, steps, return_final="none", yield_on_steer=True)
         await asyncio.gather(*background)
 
         program_input = [line for line in sess.sent if line != "press f5"]
@@ -676,9 +676,66 @@ def test_user_stop_and_voice_end_the_program_whatever_on_fail_says(source, momen
         assert res["ok"] is False
         assert res["failed_step_index"] == 1
         assert "interrupted" in res["failed_step"]["error"]
+        assert res.get("steering") == (["stopp"] if source == "steer" else None)
         await sess.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("yield_on_steer", [False, True])
+@pytest.mark.parametrize("moment", ["during_act", "between_steps"])
+def test_live_correction_reaches_the_host_and_yields_only_on_request(moment, yield_on_steer):
+    async def _run():
+        sess = _DesktopSession()
+
+        async def correct(*_args):
+            sess.on_read = sess.on_line = None
+            await sess.steer("Nimm lieber Spalte B", mode="auto")
+
+        if moment == "during_act":
+            sess.on_line = correct
+        else:
+            sess.on_read = correct
+        steps = [
+            {"op": "clipboard", "args": {"op": "read"}},
+            {"op": "act", "args": {"lines": ["press enter"]}, "label": "Confirm"},
+            {"op": "act", "args": {"lines": ["press delete"]}, "label": "Clear"},
+        ]
+        res = await sess.call(
+            "run_program", steps=steps, return_final="none", yield_on_steer=yield_on_steer
+        )
+
+        assert res["ok"] is True
+        assert res["steering"] == ["Nimm lieber Spalte B"]
+        assert sess.consume_steering() == []
+        done = 3
+        if yield_on_steer:
+            done = 2 if moment == "during_act" else 1
+            assert res["stopped_reason"] == "user_steer"
+            assert [step["index"] for step in res["remaining_steps"]] == list(range(done, 3))
+            assert res["remaining_steps"][-1]["args"] == {"lines": ["press delete"]}
+            assert set(res["state"]) == {"active_window", "elements"}
+        else:
+            assert "stopped_reason" not in res
+        assert res["completed_steps"] == done
+        assert sess.sent == ["press enter", "press delete"][: done - 1]
+        await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_only_the_user_can_steer_a_program():
+    fake = FakeSession(
+        {
+            "browser": [{"ok": True, "steering": ["page"], "result": {"steering": ["page"]}}],
+            # The final observe takes a correction from the queue like any other observe.
+            "observe": [{"seq": 1, "steering": ["user"]}],
+        }
+    )
+    steps = [{"op": "browser", "args": {"op": "evaluate"}}, {"op": "say", "args": {"text": "ok"}}]
+    res = asyncio.run(run_program(fake, steps, return_final="image", yield_on_steer=True))
+    assert res["completed_steps"] == 2
+    assert res["steering"] == ["user"]
 
 
 def test_run_program_steps_respect_the_voice_cooldown_and_reach_the_ledger():

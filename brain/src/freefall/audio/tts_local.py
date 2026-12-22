@@ -167,6 +167,8 @@ class _LocalTTSBase:
     backend: str = "local"
     default_voice: str = ""
     default_sample_rate: int = TTS_SAMPLE_RATE_HZ
+    # False for backends that run a server or command and have no model to load here.
+    loads_engine: bool = True
 
     def __init__(
         self,
@@ -183,6 +185,7 @@ class _LocalTTSBase:
         self._engine: Any = None
         self._loaded = False
         self._load_lock = threading.Lock()
+        self._synth_lock = threading.Lock()
         self.last_text = ""
 
     async def synthesize(
@@ -213,7 +216,25 @@ class _LocalTTSBase:
         )
 
     async def _synthesize_async(self, text: str, language: str, voice: str) -> bytes:
-        return await asyncio.to_thread(self._synthesize_sync, text, language, voice)
+        """Synthesize in a worker thread, one phrase at a time.
+
+        Cancelling does not stop a thread that already runs. The next phrase waits
+        for it, because the engines are not safe for parallel use, and a cancelled
+        phrase that is still waiting is skipped.
+        """
+        cancelled = threading.Event()
+
+        def synthesize_in_turn() -> bytes:
+            with self._synth_lock:
+                if cancelled.is_set():
+                    return b""
+                return self._synthesize_sync(text, language, voice)
+
+        try:
+            return await asyncio.to_thread(synthesize_in_turn)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     def _synthesize_sync(self, text: str, language: str, voice: str) -> bytes:
         if self._synth is not None:
@@ -242,8 +263,13 @@ class _LocalTTSBase:
         raise NotImplementedError
 
     async def warm(self) -> None:
-        if self._synth is None:
+        """Load the engine, or run a short synthesis where a server or command holds it."""
+        if self._synth is not None:
+            return
+        if self.loads_engine:
             await asyncio.to_thread(self._ensure_loaded)
+        else:
+            await self.synthesize(".")
 
     async def close(self) -> None:
         self._engine = None
@@ -255,6 +281,7 @@ class LocalFakeTTS(_LocalTTSBase):
 
     backend = "local:fake"
     default_voice = "fake"
+    loads_engine = False
     MS_PER_CHAR = 10.0
 
     def __init__(
@@ -931,6 +958,7 @@ class LocalHTTPTTS(_LocalTTSBase):
 
     backend = "local:http"
     default_voice = "alloy"
+    loads_engine = False
 
     def __init__(
         self,
@@ -1059,6 +1087,7 @@ class LocalCmdTTS(_LocalTTSBase):
     """External CLI TTS via shlex template + subprocess.run(shell=False)."""
 
     backend = "local:cmd"
+    loads_engine = False
 
     def __init__(
         self,
@@ -1158,6 +1187,7 @@ class WindowsSapiTTS(_LocalTTSBase):
 
     backend = "local:windows"
     default_voice = "sapi"
+    loads_engine = False
 
     def __init__(
         self,

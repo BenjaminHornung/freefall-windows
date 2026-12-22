@@ -77,6 +77,9 @@ _HARD_STOP_STEER = re.compile(
     r"(?:^|\b)(?:stopp?|abort|abbrechen|cancel|halt|sofort\s+stoppen)(?:\b|$)",
     re.I,
 )
+# `freefall ledger` and `freefall steer` reach `Session.call` from a terminal, so they
+# do not mean that an MCP host drives the session.
+CLI_OPS = frozenset({"ledger", "steer"})
 VOICE_MEDIA_KIND = 3
 CHUNK_BYTES = 9600  # 200 ms @ 24 kHz mono PCM16
 HUD_TEXT_MAX = 240
@@ -1075,6 +1078,9 @@ class Session:
         self.fresh_after = None
         self._voice_fresh_after = None
         self._pending_steer: list[str] = []
+        # Set by the first MCP call: from then on speech corrects the MCP host's run
+        # instead of starting the brain's own planner.
+        self._mcp_driven = False
         self._active_batch: dict | None = None
         self._last_batch: dict | None = None
         from ..safety.gate import normalize_approval_mode
@@ -1146,6 +1152,7 @@ class Session:
         self._tts_unavailable_spec: str | None = None
         self._tts_task: asyncio.Task | None = None
         self._tts_pending: str | None = None
+        self._tts_synthesis: asyncio.Task | None = None  # current or prefetched phrase
         self.recent_events = deque(maxlen=16)
         from .candid_control import ActionStateTracker, LocalLstcState
         from .epoch_guard import UiEpochTracker
@@ -1464,38 +1471,66 @@ class Session:
         return outcome
 
     async def _stream_tts_pcm(self, adapter, text: str) -> int:
-        # Split multi-sentence text into short phrases so the first clause starts
-        # playing on the client speaker in ~250-500 ms instead of waiting for the
-        # entire paragraph.
+        """Speak `text` phrase by phrase and synthesize each next phrase ahead.
+
+        Short phrases let the first clause start on the client speaker in
+        ~250-500 ms instead of waiting for the entire paragraph.
+        """
         phrases = _split_tts_phrases(text)
+        if not phrases:
+            return 0
+        sent = 0
+        synthesis = self._start_tts_synthesis(adapter, phrases[0])
+        try:
+            for next_phrase in [*phrases[1:], None]:
+                try:
+                    result = await synthesis
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    break  # A newer utterance cancelled this phrase, not the worker.
+                if self._tts_pending is not None:
+                    break
+                if next_phrase is not None:
+                    synthesis = self._start_tts_synthesis(adapter, next_phrase)
+                sent += await self._send_voice_pcm(result)
+        finally:
+            synthesis.cancel()
+            await asyncio.gather(synthesis, return_exceptions=True)
+        return sent
+
+    def _start_tts_synthesis(self, adapter, phrase: str) -> asyncio.Task:
+        """Synthesize one phrase in its own task, which `say_and_speak` can cancel."""
+        self._tts_synthesis = asyncio.create_task(
+            self._call_tts_synthesize(adapter, phrase)
+        )
+        return self._tts_synthesis
+
+    async def _send_voice_pcm(self, result) -> int:
+        """Stream one synthesized phrase until a newer utterance supersedes it."""
+        pcm = getattr(result, "pcm24k", None)
+        if pcm is None and isinstance(result, (bytes, bytearray, memoryview)):
+            pcm = result
+        if not pcm:
+            return 0
+        pcm = bytes(pcm)
         ws = self.ws
         sent = 0
-        for phrase in phrases:
-            # If a newer say_and_speak call superseded this utterance, stop early.
+        for offset in range(0, len(pcm), CHUNK_BYTES):
+            # `say_and_speak` flushes the client; no old frame may follow that.
             if self._tts_pending is not None:
                 break
-            result = await self._call_tts_synthesize(adapter, phrase)
-            pcm = getattr(result, "pcm24k", None)
-            if pcm is None and isinstance(result, (bytes, bytearray, memoryview)):
-                pcm = bytes(result)
-            if not pcm:
-                continue
-            pcm = bytes(pcm)
-            for offset in range(0, len(pcm), CHUNK_BYTES):
-                chunk = pcm[offset : offset + CHUNK_BYTES]
-                if not chunk:
-                    continue
-                self.media_seq += 1
-                frame = encode_voice_pcm24k_frame(
-                    chunk, ts=self.clock.now(), seq=self.media_seq
-                )
-                if ws is not None:
-                    send_bytes = getattr(ws, "send_bytes", None)
-                    if callable(send_bytes):
-                        await send_bytes(frame)
-                    else:
-                        await ws.send(frame)
-                sent += 1
+            self.media_seq += 1
+            frame = encode_voice_pcm24k_frame(
+                pcm[offset : offset + CHUNK_BYTES], ts=self.clock.now(), seq=self.media_seq
+            )
+            if ws is not None:
+                send_bytes = getattr(ws, "send_bytes", None)
+                if callable(send_bytes):
+                    await send_bytes(frame)
+                else:
+                    await ws.send(frame)
+            sent += 1
         return sent
 
     async def _warm_tts_background(self) -> None:
@@ -1504,9 +1539,11 @@ class Session:
         if adapter is None:
             return
         try:
-            warmup = getattr(adapter, "warmup", None)
-            if callable(warmup):
-                res = warmup()
+            warm = getattr(adapter, "warm", None)
+            if not callable(warm):
+                warm = getattr(adapter, "warmup", None)
+            if callable(warm):
+                res = warm()
                 if inspect.isawaitable(res):
                     await res
             else:
@@ -1544,12 +1581,23 @@ class Session:
                 return False
         return True
 
-    async def _close_tts(self) -> None:
+    async def _cancel_tts(self) -> None:
+        """Drop queued speech and end the worker together with its prefetched phrase."""
         self._tts_pending = None
         task, self._tts_task = self._tts_task, None
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def _flush_client_voice(self) -> None:
+        """Tell the client to drop the audio it buffered but has not played yet."""
+        try:
+            await self.emit("voice.flush")
+        except Exception:
+            logger.debug("voice.flush failed", exc_info=True)
+
+    async def _close_tts(self) -> None:
+        await self._cancel_tts()
         adapter, self._tts_adapter = self._tts_adapter, None
         self._tts_adapter_spec = None
         closer = getattr(adapter, "close", None)
@@ -1569,7 +1617,8 @@ class Session:
         ``speaker="user"`` renders the Sky-Blue ``Du: ...`` HUD echo and is
         never spoken by TTS. Synthesis and PCM24k binary streaming run in one
         serialized background task (``self._tts_task``) so ``act``/``ui``/
-        ``observe`` never wait on the TTS backend.
+        ``observe`` never wait on the TTS backend. A new utterance supersedes one
+        that is still being spoken and cuts it off on the client.
         """
         is_user = str(speaker).strip().lower() == "user"
         raw = "" if text is None else str(text)
@@ -1591,7 +1640,14 @@ class Session:
         if speak and not is_user:
             adapter = self._get_tts_adapter()
             if adapter is not None:
+                superseding = self._tts_task is not None and not self._tts_task.done()
+                # Queue the new text first: it stops the old utterance's frames, so
+                # none of them can follow the flush.
                 scheduled = self._schedule_tts(adapter, clean)
+                if superseding:
+                    if self._tts_synthesis is not None:
+                        self._tts_synthesis.cancel()
+                    await self._flush_client_voice()
         return {
             "ok": True,
             "text": display_text,
@@ -2049,6 +2105,11 @@ class Session:
                 self.last_error = f"stt close: {type(exc).__name__}: {exc}"[:300]
 
     async def listen(self, pcm):
+        """Transcribe one utterance and act on it.
+
+        While an MCP host drives the session or a job runs, the utterance steers that
+        run. Otherwise it starts a task for the brain's own planner.
+        """
         try:
             stt = await self.stt()
             text = await self._transcribe_stt(stt, pcm, 24000)
@@ -2058,7 +2119,10 @@ class Session:
                 except Exception:
                     logger.debug("user HUD say failed", exc_info=True)
                 self.record_voice_utterance(text.strip())
-                await self.start(text)
+                if self._mcp_driven or (self.job is not None and not self.job.done()):
+                    await self.steer(text, mode="auto")
+                else:
+                    await self.start(text)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit(
@@ -3503,6 +3567,8 @@ class Session:
           deliver the note in the batch result / next observe turn.
         - ``auto``: interrupt only on explicit stop words (stop/stopp/abbrechen/cancel/abort),
           otherwise queue non-destructively.
+
+        An interruption also silences the agent's voice; queued notes let it finish.
         """
         instruction = str(text or "").strip()
         if not instruction:
@@ -3526,7 +3592,11 @@ class Session:
             resolved_mode = "interrupt"
 
         self._pending_steer.append(queued)
-        cancelled_active = await self._cancel_active_job() if should_interrupt else False
+        cancelled_active = False
+        if should_interrupt:
+            cancelled_active = await self._cancel_active_job()
+            await self._cancel_tts()
+            await self._flush_client_voice()
         self._record_steer(queued, cancelled_active, mode=resolved_mode)
         return {
             "ok": True,
@@ -3639,10 +3709,10 @@ class Session:
                     raise
 
             async def window(self, op: str, *, target: str | None = None):
-                return await session_ref.call("window", subop=op, target=target)
+                return await session_ref._call_leased("window", subop=op, target=target)
 
             async def workspace(self, op: str, *, target: str | None = None):
-                return await session_ref.call("workspace", subop=op, target=target)
+                return await session_ref._call_leased("workspace", subop=op, target=target)
 
             async def stop(self):
                 return await session_ref.stop(notify=True)
@@ -3838,6 +3908,13 @@ class Session:
         return result
 
     async def call(self, op, **args):
+        """Run one op for the MCP host or the CLI, the entry point of both."""
+        if op not in CLI_OPS:
+            self._mcp_driven = True
+        return await self._call_leased(op, **args)
+
+    async def _call_leased(self, op, **args):
+        """Run one op under the action lease its lane needs and record it."""
         owner = _mutating_owner(op, args)
         traced = op == "act" and not args.get("background")
         if owner is None:
@@ -4398,6 +4475,7 @@ class Session:
                     args.get("steps"),
                     return_final=args.get("return_final", "text"),
                     max_steps=DEFAULT_MAX_STEPS if raw_max_steps is None else raw_max_steps,
+                    yield_on_steer=bool(args.get("yield_on_steer", False)),
                 )
             case "run_task":
                 return await self.start(**args)
@@ -5356,7 +5434,7 @@ class Session:
                     if isinstance(act_res, dict) and _verify_blocked(act_res.get("verify")):
                         passed = False
                     store.record_outcome(macro.macro_id, passed)
-                    return {
+                    out = {
                         "ok": passed,
                         "matched": True,
                         "replayed": True,
@@ -5364,6 +5442,9 @@ class Session:
                         "passed": passed,
                         "steps": int(replay_out.get("steps_executed", len(lines))),
                     }
+                    if isinstance(act_res, dict) and act_res.get("steering"):
+                        out["steering"] = act_res["steering"]
+                    return out
                 raise ValueError(f"unknown macro op {sub!r}")
             case "plan":
                 goal = str(args.get("goal") or "").strip()
