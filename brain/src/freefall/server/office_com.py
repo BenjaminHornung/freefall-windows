@@ -77,6 +77,7 @@ MAX_BATCH_OPS = 32
 _RANGE_PARAM_BY_OP: dict[str, str] = {
     "excel_read_range": "cell_range",
     "excel_write_range": "start_cell",
+    "excel_format_table": "cell_range",
     "excel_auto_fit": "cell_range",
     "excel_set_layout": "cell_range",
     "excel_add_formula": "cell_ref",
@@ -1282,7 +1283,9 @@ class OfficeComAdapter:
                     started=started,
                 )
             item_op = raw_op.strip()
-            item_kwargs = {k: v for k, v in item.items() if k not in ("op", "subop")}
+            item_kwargs = {
+                k: v for k, v in item.items() if k not in ("op", "subop") and v is not None
+            }
             handler, call_kwargs, err = self._prepare_call(
                 item_op,
                 item_kwargs,
@@ -1570,6 +1573,7 @@ class OfficeComAdapter:
         style_name: str,
         has_headers: bool = True,
         table_name: str | None = None,
+        sheet: str | None = None,
     ) -> dict[str, Any]:
         """Create or restyle a ListObject table and ensure autofilter.
 
@@ -1589,6 +1593,7 @@ class OfficeComAdapter:
                 f"Range {cell_range!r} has {count} cells (max {MAX_CELLS})",
                 op=op,
             )
+        effective_sheet = _resolve_range_sheet(sheet, range_sheet)
 
         style_clean = str(style_name or "").strip()
         if not _STYLE_RE.fullmatch(style_clean):
@@ -1601,8 +1606,8 @@ class OfficeComAdapter:
         if err is not None:
             return err
         wb = getattr(app, "ActiveWorkbook", None)
-        # The table lookup ignores the prefix, so it must search the named sheet.
-        ws, err = _resolve_worksheet(app, wb, range_sheet, op)
+        # The table lookup ignores any prefix, so it must search the resolved sheet.
+        ws, err = _resolve_worksheet(app, wb, effective_sheet, op)
         if err is not None:
             return err
 
@@ -1637,6 +1642,7 @@ class OfficeComAdapter:
         return {
             "ok": True,
             "op": op,
+            "sheet": str(getattr(ws, "Name", "")),
             "table_name": str(getattr(list_obj, "Name", "")),
             "range": str(getattr(getattr(list_obj, "Range", None), "Address", a1_range)),
             "style": style_clean,

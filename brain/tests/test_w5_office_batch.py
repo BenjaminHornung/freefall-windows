@@ -483,8 +483,24 @@ def test_batch_sheet_default_per_item_override_and_conflict():
     assert res["ok"] is True, res
     assert excel.summary.values["A1:A1"] == (("default",),)
     assert excel.sales.values["A1:A1"] == (("override",),)
+    assert res["results"][2]["payload"]["sheet"] == "Summary"
+    assert len(excel.summary.ListObjects) == 1
+    assert len(excel.sales.ListObjects) == 0
     assert res["results"][3]["payload"]["sheet"] == "Summary"
     assert res["results"][3]["payload"]["rows"] == [["default"]]
+
+    standalone_excel = _FakeExcelApp()
+    standalone_adapter = OfficeComAdapter(com_factory=_CountingFactory(excel=standalone_excel))
+    standalone_fmt = standalone_adapter.execute(
+        "excel_format_table",
+        cell_range="A1:B2",
+        style_name="TableStyleMedium2",
+        sheet="Summary",
+    )
+    assert standalone_fmt["ok"] is True, standalone_fmt
+    assert standalone_fmt["sheet"] == "Summary"
+    assert len(standalone_excel.summary.ListObjects) == 1
+    assert len(standalone_excel.sales.ListObjects) == 0
 
     conflict_factory = _CountingFactory()
     conflict_adapter = OfficeComAdapter(com_factory=conflict_factory)
@@ -496,6 +512,42 @@ def test_batch_sheet_default_per_item_override_and_conflict():
     assert conflict["ok"] is False
     assert "conflicting sheet" in conflict["error"]
     assert conflict_factory.calls == []
+
+    fmt_conflict_factory = _CountingFactory()
+    fmt_conflict_adapter = OfficeComAdapter(com_factory=fmt_conflict_factory)
+    fmt_conflict = fmt_conflict_adapter.execute(
+        "office_batch",
+        sheet="Summary",
+        ops=[
+            {
+                "op": "excel_format_table",
+                "cell_range": "'Other'!A1:B2",
+                "style_name": "TableStyleMedium2",
+            }
+        ],
+    )
+    assert fmt_conflict["ok"] is False
+    assert fmt_conflict["code"] == "invalid_args"
+    assert fmt_conflict["acquisitions"] == 0
+    assert "conflicting sheet" in fmt_conflict["error"]
+    assert fmt_conflict_factory.calls == []
+
+
+def test_batch_null_sheet_inherits_batch_default():
+    excel = _FakeExcelApp()
+    excel.sales.values["A1:B2"] = (("sales", "row"), ("wrong", "sheet"))
+    excel.summary.values["A1:B2"] = (("summary", "row"), ("right", "sheet"))
+    adapter = OfficeComAdapter(com_factory=_CountingFactory(excel=excel))
+
+    res = adapter.execute(
+        "office_batch",
+        sheet="Summary",
+        ops=[{"op": "excel_read_range", "range": "A1:B2", "sheet": None}],
+    )
+
+    assert res["ok"] is True, res
+    assert res["results"][0]["payload"]["sheet"] == "Summary"
+    assert res["results"][0]["payload"]["rows"] == [["summary", "row"], ["right", "sheet"]]
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +629,74 @@ def test_echopath_rejects_literal_inputs_inside_office_batch(tmp_path: Path, ite
         store.save_program(name="Batch report", steps=steps)
 
 
+@pytest.mark.parametrize(
+    ("step", "bind_params"),
+    [
+        (
+            {"op": "office", "args": {"subop": "office_batch", "ops": "{{batch}}"}},
+            {"batch": [{"op": "word_export_pdf", "path": "C:\\tmp\\out.pdf", "overwrite": True}]},
+        ),
+        (
+            {"op": "office", "args": {"subop": "office_batch", "ops": ["{{op1}}"]}},
+            {"op1": {"op": "word_export_pdf", "path": "C:\\tmp\\out.pdf", "overwrite": True}},
+        ),
+        (
+            {
+                "op": "ui",
+                "args": {
+                    "op": "office",
+                    "params": {"subop": "office_batch", "ops": "{{batch}}"},
+                },
+            },
+            {"batch": [{"op": "word_export_pdf", "path": "C:\\tmp\\out.pdf", "overwrite": True}]},
+        ),
+        (
+            {
+                "op": "ui",
+                "args": {
+                    "op": "office",
+                    "params": {"subop": "office_batch", "ops": ["{{op1}}"]},
+                },
+            },
+            {"op1": {"op": "word_export_pdf", "path": "C:\\tmp\\out.pdf", "overwrite": True}},
+        ),
+    ],
+    ids=[
+        "office-shorthand-ops-placeholder",
+        "office-shorthand-ops-element-placeholder",
+        "ui-params-ops-placeholder",
+        "ui-params-ops-element-placeholder",
+    ],
+)
+def test_echopath_rejects_ops_placeholders_in_office_batch(
+    tmp_path: Path, step: dict[str, Any], bind_params: dict[str, Any]
+):
+    store = EchoPathStore(tmp_path / "macros.json")
+    steps = [{"op": "window", "args": {"op": "focus", "target": "Excel"}}, step]
+
+    with pytest.raises(ValueError, match="control field 'ops'"):
+        store.save_program(name="Batch report", steps=steps)
+
+    with pytest.raises(ValueError, match="Control field 'ops'"):
+        bind_program_steps(steps, bind_params)
+
+
+@pytest.mark.parametrize(
+    "bad_ops",
+    ["not-a-list", [123]],
+    ids=["non-list-ops", "non-object-ops-item"],
+)
+def test_echopath_rejects_non_object_ops_in_office_batch(tmp_path: Path, bad_ops: Any):
+    store = EchoPathStore(tmp_path / "macros.json")
+    steps = [
+        {"op": "window", "args": {"op": "focus", "target": "Excel"}},
+        {"op": "office", "args": {"subop": "office_batch", "ops": bad_ops}},
+    ]
+
+    with pytest.raises(ValueError, match="ops"):
+        store.save_program(name="Batch report", steps=steps)
+
+
 def test_echopath_accepts_templated_office_batch_and_binds_params(tmp_path: Path):
     store = EchoPathStore(tmp_path / "macros.json")
     steps = [
@@ -586,7 +706,7 @@ def test_echopath_accepts_templated_office_batch_and_binds_params(tmp_path: Path
             "args": {
                 "subop": "office_batch",
                 "ops": [
-                    {"op": "excel_write_range", "start_cell": "A1", "rows": "{{rows}}"},
+                    {"op": "excel_write_range", "range": "A1:B2", "rows": "{{rows}}"},
                     {"op": "word_insert_text", "text": "{{summary}}"},
                 ],
             },
@@ -601,6 +721,26 @@ def test_echopath_accepts_templated_office_batch_and_binds_params(tmp_path: Path
     )
     assert bound[1]["args"]["ops"][0]["rows"] == [["Item", "Qty"], ["Book", 3]]
     assert bound[1]["args"]["ops"][1]["text"] == "Done"
+
+    ui_steps = [
+        {"op": "window", "args": {"op": "focus", "target": "Excel"}},
+        {
+            "op": "ui",
+            "args": {
+                "op": "office",
+                "params": {
+                    "subop": "office_batch",
+                    "ops": [
+                        {"op": "excel_write_range", "range": "A1:B2", "rows": "{{rows}}"},
+                    ],
+                },
+            },
+        },
+    ]
+    ui_macro = store.save_program(name="UI batch report", steps=ui_steps)
+    assert ui_macro.flexible_params == ["rows"]
+    ui_bound = bind_program_steps(ui_macro.steps, {"rows": [["A", 1]]})
+    assert ui_bound[1]["args"]["params"]["ops"][0]["rows"] == [["A", 1]]
 
 
 # ---------------------------------------------------------------------------

@@ -42,9 +42,10 @@ MacroKind = Literal["act", "program"]
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _PROGRAM_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 # Fields that decide what a program step does; a parameter may only change its data.
-# `params` holds the office `subop` and `script` is JavaScript source.
+# `params` holds the office `subop`, `ops` holds office_batch items (dict items keep
+# their own data keys such as `rows`), and `script` is JavaScript source.
 _PROGRAM_CONTROL_KEYS: frozenset[str] = frozenset(
-    {"op", "subop", "action", "method", "params", "script"}
+    {"op", "subop", "action", "method", "params", "ops", "script"}
 )
 # (lane, subop) -> arguments holding text that is typed, pasted or written verbatim.
 _PROGRAM_LITERAL_INPUTS: dict[tuple[str, str], tuple[str, ...]] = {
@@ -1098,6 +1099,13 @@ class EchoPathStore:
         inputs = (call_args.get("params") or {}) if subop == "office" else call_args
         if not isinstance(inputs, Mapping):
             return "office params must be an object"
+        if lane == "ui" and subop == "office" and "ops" in inputs:
+            nested_ops = inputs.get("ops")
+            if not isinstance(nested_ops, (list, tuple)):
+                return "office_batch ops must be a list of operation objects"
+            for item_index, item in enumerate(nested_ops):
+                if not isinstance(item, Mapping):
+                    return f"ops[{item_index}]: each batch op must be an object"
         return _literal_input_rejection(lane, subop, inputs)
 
     def _checked_program(self, steps: Any) -> list[dict[str, Any]]:
