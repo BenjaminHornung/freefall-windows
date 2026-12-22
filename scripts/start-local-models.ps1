@@ -78,18 +78,24 @@ function Resolve-MicroPlannerModel([string]$ExplicitPath, [string]$Quant) {
     return $candidates[0]
 }
 
-function Resolve-GrounderModel([string]$ExplicitPath, [string]$Quant) {
+function Resolve-GrounderModel([string]$ExplicitPath, [string]$Quant, [string]$ModelsRoot = "C:\IFI_SourceCode\models") {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
         return $ExplicitPath
     }
-    $dir = "C:\IFI_SourceCode\models\grounder-v2"
-    if (Test-Path $dir) {
-        foreach ($q in @($Quant, "Q8_0", "Q4_K_M")) {
-            $match = Get-ChildItem -Path $dir -Filter "grounder-$q*.gguf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($match) { return $match.FullName }
+    foreach ($sub in @("grounder-v3", "grounder-v2")) {
+        $dir = Join-Path $ModelsRoot $sub
+        if (Test-Path $dir) {
+            foreach ($q in @($Quant, "Q8_0", "Q4_K_M")) {
+                foreach ($pattern in @("grounder-v3-$q*.gguf", "grounder-$q*.gguf")) {
+                    $match = Get-ChildItem -Path $dir -Filter $pattern -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Name -notlike "REJECTED-*" -and $_.Name -notlike "*mmproj*" } |
+                        Select-Object -First 1
+                    if ($match) { return $match.FullName }
+                }
+            }
         }
     }
-    return "C:\IFI_SourceCode\models\grounder-v2\grounder-$Quant-a0.7.gguf"
+    return (Join-Path $ModelsRoot "grounder-v2\grounder-$Quant-a0.7.gguf")
 }
 
 function Resolve-GrounderMmproj([string]$ExplicitPath, [string]$ModelPath) {

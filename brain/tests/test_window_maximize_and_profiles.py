@@ -210,6 +210,11 @@ def test_start_script_pairs_the_projector_and_never_kills_a_reused_pid(tmp_path)
         folder.mkdir()
     (v3 / "a-mmproj.gguf").touch()
     (v3 / "mmproj-F16.gguf").touch()
+    (v3 / "REJECTED-grounder-v3-Q8_0-sft.gguf").touch()
+    (v3 / "grounder-v3-Q8_0-sft.gguf").touch()
+    v2 = tmp_path / "grounder-v2"
+    v2.mkdir()
+    (v2 / "grounder-Q8_0-a0.7.gguf").touch()
     (other / "model-mmproj-Q8.gguf").touch()
     probe = tmp_path / "probe.ps1"
     # Loads only the helper functions, so no model server starts or stops.
@@ -228,6 +233,7 @@ $saved = Read-ServerPids
     pattern  = Resolve-GrounderMmproj "" (Join-Path $Root "other/model.gguf")
     fallback = Resolve-GrounderMmproj "" (Join-Path $Root "empty/model.gguf")
     explicit = Resolve-GrounderMmproj "D:\\mine.gguf" (Join-Path $Root "grounder-v3/model.gguf")
+    v3_model = Resolve-GrounderModel "" "Q8_0" $Root
     pids     = "$($saved['microplanner']),$($saved['grounder_v2'])"
     unrelated_process_is_server = [bool](Get-ModelServerProcess $PID)
 } | ConvertTo-Json
@@ -249,6 +255,7 @@ $saved = Read-ServerPids
         "pattern": str(other / "model-mmproj-Q8.gguf"),
         "fallback": r"C:\IFI_SourceCode\models\grounder-v2\mmproj-F16.gguf",
         "explicit": r"D:\mine.gguf",
+        "v3_model": str(v3 / "grounder-v3-Q8_0-sft.gguf"),
         "pids": "111,222",
         "unrelated_process_is_server": False,
     }
