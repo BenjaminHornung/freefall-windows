@@ -570,8 +570,50 @@ def test_training_keeps_the_colab_safe_settings(monkeypatch) -> None:
 
     training_args = keywords("TrainingArguments")
     assert training_args["dataloader_num_workers"] == "0"  # worker processes hang or run out of shared memory on Colab
+    assert training_args["per_device_train_batch_size"] == "1"
+    assert training_args["gradient_accumulation_steps"] == "16"
     assert training_args["output_dir"] == "str(SFT_DIR)" and training_args["save_steps"] == "SFT_SAVE_STEPS"
     assert keywords("trainer.train") == {"resume_from_checkpoint": "resume_ckpt"}
+
+
+def test_completion_only_sft_loss_slices_logits_to_completion_and_matches_full_ce(nb) -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    seq_len, vocab = 2000, 64
+    full_logits = torch.randn(1, seq_len, vocab, dtype=torch.bfloat16)
+    labels = torch.full((1, seq_len), -100, dtype=torch.long)
+    first_label = seq_len - 14
+    labels[0, first_label:] = torch.randint(0, vocab, (14,))
+
+    seen_calls: list[dict] = []
+
+    class _FakeVLM:
+        def __call__(self, **kwargs):
+            seen_calls.append(kwargs)
+            assert "labels" not in kwargs, "must not trigger full-sequence fp32 lm_head loss"
+            keep = kwargs["logits_to_keep"]
+            return SimpleNamespace(logits=full_logits[:, -keep:, :])
+
+    inputs = {
+        "input_ids": torch.zeros(1, seq_len, dtype=torch.long),
+        "attention_mask": torch.ones(1, seq_len, dtype=torch.long),
+        "labels": labels,
+    }
+    loss_mean, _ = nb.completion_only_sft_loss(_FakeVLM(), inputs)
+    assert seen_calls[-1]["logits_to_keep"] == 15  # 14 completion tokens + 1 shift token
+    assert seen_calls[-1]["use_cache"] is False
+
+    expected_mean = F.cross_entropy(
+        full_logits[:, :-1, :].float().reshape(-1, vocab),
+        labels[:, 1:].reshape(-1),
+        ignore_index=-100,
+    )
+    assert torch.allclose(loss_mean, expected_mean, atol=1e-5)
+
+    loss_scaled, _ = nb.completion_only_sft_loss(_FakeVLM(), inputs, num_items_in_batch=28)
+    assert torch.allclose(loss_scaled, expected_mean * (14 / 28), atol=1e-5)
 
 
 def test_wise_ft_blends_towards_the_base_and_never_reuses_another_runs_models(nb, tmp_path) -> None:
