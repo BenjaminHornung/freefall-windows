@@ -56,6 +56,13 @@ _LOCAL_SAMPLE_LONG_EDGE = 48
 MAX_ZOOM_REFINEMENT_PX = 96.0
 # Below this Stage-2 confidence a moved point is noise, not a refinement.
 ZOOM_REFINE_MIN_CONF = 0.55
+# Calibrated on Qwen3.5/Holo-3.1 digit-token geometric-mean logprobs where
+# normal hits cluster at 0.44-0.56 due to last-digit pixel entropy.
+DEFAULT_DIRECT_ZOOM_BELOW = 0.48
+DEFAULT_DIRECT_REFUSE_BELOW = 0.25
+DIRECT_LLAMA_STAGE1_FALLBACK_MIN_CONF = 0.44
+STAGE1_FALLBACK_MIN_CONF = 0.78
+STAGE1_NOT_FOUND_OVERRIDE_CONF = 0.78
 # Small targets get a tighter crop than DEFAULT_CROP_FRAC so they fill more of
 # the model input, but never less than this many wire pixels of context.
 SMALL_TARGET_CROP_FRAC = 0.4
@@ -390,8 +397,8 @@ def classify_direct_pace_decision(
     instruction: str,
     *,
     has_logprobs: bool,
-    zoom_below: float = 0.65,
-    refuse_below: float = 0.25,
+    zoom_below: float = DEFAULT_DIRECT_ZOOM_BELOW,
+    refuse_below: float = DEFAULT_DIRECT_REFUSE_BELOW,
     width: int = 0,
     height: int = 0,
 ) -> str:
@@ -985,14 +992,23 @@ class GroundPointer:
             detail_conf = _confidence(detail_body)
             detail_x = _coord(detail_body, "x", detail_w)
             detail_y = _coord(detail_body, "y", detail_h)
-            if (
+            fallback_min_conf = (
+                DIRECT_LLAMA_STAGE1_FALLBACK_MIN_CONF
+                if self._direct_llama
+                else STAGE1_FALLBACK_MIN_CONF
+            )
+            if detail_found is False:
+                if confidence >= STAGE1_NOT_FOUND_OVERRIDE_CONF:
+                    cascade_stage = f"{zoom_stage}_fallback_stage1"
+                else:
+                    return _failure_result("error", "not_found")
+            elif (
                 not isinstance(detail_found, bool)
-                or not detail_found
                 or detail_conf is None
                 or detail_x is None
                 or detail_y is None
             ):
-                if confidence >= 0.78:
+                if confidence >= fallback_min_conf:
                     cascade_stage = f"{zoom_stage}_fallback_stage1"
                 else:
                     return _failure_result("error", "cascade_disagreement")
@@ -1017,7 +1033,7 @@ class GroundPointer:
                     x, y = rx, ry
                     confidence = detail_conf
                     cascade_stage = f"{zoom_stage}_refined"
-                elif confidence >= 0.78:
+                elif confidence >= fallback_min_conf:
                     cascade_stage = f"{zoom_stage}_fallback_stage1"
                 else:
                     return _failure_result("error", "cascade_disagreement")

@@ -171,9 +171,9 @@ def test_confidence_helpers_and_pace_classification() -> None:
     )
 
     assert classify_direct_pace_decision(0.20, "Click Save", has_logprobs=True) == "refuse"
-    assert classify_direct_pace_decision(0.58, "Click Save", has_logprobs=True) == "zoom"
-    assert classify_direct_pace_decision(0.72, "Click Save", has_logprobs=True) == "accept"
-    assert classify_direct_pace_decision(0.58, "Click Save", has_logprobs=False) == "accept"
+    assert classify_direct_pace_decision(0.42, "Click Save", has_logprobs=True) == "zoom"
+    assert classify_direct_pace_decision(0.55, "Click Save", has_logprobs=True) == "accept"
+    assert classify_direct_pace_decision(0.42, "Click Save", has_logprobs=False) == "accept"
     assert (
         classify_direct_pace_decision(
             0.95, SWATCH, has_logprobs=True, width=1000, height=800
@@ -242,7 +242,7 @@ def test_point_zooms_on_medium_logprob_confidence_and_probes_crop() -> None:
     result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
         "Click Save",
         [
-            _confident_response('{"x": 500, "y": 500}', 0.58),
+            _confident_response('{"x": 500, "y": 500}', 0.42),
             _confident_response('{"x": 500, "y": 500}', 0.92),
         ],
     )
@@ -365,7 +365,7 @@ def test_point_rejects_wild_or_low_confidence_zoom_disagreement(
     result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
         SWATCH,
         [
-            _confident_response('{"x": 500, "y": 500}', 0.60),
+            _confident_response('{"x": 500, "y": 500}', 0.38),
             _confident_response(detail_content, detail_confidence),
         ],
     )
@@ -377,11 +377,26 @@ def test_point_rejects_wild_or_low_confidence_zoom_disagreement(
     assert cache_entries == []
 
 
-def test_point_high_confidence_stage1_falls_back_when_stage2_disagrees() -> None:
+def test_point_stage2_not_found_refuses_absent_target_on_normal_stage1() -> None:
+    result, dispatched, requests, _, cache_entries = _run_direct_point(
+        SWATCH,
+        [
+            _confident_response('{"x": 500, "y": 500}', 0.48),
+            _confident_response('{"not_found": true}', 0.90),
+        ],
+    )
+    assert result.status == "error"
+    assert result.detail == "not_found"
+    assert dispatched == []
+    assert len(requests) == 2
+    assert cache_entries == []
+
+
+def test_point_confident_stage1_falls_back_when_stage2_disagrees() -> None:
     result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
         SWATCH,
         [
-            _confident_response('{"x": 500, "y": 500}', 0.95),
+            _confident_response('{"x": 500, "y": 500}', 0.48),
             _confident_response('{"x": 875, "y": 500}', 0.92),
         ],
     )
