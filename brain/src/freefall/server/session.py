@@ -5588,6 +5588,10 @@ class Session:
                         available_labels=available_labels,
                         available_elements=available_elements,
                     )
+                    if macro is None and goal:
+                        macro = store.find_verified_program_match(
+                            goal, process_name=process_name
+                        )
                     if macro is None:
                         return {
                             "ok": True,

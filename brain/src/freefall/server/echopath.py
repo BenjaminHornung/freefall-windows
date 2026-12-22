@@ -805,6 +805,11 @@ class EchoPathStore:
                 item[1].macro_id,
             )
         )
+        # Two matching cross-app programs differ too little to choose between by id.
+        if matches[0][1].kind == "program" and sum(
+            1 for _, m in matches if m.kind == "program"
+        ) > 1:
+            return None
         return matches[0][1]
 
     def find_verified_program_match(
