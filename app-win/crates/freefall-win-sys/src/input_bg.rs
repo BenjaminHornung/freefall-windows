@@ -286,6 +286,48 @@ fn wake_budget_allows(
     woken_children < max_children && elapsed_ms < budget_ms
 }
 
+/// Wakes `root` and its child windows unless they are in `woken` already.
+///
+/// WinUI3 and UWP apps mount the child window with their UI after the top-level
+/// window, so the children are checked even when `root` has been woken before.
+/// `wake` gets the time left for a child, or `None` for `root`, and returns
+/// whether the window answered.
+#[cfg(any(windows, test))]
+fn wake_window_and_new_children(
+    root: isize,
+    woken: &mut HashSet<isize>,
+    list_children: impl FnOnce() -> Vec<isize>,
+    mut wake: impl FnMut(isize, Option<Duration>) -> bool,
+) {
+    if root == 0 {
+        return;
+    }
+    if !woken.contains(&root) && wake(root, None) {
+        woken.insert(root);
+    }
+    let started = Instant::now();
+    let mut woken_children = 0usize;
+    for child in list_children() {
+        if child == 0 || woken.contains(&child) {
+            continue;
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if !wake_budget_allows(
+            woken_children,
+            elapsed_ms,
+            MAX_WAKE_CHILDREN,
+            WAKE_CHILD_BUDGET_MS,
+        ) {
+            break;
+        }
+        let remaining_ms = WAKE_CHILD_BUDGET_MS.saturating_sub(elapsed_ms).max(1);
+        woken_children += 1;
+        if wake(child, Some(Duration::from_millis(remaining_ms))) {
+            woken.insert(child);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedLook<T> {
     pub state_id: String,
@@ -517,7 +559,9 @@ fn store_fresh_snapshot_with_seq(
             captured_at,
             target_rect: snapshot.windows.first().copied(),
             elements: snapshot.elements.clone(),
-            dirty: false,
+            // An app that is still starting has an empty tree for a moment, so
+            // the next query has to walk again.
+            dirty: snapshot.elements.is_empty(),
             last_refresh_trigger,
             state_id: snapshot.state_id.clone(),
             root_hwnd: snapshot.root_hwnd,
@@ -1521,6 +1565,7 @@ impl WindowEventWatcher {
 #[cfg(windows)]
 mod win_uia {
     use super::*;
+    use crate::window_find::OcclusionSnapshot;
     use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
     use windows::core::{Interface, IUnknown, BSTR, VARIANT};
@@ -2276,45 +2321,28 @@ mod win_uia {
     }
 
     unsafe fn wake_accessibility(state: &mut WorkerState, hwnd: HWND) {
-        let key = hwnd.0 as isize;
-        if key == 0 || state.woken_hwnds.contains(&key) {
-            return;
-        }
         if state.woken_hwnds.len() >= 256 {
             state
                 .woken_hwnds
                 .retain(|&h| IsWindow(HWND(h as *mut core::ffi::c_void)).as_bool());
         }
-        if send_wm_getobject(hwnd) {
-            state.woken_hwnds.insert(key);
-        }
-        let started = std::time::Instant::now();
-        let mut woken_children = 0usize;
-        for child in collect_prioritized_child_hwnds(hwnd) {
-            let child_key = child.0 as isize;
-            if child_key == 0 || state.woken_hwnds.contains(&child_key) {
-                continue;
-            }
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            if !super::wake_budget_allows(
-                woken_children,
-                elapsed_ms,
-                super::MAX_WAKE_CHILDREN,
-                super::WAKE_CHILD_BUDGET_MS,
-            ) {
-                break;
-            }
-            let remaining_ms = super::WAKE_CHILD_BUDGET_MS
-                .saturating_sub(elapsed_ms)
-                .max(1);
-            woken_children += 1;
-            if send_wm_getobject_budget(
-                child,
-                std::time::Duration::from_millis(remaining_ms),
-            ) {
-                state.woken_hwnds.insert(child_key);
-            }
-        }
+        super::wake_window_and_new_children(
+            hwnd.0 as isize,
+            &mut state.woken_hwnds,
+            || {
+                collect_prioritized_child_hwnds(hwnd)
+                    .into_iter()
+                    .map(|child| child.0 as isize)
+                    .collect()
+            },
+            |key, budget| {
+                let target = HWND(key as *mut core::ffi::c_void);
+                match budget {
+                    Some(budget) => send_wm_getobject_budget(target, budget),
+                    None => send_wm_getobject(target),
+                }
+            },
+        );
     }
 
     unsafe fn collect_prioritized_child_hwnds(parent: HWND) -> Vec<HWND> {
@@ -2374,8 +2402,7 @@ mod win_uia {
         array: &IUIAutomationElementArray,
         used_cache: bool,
         rect: [i32; 4],
-        hwnd_raw: usize,
-        target_pid: u32,
+        occlusion: Option<&OcclusionSnapshot>,
         window_is_offscreen: bool,
         state: &mut WorkerState,
         elements: &mut Vec<AxElement>,
@@ -2536,16 +2563,9 @@ mod win_uia {
                 control_state.apply_to(&mut value)
             };
 
-            let occluded = if !window_is_offscreen && w > 0 && h > 0 {
-                let cx = rect_r.left + w / 2;
-                let cy = rect_r.top + h / 2;
-                matches!(
-                    crate::window_find::check_point_occlusion(hwnd_raw, target_pid, cx, cy),
-                    crate::window_find::PointOcclusion::Occluded { .. }
-                )
-            } else {
-                false
-            };
+            let occluded = occlusion.is_some_and(|snapshot| {
+                snapshot.is_occluded(rect_r.left + w / 2, rect_r.top + h / 2)
+            });
 
             let id = format!("e{next_id}");
             *next_id += 1;
@@ -2618,8 +2638,7 @@ mod win_uia {
         child_id: i32,
         depth: u8,
         rect: [i32; 4],
-        hwnd_raw: usize,
-        target_pid: u32,
+        occlusion: Option<&OcclusionSnapshot>,
         window_is_offscreen: bool,
         budget: &super::UiaWalkBudget,
         state: &mut WorkerState,
@@ -2698,16 +2717,8 @@ mod win_uia {
                 }
                 let enabled = Some((state_flags & STATE_SYSTEM_UNAVAILABLE) == 0);
                 let has_focus = (state_flags & STATE_SYSTEM_FOCUSED) != 0;
-                let occluded = if !window_is_offscreen && w > 0 && h > 0 {
-                    let cx = x + w / 2;
-                    let cy = y + h / 2;
-                    matches!(
-                        crate::window_find::check_point_occlusion(hwnd_raw, target_pid, cx, cy),
-                        crate::window_find::PointOcclusion::Occluded { .. }
-                    )
-                } else {
-                    false
-                };
+                let occluded = occlusion
+                    .is_some_and(|snapshot| snapshot.is_occluded(x + w / 2, y + h / 2));
                 let id = format!("e{next_id}");
                 *next_id += 1;
 
@@ -2767,8 +2778,7 @@ mod win_uia {
                                     0,
                                     depth + 1,
                                     rect,
-                                    hwnd_raw,
-                                    target_pid,
+                                    occlusion,
                                     window_is_offscreen,
                                     budget,
                                     state,
@@ -2783,8 +2793,7 @@ mod win_uia {
                                     cid,
                                     depth + 1,
                                     rect,
-                                    hwnd_raw,
-                                    target_pid,
+                                    occlusion,
                                     window_is_offscreen,
                                     budget,
                                     state,
@@ -2802,8 +2811,7 @@ mod win_uia {
     unsafe fn collect_msaa_elements(
         hwnd: HWND,
         rect: [i32; 4],
-        hwnd_raw: usize,
-        target_pid: u32,
+        occlusion: Option<&OcclusionSnapshot>,
         window_is_offscreen: bool,
         budget: &super::UiaWalkBudget,
         state: &mut WorkerState,
@@ -2831,8 +2839,7 @@ mod win_uia {
             0,
             0,
             rect,
-            hwnd_raw,
-            target_pid,
+            occlusion,
             window_is_offscreen,
             budget,
             state,
@@ -3010,15 +3017,15 @@ mod win_uia {
         let mut next_id = 1usize;
         let mut target_pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
-        let hwnd_raw = hwnd.0 as usize;
+        let occlusion = (!window_is_offscreen)
+            .then(|| OcclusionSnapshot::capture(hwnd.0 as usize, target_pid));
 
         if let Some(array_ref) = array.as_ref() {
             collect_uia_array_elements(
                 array_ref,
                 used_cache,
                 rect,
-                hwnd_raw,
-                target_pid,
+                occlusion.as_ref(),
                 window_is_offscreen,
                 state,
                 &mut elements,
@@ -3065,8 +3072,7 @@ mod win_uia {
                     &child_arr,
                     child_cached,
                     rect,
-                    hwnd_raw,
-                    target_pid,
+                    occlusion.as_ref(),
                     window_is_offscreen,
                     state,
                     &mut elements,
@@ -3085,8 +3091,7 @@ mod win_uia {
             collect_msaa_elements(
                 hwnd,
                 rect,
-                hwnd_raw,
-                target_pid,
+                occlusion.as_ref(),
                 window_is_offscreen,
                 &budget,
                 state,
@@ -4014,6 +4019,36 @@ mod tests {
         assert_eq!(hit.elements[0].title, "After click");
     }
 
+    /// The first query of a starting WinUI3 app saw no elements, and the cache
+    /// kept answering with that empty tree after the UI had appeared.
+    #[test]
+    fn empty_tree_of_a_starting_app_is_never_served_from_the_cache() {
+        let target = Some("starting-app");
+        let hwnd = current_test_hwnd();
+        let cache = Mutex::new(UiaCacheState::default());
+        let store_and_look_up = |elements: Vec<AxElement>| {
+            let snapshot = AxSnapshot {
+                windows: vec![[0, 0, 800, 600]],
+                frame: Some([800, 600]),
+                elements,
+                state_id: None,
+                root_hwnd: None,
+            };
+            store_fresh_snapshot(&cache, target, hwnd, &snapshot);
+            lookup_cached_snapshot(
+                &lock_cache(&cache),
+                normalize_target_app(target),
+                hwnd,
+                Instant::now(),
+                AX_QUERY_MAX_AGE_MS,
+            )
+        };
+
+        assert!(store_and_look_up(Vec::new()).is_none());
+        let mounted = store_and_look_up(vec![sample_element("e1", "Button", "Brush")]);
+        assert_eq!(mounted.expect("a filled tree is cached").elements.len(), 1);
+    }
+
     #[test]
     fn foreground_target_aliases_cache_by_hwnd_and_miss_after_foreground_switch() {
         let actuator = WinBackgroundActuator::new();
@@ -4556,6 +4591,32 @@ mod tests {
             !wake_budget_allows(0, WAKE_CHILD_BUDGET_MS, MAX_WAKE_CHILDREN, WAKE_CHILD_BUDGET_MS),
             "wake budget must stop child messages at 180 ms"
         );
+    }
+
+    #[test]
+    fn child_mounted_after_the_first_wake_is_still_woken_once() {
+        const ROOT: isize = 1;
+        let mut woken = HashSet::new();
+        let mut wake_with_children = |children: &[isize]| {
+            let mut messaged = Vec::new();
+            wake_window_and_new_children(
+                ROOT,
+                &mut woken,
+                || children.to_vec(),
+                |hwnd, _| {
+                    messaged.push(hwnd);
+                    true
+                },
+            );
+            messaged
+        };
+
+        // The app has shown its frame, but not mounted its content yet.
+        assert_eq!(wake_with_children(&[]), [ROOT]);
+        assert_eq!(wake_with_children(&[10]), [10]);
+        assert!(wake_with_children(&[10]).is_empty());
+        // The child limit applies to every query, not only to the first one.
+        assert_eq!(wake_with_children(&[10, 11, 12, 13, 14]), [11, 12, 13]);
     }
 
     #[test]

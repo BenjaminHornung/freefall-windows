@@ -202,6 +202,242 @@ pub fn check_point_occlusion(
     PointOcclusion::Clear
 }
 
+/// Upper bound for the z-order walk, in case windows are reordered meanwhile.
+#[cfg(windows)]
+const MAX_Z_ORDER_WALK: usize = 4096;
+
+/// The window whose elements are tested for occlusion.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct OcclusionTarget {
+    root: usize,
+    pid: u32,
+    self_pid: u32,
+    /// `[x, y, width, height]`
+    rect: [i32; 4],
+}
+
+/// A visible top-level window above the target in z-order.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct WindowAbove {
+    hwnd: usize,
+    owner: usize,
+    pid: u32,
+    /// `[x, y, width, height]`
+    rect: [i32; 4],
+    cloaked: bool,
+    click_through: bool,
+    /// Has a window region or transparent pixels, so `rect` is only an upper bound.
+    irregular: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointCoverage {
+    Clear,
+    Covered,
+    /// Window rectangles cannot decide this point; Windows has to be asked.
+    Undecided,
+}
+
+/// Foreign windows above one target window, read once per UIA/MSAA walk so that
+/// the walk needs no `WindowFromPoint` round trip per element.
+///
+/// Follows the rules of [`check_point_occlusion`]. That function stays the
+/// authority right before a click and for the few points that rectangles cannot
+/// decide.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub struct OcclusionSnapshot {
+    target: OcclusionTarget,
+    blockers: Vec<[i32; 4]>,
+    irregular_blockers: Vec<[i32; 4]>,
+}
+
+#[cfg(any(windows, test))]
+impl OcclusionSnapshot {
+    fn from_windows(
+        target: OcclusionTarget,
+        windows_above: impl IntoIterator<Item = WindowAbove>,
+    ) -> Self {
+        let mut snapshot = Self {
+            target,
+            blockers: Vec::new(),
+            irregular_blockers: Vec::new(),
+        };
+        for window in windows_above {
+            let is_foreign = !classify_point_hit(
+                target.root,
+                target.pid,
+                target.self_pid,
+                window.hwnd,
+                window.owner,
+                window.pid,
+            );
+            if !is_foreign
+                || window.cloaked
+                || window.click_through
+                || rect_overlap_area(window.rect, target.rect) == 0
+            {
+                continue;
+            }
+            if window.irregular {
+                snapshot.irregular_blockers.push(window.rect);
+            } else {
+                snapshot.blockers.push(window.rect);
+            }
+        }
+        snapshot
+    }
+
+    fn coverage_at(&self, x: i32, y: i32) -> PointCoverage {
+        let covers_point = |rect: &[i32; 4]| rect_contains_point(*rect, x, y);
+        if !covers_point(&self.target.rect) {
+            // Windows below the target count as well out here.
+            PointCoverage::Undecided
+        } else if self.blockers.iter().any(covers_point) {
+            PointCoverage::Covered
+        } else if self.irregular_blockers.iter().any(covers_point) {
+            PointCoverage::Undecided
+        } else {
+            PointCoverage::Clear
+        }
+    }
+
+    /// Whether a foreign window covers the screen point.
+    pub fn is_occluded(&self, x: i32, y: i32) -> bool {
+        match self.coverage_at(x, y) {
+            PointCoverage::Clear => false,
+            PointCoverage::Covered => true,
+            PointCoverage::Undecided => matches!(
+                check_point_occlusion(self.target.root, self.target.pid, x, y),
+                PointOcclusion::Occluded { .. }
+            ),
+        }
+    }
+
+    /// Reads the windows above the top-level window of `target_hwnd`.
+    #[cfg(windows)]
+    pub fn capture(target_hwnd: usize, target_pid: u32) -> Self {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetWindow, GA_ROOT, GW_HWNDPREV,
+        };
+
+        unsafe {
+            let hwnd = HWND(target_hwnd as *mut core::ffi::c_void);
+            let ancestor = GetAncestor(hwnd, GA_ROOT);
+            let root = if ancestor.0.is_null() { hwnd } else { ancestor };
+            let target = OcclusionTarget {
+                root: root.0 as usize,
+                pid: target_pid,
+                self_pid: std::process::id(),
+                // An unreadable rect stays empty, which leaves every point undecided.
+                rect: window_rect(root.0 as usize).unwrap_or_default(),
+            };
+            let window_above = |window: &HWND| {
+                GetWindow(*window, GW_HWNDPREV)
+                    .ok()
+                    .filter(|above| !above.0.is_null())
+            };
+            let windows_above = std::iter::successors(window_above(&root), window_above)
+                .take(MAX_Z_ORDER_WALK)
+                .filter_map(|window| read_window_above(window));
+            Self::from_windows(target, windows_above)
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn rect_contains_point(rect: [i32; 4], x: i32, y: i32) -> bool {
+    let [left, top, width, height] = rect;
+    x >= left
+        && y >= top
+        && x < left.saturating_add(width)
+        && y < top.saturating_add(height)
+}
+
+/// `None` for windows that are hidden, gone or too small to cover anything.
+#[cfg(windows)]
+unsafe fn read_window_above(hwnd: windows::Win32::Foundation::HWND) -> Option<WindowAbove> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE,
+        GW_OWNER, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+
+    if !IsWindowVisible(hwnd).as_bool() {
+        return None;
+    }
+    let rect = window_rect(hwnd.0 as usize)?;
+    if rect[2] <= 1 || rect[3] <= 1 {
+        return None;
+    }
+    let ex_style = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let mut cloaked = 0u32;
+    // A failed read leaves the window uncloaked.
+    let _ = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    Some(WindowAbove {
+        hwnd: hwnd.0 as usize,
+        owner: GetWindow(hwnd, GW_OWNER)
+            .map(|owner| owner.0 as usize)
+            .unwrap_or(0),
+        pid,
+        rect,
+        cloaked: cloaked != 0,
+        click_through: ex_style.contains(WS_EX_TRANSPARENT),
+        irregular: has_partial_window_region(hwnd, rect)
+            || (ex_style.contains(WS_EX_LAYERED) && has_transparent_pixels(hwnd)),
+    })
+}
+
+/// Whether a window region cuts away parts of the window rectangle.
+#[cfg(windows)]
+unsafe fn has_partial_window_region(
+    hwnd: windows::Win32::Foundation::HWND,
+    rect: [i32; 4],
+) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR, SIMPLEREGION};
+
+    let mut bounds = RECT::default();
+    let region = GetWindowRgnBox(hwnd, &mut bounds);
+    if region == RGN_ERROR {
+        // The window has no region at all.
+        return false;
+    }
+    let covers_window = region == SIMPLEREGION
+        && bounds.left <= 0
+        && bounds.top <= 0
+        && bounds.right >= rect[2]
+        && bounds.bottom >= rect[3];
+    !covers_window
+}
+
+/// Whether a layered window may have pixels that let clicks through: a color key,
+/// zero alpha or, when the attributes are unreadable, per-pixel alpha.
+#[cfg(windows)]
+unsafe fn has_transparent_pixels(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetLayeredWindowAttributes, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+    };
+
+    let mut alpha = 0u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_err() {
+        return true;
+    }
+    flags.contains(LWA_COLORKEY) || (flags.contains(LWA_ALPHA) && alpha == 0)
+}
+
 fn is_substantial_app_window(w: &WindowSummary) -> bool {
     w.rect[2] >= 160 && w.rect[3] >= 120
 }
@@ -2077,6 +2313,55 @@ mod tests {
         assert!(!classify_point_hit(
             expected, expected_pid, self_pid, 0x5000, 0x6000, 999
         ));
+    }
+
+    /// The brain skips occluded elements when it picks a click target: a wrong
+    /// `Covered` hides a usable button, a wrong `Clear` offers a covered one.
+    #[test]
+    fn occlusion_snapshot_keeps_only_foreign_windows_that_really_cover_the_target() {
+        let target = OcclusionTarget {
+            root: 0x1000,
+            pid: 100,
+            self_pid: 4242,
+            rect: [0, 0, 1000, 800],
+        };
+        let foreign = WindowAbove {
+            hwnd: 0x5000,
+            owner: 0,
+            pid: 999,
+            rect: [600, 0, 900, 400],
+            cloaked: false,
+            click_through: false,
+            irregular: false,
+        };
+        let coverage = |window: WindowAbove, x: i32, y: i32| {
+            OcclusionSnapshot::from_windows(target, [window]).coverage_at(x, y)
+        };
+
+        // The right and bottom edges no longer belong to a window.
+        assert_eq!(coverage(foreign, 600, 399), PointCoverage::Covered);
+        assert_eq!(coverage(foreign, 599, 399), PointCoverage::Clear);
+        assert_eq!(coverage(foreign, 600, 400), PointCoverage::Clear);
+
+        for (case, window) in [
+            ("same app", WindowAbove { pid: target.pid, ..foreign }),
+            ("owned dialog", WindowAbove { owner: target.root, ..foreign }),
+            ("Freefall itself", WindowAbove { pid: target.self_pid, ..foreign }),
+            ("click-through overlay", WindowAbove { click_through: true, ..foreign }),
+            ("cloaked window", WindowAbove { cloaked: true, ..foreign }),
+        ] {
+            assert_eq!(coverage(window, 700, 200), PointCoverage::Clear, "{case}");
+        }
+
+        // A window beside the target is dropped instead of being tested per element.
+        let beside = WindowAbove { rect: [1000, 0, 900, 400], ..foreign };
+        assert!(OcclusionSnapshot::from_windows(target, [beside]).blockers.is_empty());
+
+        // Rectangles decide neither a see-through window nor a point off the target.
+        let irregular = WindowAbove { irregular: true, ..foreign };
+        assert_eq!(coverage(irregular, 700, 200), PointCoverage::Undecided);
+        assert_eq!(coverage(irregular, 100, 200), PointCoverage::Clear);
+        assert_eq!(coverage(foreign, 1200, 200), PointCoverage::Undecided);
     }
 
     #[test]
