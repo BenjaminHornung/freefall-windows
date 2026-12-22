@@ -38,7 +38,9 @@ use freefall_win_sys::hooks::start_interrupt_hooks_with_activity;
 use freefall_win_sys::input_bg::{
     find_element_fuzzy, WinBackgroundActuator, WindowEventWatcher, FUZZY_THRESHOLD_DEFAULT,
 };
-use freefall_win_sys::input_drive::{read_clipboard_text, write_clipboard_text, WinDriveActuator};
+use freefall_win_sys::input_drive::{
+    read_clipboard_text, write_clipboard_text, SessionHeldInputGuard, WinDriveActuator,
+};
 use freefall_win_sys::ocr::OcrWorker;
 use freefall_win_sys::session::is_session_locked;
 use freefall_win_sys::thread_priority::boost_capture_thread;
@@ -50,7 +52,7 @@ use freefall_win_sys::window_find::{
     list_visible_windows, list_visible_windows_cached, match_target_window_preferring_display,
     maximize_window_preferring_display, normalize_window_onto_work_area,
     restore_window_preferring_display, wait_and_normalize_launched_window_with_options,
-    VISIBLE_WINDOWS_TTL_MS,
+    ShownWindow, VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
@@ -876,7 +878,7 @@ fn show_target_window_native(
     launched_hwnds: &mut Vec<LaunchedWindow>,
     fallback_displays: &[DisplayInfo],
     active_display: &DisplayInfo,
-) -> Result<WindowSummary> {
+) -> Result<ShownWindow> {
     let windows = list_visible_windows()?;
     prune_launched_hwnds(&windows, launched_hwnds);
     let preferred_hwnd = preferred_launched_hwnd(target, &windows, launched_hwnds);
@@ -2863,6 +2865,7 @@ pub async fn run_client_session_with_drive_options(
     )));
 
     let mut drive_act = WinDriveActuator;
+    let held_input_guard = SessionHeldInputGuard;
     let keep_awake_provider = WinKeepAwake;
     let mut awake_guard: Option<Box<dyn KeepAwakeGuard>> = None;
     let mut held = HeldTracker::default();
@@ -3122,6 +3125,11 @@ pub async fn run_client_session_with_drive_options(
                             let is_work = label == "Working" || label == "Thinking";
                             if label.trim().eq_ignore_ascii_case("paused") {
                                 drive_prompt_gate.reset_on_pause();
+                                // A batch runs on after an interrupt and may have
+                                // pressed something again since then.
+                                let (keys, btns) = held.drain_all();
+                                let _ = drive_act.release_all(&keys, &btns);
+                                let _ = handle.send_client_state(&held.snapshot(), None).await;
                             }
                             working_flag.store(is_work, Ordering::Relaxed);
                             shared_cap.set_working(is_work);
@@ -4110,7 +4118,7 @@ pub async fn run_client_session_with_drive_options(
                                                         "title": w.title,
                                                         "rect": w.rect,
                                                         "focused": is_hwnd_foreground(w.id as usize),
-                                                        "maximized": maximize_launch,
+                                                        "maximized": is_window_maximized(w.id as usize),
                                                         "target_app": pinned_target,
                                                         "display_id": display_id_now,
                                                         "display_switched": display_switched,
@@ -4305,7 +4313,7 @@ pub async fn run_client_session_with_drive_options(
                                         let launched_for_show = launched_hwnds.clone();
                                         let fallback_displays = displays.clone();
                                         let active_for_show = active_display.clone();
-                                        let (window_res, pruned_opt) = match run_blocking_responsive(
+                                        let (shown_res, pruned_opt) = match run_blocking_responsive(
                                             move || {
                                                 let mut launched = launched_for_show;
                                                 let res = show_target_window_native(
@@ -4351,32 +4359,31 @@ pub async fn run_client_session_with_drive_options(
                                         if let Some(launched) = pruned_opt {
                                             launched_hwnds = launched;
                                         }
-                                        if let Ok(window) = &window_res {
-                                            bg_act.set_preferred_hwnd(window.id as isize);
+                                        if let Ok(shown) = &shown_res {
+                                            bg_act.set_preferred_hwnd(shown.window.id as isize);
                                         }
                                         // Also after an error: the show request is asynchronous
                                         // and a busy app may still apply it after the timeout.
                                         bg_act.invalidate_cache();
                                         shared_cap.trigger_now();
-                                        window_res.map(|window| {
+                                        shown_res.map(|shown| {
                                             let (display_id_now, display_switched) =
                                                 follow_active_display_for_window(
-                                                    window.rect,
+                                                    shown.window.rect,
                                                     &displays,
                                                     &mut active_display,
                                                     &shared_cap,
                                                     &bg_act,
                                                 );
                                             let mut data = focused_window_json(
-                                                &window,
+                                                &shown.window,
                                                 display_id_now,
                                                 display_switched,
                                             );
-                                            data["hwnd"] = json!(window.id);
-                                            data["maximized"] =
-                                                json!(is_window_maximized(window.id as usize));
+                                            data["hwnd"] = json!(shown.window.id);
+                                            data["maximized"] = json!(shown.after.maximized);
                                             if show_op == WindowShowOp::Restore {
-                                                data["restored"] = json!(true);
+                                                data["restored"] = json!(shown.is_restored());
                                             }
                                             data
                                         })
@@ -4554,6 +4561,7 @@ pub async fn run_client_session_with_drive_options(
 
     shared_cap.stop();
     drop(awake_guard);
+    drop(held_input_guard);
     let _ = handle.send_event("client.state", json!({ "held": [] })).await;
     Ok(())
 }

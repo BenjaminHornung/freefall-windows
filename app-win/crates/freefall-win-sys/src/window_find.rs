@@ -877,6 +877,11 @@ const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// one. Only for callers that run off the session's select loop.
 const SHOW_STATE_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// A window reports its new show state before it has moved, so the rect is
+/// polled for a moment longer.
+const RECT_SETTLE_TIMEOUT: Duration = Duration::from_millis(250);
+const RECT_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 fn wait_for_condition(
     mut done: impl FnMut() -> bool,
     timeout: Duration,
@@ -893,6 +898,31 @@ fn wait_for_condition(
         }
         std::thread::sleep(poll_interval.min(timeout.saturating_sub(elapsed)));
     }
+}
+
+/// Polls `read_rect` until two consecutive reads agree and returns the last one.
+/// With `change_expected`, `before` is stale and does not count as settled.
+/// Returns `None` when the window is gone.
+fn wait_for_settled_rect(
+    before: Option<[i32; 4]>,
+    change_expected: bool,
+    mut read_rect: impl FnMut() -> Option<[i32; 4]>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Option<[i32; 4]> {
+    let start = Instant::now();
+    let mut latest = read_rect()?;
+    while start.elapsed() < timeout {
+        std::thread::sleep(poll_interval);
+        let current = read_rect()?;
+        let is_stale = change_expected && before == Some(current);
+        let is_settled = current == latest && !is_stale;
+        latest = current;
+        if is_settled {
+            break;
+        }
+    }
+    Some(latest)
 }
 
 fn foreground_matches_target(target: usize, fg: usize, fg_root: usize) -> bool {
@@ -1320,6 +1350,59 @@ fn find_window_to_show(
         .ok_or_else(|| anyhow::anyhow!("window {target:?} not found"))
 }
 
+/// Show state that Windows reports for a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowShowState {
+    pub maximized: bool,
+    pub minimized: bool,
+}
+
+impl WindowShowState {
+    fn read(hwnd_raw: usize) -> Self {
+        Self {
+            maximized: is_window_maximized(hwnd_raw),
+            minimized: is_window_minimized(hwnd_raw),
+        }
+    }
+}
+
+/// A window after a maximize or restore request, with the show state it had
+/// before the request and the one it has now.
+#[derive(Debug, Clone)]
+pub struct ShownWindow {
+    pub window: WindowSummary,
+    pub before: WindowShowState,
+    pub after: WindowShowState,
+}
+
+impl ShownWindow {
+    /// Whether the window left the state it had to be restored from. Windows
+    /// ignores the request silently for windows of an elevated process.
+    pub fn is_restored(&self) -> bool {
+        if self.before.minimized {
+            // It may come back maximized, so only the minimized state counts.
+            !self.after.minimized
+        } else {
+            !self.after.maximized && !self.after.minimized
+        }
+    }
+}
+
+/// Focuses `window` after its show request and reads back what it looks like now,
+/// because the activation can move or restore it once more.
+fn activate_shown_window(window: WindowSummary, before: WindowShowState) -> Result<ShownWindow> {
+    let mut window = activate_window(window)?;
+    let shown = show_target(window.id as usize);
+    if let Some(rect) = window_rect(shown) {
+        window.rect = rect;
+    }
+    Ok(ShownWindow {
+        window,
+        before,
+        after: WindowShowState::read(shown),
+    })
+}
+
 /// Maximizes the best match for `target` on the monitor it is on and focuses it.
 ///
 /// Uses `ShowWindow(SW_MAXIMIZE)` because `Win+Up` snaps a window first and then
@@ -1329,9 +1412,10 @@ pub fn maximize_window_preferring_display(
     active_display: u32,
     displays: &[DisplayInfo],
     preferred_hwnd: Option<isize>,
-) -> Result<WindowSummary> {
+) -> Result<ShownWindow> {
     let mut win = find_window_to_show(target, active_display, displays, preferred_hwnd)?;
     let hwnd = win.id as usize;
+    let before = WindowShowState::read(show_target(hwnd));
     win.rect = maximize_window_hwnd(hwnd, SHOW_STATE_TIMEOUT)
         .ok_or_else(|| anyhow::anyhow!("window {:?} (hwnd={}) is gone", win.title, win.id))?;
     // Windows ignores the request silently for windows of an elevated process.
@@ -1341,7 +1425,7 @@ pub fn maximize_window_preferring_display(
         win.title,
         win.id
     );
-    activate_window(win)
+    activate_shown_window(win, before)
 }
 
 /// Restores the best match for `target` from the maximized, snapped or minimized
@@ -1353,11 +1437,13 @@ pub fn restore_window_preferring_display(
     active_display: u32,
     displays: &[DisplayInfo],
     preferred_hwnd: Option<isize>,
-) -> Result<WindowSummary> {
+) -> Result<ShownWindow> {
     let mut win = find_window_to_show(target, active_display, displays, preferred_hwnd)?;
-    win.rect = restore_window_hwnd(win.id as usize, SHOW_STATE_TIMEOUT)
+    let hwnd = win.id as usize;
+    let before = WindowShowState::read(show_target(hwnd));
+    win.rect = restore_window_hwnd(hwnd, SHOW_STATE_TIMEOUT)
         .ok_or_else(|| anyhow::anyhow!("window {:?} (hwnd={}) is gone", win.title, win.id))?;
-    activate_window(win)
+    activate_shown_window(win, before)
 }
 
 /// Computes a clean visible landscape rect inside `work = (left, top, right, bottom)`
@@ -1461,16 +1547,16 @@ fn exe_stem_lower(path_or_name: &str) -> String {
 }
 
 /// Posts `show_command` to the show target of `hwnd_raw`, waits up to `timeout`
-/// until it took effect and returns the resulting window rect.
+/// until it took effect and returns the window rect once it has settled.
 #[cfg(windows)]
 fn show_window_and_measure(
     hwnd_raw: usize,
     show_command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
     timeout: Duration,
 ) -> Option<[i32; 4]> {
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsIconic, IsWindow, IsZoomed, ShowWindowAsync, SW_MAXIMIZE, SW_RESTORE,
+        IsIconic, IsWindow, IsZoomed, ShowWindowAsync, SW_MAXIMIZE, SW_RESTORE,
     };
 
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
@@ -1478,10 +1564,13 @@ fn show_window_and_measure(
         if !IsWindow(hwnd).as_bool() {
             return None;
         }
-        let shown = HWND(show_target(hwnd_raw) as *mut core::ffi::c_void);
+        let shown_raw = show_target(hwnd_raw);
+        let shown = HWND(shown_raw as *mut core::ffi::c_void);
         let was_minimized = IsIconic(shown).as_bool();
+        let was_maximized = IsZoomed(shown).as_bool();
+        let before_rect = window_rect(shown_raw);
         let _ = ShowWindowAsync(shown, show_command);
-        let _ = wait_for_condition(
+        let state_reached = wait_for_condition(
             || {
                 if show_command == SW_MAXIMIZE {
                     IsZoomed(shown).as_bool()
@@ -1497,14 +1586,39 @@ fn show_window_and_measure(
             timeout,
             FOREGROUND_POLL_INTERVAL,
         );
-        invalidate_visible_windows_cache();
-        let mut rc = RECT::default();
-        if GetWindowRect(shown, &mut rc).is_ok() {
-            Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
+        // A snapped window reports neither state, so restoring one may move it or
+        // not. Then two equal reads are enough.
+        let state_changed = if show_command == SW_MAXIMIZE {
+            !was_maximized
         } else {
-            None
-        }
+            was_minimized || was_maximized
+        };
+        let rect = wait_for_settled_rect(
+            before_rect,
+            state_reached && state_changed,
+            || window_rect(shown_raw),
+            RECT_SETTLE_TIMEOUT,
+            RECT_SETTLE_POLL_INTERVAL,
+        );
+        invalidate_visible_windows_cache();
+        rect
     }
+}
+
+/// Current `[x, y, width, height]` of the window.
+#[cfg(windows)]
+fn window_rect(hwnd_raw: usize) -> Option<[i32; 4]> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd_raw as *mut core::ffi::c_void), &mut rc) }.ok()?;
+    Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
+}
+
+#[cfg(not(windows))]
+fn window_rect(_hwnd_raw: usize) -> Option<[i32; 4]> {
+    None
 }
 
 /// Maximizes `hwnd_raw` via `ShowWindowAsync(hwnd, SW_MAXIMIZE)`, waiting up to
@@ -1555,6 +1669,19 @@ pub fn is_window_maximized(hwnd_raw: usize) -> bool {
 
 #[cfg(not(windows))]
 pub fn is_window_maximized(_hwnd_raw: usize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_window_minimized(hwnd_raw: usize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+
+    unsafe { IsIconic(HWND(hwnd_raw as *mut core::ffi::c_void)).as_bool() }
+}
+
+#[cfg(not(windows))]
+fn is_window_minimized(_hwnd_raw: usize) -> bool {
     false
 }
 
@@ -1815,6 +1942,63 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(20), "must wait for foreground settle");
         assert!(elapsed < Duration::from_millis(1000), "wait must remain bounded");
+    }
+
+    /// `window(maximize)` returned the old rect because the maximized flag flips
+    /// before the window has moved.
+    #[test]
+    fn show_request_reports_the_rect_after_the_window_has_moved() {
+        let normal = [100, 100, 800, 600];
+        let halfway = [40, 40, 1400, 800];
+        let maximized = [0, 0, 1920, 1040];
+        let settle = |change_expected: bool, reads: Vec<[i32; 4]>| {
+            let mut reads = reads.into_iter();
+            let mut latest = None;
+            wait_for_settled_rect(
+                Some(normal),
+                change_expected,
+                || {
+                    latest = reads.next().or(latest);
+                    latest
+                },
+                Duration::from_millis(100),
+                Duration::from_millis(1),
+            )
+        };
+
+        let late_move = vec![normal, normal, normal, halfway, maximized, maximized];
+        assert_eq!(settle(true, late_move), Some(maximized));
+        // Windows may also have ignored the request, so the wait has to end.
+        assert_eq!(settle(true, vec![normal]), Some(normal));
+        assert_eq!(settle(false, vec![normal, normal, maximized]), Some(normal));
+    }
+
+    #[test]
+    fn restored_reflects_the_state_the_window_really_left() {
+        let normal = WindowShowState { maximized: false, minimized: false };
+        let maximized = WindowShowState { maximized: true, minimized: false };
+        let minimized = WindowShowState { maximized: false, minimized: true };
+
+        for (before, after, expected) in [
+            (maximized, normal, true),
+            (maximized, maximized, false),
+            (minimized, normal, true),
+            (minimized, maximized, true),
+            (minimized, minimized, false),
+        ] {
+            let shown = ShownWindow {
+                window: WindowSummary {
+                    id: 1,
+                    pid: 1,
+                    exe: "app.exe".into(),
+                    title: "App".into(),
+                    rect: [0, 0, 800, 600],
+                },
+                before,
+                after,
+            };
+            assert_eq!(shown.is_restored(), expected, "{before:?} -> {after:?}");
+        }
     }
 
     #[test]

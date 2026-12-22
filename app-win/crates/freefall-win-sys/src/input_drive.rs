@@ -10,6 +10,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// restoring too early can paste the old clipboard text instead.
 const FAST_PASTE_RESTORE_DELAY_MS: u64 = 75;
 
+/// Text of at least this length is pasted even if every character could be typed.
+const FAST_PASTE_MIN_CHARS: usize = 32;
+
 /// Pause between consecutive `KEYEVENTF_UNICODE` characters in `type` commands
 /// when falling back from fast-paste / hardware VK dispatch.
 /// Must comfortably exceed a 60 Hz frame (16.7 ms) because Windows 11 WinUI3
@@ -141,14 +144,37 @@ impl HeldInputLedger {
 /// Decides whether `TypeText` should use clipboard `Ctrl+V` fast-paste (with
 /// previous clipboard restoration) instead of per-keystroke injection.
 ///
-/// Long strings (>= 32 chars) and non-ASCII strings (e.g. German umlauts / `€`)
-/// use fast-paste because Windows 11 WinUI3 apps (Notepad) corrupt queued
-/// `KEYEVENTF_UNICODE` (`VK_PACKET`) keystrokes, while clipboard paste delivers
-/// arbitrary Unicode atomically in a single `WM_PASTE`.
-fn should_use_fast_paste(text: &str, fast_paste_disabled: bool) -> bool {
+/// Windows 11 WinUI3 apps (Notepad) corrupt queued `KEYEVENTF_UNICODE`
+/// (`VK_PACKET`) keystrokes, while clipboard paste delivers arbitrary Unicode
+/// atomically in a single `WM_PASTE`. Short text stays off the clipboard unless
+/// `can_type` rejects one of its characters.
+fn should_use_fast_paste(
+    text: &str,
+    fast_paste_disabled: bool,
+    can_type: impl Fn(char) -> bool,
+) -> bool {
     !fast_paste_disabled
         && !text.contains('\t')
-        && (text.chars().count() >= 32 || text.chars().any(|c| !c.is_ascii()))
+        && (text.chars().count() >= FAST_PASTE_MIN_CHARS || text.chars().any(|ch| !can_type(ch)))
+}
+
+/// CapsLock inverts the Shift state that `VkKeyScanExW` reports. German layouts
+/// use it as a full shift lock, so `1700` would even arrive as `!/==`.
+fn can_use_hardware_vk_typing(caps_lock_on: bool) -> bool {
+    !caps_lock_on
+}
+
+const CF_TEXT: u32 = 1;
+const CF_OEMTEXT: u32 = 7;
+const CF_UNICODETEXT: u32 = 13;
+const CF_LOCALE: u32 = 16;
+
+/// Whether rewriting the clipboard as plain text keeps everything in `formats`.
+/// Excel cells, HTML, RTF, bitmaps and copied files all carry further formats.
+fn is_plain_text_clipboard(formats: &[u32]) -> bool {
+    formats
+        .iter()
+        .all(|format| matches!(*format, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_LOCALE))
 }
 
 /// Safe non-dead BMP characters that can be dispatched via `VkKeyScanExW`
@@ -378,16 +404,42 @@ pub struct WinDriveActuator;
 impl WinDriveActuator {
     #[cfg(windows)]
     fn dispatch_inputs(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Result<()> {
-        use std::mem::size_of;
-        use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
         if inputs.is_empty() {
             return Ok(());
         }
-        let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+        let sent = Self::send_input(inputs);
         if sent != inputs.len() as u32 {
             return Err(anyhow!("SendInput dispatched {sent}/{} events", inputs.len()));
         }
         Ok(())
+    }
+
+    /// Injects `inputs` and returns how many events Windows accepted.
+    #[cfg(all(windows, not(test)))]
+    fn send_input(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> u32 {
+        use std::mem::size_of;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+        unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
+    }
+
+    /// Unit tests record the events instead of typing on the desktop they run on.
+    #[cfg(all(windows, test))]
+    fn send_input(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> u32 {
+        tests::record_sent_inputs(inputs)
+    }
+
+    /// Dispatches one key chord: all key-downs, then the matching key-ups. If
+    /// SendInput stops partway, the keys are released so a failed chord never
+    /// leaves Shift or Ctrl held down.
+    #[cfg(windows)]
+    fn dispatch_key_chord(
+        chord: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+    ) -> Result<()> {
+        let result = Self::dispatch_inputs(chord);
+        if result.is_err() {
+            let _ = Self::dispatch_inputs(&chord[chord.len() / 2..]);
+        }
+        result
     }
 
     /// Dispatches one atomic click batch. If SendInput stops partway, the
@@ -476,17 +528,24 @@ impl WinDriveActuator {
         }
     }
 
+    #[cfg(windows)]
+    fn is_caps_lock_on() -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+        unsafe { (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0 }
+    }
+
     /// Maps a safe BMP character to hardware virtual-key events (plain or
     /// Shift-only) for `hkl`, avoiding `KEYEVENTF_UNICODE` (`VK_PACKET`).
     #[cfg(windows)]
     fn hardware_vk_events_for_char(
         ch: char,
         hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
+        caps_lock_on: bool,
     ) -> Option<Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             MapVirtualKeyExW, VkKeyScanExW, MAPVK_VK_TO_CHAR,
         };
-        if !is_safe_hardware_vk_char(ch) {
+        if !can_use_hardware_vk_typing(caps_lock_on) || !is_safe_hardware_vk_char(ch) {
             return None;
         }
         let encoded = unsafe { VkKeyScanExW(ch as u16, hkl) };
@@ -548,6 +607,30 @@ impl WinDriveActuator {
                 },
             },
         ]
+    }
+
+    /// Pastes `text` with Ctrl+V and puts the previous clipboard content back.
+    /// Returns `false` when the text still has to be typed.
+    #[cfg(windows)]
+    fn fast_paste(text: &str) -> bool {
+        let Some(previous) = RestorableClipboard::capture() else {
+            return false;
+        };
+        if write_fast_paste_text(text).is_err() {
+            previous.restore();
+            return false;
+        }
+        let paste_result = Self::dispatch_key_chord(&[
+            Self::key_vk_event(0xA2, false, false), // VK_LCONTROL
+            Self::key_vk_event(0x56, false, false), // 'V'
+            Self::key_vk_event(0x56, false, true),
+            Self::key_vk_event(0xA2, false, true),
+        ]);
+        std::thread::sleep(std::time::Duration::from_millis(
+            FAST_PASTE_RESTORE_DELAY_MS,
+        ));
+        previous.restore();
+        paste_result.is_ok()
     }
 
     #[cfg(windows)]
@@ -639,7 +722,12 @@ impl WinDriveActuator {
         Ok(())
     }
 
-    fn release_held_inputs(&mut self) -> Result<()> {
+    /// Releases every key and mouse button this process still holds.
+    ///
+    /// Dropping an actuator does not do this: the runner builds one per command,
+    /// and `hold shift` has to last until `release shift`. The session releases
+    /// leftovers through [`SessionHeldInputGuard`].
+    pub fn release_held_inputs(&mut self) -> Result<()> {
         #[cfg(windows)]
         {
             let (keys, buttons) = with_held_ledger(|ledger| ledger.build_release_plan(&[], &[]));
@@ -659,55 +747,177 @@ impl WinDriveActuator {
     }
 }
 
-impl Drop for WinDriveActuator {
+/// Releases all held keys and mouse buttons when the session ends, whether it
+/// returns, fails or is cancelled.
+pub struct SessionHeldInputGuard;
+
+impl Drop for SessionHeldInputGuard {
     fn drop(&mut self) {
-        let _ = self.release_held_inputs();
+        let _ = WinDriveActuator.release_held_inputs();
     }
 }
 
-/// Returns `true` when the clipboard currently holds non-text data (such as a
-/// copied screenshot bitmap) that `read_clipboard_text` could not restore.
+/// Clipboard opened by this process, closed on drop.
 #[cfg(windows)]
-fn clipboard_has_non_text_data() -> bool {
-    use windows::Win32::System::DataExchange::{CountClipboardFormats, IsClipboardFormatAvailable};
-    const CF_UNICODETEXT_U32: u32 = 13;
-    unsafe { CountClipboardFormats() > 0 && IsClipboardFormatAvailable(CF_UNICODETEXT_U32).is_err() }
+struct OpenedClipboard;
+
+#[cfg(windows)]
+impl OpenedClipboard {
+    /// Another process may hold the clipboard for a moment, for example the app
+    /// that handles our paste, so a busy clipboard is retried briefly.
+    fn open() -> Result<Self> {
+        use windows::Win32::System::DataExchange::OpenClipboard;
+        const ATTEMPTS: u32 = 5;
+        const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+        for attempt in 1..=ATTEMPTS {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return Ok(Self);
+            }
+            if attempt < ATTEMPTS {
+                std::thread::sleep(RETRY_PAUSE);
+            }
+        }
+        Err(anyhow!("OpenClipboard failed"))
+    }
+
+    fn formats(&self) -> Vec<u32> {
+        use windows::Win32::System::DataExchange::EnumClipboardFormats;
+        let mut formats = Vec::new();
+        let mut format = unsafe { EnumClipboardFormats(0) };
+        while format != 0 {
+            formats.push(format);
+            format = unsafe { EnumClipboardFormats(format) };
+        }
+        formats
+    }
+
+    fn text(&self) -> Result<String> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::GetClipboardData;
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+        unsafe {
+            let hmem = HGLOBAL(GetClipboardData(CF_UNICODETEXT)?.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return Ok(String::new());
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(hmem);
+            Ok(text)
+        }
+    }
+
+    fn clear(&self) -> Result<()> {
+        use windows::Win32::System::DataExchange::EmptyClipboard;
+        unsafe { EmptyClipboard() }?;
+        Ok(())
+    }
+
+    fn set_text(&self, text: &str) -> Result<()> {
+        let bytes: Vec<u8> = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        self.set_data(CF_UNICODETEXT, &bytes)
+    }
+
+    fn set_data(&self, format: u32, bytes: &[u8]) -> Result<()> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::DataExchange::SetClipboardData;
+        use windows::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            let dst = GlobalLock(hmem) as *mut u8;
+            if dst.is_null() {
+                anyhow::bail!("GlobalLock returned null");
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            let _ = GlobalUnlock(hmem);
+            SetClipboardData(format, HANDLE(hmem.0))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OpenedClipboard {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::System::DataExchange::CloseClipboard() };
+    }
+}
+
+/// Clipboard content that a fast-paste can put back without any loss.
+#[cfg(windows)]
+enum RestorableClipboard {
+    Empty,
+    PlainText(String),
+}
+
+#[cfg(windows)]
+impl RestorableClipboard {
+    /// Returns `None` when the clipboard holds more than plain text or cannot be
+    /// read. It must not be overwritten then.
+    fn capture() -> Option<Self> {
+        let clipboard = OpenedClipboard::open().ok()?;
+        let formats = clipboard.formats();
+        if formats.is_empty() {
+            return Some(Self::Empty);
+        }
+        if !is_plain_text_clipboard(&formats) {
+            return None;
+        }
+        clipboard.text().ok().map(Self::PlainText)
+    }
+
+    /// Replaces the pasted text. An empty clipboard is emptied again, so typed
+    /// text such as a password never stays behind.
+    fn restore(&self) {
+        let _ = match self {
+            Self::Empty => OpenedClipboard::open().and_then(|clipboard| clipboard.clear()),
+            Self::PlainText(text) => write_clipboard_text(text),
+        };
+    }
+}
+
+/// Puts `text` on the clipboard for one paste and keeps it out of the Windows
+/// clipboard history, cloud sync and clipboard monitors.
+#[cfg(windows)]
+fn write_fast_paste_text(text: &str) -> Result<()> {
+    use windows::core::w;
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+
+    let opt_out_formats = unsafe {
+        [
+            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
+            RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+        ]
+    };
+    if opt_out_formats.contains(&0) {
+        anyhow::bail!("RegisterClipboardFormatW failed");
+    }
+
+    let clipboard = OpenedClipboard::open()?;
+    clipboard.clear()?;
+    for format in opt_out_formats {
+        clipboard.set_data(format, &0u32.to_ne_bytes())?;
+    }
+    clipboard.set_text(text)
 }
 
 pub fn read_clipboard_text() -> Result<String> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::DataExchange::{
-            CloseClipboard, GetClipboardData, OpenClipboard,
-        };
-        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-        const CF_UNICODETEXT_U32: u32 = 13;
-
-        unsafe {
-            if OpenClipboard(None).is_err() {
-                anyhow::bail!("OpenClipboard failed");
-            }
-            let res = (|| -> Result<String> {
-                let handle = GetClipboardData(CF_UNICODETEXT_U32)?;
-                let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
-                let ptr = GlobalLock(hmem) as *const u16;
-                if ptr.is_null() {
-                    return Ok(String::new());
-                }
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                let text = String::from_utf16_lossy(slice);
-                let _ = GlobalUnlock(hmem);
-                Ok(text)
-            })();
-            let _ = CloseClipboard();
-            let _ = HANDLE::default();
-            res
-        }
+        OpenedClipboard::open()?.text()
     }
     #[cfg(not(windows))]
     {
@@ -718,34 +928,9 @@ pub fn read_clipboard_text() -> Result<String> {
 pub fn write_clipboard_text(text: &str) -> Result<()> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-        };
-        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-        const CF_UNICODETEXT_U32: u32 = 13;
-
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let byte_len = wide.len() * 2;
-        unsafe {
-            if OpenClipboard(None).is_err() {
-                anyhow::bail!("OpenClipboard failed");
-            }
-            let res = (|| -> Result<()> {
-                let _ = EmptyClipboard();
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)?;
-                let dst = GlobalLock(hmem) as *mut u16;
-                if dst.is_null() {
-                    anyhow::bail!("GlobalLock returned null");
-                }
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT_U32, HANDLE(hmem.0))?;
-                Ok(())
-            })();
-            let _ = CloseClipboard();
-            res
-        }
+        let clipboard = OpenedClipboard::open()?;
+        clipboard.clear()?;
+        clipboard.set_text(text)
     }
     #[cfg(not(windows))]
     {
@@ -879,39 +1064,18 @@ impl InputActuator for WinDriveActuator {
                 ParsedCommand::TypeText { text } => {
                     let fast_paste_disabled =
                         std::env::var("FREEFALL_FAST_PASTE").as_deref() == Ok("0");
-                    let use_fast_paste = should_use_fast_paste(text, fast_paste_disabled)
-                        && !clipboard_has_non_text_data();
-                    let pasted = if use_fast_paste {
-                        let prev = read_clipboard_text().ok();
-                        if write_clipboard_text(text).is_ok() {
-                            let paste_res = Self::dispatch_inputs(&[
-                                Self::key_vk_event(0xA2, false, false), // VK_LCONTROL
-                                Self::key_vk_event(0x56, false, false), // 'V'
-                                Self::key_vk_event(0x56, false, true),
-                                Self::key_vk_event(0xA2, false, true),
-                            ]);
-                            if paste_res.is_err() {
-                                let _ = Self::dispatch_inputs(&[
-                                    Self::key_vk_event(0x56, false, true),
-                                    Self::key_vk_event(0xA2, false, true),
-                                ]);
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                FAST_PASTE_RESTORE_DELAY_MS,
-                            ));
-                            if let Some(old_clip) = prev {
-                                let _ = write_clipboard_text(&old_clip);
-                            }
-                            paste_res.is_ok()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
+                    let hkl = Self::foreground_keyboard_layout();
+                    let caps_lock_on = Self::is_caps_lock_on();
+                    // CapsLock rules out hardware keys. Flushed Unicode events still
+                    // type ASCII reliably, so only other characters need a paste.
+                    let can_type = |ch: char| {
+                        (caps_lock_on && ch.is_ascii())
+                            || Self::hardware_vk_events_for_char(ch, hkl, caps_lock_on).is_some()
                     };
+                    let pasted = should_use_fast_paste(text, fast_paste_disabled, can_type)
+                        && Self::fast_paste(text);
                     if !pasted {
                         let start_generation = crate::hooks::interrupt_generation();
-                        let hkl = Self::foreground_keyboard_layout();
                         let groups = unicode_codepoint_units(text);
                         let chars: Vec<char> = text.chars().collect();
                         let mut prev_was_unicode = false;
@@ -920,9 +1084,9 @@ impl InputActuator for WinDriveActuator {
                                 return Err(anyhow!("type interrupted by user input"));
                             }
                             let used_unicode = if let Some(vk_seq) =
-                                Self::hardware_vk_events_for_char(ch, hkl)
+                                Self::hardware_vk_events_for_char(ch, hkl, caps_lock_on)
                             {
-                                Self::dispatch_inputs(&vk_seq)?;
+                                Self::dispatch_key_chord(&vk_seq)?;
                                 false
                             } else {
                                 // Flush pending hardware VKs before handing a VK_PACKET to WinUI3 TSF.
@@ -969,14 +1133,7 @@ impl InputActuator for WinDriveActuator {
                     for &(vk, ext) in vks.iter().rev() {
                         seq.push(Self::key_vk_event(vk, ext, true));
                     }
-                    if let Err(err) = Self::dispatch_inputs(&seq) {
-                        let mut release = Vec::with_capacity(vks.len());
-                        for &(vk, ext) in vks.iter().rev() {
-                            release.push(Self::key_vk_event(vk, ext, true));
-                        }
-                        let _ = Self::dispatch_inputs(&release);
-                        return Err(err);
-                    }
+                    Self::dispatch_key_chord(&seq)?;
                 }
                 ParsedCommand::HoldKey { key } => {
                     let (vk, ext) = win_vk_for_key(key)
@@ -1059,6 +1216,49 @@ impl InputActuator for WinDriveActuator {
 mod tests {
     use super::*;
     use freefall_core::commands::parse_command_line;
+    #[cfg(windows)]
+    use std::cell::{Cell, RefCell};
+
+    #[cfg(windows)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SentInput {
+        Key { vk: u16, up: bool },
+        Mouse { flags: u32 },
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        static SENT_INPUTS: RefCell<Vec<SentInput>> = const { RefCell::new(Vec::new()) };
+        /// How many events of the next batch SendInput accepts; `None` means all.
+        static NEXT_ACCEPTED: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Stands in for `SendInput` in unit tests.
+    #[cfg(windows)]
+    pub(super) fn record_sent_inputs(
+        inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+    ) -> u32 {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT_KEYBOARD, KEYEVENTF_KEYUP};
+        let accepted = NEXT_ACCEPTED.take().unwrap_or(inputs.len() as u32);
+        SENT_INPUTS.with_borrow_mut(|sent| {
+            for input in &inputs[..accepted as usize] {
+                sent.push(unsafe {
+                    if input.r#type == INPUT_KEYBOARD {
+                        let key = input.Anonymous.ki;
+                        SentInput::Key {
+                            vk: key.wVk.0,
+                            up: key.dwFlags.contains(KEYEVENTF_KEYUP),
+                        }
+                    } else {
+                        SentInput::Mouse {
+                            flags: input.Anonymous.mi.dwFlags.0,
+                        }
+                    }
+                });
+            }
+        });
+        accepted
+    }
 
     #[test]
     fn maps_common_keys_and_extended_flags() {
@@ -1183,6 +1383,118 @@ mod tests {
         }
     }
 
+    /// The runner builds one actuator per command. Its drop used to release the
+    /// key that `hold` had just pressed, so shift-click arrived as a plain click.
+    #[cfg(windows)]
+    #[test]
+    fn held_input_outlasts_each_command_and_ends_with_the_session() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_RIGHTUP;
+
+        let mapping = DisplayMapping {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width_pt: 100.0,
+            height_pt: 100.0,
+            scale: 1.0,
+            shot_w: 100,
+            shot_h: 100,
+        };
+        let desktop = VirtualDesktopBounds {
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 100,
+        };
+        let run_command = |line: &str| {
+            let mut per_command = WinDriveActuator;
+            per_command
+                .execute_drive(&parse_command_line(line).unwrap(), &mapping, desktop)
+                .unwrap();
+        };
+        let shift = win_vk_for_key("shift").unwrap();
+        let shift_up = SentInput::Key { vk: shift.0, up: true };
+
+        {
+            let _session = SessionHeldInputGuard;
+            run_command("hold shift");
+            run_command("hold mouse right");
+            run_command("click 50 50");
+
+            let sent = SENT_INPUTS.take();
+            assert_eq!(sent.first(), Some(&SentInput::Key { vk: shift.0, up: false }));
+            assert!(!sent.contains(&shift_up), "shift released before the click ended: {sent:?}");
+            with_held_ledger(|ledger| {
+                assert_eq!(ledger.held_keys(), &[shift]);
+                assert_eq!(ledger.held_buttons(), &[MouseButton::Right]);
+            });
+        }
+
+        let right_up = SentInput::Mouse { flags: MOUSEEVENTF_RIGHTUP.0 };
+        assert_eq!(SENT_INPUTS.take(), vec![shift_up, right_up]);
+        assert!(with_held_ledger(|ledger| ledger.is_empty()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partly_sent_shift_chord_does_not_leave_shift_down() {
+        let (shift, letter) = (0xA0, 0x41);
+        NEXT_ACCEPTED.set(Some(2));
+
+        let result = WinDriveActuator::dispatch_key_chord(&[
+            WinDriveActuator::key_vk_event(shift, false, false),
+            WinDriveActuator::key_vk_event(letter, false, false),
+            WinDriveActuator::key_vk_event(letter, false, true),
+            WinDriveActuator::key_vk_event(shift, false, true),
+        ]);
+
+        assert!(result.is_err());
+        assert_eq!(
+            SENT_INPUTS.take(),
+            vec![
+                SentInput::Key { vk: shift, up: false },
+                SentInput::Key { vk: letter, up: false },
+                SentInput::Key { vk: letter, up: true },
+                SentInput::Key { vk: shift, up: true },
+            ]
+        );
+    }
+
+    /// With CapsLock on, `1700` arrived as `!/==` on German layouts.
+    #[test]
+    fn caps_lock_keeps_typed_digits_off_hardware_keys() {
+        assert!(can_use_hardware_vk_typing(false));
+        assert!(!can_use_hardware_vk_typing(true));
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+            let hkl = unsafe { GetKeyboardLayout(0) };
+            let typed_by_hardware_key = |ch: char, caps_lock_on: bool| {
+                WinDriveActuator::hardware_vk_events_for_char(ch, hkl, caps_lock_on).is_some()
+            };
+            assert!("1700".chars().all(|ch| typed_by_hardware_key(ch, false)));
+            assert!(!"1700".chars().any(|ch| typed_by_hardware_key(ch, true)));
+        }
+    }
+
+    /// Fast-paste restores plain text only, so anything richer must survive.
+    #[test]
+    fn only_a_plain_text_or_empty_clipboard_may_be_replaced() {
+        const CF_BITMAP: u32 = 2;
+        const CF_HDROP: u32 = 15;
+        const REGISTERED_HTML_FORMAT: u32 = 0xC0F2;
+        let plain_text = [CF_UNICODETEXT, CF_LOCALE, CF_TEXT, CF_OEMTEXT];
+
+        assert!(is_plain_text_clipboard(&[]));
+        assert!(is_plain_text_clipboard(&plain_text));
+        for richer_format in [CF_BITMAP, CF_HDROP, REGISTERED_HTML_FORMAT] {
+            let mut formats = plain_text.to_vec();
+            formats.push(richer_format);
+            assert!(!is_plain_text_clipboard(&formats), "format {richer_format}");
+        }
+    }
+
     #[test]
     fn release_plan_releases_held_keys_in_lifo_order() {
         let mut ledger = HeldInputLedger::new();
@@ -1289,18 +1601,23 @@ mod tests {
     /// `"abc 12345"` -> `"abc 55555"` when all Unicode code units were sent in
     /// one `SendInput` batch without hardware-VK or frame-paced fallback.
     #[test]
-    fn unicode_typing_uses_fast_paste_for_unicode_and_safe_vks_for_ascii() {
+    fn typing_uses_fast_paste_only_for_long_or_unmapped_text() {
         // Fallback Unicode pacing must outlast a 60 Hz frame (16.7 ms).
         assert!(UNICODE_KEY_PACE_MS * 60 >= 1000);
-        // Non-ASCII strings use atomic clipboard paste unless disabled or containing Tab.
-        assert!(should_use_fast_paste("Hallo ÄÖÜß € 12345", false));
-        assert!(!should_use_fast_paste("Hallo ÄÖÜß € 12345", true));
-        assert!(!should_use_fast_paste("Hallo ÄÖÜß\t12345", false));
+        let on_german_layout = is_safe_hardware_vk_char;
+        let on_us_layout = |ch: char| ch.is_ascii() && is_safe_hardware_vk_char(ch);
+        // Characters without a key use atomic clipboard paste unless disabled or containing Tab.
+        assert!(should_use_fast_paste("Hallo ÄÖÜß € 12345", false, on_german_layout));
+        assert!(!should_use_fast_paste("Hallo ÄÖÜß € 12345", true, on_german_layout));
+        assert!(!should_use_fast_paste("Hallo ÄÖÜß\t€ 12345", false, on_german_layout));
+        // Short umlauts stay off the clipboard only where the layout has keys for them.
+        assert!(!should_use_fast_paste("ÄÖÜß", false, on_german_layout));
+        assert!(should_use_fast_paste("ÄÖÜß", false, on_us_layout));
         // Short pure ASCII stays off the clipboard (uses hardware VKs instead).
-        assert!(!should_use_fast_paste("abc 12345", false));
-        assert!(!should_use_fast_paste("1700", false));
+        assert!(!should_use_fast_paste("abc 12345", false, on_us_layout));
+        assert!(!should_use_fast_paste("1700", false, on_us_layout));
         // Long pure ASCII (>= 32 chars) still uses fast-paste.
-        assert!(should_use_fast_paste(&"a".repeat(32), false));
+        assert!(should_use_fast_paste(&"a".repeat(32), false, on_us_layout));
 
         // Dead keys, control chars, and astral emoji must never go through hardware VK mapping.
         for unsafe_ch in ['^', '`', '~', '\'', '´', '¨', '\t', '\n', '😀', '€'] {
