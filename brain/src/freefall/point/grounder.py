@@ -60,13 +60,18 @@ ZOOM_REFINE_MIN_CONF = 0.55
 # normal hits cluster at 0.44-0.56 due to last-digit pixel entropy.
 DEFAULT_DIRECT_ZOOM_BELOW = 0.48
 DEFAULT_DIRECT_REFUSE_BELOW = 0.25
-DIRECT_LLAMA_STAGE1_FALLBACK_MIN_CONF = 0.44
+# When Stage 2 disagrees, Stage 1 only wins from here on. In the live gate run
+# Stage 1 hit 83% of its targets from 0.65 upwards but 38% at 0.40-0.48.
+DIRECT_LLAMA_STAGE1_FALLBACK_MIN_CONF = 0.65
 STAGE1_FALLBACK_MIN_CONF = 0.78
 STAGE1_NOT_FOUND_OVERRIDE_CONF = 0.78
 # Small targets get a tighter crop than DEFAULT_CROP_FRAC so they fill more of
 # the model input, but never less than this many wire pixels of context.
 SMALL_TARGET_CROP_FRAC = 0.4
 SMALL_TARGET_CROP_MIN_PX = 320
+# Paint's color fields are 21 px apart, so DEFAULT_AGREE_PX would count the
+# neighboring color as the same target.
+SMALL_TARGET_AGREE_PX = 9.0
 # A client without capture.crop support must not hold up the click.
 NATIVE_CROP_TIMEOUT_S = 1.0
 
@@ -82,10 +87,20 @@ _SMALL_VISUAL_TARGET_RE = re.compile(
 
 @dataclass
 class GroundPointResult(PointResult):
-    """PointResult with the clicked frame pixel for local change verification."""
+    """PointResult with the clicked frame pixel for local change verification.
+
+    The stage fields say what each grounding pass answered and how long it took,
+    for Stage 2 including its crop. They are also set on refusals; points and
+    ``shift_px`` are in frame pixels.
+    """
 
     x: int | None = None
     y: int | None = None
+    stage1_ms: float | None = None
+    stage1_point: tuple[int, int] | None = None
+    stage2_ms: float | None = None
+    stage2_point: tuple[int, int] | None = None
+    shift_px: float | None = None
 
 
 @dataclass
@@ -99,9 +114,9 @@ class _GroundCacheEntry:
     stored_at: float
 
 
-def _failure_result(status: str, detail: str) -> PointResult:
+def _failure_result(status: str, detail: str) -> GroundPointResult:
     failure = classify_point_failure(status, detail)
-    result = PointResult(status, detail, lane="ground")
+    result = GroundPointResult(status, detail, lane="ground")
     result.reason_code = failure.reason_code
     result.hint = failure.hint
     result.cache_hit = False
@@ -404,17 +419,19 @@ def classify_direct_pace_decision(
 ) -> str:
     """Classify a direct llama-server grounding into PACE accept/zoom/refuse.
 
-    Low token-probability confidence zooms for a second, crop-local pass when
-    logprobs are available. Small visual controls on a large image always zoom
-    so tiny swatches/icons are re-localized on the 50% crop. Omitted/unknown
-    dimensions are treated as large for direct helper calls.
+    Small visual controls on a large image always zoom so tiny swatches/icons
+    are re-localized on the crop. That holds below ``refuse_below`` too: the full
+    frame shows them too small for a confident answer, so Stage 2 decides. Other
+    targets refuse there, and zoom on a low token-probability confidence when
+    logprobs are available. Omitted/unknown dimensions are treated as large for
+    direct helper calls.
     """
+    large_image = (width <= 0 and height <= 0) or max(width, height) >= 800
+    if large_image and _is_small_visual_target(instruction):
+        return "zoom"
     if confidence < refuse_below:
         return "refuse"
     if has_logprobs and confidence < zoom_below:
-        return "zoom"
-    large_image = (width <= 0 and height <= 0) or max(width, height) >= 800
-    if large_image and _is_small_visual_target(instruction):
         return "zoom"
     return "accept"
 
@@ -919,7 +936,46 @@ class GroundPointer:
         }
         if trace is not None:
             trace.add_since("prep_ms", prep_mark)
+        stages: dict[str, float | tuple[int, int]] = {}
+        result = await self._ground_and_click(
+            text,
+            frame,
+            payload,
+            dispatch=dispatch,
+            native_crop_fn=native_crop_fn,
+            cache_key=cache_key,
+            t0=t0,
+            stages=stages,
+        )
+        for name, value in stages.items():
+            setattr(result, name, value)
+        if trace is not None:
+            # Nested, because the trace adds every top-level "*_ms" key up to
+            # total_ms and ground_ms already counts these requests.
+            trace.note(ground_stages=stages)
+        return result
+
+    async def _ground_and_click(
+        self,
+        text: str,
+        frame,
+        payload: dict,
+        *,
+        dispatch: Callable[[str], Awaitable[bool]],
+        native_crop_fn: NativeCropFn | None,
+        cache_key: tuple | None,
+        t0: float,
+        stages: dict[str, float | tuple[int, int]],
+    ) -> PointResult:
+        """Run Stage 1, zoom into the frame when needed and click the agreed point.
+
+        Fills ``stages`` with the stage fields of :class:`GroundPointResult` as
+        they become known, so that every refusal keeps them as well.
+        """
+        trace = current_trace()
+        stage1_started = time.perf_counter()
         body, failure = await self._post_ground(payload, trace)
+        stages["stage1_ms"] = round((time.perf_counter() - stage1_started) * 1000.0, 1)
         if failure is not None:
             return failure
         assert body is not None
@@ -960,9 +1016,12 @@ class GroundPointer:
         y = _coord(body, "y", frame.height)
         if x is None or y is None:
             return _failure_result("error", "parse_error")
+        stages["stage1_point"] = (x, y)
         if confidence < self.min_confidence:
             return _failure_result("error", "low_confidence")
-        if body.get("pace_decision") == "refuse":
+        # Too weak to click on its own; only a confident Stage 2 can still save it.
+        weak_stage1 = self._direct_llama and confidence < DEFAULT_DIRECT_REFUSE_BELOW
+        if body.get("pace_decision") == "refuse" or (weak_stage1 and not self.cascade_enabled):
             return _failure_result("error", "pace_refused")
 
         cascade_stage: str | None = None
@@ -974,6 +1033,7 @@ class GroundPointer:
             and float(pace_code) == 1.0
         )
         if self.cascade_enabled and is_zoom:
+            stage2_started = time.perf_counter()
             crop_box = _zoom_crop_box(frame.width, frame.height, x, y, text)
             native_crop = await self._fetch_native_crop(
                 native_crop_fn or self.native_crop_fn, crop_box
@@ -993,6 +1053,7 @@ class GroundPointer:
             detail_body, detail_failure = await self._post_ground(
                 detail_payload, trace, width=detail_w, height=detail_h
             )
+            stages["stage2_ms"] = round((time.perf_counter() - stage2_started) * 1000.0, 1)
             if detail_failure is not None:
                 return detail_failure
             assert detail_body is not None
@@ -1006,8 +1067,13 @@ class GroundPointer:
                 if self._direct_llama
                 else STAGE1_FALLBACK_MIN_CONF
             )
+            # A small target is only a few pixels wide on the full frame, so even a
+            # confident Stage 1 is no reason to click where Stage 2 disagrees.
+            small_target = _is_small_visual_target(text)
+            agree_px = SMALL_TARGET_AGREE_PX if small_target else DEFAULT_AGREE_PX
+            stage1_can_win = not small_target and confidence >= fallback_min_conf
             if detail_found is False:
-                if confidence >= STAGE1_NOT_FOUND_OVERRIDE_CONF:
+                if not small_target and confidence >= STAGE1_NOT_FOUND_OVERRIDE_CONF:
                     cascade_stage = f"{zoom_stage}_fallback_stage1"
                 else:
                     return _failure_result("error", "not_found")
@@ -1017,7 +1083,7 @@ class GroundPointer:
                 or detail_x is None
                 or detail_y is None
             ):
-                if confidence >= fallback_min_conf:
+                if stage1_can_win:
                     cascade_stage = f"{zoom_stage}_fallback_stage1"
                 else:
                     return _failure_result("error", "cascade_disagreement")
@@ -1031,7 +1097,11 @@ class GroundPointer:
                 )
                 rx, ry = min(rx, frame.width - 1), min(ry, frame.height - 1)
                 shift_px = math.hypot(rx - x, ry - y)
-                if shift_px <= DEFAULT_AGREE_PX:
+                stages["stage2_point"] = (rx, ry)
+                stages["shift_px"] = round(shift_px, 1)
+                if weak_stage1 and detail_conf < ZOOM_REFINE_MIN_CONF:
+                    return _failure_result("error", "low_confidence")
+                if shift_px <= agree_px:
                     x, y = rx, ry
                     confidence = max(confidence, detail_conf)
                     cascade_stage = zoom_stage
@@ -1042,7 +1112,7 @@ class GroundPointer:
                     x, y = rx, ry
                     confidence = detail_conf
                     cascade_stage = f"{zoom_stage}_refined"
-                elif confidence >= fallback_min_conf:
+                elif stage1_can_win:
                     cascade_stage = f"{zoom_stage}_fallback_stage1"
                 else:
                     return _failure_result("error", "cascade_disagreement")

@@ -392,21 +392,6 @@ def test_point_stage2_not_found_refuses_absent_target_on_normal_stage1() -> None
     assert cache_entries == []
 
 
-def test_point_confident_stage1_falls_back_when_stage2_disagrees() -> None:
-    result, dispatched, requests, image_sizes, cache_entries = _run_direct_point(
-        SWATCH,
-        [
-            _confident_response('{"x": 500, "y": 500}', 0.48),
-            _confident_response('{"x": 875, "y": 500}', 0.92),
-        ],
-    )
-    assert result.status == "done"
-    assert dispatched == ["click 500 400"]
-    assert len(requests) == 2
-    assert image_sizes == [(1000, 800), (400, 320)]
-    assert cache_entries[0].timings["cascade_stage"] == "stage1_zoom_fallback_stage1"
-
-
 def test_point_never_clicks_a_refused_low_confidence_answer() -> None:
     result, dispatched, requests, _, cache_entries = _run_direct_point(
         "Click Save", [_confident_response('{"x": 500, "y": 500}', 0.24)]
