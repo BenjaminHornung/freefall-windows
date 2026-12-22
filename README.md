@@ -2,7 +2,7 @@
 
 A Windows-native, high-speed port of [**Freefall**](https://github.com/walidboulanouar/freefall) paired with a GPU-tuned [**Dexter-1-0.8B**](https://github.com/Steelman-Labs/dexter) pointer server — built around **Zero-API MCP + Local Dexter**.
 
-**Zero-API Design:** Your own local or CLI coding agent (**OpenCode**, **Pi**, **Claude Code**, **Codex**, or any MCP-capable client) *is* the high-level Brain/Planner. **No external OpenAI, DeepSeek, or OpenRouter API keys are needed.** Freefall provides live vision (`freefall_observe`), local rule-based safety (`FREEFALL_DECIDER=local`), 15 hybrid MCP tools (UI Automation/OCR, CDP browser, clipboard, parallel Windows workspaces, top-HUD narration), sub-step pixel pointing via your local GPU (`freefall_point` -> `Dexter-1-0.8B`), and native Windows capture & input via Rust (`freefall-win.exe` / `freefall-client.exe`).
+**Zero-API Design:** Your own local or CLI coding agent (**OpenCode**, **Pi**, **Claude Code**, **Codex**, or any MCP-capable client) *is* the high-level Brain/Planner. **No external OpenAI, DeepSeek, or OpenRouter API keys are needed.** Freefall provides live vision (`freefall_observe`), local rule-based safety (`FREEFALL_DECIDER=local`), 16 hybrid MCP tools (cross-lane `freefall_run` programs, UI Automation/OCR, CDP browser, clipboard, parallel Windows workspaces, top-HUD narration), sub-step pixel pointing via the local Grounder/Dexter pointer lane (`freefall_point`), and native Windows capture & input via Rust (`freefall-win.exe` / `freefall-client.exe`).
 
 ---
 
@@ -11,7 +11,7 @@ A Windows-native, high-speed port of [**Freefall**](https://github.com/walidboul
 ```mermaid
 flowchart LR
     AGENT["Your Agent (OpenCode / Pi / Claude Code / Codex)<br/>Serves as the Brain / Planner"]
-    BRAIN["brain/ Freefall MCP & Session Bridge<br/>freefall mcp (15 tools, decider=local, zero API keys)"]
+    BRAIN["brain/ Freefall MCP & Session Bridge<br/>freefall mcp (16 tools, decider=local, zero API keys)"]
     DEXTER["dexter-server/ Local Dexter-1-0.8B GPU Server<br/>WebSocket /ws (MsgPack pooled, BF16 / FP8 / INT8 / INT4 / NVFP4)"]
     WIN["app-win Native Rust Client<br/>freefall-win.exe / freefall-client.exe (DXGI / PrintWindow + AVX2 JPEG)"]
     WS["Windows Workspaces & Hybrid Lanes<br/>UIA / OCR / DWM PiP / VDD / RDP"]
@@ -36,18 +36,19 @@ flowchart LR
 
 ---
 
-## MCP Tools (15 Tools)
+## MCP Tools (16 Tools)
 
-`freefall mcp` exposes 15 tools over stdio or authenticated `127.0.0.1` Streamable HTTP. All tools run through the local Zero-API MCP + Local Dexter stack; no cloud API keys are required.
+`freefall mcp` exposes 16 tools over stdio or authenticated `127.0.0.1` Streamable HTTP. All tools run through the local Zero-API MCP + Local Dexter stack; no cloud API keys are required.
 
-### Core Session & Action Tools (10)
+### Core Session & Action Tools (11)
 
 | Tool | Behavior |
 |---|---|
-| `freefall_observe` | Return the latest JPEG frame with optional `crop`, `zoom`, Set-of-Mark `annotate_ui`, `include_ui_tree`, `include_ocr`, and `max_edge`. |
-| `freefall_act` | Run validated command lines in order through the safety gate in the current mode; `return_frame=True` auto-observes after `wait_change_ms`; optional `say="..."` shows (and when TTS is configured speaks) a pre-batch top-HUD status line. |
+| `freefall_observe` | Return screen state plus unread `voice_events`/`ledger_seq` and timings; `mode="auto"` (default) is text-first, `mode="diff"` sends only the changed-region crop, `mode="image"` sends the frame; options `crop`, `zoom=1.0`, Set-of-Mark `annotate_ui`, `include_ui_tree`, `include_ocr`, `max_edge`, `detail`, `fresh`, `since`. |
+| `freefall_act` | Run a multi-step command batch (`lines`) through the safety gate in the current mode; `return_frame` accepts `False`/`True`/`"diff"`/`"image"`/`"text"`/`"auto"`; `wait_change_ms=800`, `verify_inline`, `base_epoch`, `expected_window`, `compact=True`, optional `say="..."` for a pre-batch HUD/TTS status line. |
+| `freefall_run` | Run allowlisted cross-lane program steps in one round-trip: each step is `{"op": <lane>, "args": {...}, "label": "...", "on_fail": "stop"}` (`on_fail` also accepts `"skip"` or `"retry"`) across `window`, `ui`, `office`, `act`, `browser`, `point`, `say`, `observe`, `clipboard`; `return_final` is `"text"` (default), `"image"`, or `"none"`; `max_steps=32`. On failure returns `failed_step_index`, `remaining_steps`, and a compact state snapshot. |
 | `freefall_say` | Show a short status line in the Skydive-style top HUD and optionally speak it through the configured TTS backend (`speak=False` for HUD-only). |
-| `freefall_point` | Hand one short mouse instruction (for example `Click the "Apply" button`) to the local Dexter pointer lane; clicks, moves, and scrolls are safety-gated. |
+| `freefall_point` | Hand one short mouse instruction (for example `Click the "Apply" button`) to the pointer lane (`lane` is `"auto"`, `"ground"`, or `"dexter"`, default `"auto"`; `wait_change_ms=800`, `return_frame=False`). In the default `auto` lane, clicks use the local Grounder with 2-stage native-resolution `capture.crop` zoom confirmation (`cascade_stage`, `cascade_probes`); drags/servo route to Dexter. |
 | `freefall_decide` | Ask `predicate`, `choice`, or `score` questions about the screen without acting. |
 | `freefall_stop` | Cancel the current task and pending commands; a fresh frame is required to resume. |
 | `freefall_set_mode` | Select a supported input mode (`dry-run`, `background`, `drive`) while idle; only the app grants drive consent. |
@@ -59,11 +60,13 @@ flowchart LR
 
 | Tool | Operations / behavior |
 |---|---|
-| `freefall_ui` | Zero-GPU X-Ray UI Automation + instant offline Windows OCR. Ops: `tree`, `act`, `find_text`, plus Fast Channels `office` (allowlisted WinCOM Excel/Word subops, formula-injection guarded, never saves), `macro` (EchoPath `list`/`match`/`save`/`replay`/`auto_replay`), and `plan` (local Micro-Planner v4 single-step and `loop` fast-loop with `done_visual`, CANDID, and fail-closed `escalate_cloud`). Actions: `invoke`, `click`, `set_value`, `toggle`, `expand`, `collapse`, `select`, `scroll`, `focus`. |
-| `freefall_window` | Ops: `list`, `launch` (`background=True` launches without stealing focus), `focus`, `set_target`, `set_display`. |
-| `freefall_workspace` | Parallel Windows workspaces without stealing focus. Ops: `status`, `create`, `launch`, `attach`, `pip_open`, `pip_close`, `close`; `mode` is `auto`, `vdd`, `pip`, or `rdp-child`. Default immediate mode is the zero-admin DWM thumbnail PiP viewport; optional IddCx VDD and read-only RDP loopback child-session readiness. See [the workspace spec](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md). |
+| `freefall_ui` | Zero-GPU X-Ray UI Automation + offline Windows OCR. Ops: `tree`, `act`, `find_text`, `office` (allowlisted WinCOM Excel/Word subops, formula-injection guarded, never saves), `macro` (EchoPath `list`/`match`/`save`/`save_program`/`replay`/`replay_program`/`auto_replay`), and `plan` (local Micro-Planner v5 single-step and `loop` fast-loop with `done_visual`, CANDID, and fail-closed `escalate_cloud`). Actions: `invoke`, `click`, `set_value`, `set_text`, `toggle`, `expand`, `collapse`, `select`, `scroll`, `focus`, `increment`, `decrement`. |
+| `freefall_window` | Ops: `list`, `launch` (`background=True` default launches without stealing focus; visible Drive launches normalize, maximize, and pin `target_app`), `focus`, `maximize`, `restore` (native Win32; prefer over `press win+up`), `set_target`, `set_display`. When an app has several windows, focus/maximize/restore prefer the window this session launched last. |
+| `freefall_workspace` | Parallel Windows workspaces without stealing focus. Ops: `status`, `create`, `launch`, `attach`, `pip_open`, `pip_close`, `unpark`, `close`; `mode` is `auto`, `vdd`, `pip`, or `rdp-child`. Default immediate mode is the zero-admin DWM thumbnail PiP viewport; optional IddCx VDD and read-only RDP loopback child-session readiness. See [the workspace spec](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md). |
 | `freefall_clipboard` | Read or write plain text in the Windows clipboard (`read`, `write`) without extra roundtrips. |
 | `freefall_browser` | Zero-dependency CDP DOM/AX lane for Chrome, Edge, and Lightpanda. Ops: `tabs`, `launch`, `navigate`, `snapshot`, `click`, `fill`, `press`, `eval`, `screenshot`; O(1) compact AX `snapshot` -> `@eN` refs -> `click`/`fill`, navigation allowlist `http`/`https`/`about:blank`, loopback-only cleartext CDP, and one automatic retry on transient navigation resets. |
+
+**Cross-lane and native fast paths:** `freefall_run` batches mixed lanes (`window`, `ui`, `office`, `act`, `browser`, `point`, `say`, `observe`, `clipboard`) in one cloud round-trip with per-step `on_fail` and failure diagnostics. `freefall_window(op="maximize"|"restore")` uses native Win32 `ShowWindow` instead of `press win+up` (which opens Windows 11 Snap Assist). `freefall_point` and semantic clicks use the local Grounder's 2-stage native-resolution `capture.crop` zoom cascade (`cascade_stage`, `cascade_probes`); semantic clicks additionally snap Grounder/Dexter hits to UIA and return top-5 UIA candidates on a miss. Grounder v3 training: [`colab/freefall_grounder_v3_native_crop.ipynb`](colab/freefall_grounder_v3_native_crop.ipynb) · [Open in Colab](https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v3_native_crop.ipynb); see [colab/README.md](colab/README.md).
 
 ### Voice, Top-HUD Narration & TTS
 
@@ -85,6 +88,7 @@ Freefall supports real-time two-way voice alongside desktop work: concise automa
 | Standalone / Client IPC | Unix domain socket `~/.freefall/*.sock` | Atomic JSON + 256-bit bearer-authenticated `127.0.0.1` loopback (`control-<port>.json`) |
 | Click-through Companion HUD | SwiftUI transparent NSPanel | Layered `WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE` overlay + separate interactive Confirmation Pill |
 | Zero-GPU UI/OCR & CDP browser lanes | - | `freefall_ui` (`tree`/`act`/`find_text`), `freefall_clipboard`, and zero-dependency `freefall_browser` CDP for Chrome/Edge/Lightpanda |
+| Cross-lane programs & native window state | - | `freefall_run` mixed-lane programs, EchoPath program macros, native `window` maximize/restore without Snap Assist |
 | Parallel workspaces without focus theft | - | `freefall_workspace`: zero-admin DWM thumbnail PiP (default), optional IddCx VDD, optional RDP loopback child session |
 | Dexter GPU Turbo | - | NVFP4/INT8/FP8/INT4 quantization, `--compile` (`torch.compile`), `--idle-unload-s` auto-sleep, and `dexter-server doctor` |
 | Optional local PTT voice | - | Skyfall Dictation Mode: local Cohere Transcribe 2 (Nano/2B) + deterministic fast lane; complex requests go to the Host MCP Main Brain |
@@ -137,7 +141,7 @@ Run detection commands appropriate for this OS (PowerShell on Windows, bash on L
 
 ### 3. Verify Locally Before Wiring MCP
 Run and report pass/fail & numbers:
-1. `brain`: `.venv/Scripts/freefall.exe doctor` (or `.venv/bin/freefall doctor`)
+1. `brain`: `.venv/Scripts/freefall.exe doctor` (or `.venv/bin/freefall doctor`); note the `Recommended profile:` line for the portable local-model stack.
 2. `dexter-server/server`: run `dexter-server doctor`, then `dexter-server bench --synthetic --device auto --dtype <chosen> --quantize <chosen> --runs 10 --warmup 2 --json`
 3. `app-win` (if built): run `freefall-client.exe doctor` and `freefall-client.exe bench-capture --frames 30 --width 1920 --height 1080 --max-edge 1366`; run `freefall workspace status` to confirm the zero-admin DWM PiP workspace backend is available
 
@@ -151,16 +155,18 @@ Keep `FREEFALL_MCP_ALLOW_LIVE=0` (`dry-run`) by default unless the user explicit
 Start Dexter server (in background/separate terminal) on `127.0.0.1:8770`:
 `dexter-server serve --host 127.0.0.1 --port 8770 --device <cuda:0|cpu> --dtype <chosen> --quantize <chosen> [--compile] [--idle-unload-s <sec>]`
 `--compile` enables `torch.compile` on the prefix encoder; optional `--idle-unload-s <sec>` unloads weights after idle time and reloads on demand (useful when sharing a 6 GB or 8 GB GPU with optional local voice).
+For the portable local Grounder/Micro-Planner/Verifier stack instead of Dexter, run `.\scripts\start-local-models.ps1 -Profile auto|cpu-only|igpu|rtx4gb` (use the profile `freefall doctor` recommends; see [Portable Local Model Profiles](#portable-local-model-profiles--tests)).
 
 ### 5. Register MCP Automatically for This Agent
 Detect which MCP client configuration applies to our active agent/environment and write/register the server using **absolute paths** to `<repo>/brain/.venv/Scripts/freefall.exe` (Windows) or `<repo>/brain/.venv/bin/freefall` (Linux/macOS):
+- Or use the built-in installer: `freefall install-mcp --client claude|codex|cursor|project|all --dry-run`, then rerun without `--dry-run` to update only the `freefall` entry (backs up existing files to `.bak`).
 - **Claude Code**: `claude mcp add --scope user freefall -e FREEFALL_DECIDER=local -e FREEFALL_POINTER=dexter -e FREEFALL_DEXTER_URL=ws://127.0.0.1:8770/ws -- <abs_freefall_exe> mcp` (or edit `~/.claude.json` `mcpServers.freefall`).
 - **OpenCode**: add `"freefall": { "type": "local", "command": ["<abs_freefall_exe>", "mcp"], "environment": { "FREEFALL_DECIDER": "local", "FREEFALL_POINTER": "dexter", "FREEFALL_DEXTER_URL": "ws://127.0.0.1:8770/ws" } }` under `"mcp"` in `opencode.json` / `~/.config/opencode/opencode.json`.
 - **Codex CLI**: add `[mcp_servers.freefall]` with `command = "<abs_freefall_exe>"`, `args = ["mcp"]`, and `[mcp_servers.freefall.env]` (`FREEFALL_DECIDER = "local"`, `FREEFALL_POINTER = "dexter"`, `FREEFALL_DEXTER_URL = "ws://127.0.0.1:8770/ws"`) in `~/.codex/config.toml`.
 - **Pi / Other Stdio or HTTP MCP Agents**: configure stdio `["<abs_freefall_exe>", "mcp"]` with the same `FREEFALL_DECIDER` / `FREEFALL_POINTER` / `FREEFALL_DEXTER_URL` env vars, or start `freefall mcp --http 127.0.0.1:8766` with a locally generated 32+ char `FREEFALL_MCP_TOKEN` Bearer header (never commit the token).
 
 ### 6. Smoke Test & Final Report
-- Verify the Dexter WebSocket `/ws` responds (e.g., `freefall doctor` / probe) and verify the MCP server exposes all 15 tools (`freefall_observe`, `freefall_act`, `freefall_say`, `freefall_point`, `freefall_decide`, `freefall_stop`, `freefall_set_mode`, `freefall_run_task`, `freefall_task_status`, `freefall_tasks`, `freefall_ui`, `freefall_window`, `freefall_workspace`, `freefall_clipboard`, `freefall_browser`).
+- Verify the Dexter WebSocket `/ws` responds (e.g., `freefall doctor` / probe) and verify the MCP server exposes all 16 tools (`freefall_observe`, `freefall_act`, `freefall_run`, `freefall_say`, `freefall_point`, `freefall_decide`, `freefall_stop`, `freefall_set_mode`, `freefall_run_task`, `freefall_task_status`, `freefall_tasks`, `freefall_ui`, `freefall_window`, `freefall_workspace`, `freefall_clipboard`, `freefall_browser`).
 - If the Windows client is running, verify `freefall workspace status` and `freefall workspace pip-open` work without Administrator rights; optional VDD installation is manual via `scripts/setup-vdd.ps1 -HelpInstall` and is never automatic.
 - Summarize: GPU profile selected, exact command lines to start `dexter-server`, `freefall-win.exe`, and `freefall mcp`, where MCP config was written, and safety boundaries (`dry-run` default, per-app `background` vs explicit `drive` consent, RAII keep-awake, non-activating workspaces).
 ````
@@ -175,6 +181,8 @@ Detect which MCP client configuration applies to our active agent/environment an
 ```
 
 ### 2. Start Your Local Dexter-1-0.8B Server
+
+For the portable local Grounder/Micro-Planner/verifier stack, run `freefall doctor` for the recommended profile and start it with `.\scripts\start-local-models.ps1 -Profile auto|cpu-only|igpu|rtx4gb` (see [Portable Local Model Profiles & Tests](#portable-local-model-profiles--tests)).
 
 | GPU | VRAM | Recommended Command | Notes |
 |---|---|---|---|
@@ -242,9 +250,9 @@ $env:FREEFALL_DEXTER_URL = "ws://127.0.0.1:8770/ws"
 #### One-command MCP install
 
 ```powershell
-freefall install-mcp --client claude|codex|cursor|project --dry-run
+freefall install-mcp --client claude|codex|cursor|project|all --dry-run
 ```
-Run without `--dry-run` to update only the `freefall` entry (`--client all` for all four; `--target-path` for a custom file), backing up existing configs to `.bak` and preserving other servers/settings; optional flags: `--approval-mode`, `--microplanner-url`, `--ground-url`, `--tts`, `--lang`.
+`--client` defaults to `all`; run without `--dry-run` to update only the `freefall` entry in Claude Code, Codex CLI, Cursor, and project `.mcp.json` configs (`--target-path` requires a single client), backing up existing configs to `.bak` and preserving other servers/settings. It writes `FREEFALL_DECIDER=local` and `FREEFALL_POINTER=auto` plus any optional flags: `--approval-mode auto|per-task|per-action`, `--microplanner-url`, `--ground-url`, `--tts`, `--lang`.
 
 - **Pi / Any Generic Stdio or Streamable-HTTP MCP Agent**:
   - Stdio: run `<repo>\brain\.venv\Scripts\freefall.exe mcp` with `FREEFALL_DECIDER=local`, `FREEFALL_POINTER=dexter`, `FREEFALL_DEXTER_URL=ws://127.0.0.1:8770/ws`.
@@ -279,7 +287,7 @@ From the repository root after `scripts/setup-windows.ps1`:
 - **Default - DWM PiP viewport:** `DwmRegisterThumbnail` / `DwmUpdateThumbnailProperties` renders a live floating preview (60 fps target) using `SW_SHOWNOACTIVATE` / `SetWindowPos(SWP_NOACTIVATE)` and background UIA/`PrintWindow` binding. Works immediately without Administrator rights or kernel drivers.
 - **Optional - IddCx VDD:** recommended `1366x768` virtual monitor (MikeTheTech VDD or Parsec VDD) for full DXGI/WGC capture without a physical monitor. `scripts/setup-vdd.ps1` only reports readiness and prints manual installation guidance; actual driver installation is a separate explicit elevated step by the user. Target the virtual display through `freefall_workspace` (`mode="vdd"`).
 - **Optional - RDP loopback PiP:** Windows Pro/Enterprise only; `mstscax.dll` + `EnableChildSessions` local loopback child session for full independent mouse/keyboard/focus isolation. Readiness inspection is read-only; enabling RDP/child sessions requires explicit administrator opt-in and never happens silently.
-- **MCP & CLI surface:** `freefall_workspace` ops `status`, `create`, `launch`, `attach`, `pip_open`, `pip_close`, `close` with `mode` `auto|vdd|pip|rdp-child`; `freefall workspace` provides `status`, `pip-open`, `pip-close`, and `vdd` CLI helpers. Full comparison matrix: [docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md).
+- **MCP & CLI surface:** `freefall_workspace` ops `status`, `create`, `launch`, `attach`, `pip_open`, `pip_close`, `unpark`, `close` with `mode` `auto|vdd|pip|rdp-child`; `freefall workspace` provides `status`, `pip-open`, `pip-close`, `unpark`, and `vdd` CLI helpers. Full comparison matrix: [docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md).
 
 ---
 
@@ -337,14 +345,29 @@ Fresh local measurements (`PyTorch 2.10.0+cu128`, `nvJPEG CUDA` enabled, without
 
 ## Architecture Specifications
 
-- [Split-GPU Architecture](docs/architecture-split-gpu.md) - MCP Agent -> Brain (`:8765`) -> RTX `CUDA0` Holo v2 grounder (`:8771`) + Intel Arc `Vulkan1` d1-2B verifier (`:8782`) and Micro-Planner v4 (`:8082`) -> Rust native host; Fast Channels decision matrix, safety invariants, and developer commands.
+- [Split-GPU Architecture](docs/architecture-split-gpu.md) - MCP Agent -> Brain (`:8765`) -> RTX `CUDA0` Holo v2 grounder (`:8771`) + Intel Arc `Vulkan1` d1-2B verifier (`:8782`) and Micro-Planner v5 (`:8082`) -> Rust native host; Fast Channels decision matrix, safety invariants, and developer commands.
 - [Parallel Workspace, Live PiP & VDD](docs/SPEC_PARALLEL_WORKSPACE_PIP_VDD.md) - Option A IddCx VDD, Option B RDP loopback child-session PiP, Option C zero-admin DWM thumbnail PiP (default immediate mode), comparison matrix, `freefall_workspace` / `freefall workspace` surface, and security non-goals.
 - [Skyfall Dictation Mode (PTT + Cohere Transcribe 2)](docs/SPEC_VOICE_SKYFALL_COHERE.md) - optional local Push-to-Talk dual-path voice: Cohere Transcribe 2 (2B) / Nano (450M), deterministic fast-lane single-step commands, complex requests to the Host MCP Main Brain, and single-host VRAM/RAM budgets.
 - [Voice, Top-HUD Narration & TTS](docs/voice-and-tts.md) - real-time two-way voice while Freefall runs: `freefall_say` / `freefall_act(say=...)` HUD + TTS messages, automatic concise action narration, pluggable local TTS (Pocket TTS v2, Supertonic 3, KittenTTS 2, Kokoro-82M, local HTTP/CLI, Piper, SAPI), German-aware live STT steering, and anti-echo protection.
 
-### Local Models & Unified Tests
+### Portable Local Model Profiles & Tests
 
-- Start/stop/status the split-GPU stack with `.\scripts\start-local-models.ps1` (`-Action start|stop|status`, optional `-DexterWsPort`, `-DexterPort`, `-VerifierPort`, `-MicroPlannerPort`; defaults `8770`, `8771`, `8782`, `8082`).
+On Windows, `freefall doctor` prints the GPU recommendation as `Recommended profile: <profile> (<reason>)` using the same rules as `scripts/start-local-models.ps1 -Profile`:
+
+| Profile | Resident local models |
+|---|---|
+| `auto` (default) | Picks `rtx4gb` for an NVIDIA GPU with at least 3.5 GB VRAM, `igpu` for Intel/AMD, otherwise `cpu-only` |
+| `cpu-only` | No resident models; UIA, OCR, EchoPath, and the fuzzy matcher need no GPU. Optional on-demand CPU grounder: `-GrounderDevice cpu -GrounderQuant Q4_K_M` |
+| `igpu` | Grounder `Q4_K_M` on the Intel/AMD GPU through Vulkan (nothing else) |
+| `rtx4gb` | Grounder `Q8_0` + Micro-Planner `Q4_K_M` (if installed) on the NVIDIA GPU; d1-2B verifier only when a separate Intel Arc GPU is present |
+
+```powershell
+.\scripts\start-local-models.ps1 -Action start|stop|status -Profile auto|cpu-only|igpu|rtx4gb
+```
+
+Explicit `-GrounderQuant`, `-GrounderDevice`, `-MicroPlannerQuant`, `-MicroPlannerDevice`, and `-MicroPlannerOnly` override the profile; ports default to `8770`/`8771`/`8782`/`8082` (`-DexterWsPort`, `-DexterPort`, `-VerifierPort`, `-MicroPlannerPort`).
+
+- Training and evaluation: [colab/README.md](colab/README.md) — Grounder v3 [`colab/freefall_grounder_v3_native_crop.ipynb`](colab/freefall_grounder_v3_native_crop.ipynb), Micro-Planner v5 [`colab/freefall_microplanner_v5_sft_dpo.ipynb`](colab/freefall_microplanner_v5_sft_dpo.ipynb), plus `scripts/harvest_gui_traces.py` and `scripts/eval_grounder_gguf.py`.
 - Run Brain + Dexter + Rust suites with a PASS/FAIL summary via `.\scripts\test-all.ps1` (`-Suite All|Brain|Dexter|Rust`).
 
 ---
