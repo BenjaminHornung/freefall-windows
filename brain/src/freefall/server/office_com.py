@@ -7,7 +7,8 @@ double without requiring pywin32 or Microsoft Office.
 Safety invariants:
 - Strict operation allowlist (``ALLOWLIST_OPS``); unknown ops return a
   structured error dict.
-- Never auto-saves or overwrites files on disk.
+- Never saves the open workbook or document. ``word_export_pdf`` is the only
+  operation that writes a file: a local ``.pdf``, replaced only on request.
 - Never executes arbitrary VBA or macros.
 - Bounded cell reads/writes (``MAX_CELLS = 5000``).
 """
@@ -18,6 +19,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -36,10 +38,15 @@ ALLOWLIST_OPS: frozenset[str] = frozenset(
         "word_inspect",
         "word_read_paragraphs",
         "word_insert_text",
+        "word_append_paragraph",
+        "word_format_paragraph",
+        "word_insert_table",
+        "word_find_replace",
+        "word_export_pdf",
     }
 )
 
-# Operations that change the open Office document/workbook state (never save).
+# Operations that change the open document/workbook (never save it) or write a file.
 MUTATING_OFFICE_OPS: frozenset[str] = frozenset(
     {
         "excel_write_range",
@@ -49,6 +56,11 @@ MUTATING_OFFICE_OPS: frozenset[str] = frozenset(
         "excel_add_formula",
         "excel_apply_theme",
         "word_insert_text",
+        "word_append_paragraph",
+        "word_format_paragraph",
+        "word_insert_table",
+        "word_find_replace",
+        "word_export_pdf",
     }
 )
 
@@ -61,6 +73,14 @@ DEFAULT_WORD_PARAGRAPHS = 50
 MAX_WORD_PARAGRAPH_CHARS = 32000
 MAX_WORD_INSERT_CHARS = 16000
 DEFAULT_WORD_PREVIEW_CHARS = 2000
+MAX_WORD_TABLE_ROWS = 200
+MAX_WORD_TABLE_COLUMNS = 20
+MAX_WORD_TABLE_CHARS = 64000
+MAX_WORD_FIND_CHARS = 255  # Word rejects longer find and replace strings.
+MAX_WORD_REPLACEMENTS = 1000
+MAX_WORD_NAME_CHARS = 128
+MIN_WORD_FONT_SIZE = 6.0
+MAX_WORD_FONT_SIZE = 144.0
 
 _EXCEL_PROG_ID = "Excel.Application"
 _WORD_PROG_ID = "Word.Application"
@@ -135,6 +155,49 @@ _SHEET_PREFIX_RE = re.compile(r"^(?:'([^']+)'|([A-Za-z0-9_.\- ]+))!(.+)$")
 _STYLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
 _COLUMN_LETTER_RE = re.compile(r"^[A-Za-z]{1,3}$")
 _COLUMN_INDEX_RE = re.compile(r"^[1-9][0-9]{0,4}$")
+
+# Word object model constants (Wd* enumerations).
+_WD_STYLE_NORMAL = -1
+_WD_STYLE_TYPE_TABLE = 3
+_WD_LIST_NO_NUMBERING = 0
+_WD_UNDERLINE_NONE = 0
+_WD_UNDERLINE_SINGLE = 1
+_WD_WITH_IN_TABLE = 12
+_WD_SEPARATE_BY_TABS = 1
+_WD_WORD9_TABLE_BEHAVIOR = 1  # Visible borders.
+_WD_AUTO_FIT_WINDOW = 2
+_WD_FIND_STOP = 0
+_WD_COLLAPSE_END = 0
+_WD_REPLACE_NONE = 0
+_WD_REPLACE_ONE = 1
+_WD_REPLACE_ALL = 2
+_WD_EXPORT_FORMAT_PDF = 17
+_WORD_ALIGNMENTS: dict[str, int] = {"left": 0, "center": 1, "right": 2, "justify": 3}
+
+# English and German names (umlauts as ae/oe/ue) of built-in styles -> WdBuiltinStyle.
+# Word documents only the localized name as valid, the constant works in any language.
+_WORD_BUILTIN_STYLES: dict[str, int] = {
+    "normal": _WD_STYLE_NORMAL,
+    "standard": _WD_STYLE_NORMAL,
+    "title": -63,
+    "titel": -63,
+    "subtitle": -75,
+    "untertitel": -75,
+    "list bullet": -49,
+    "aufzaehlungszeichen": -49,
+    "list number": -50,
+    "listennummer": -50,
+    **{f"heading {level}": -1 - level for level in range(1, 10)},
+    **{f"ueberschrift {level}": -1 - level for level in range(1, 10)},
+}
+_UMLAUT_SPELLINGS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue"})
+
+# Control characters except tab and line breaks; Word reads some as cell or field marks.
+_WORD_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Text that already brings its own list marker: "2. ", "2) ", "1.2 ", "a) ", "- ".
+_WORD_LIST_MARKER_RE = re.compile(
+    r"^\s*(?:\(?\d{1,3}(?:\.\d{1,3})*[.)]|\d{1,3}(?:\.\d{1,3})+|\(?[a-z]\)|[-*•–])(?:\s|$)"
+)
 
 
 def _col_to_index(col: str) -> int:
@@ -272,11 +335,11 @@ def _bounded_float(
     return number
 
 
-def _excel_app_from_window() -> Any | None:
-    """Attach to a running Excel instance via AccessibleObjectFromWindow (EXCEL7).
+def _office_app_from_window(main_class: str, document_class: str) -> Any | None:
+    """Attach to a running Office app via AccessibleObjectFromWindow.
 
-    Windows Excel may not register in the Running Object Table (ROT) until it
-    loses focus once. Querying OBJID_NATIVEOM on an existing EXCEL7 child window
+    An Office app may not register in the Running Object Table (ROT) until it
+    loses focus once. Querying OBJID_NATIVEOM on an existing document window
     reaches the live Application object immediately without spawning a new process.
     """
     try:
@@ -294,17 +357,17 @@ def _excel_app_from_window() -> Any | None:
 
     enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-    def _collect_excel7(hwnd: int, _lparam: int) -> bool:
+    def _collect_document(hwnd: int, _lparam: int) -> bool:
         buf = ctypes.create_unicode_buffer(64)
-        if user32.GetClassNameW(hwnd, buf, 64) and buf.value == "EXCEL7":
+        if user32.GetClassNameW(hwnd, buf, 64) and buf.value == document_class:
             found_hwnds.append(int(hwnd))
             return False
         return True
 
     def _collect_main(hwnd: int, _lparam: int) -> bool:
         buf = ctypes.create_unicode_buffer(64)
-        if user32.GetClassNameW(hwnd, buf, 64) and buf.value == "XLMAIN":
-            user32.EnumChildWindows(hwnd, enum_proc_t(_collect_excel7), 0)
+        if user32.GetClassNameW(hwnd, buf, 64) and buf.value == main_class:
+            user32.EnumChildWindows(hwnd, enum_proc_t(_collect_document), 0)
             if found_hwnds:
                 return False
         return True
@@ -333,6 +396,15 @@ def _excel_app_from_window() -> Any | None:
         return None
 
 
+def _excel_app_from_window() -> Any | None:
+    return _office_app_from_window("XLMAIN", "EXCEL7")
+
+
+def _word_app_from_window() -> Any | None:
+    # Outlook hosts ``_WwG`` editors too, so the main window class must match.
+    return _office_app_from_window("OpusApp", "_WwG")
+
+
 class _OfficeNotRunningError(RuntimeError):
     """Raised when no running Office COM instance is available."""
 
@@ -355,10 +427,13 @@ def _default_com_factory(prog_id: str) -> Any:
     try:
         return win32com.client.GetActiveObject(prog_id)
     except Exception as exc:
+        app = None
         if prog_id == _EXCEL_PROG_ID:
             app = _excel_app_from_window()
-            if app is not None:
-                return app
+        elif prog_id == _WORD_PROG_ID:
+            app = _word_app_from_window()
+        if app is not None:
+            return app
         raise _OfficeNotRunningError(
             f"{prog_id} is not running or not registered in ROT: {exc}"
         ) from exc
@@ -611,6 +686,265 @@ def _resolve_theme_path(theme_path_or_name: Any) -> tuple[Path | None, dict[str,
     return path, None
 
 
+def _required_bool(name: str, value: Any) -> bool:
+    """Return a bool; reject strings such as ``"false"``, which are truthy."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false (got {value!r})")
+    return value
+
+
+def _optional_bool(name: str, value: Any) -> bool | None:
+    return None if value is None else _required_bool(name, value)
+
+
+def _optional_word_name(name: str, value: Any) -> str | None:
+    """Return a stripped style or font name, or None when it is not given."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    text = value.strip()
+    if len(text) > MAX_WORD_NAME_CHARS or not text.isprintable():
+        raise ValueError(
+            f"{name} must be printable and at most {MAX_WORD_NAME_CHARS} characters"
+        )
+    return text
+
+
+@dataclass(frozen=True)
+class _WordFormat:
+    """Validated paragraph formatting; None leaves a property unchanged."""
+
+    style: str | None
+    bold: bool | None
+    italic: bool | None
+    underline: bool | None
+    font_name: str | None
+    font_size: float | None
+    alignment: str | None
+
+    @classmethod
+    def parse(
+        cls,
+        *,
+        style: Any,
+        bold: Any,
+        italic: Any,
+        underline: Any,
+        font_name: Any,
+        font_size: Any,
+        alignment: Any,
+    ) -> _WordFormat:
+        """Validate raw arguments, or raise ``ValueError``."""
+        size: float | None = None
+        if font_size is not None:
+            size = _bounded_float(font_size, MIN_WORD_FONT_SIZE, MAX_WORD_FONT_SIZE)
+            if size is None:
+                raise ValueError(
+                    f"font_size must be a finite number between {MIN_WORD_FONT_SIZE} "
+                    f"and {MAX_WORD_FONT_SIZE} (got {font_size!r})"
+                )
+        align: str | None = None
+        if alignment is not None:
+            align = str(alignment).strip().lower()
+            if align not in _WORD_ALIGNMENTS:
+                raise ValueError(
+                    f"alignment must be one of {sorted(_WORD_ALIGNMENTS)} (got {alignment!r})"
+                )
+        return cls(
+            style=_optional_word_name("style", style),
+            bold=_optional_bool("bold", bold),
+            italic=_optional_bool("italic", italic),
+            underline=_optional_bool("underline", underline),
+            font_name=_optional_word_name("font_name", font_name),
+            font_size=size,
+            alignment=align,
+        )
+
+    def requested(self) -> dict[str, Any]:
+        """Return only the properties the caller asked for."""
+        return {name: value for name, value in asdict(self).items() if value is not None}
+
+    def apply_direct(self, paragraph: Any, text_range: Any) -> None:
+        """Set everything but the style, which must be applied first."""
+        font = text_range.Font
+        if self.bold is not None:
+            font.Bold = self.bold
+        if self.italic is not None:
+            font.Italic = self.italic
+        if self.underline is not None:
+            font.Underline = _WD_UNDERLINE_SINGLE if self.underline else _WD_UNDERLINE_NONE
+        if self.font_name is not None:
+            font.Name = self.font_name
+        if self.font_size is not None:
+            font.Size = self.font_size
+        if self.alignment is not None:
+            paragraph.Alignment = _WORD_ALIGNMENTS[self.alignment]
+
+
+def _clean_word_text(text: str) -> str:
+    """Drop control characters and unify line breaks to ``\\n``."""
+    return _WORD_CONTROL_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _parse_word_paragraphs(text: Any, paragraphs: Any) -> list[str]:
+    """Return one entry per paragraph; a line break starts a new paragraph."""
+    if (text is None) == (paragraphs is None):
+        raise ValueError("pass either text or paragraphs")
+    entries = [text] if paragraphs is None else paragraphs
+    if not isinstance(entries, (list, tuple)) or not all(isinstance(e, str) for e in entries):
+        raise ValueError("text must be a string and paragraphs a list of strings")
+    lines: list[str] = []
+    for entry in entries:
+        lines.extend(_clean_word_text(entry).removesuffix("\n").split("\n"))
+    if not any(line.strip() for line in lines):
+        raise ValueError("there is no text to append")
+    if len(lines) > MAX_WORD_PARAGRAPHS:
+        raise ValueError(f"{len(lines)} paragraphs exceed max {MAX_WORD_PARAGRAPHS}")
+    return lines
+
+
+def _word_cell_text(value: Any) -> str:
+    """Return cell text without the tabs and line breaks that separate cells and rows."""
+    if isinstance(value, (list, tuple, dict, set)):
+        raise ValueError("table cells must be single values")
+    if value is None:
+        return ""
+    text = _clean_word_text(str(_json_scalar(value))).strip("\n")
+    # A vertical tab is Word's line break inside a paragraph.
+    return text.replace("\t", " ").replace("\n", "\v")
+
+
+def _parse_word_table(rows: Any) -> list[list[str]]:
+    """Return a bounded rectangular grid of clean cell texts, or raise ``ValueError``."""
+    if not isinstance(rows, (list, tuple)) or not rows:
+        raise ValueError("rows must be a non-empty 2D list")
+    if not all(isinstance(row, (list, tuple)) for row in rows):
+        raise ValueError("each row must be a list")
+    columns = max(len(row) for row in rows)
+    if columns == 0:
+        raise ValueError("rows must contain at least one column")
+    if len(rows) > MAX_WORD_TABLE_ROWS or columns > MAX_WORD_TABLE_COLUMNS:
+        raise ValueError(
+            f"table of {len(rows)} x {columns} exceeds max "
+            f"{MAX_WORD_TABLE_ROWS} rows x {MAX_WORD_TABLE_COLUMNS} columns"
+        )
+    grid = [
+        [_word_cell_text(cell) for cell in row] + [""] * (columns - len(row)) for row in rows
+    ]
+    total_chars = sum(len(cell) for row in grid for cell in row)
+    if total_chars > MAX_WORD_TABLE_CHARS:
+        raise ValueError(f"table text of {total_chars} chars exceeds max {MAX_WORD_TABLE_CHARS}")
+    return grid
+
+
+def _word_search_literal(name: str, text: Any) -> str:
+    """Escape text for Word's Find so that it matches or inserts exactly that text.
+
+    Unescaped, ``^c`` in a replacement pastes the clipboard and ``^?`` matches any
+    character.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"{name} must be a string")
+    if _WORD_CONTROL_RE.search(text):
+        raise ValueError(f"{name} contains control characters")
+    escaped = _clean_word_text(text).replace("^", "^^").replace("\n", "^p").replace("\t", "^t")
+    if len(escaped) > MAX_WORD_FIND_CHARS:
+        raise ValueError(f"{name} exceeds Word's limit of {MAX_WORD_FIND_CHARS} characters")
+    return escaped
+
+
+def _resolve_pdf_path(path: Any, overwrite: bool) -> Path:
+    """Return a writable local ``.pdf`` path, or raise ``ValueError``.
+
+    Every check on the text runs before the file system is touched, because even
+    probing a UNC path sends the user's credentials to that server.
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("path must be a non-empty string")
+    if not path.isprintable():
+        raise ValueError("path contains control or invisible characters")
+    windows_path = PureWindowsPath(path.strip())
+    if not re.fullmatch(r"[A-Za-z]:", windows_path.drive) or not windows_path.root:
+        raise ValueError(
+            f"path must be absolute on a local drive, not relative, a URL or UNC: {path!r}"
+        )
+    folders_and_name = windows_path.parts[1:]
+    if ".." in folders_and_name:
+        raise ValueError("path traversal is not allowed")
+    if any(re.search(r'[<>:"|?*]', part) for part in folders_and_name):
+        raise ValueError(f"path contains characters Windows does not allow: {path!r}")
+    if windows_path.suffix.casefold() != ".pdf":
+        raise ValueError(f"path must have a .pdf extension: {path!r}")
+
+    pdf_path = Path(windows_path)
+    # Mapped drives and links resolve to the UNC path behind them.
+    if str(pdf_path.resolve()).startswith("\\\\"):
+        raise ValueError(f"path must not lead to a network location: {path!r}")
+    if not pdf_path.parent.is_dir():
+        raise ValueError(f"folder does not exist: {pdf_path.parent}")
+    if pdf_path.exists() and not overwrite:
+        raise ValueError(f"file already exists, pass overwrite=True to replace it: {pdf_path}")
+    return pdf_path
+
+
+def _resolve_word_style(
+    doc: Any,
+    style: str,
+    op: str,
+    *,
+    for_table: bool = False,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return the localized style name, checked before the document is changed."""
+    try:
+        style_obj = doc.Styles(style)
+    except Exception as exc:
+        builtin_id = _WORD_BUILTIN_STYLES.get(style.casefold().translate(_UMLAUT_SPELLINGS))
+        if builtin_id is None:
+            return None, _error(
+                "style_not_found",
+                f"Word style {style!r} not found, use its name in this Word language: {exc}",
+                op=op,
+            )
+        style_obj = doc.Styles(builtin_id)
+    if (style_obj.Type == _WD_STYLE_TYPE_TABLE) != for_table:
+        expected = "table" if for_table else "paragraph"
+        return None, _error("invalid_style", f"{style!r} is not a {expected} style", op=op)
+    return str(style_obj.NameLocal), None
+
+
+def _is_last_word_paragraph_empty(doc: Any) -> bool:
+    return str(doc.Paragraphs.Last.Range.Text) in ("", "\r")
+
+
+def _start_word_paragraph(doc: Any, style: str | int, *, reuse_empty: bool) -> None:
+    """Make the last paragraph an empty one that has only ``style`` as formatting.
+
+    Word copies style, fonts and list numbering of the previous paragraph into a new
+    one. An inherited number would collide with text such as "2. Paint".
+    """
+    if not (reuse_empty and _is_last_word_paragraph_empty(doc)):
+        doc.Content.InsertParagraphAfter()
+    paragraph = doc.Paragraphs.Last
+    paragraph.Range.ListFormat.RemoveNumbers()
+    paragraph.Style = style
+    # Also lifts the "no number" that RemoveNumbers sets, so a numbered style counts on.
+    paragraph.Reset()
+    paragraph.Range.Font.Reset()
+
+
+def _remove_duplicate_numbering(paragraph: Any) -> bool:
+    """Drop a style's automatic number when the text brings its own ("2. 2. Paint")."""
+    text_range = paragraph.Range
+    list_format = text_range.ListFormat
+    if list_format.ListType == _WD_LIST_NO_NUMBERING:
+        return False
+    if not _WORD_LIST_MARKER_RE.match(str(text_range.Text)):
+        return False
+    list_format.RemoveNumbers()
+    return True
+
+
 class OfficeComAdapter:
     """Scoped, allowlisted Windows COM adapter for Excel and Word."""
 
@@ -630,6 +964,18 @@ class OfficeComAdapter:
         if app is None:
             return None, _error("com_unavailable", f"no COM instance for {prog_id}", op=op)
         return app, None
+
+    def _get_word_document(self, op: str) -> tuple[Any | None, dict[str, Any] | None]:
+        app, err = self._get_app(_WORD_PROG_ID, op)
+        if err is not None:
+            return None, err
+        # Word raises instead of returning None for ActiveDocument without a document.
+        documents = getattr(app, "Documents", None)
+        has_no_documents = documents is not None and documents.Count == 0
+        doc = None if has_no_documents else getattr(app, "ActiveDocument", None)
+        if doc is None:
+            return None, _error("no_active_document", "No active Word document", op=op)
+        return doc, None
 
     def execute(self, op: str, **kwargs: Any) -> dict[str, Any]:
         """Dispatch an allowlisted Office COM operation."""
@@ -1432,5 +1778,312 @@ class OfficeComAdapter:
             "title": str(getattr(doc, "Name", "")),
             "at": position,
             "chars_inserted": len(text),
+            "saved": False,
+        }
+
+    def word_append_paragraph(
+        self,
+        text: str | None = None,
+        paragraphs: list[str] | None = None,
+        insert_newline: bool = True,
+        style: str | None = None,
+        bold: bool | None = None,
+        italic: bool | None = None,
+        underline: bool | None = None,
+        font_name: str | None = None,
+        font_size: float | None = None,
+        alignment: str | None = None,
+    ) -> dict[str, Any]:
+        """Append formatted paragraphs at the end of the active Word document.
+
+        New paragraphs start from the Normal style, not from the formatting or list
+        numbering of the text before them. ``insert_newline=False`` continues the last
+        paragraph instead; ``style`` and ``alignment`` then apply to all of it.
+        """
+        op = "word_append_paragraph"
+        try:
+            lines = _parse_word_paragraphs(text, paragraphs)
+            starts_new = _required_bool("insert_newline", insert_newline)
+            word_format = _WordFormat.parse(
+                style=style,
+                bold=bold,
+                italic=italic,
+                underline=underline,
+                font_name=font_name,
+                font_size=font_size,
+                alignment=alignment,
+            )
+        except ValueError as exc:
+            return _error("invalid_args", str(exc), op=op)
+        total_chars = sum(len(line) for line in lines)
+        if total_chars > MAX_WORD_INSERT_CHARS:
+            return _error(
+                "text_too_long",
+                f"Appended text length {total_chars} exceeds max {MAX_WORD_INSERT_CHARS}",
+                op=op,
+            )
+
+        doc, err = self._get_word_document(op)
+        if err is not None:
+            return err
+        style_name: str | None = None
+        if word_format.style is not None:
+            style_name, err = _resolve_word_style(doc, word_format.style, op)
+            if err is not None:
+                return err
+
+        continues_last = not starts_new and not _is_last_word_paragraph_empty(doc)
+        numbering_removed = False
+        for index, line in enumerate(lines):
+            if index == 0 and continues_last:
+                start = doc.Content.End - 1  # Before the final paragraph mark.
+                doc.Content.InsertAfter(line)
+                text_range = doc.Range(start, doc.Content.End - 1)
+                if style_name is not None:
+                    doc.Paragraphs.Last.Style = style_name
+            else:
+                _start_word_paragraph(
+                    doc,
+                    _WD_STYLE_NORMAL if style_name is None else style_name,
+                    reuse_empty=index == 0,
+                )
+                doc.Paragraphs.Last.Range.InsertBefore(line)
+                text_range = doc.Paragraphs.Last.Range
+            paragraph = doc.Paragraphs.Last
+            if style_name is not None and _remove_duplicate_numbering(paragraph):
+                numbering_removed = True
+            word_format.apply_direct(paragraph, text_range)
+
+        return {
+            "ok": True,
+            "op": op,
+            "title": str(getattr(doc, "Name", "")),
+            "paragraphs_added": len(lines) - (1 if continues_last else 0),
+            "chars_inserted": total_chars,
+            "formatting": word_format.requested(),
+            "numbering_removed": numbering_removed,
+            "saved": False,
+        }
+
+    def word_format_paragraph(
+        self,
+        paragraph_index: int,
+        style: str | None = None,
+        bold: bool | None = None,
+        italic: bool | None = None,
+        underline: bool | None = None,
+        font_name: str | None = None,
+        font_size: float | None = None,
+        alignment: str | None = None,
+    ) -> dict[str, Any]:
+        """Format one paragraph by 1-based index; ``-1`` is the last paragraph."""
+        op = "word_format_paragraph"
+        if isinstance(paragraph_index, bool) or not isinstance(paragraph_index, int):
+            return _error("invalid_args", "paragraph_index must be an integer", op=op)
+        try:
+            word_format = _WordFormat.parse(
+                style=style,
+                bold=bold,
+                italic=italic,
+                underline=underline,
+                font_name=font_name,
+                font_size=font_size,
+                alignment=alignment,
+            )
+        except ValueError as exc:
+            return _error("invalid_args", str(exc), op=op)
+        if not word_format.requested():
+            return _error("invalid_args", "pass at least one formatting argument", op=op)
+
+        doc, err = self._get_word_document(op)
+        if err is not None:
+            return err
+        count = int(doc.Paragraphs.Count)
+        position = paragraph_index if paragraph_index >= 0 else count + 1 + paragraph_index
+        if not 1 <= position <= count:
+            return _error(
+                "paragraph_out_of_range",
+                f"paragraph_index {paragraph_index} is outside the {count} paragraphs "
+                "(1-based, negative counts from the end)",
+                op=op,
+                paragraph_count=count,
+            )
+        style_name: str | None = None
+        if word_format.style is not None:
+            style_name, err = _resolve_word_style(doc, word_format.style, op)
+            if err is not None:
+                return err
+
+        paragraph = doc.Paragraphs(position)
+        numbering_removed = False
+        if style_name is not None:
+            paragraph.Style = style_name
+            numbering_removed = _remove_duplicate_numbering(paragraph)
+        word_format.apply_direct(paragraph, paragraph.Range)
+
+        return {
+            "ok": True,
+            "op": op,
+            "title": str(getattr(doc, "Name", "")),
+            "paragraph_index": position,
+            "paragraph_count": count,
+            "formatting": word_format.requested(),
+            "numbering_removed": numbering_removed,
+            "saved": False,
+        }
+
+    def word_insert_table(
+        self,
+        rows: Sequence[Sequence[Any]],
+        header_row: bool = False,
+        style: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a bordered table at the end of the active Word document.
+
+        ``header_row=True`` makes the first row bold and repeats it on every page.
+        """
+        op = "word_insert_table"
+        try:
+            grid = _parse_word_table(rows)
+            has_header = _required_bool("header_row", header_row)
+            requested_style = _optional_word_name("style", style)
+        except ValueError as exc:
+            return _error("invalid_args", str(exc), op=op)
+
+        doc, err = self._get_word_document(op)
+        if err is not None:
+            return err
+        style_name: str | None = None
+        if requested_style is not None:
+            style_name, err = _resolve_word_style(doc, requested_style, op, for_table=True)
+            if err is not None:
+                return err
+
+        # Word merges two tables that have no paragraph between them.
+        count = int(doc.Paragraphs.Count)
+        follows_table = count > 1 and bool(
+            doc.Paragraphs(count - 1).Range.Information(_WD_WITH_IN_TABLE)
+        )
+        _start_word_paragraph(doc, _WD_STYLE_NORMAL, reuse_empty=not follows_table)
+
+        # Converting text needs one COM call instead of one per cell.
+        start = doc.Paragraphs.Last.Range.Start
+        doc.Paragraphs.Last.Range.InsertBefore("\r".join("\t".join(row) for row in grid))
+        doc.Content.InsertParagraphAfter()  # Keeps a paragraph after the table.
+        table = doc.Range(start, doc.Content.End - 1).ConvertToTable(
+            Separator=_WD_SEPARATE_BY_TABS,
+            NumRows=len(grid),
+            NumColumns=len(grid[0]),
+            AutoFitBehavior=_WD_AUTO_FIT_WINDOW,
+            DefaultTableBehavior=_WD_WORD9_TABLE_BEHAVIOR,
+        )
+        if style_name is not None:
+            table.Style = style_name
+            table.ApplyStyleHeadingRows = has_header
+        if has_header:
+            first_row = table.Rows(1)
+            first_row.HeadingFormat = True
+            first_row.Range.Font.Bold = True
+
+        return {
+            "ok": True,
+            "op": op,
+            "title": str(getattr(doc, "Name", "")),
+            "rows_written": len(grid),
+            "cols_written": len(grid[0]),
+            "header_row": has_header,
+            "style": style_name,
+            "saved": False,
+        }
+
+    def word_find_replace(
+        self,
+        find: str,
+        replace: str,
+        match_case: bool = False,
+        replace_all: bool = True,
+    ) -> dict[str, Any]:
+        """Replace literal text in the main text (not headers, footers or text boxes)."""
+        op = "word_find_replace"
+        try:
+            find_text = _word_search_literal("find", find)
+            if not find_text:
+                raise ValueError("find must not be empty")
+            replace_text = _word_search_literal("replace", replace)
+            every_match = _required_bool("replace_all", replace_all)
+            # Word keeps unset options from the previous search, so set all of them.
+            search_options = {
+                "FindText": find_text,
+                "MatchCase": _required_bool("match_case", match_case),
+                "MatchWholeWord": False,
+                "MatchWildcards": False,
+                "MatchSoundsLike": False,
+                "MatchAllWordForms": False,
+                "Forward": True,
+                "Wrap": _WD_FIND_STOP,
+                "Format": False,
+            }
+        except ValueError as exc:
+            return _error("invalid_args", str(exc), op=op)
+
+        doc, err = self._get_word_document(op)
+        if err is not None:
+            return err
+
+        # Word reports no replacement count, so count the matches before changing any.
+        count_limit = MAX_WORD_REPLACEMENTS + 1 if every_match else 1
+        matches = 0
+        search_range = doc.Content
+        while matches < count_limit and search_range.Find.Execute(
+            **search_options, Replace=_WD_REPLACE_NONE
+        ):
+            matches += 1
+            search_range.Collapse(_WD_COLLAPSE_END)
+        if matches > MAX_WORD_REPLACEMENTS:
+            return _error(
+                "too_many_matches",
+                f"More than {MAX_WORD_REPLACEMENTS} matches for {find!r}; nothing was replaced",
+                op=op,
+            )
+        if matches:
+            doc.Content.Find.Execute(
+                **search_options,
+                ReplaceWith=replace_text,
+                Replace=_WD_REPLACE_ALL if every_match else _WD_REPLACE_ONE,
+            )
+
+        return {
+            "ok": True,
+            "op": op,
+            "title": str(getattr(doc, "Name", "")),
+            "found": matches > 0,
+            "replacements": matches,
+            "saved": False,
+        }
+
+    def word_export_pdf(self, path: str, overwrite: bool = False) -> dict[str, Any]:
+        """Export the active Word document to a local ``.pdf`` without opening it."""
+        op = "word_export_pdf"
+        try:
+            pdf_path = _resolve_pdf_path(path, _required_bool("overwrite", overwrite))
+        except ValueError as exc:
+            return _error("invalid_path", str(exc), op=op)
+
+        doc, err = self._get_word_document(op)
+        if err is not None:
+            return err
+        replaced_existing = pdf_path.exists()
+        doc.ExportAsFixedFormat(
+            OutputFileName=str(pdf_path),
+            ExportFormat=_WD_EXPORT_FORMAT_PDF,
+            OpenAfterExport=False,
+        )
+
+        return {
+            "ok": True,
+            "op": op,
+            "title": str(getattr(doc, "Name", "")),
+            "path": str(pdf_path),
+            "replaced_existing": replaced_existing,
             "saved": False,
         }

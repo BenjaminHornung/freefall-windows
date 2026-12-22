@@ -120,6 +120,11 @@ def test_office_com_allowlist_refuses_unknown_and_unsafe_ops():
             "word_inspect",
             "word_read_paragraphs",
             "word_insert_text",
+            "word_append_paragraph",
+            "word_format_paragraph",
+            "word_insert_table",
+            "word_find_replace",
+            "word_export_pdf",
         }
     )
     for bad_op in ("excel_save_as", "run_vba", "execute_macro", "unknown_op"):
