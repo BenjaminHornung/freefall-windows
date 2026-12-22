@@ -73,7 +73,7 @@ FREEFALL_ENVS = {
 
 # Security-sensitive keys a project-local ./freefall.toml must never control:
 # a cloned repository could otherwise redirect API keys/base URLs, reroute the
-# pointer server or weaken safety checks.
+# pointer server or the model vendors, or weaken privacy and safety checks.
 CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
     {
         "keys",
@@ -97,6 +97,14 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "microplanner_url",
         "confirmations",
         "approval_mode",
+        # Screen privacy: which screen regions and apps may ever be captured.
+        "pointer_guard_box",
+        "exclude_bundle_ids",
+        # Vendors that receive screenshots, prompts and microphone audio.
+        "provider",
+        "live_provider",
+        "grounder",
+        "stt",
         # Replayable macros and the task store live below these directories.
         "runs_dir",
         "data_dir",

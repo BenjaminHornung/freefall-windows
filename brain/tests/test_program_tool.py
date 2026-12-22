@@ -784,7 +784,7 @@ class _RepaintOnWaitRing(FrameRing):
 
 
 class _PaintingSession(FakeSession):
-    """Office and window steps also stream one frame that still shows the old screen."""
+    """Every step but `act` and `say` also streams one frame that still shows the old screen."""
 
     def __init__(self):
         super().__init__()
@@ -794,7 +794,7 @@ class _PaintingSession(FakeSession):
     async def call(self, op: str, **kwargs):
         if op == "observe":
             return {"seq": self.ring.newest().seq}
-        if op in ("ui", "window"):
+        if op not in ("act", "say"):
             self.ring.capture()
         return await super().call(op, **kwargs)
 
@@ -809,6 +809,12 @@ _WRITE = {"op": "office", "args": {"subop": "excel_write_range", "start_cell": "
         ([{"op": "window", "args": {"op": "maximize", "target": "Excel"}}], True),
         ([_WRITE, {"op": "say", "args": {"text": "done"}}], True),
         ([_WRITE, {"op": "act", "args": {"lines": ["press ctrl+home"]}}], True),
+        ([_WRITE, {"op": "point", "args": {"instruction": "Click the orange swatch"}}], True),
+        ([{"op": "ui", "args": {"op": "act", "id": "e3"}}], True),
+        ([{"op": "ui", "args": {"op": "macro", "params": {"op": "auto_replay", "goal": "Sort"}}}], True),
+        ([{"op": "browser", "args": {"op": "click", "ref": "@e1"}}], True),
+        ([{"op": "browser", "args": {"op": "snapshot"}}], False),
+        ([{"op": "ui", "args": {"op": "macro", "params": {"op": "list"}}}], False),
         ([{"op": "office", "args": {"subop": "excel_read_range", "cell_range": "A1"}}], False),
         ([{"op": "window", "args": {"op": "list"}}], False),
         ([_WRITE, {"op": "act", "args": {"lines": ["press ctrl+home"], "return_frame": "image"}}], False),
@@ -818,14 +824,20 @@ _WRITE = {"op": "office", "args": {"subop": "excel_write_range", "start_cell": "
         "window",
         "office-then-say",
         "office-then-blind-act",
+        "office-then-point",
+        "ui-act",
+        "macro-replay",
+        "browser-click",
+        "browser-snapshot",
+        "macro-list",
         "office-read",
         "window-list",
         "office-then-framed-act",
     ],
 )
-def test_final_image_shows_the_screen_after_an_office_or_window_change(steps, waits):
+def test_final_image_shows_the_screen_after_the_last_change(steps, waits):
     sess = _PaintingSession()
     res = asyncio.run(run_program(sess, steps, return_final="image"))
     assert res["ok"] is True
-    last_old_frame = 1 + sum(step["op"] in ("office", "window") for step in steps)
+    last_old_frame = 1 + sum(step["op"] not in ("act", "say") for step in steps)
     assert res["final_state"]["seq"] == last_old_frame + waits

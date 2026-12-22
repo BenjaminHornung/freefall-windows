@@ -33,6 +33,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..safety import Verdict
 from ..tasks import TaskStore
 from ..trace import (
     ActionTrace,
@@ -79,6 +80,9 @@ _HARD_STOP_STEER = re.compile(
 VOICE_MEDIA_KIND = 3
 CHUNK_BYTES = 9600  # 200 ms @ 24 kHz mono PCM16
 HUD_TEXT_MAX = 240
+# An app fills the clipboard only after `press ctrl+c` returned; wait before reading
+# the clipboard's change counter, so the copy itself does not look like a foreign one.
+CLIPBOARD_COPY_SETTLE_S = 0.3
 DEFAULT_MICROPLANNER_MAX_ELEMENTS = 60
 _SHELL_WINDOW_TITLES = frozenset({"taskbar", "program manager"})
 _FREEFALL_OVERLAY_TITLE_PREFIXES = (
@@ -88,6 +92,19 @@ _FREEFALL_OVERLAY_TITLE_PREFIXES = (
 )
 _MIN_SUBSTANTIAL_WINDOW_WIDTH = 160
 _MIN_SUBSTANTIAL_WINDOW_HEIGHT = 120
+
+
+def _clipboard_sequence_number() -> int | None:
+    """Return Windows' clipboard change counter, None where it is not available."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        # 0 means that this process may not access the clipboard.
+        return int(ctypes.windll.user32.GetClipboardSequenceNumber()) or None
+    except (AttributeError, OSError):
+        return None
 
 
 def encode_voice_pcm24k_frame(pcm_chunk: bytes, *, ts: float, seq: int) -> bytes:
@@ -1009,6 +1026,19 @@ def _text_summary(ui_summary: list[dict], windows: list[dict], ocr_lines: list[d
     return "\n".join(parts)
 
 
+class SessionGate(WireGate):
+    """Wire gate that also asks when the clipboard changed after the risk assessment."""
+
+    def ordered_verdict(self, cmd, v):
+        v = super().ordered_verdict(cmd, v)
+        if v.action == "allow" and not self.clipboard_known_safe:
+            # The whole batch was assessed up front, when the clipboard was still trusted.
+            rule = self.rule_check(cmd)
+            if rule is not None:
+                return rule
+        return v
+
+
 class Session:
     def __init__(self, cfg, ws=None, *, ledger=None, lease=None, stt_factory=None):
         self.ws = ws
@@ -1038,7 +1068,9 @@ class Session:
         self.stopped = set()
         self.state = {}
         self.held = set()
-        self._clipboard_known_safe = False
+        self._clipboard_trusted = False
+        self._clipboard_sequence: int | None = None
+        self._clipboard_settle_timer: asyncio.TimerHandle | None = None
         self.status = "Listening"
         self.fresh_after = None
         self._voice_fresh_after = None
@@ -1157,6 +1189,53 @@ class Session:
 
     def record_voice_utterance(self, text: str, *, ok: bool = True) -> dict:
         return self.record_activity("voice", "utterance", text[:500], ok=ok)
+
+    @property
+    def _clipboard_known_safe(self) -> bool:
+        """True while the clipboard still holds what this session put or copied there."""
+        if not self._clipboard_trusted or self._clipboard_sequence is None:
+            return self._clipboard_trusted
+        current = _clipboard_sequence_number()
+        return current is None or current == self._clipboard_sequence
+
+    @_clipboard_known_safe.setter
+    def _clipboard_known_safe(self, trusted: bool) -> None:
+        """Trust or distrust the clipboard; the gate writes the trust back after each command.
+
+        Writing back an unchanged trust keeps the recorded counter, so it cannot hide
+        that someone else changed the clipboard in the meantime.
+        """
+        if not trusted:
+            self._cancel_clipboard_settle()
+            self._clipboard_trusted = False
+            self._clipboard_sequence = None
+            return
+        if self._clipboard_trusted:
+            return
+        self._clipboard_trusted = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._record_clipboard_sequence()
+            return
+        # The copying app may still be filling the clipboard.
+        self._clipboard_settle_timer = loop.call_later(
+            CLIPBOARD_COPY_SETTLE_S, self._record_clipboard_sequence
+        )
+
+    def _trust_written_clipboard(self) -> None:
+        """Trust content this session finished writing itself."""
+        self._clipboard_trusted = True
+        self._record_clipboard_sequence()
+
+    def _record_clipboard_sequence(self) -> None:
+        self._cancel_clipboard_settle()
+        self._clipboard_sequence = _clipboard_sequence_number()
+
+    def _cancel_clipboard_settle(self) -> None:
+        if self._clipboard_settle_timer is not None:
+            self._clipboard_settle_timer.cancel()
+            self._clipboard_settle_timer = None
 
     def _echopath_store(self):
         if self._echopath is None:
@@ -2296,7 +2375,7 @@ class Session:
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(self, decision),
+            gate=SessionGate(self, decision),
             printer=lambda _: None,
             pointer=self.pointer(),
             telemetry=self.telemetry,
@@ -3205,8 +3284,10 @@ class Session:
                     # ShowWindow, not Win+Up: the hotkey opens Windows 11 Snap Assist.
                     sw_maximize = 3
                     hwnd = ctypes.c_void_p(match["id"])
+                    was_minimized = bool(user32.IsIconic(hwnd))
                     user32.ShowWindow(hwnd, sw_maximize if op == "maximize" else SW_RESTORE)
                     maximized = bool(user32.IsZoomed(hwnd))
+                    minimized = bool(user32.IsIconic(hwnd))
                     if op == "maximize" and not maximized:
                         raise RuntimeError(
                             f"window {match['title']!r} (hwnd={match['id']}) did not maximize"
@@ -3216,7 +3297,9 @@ class Session:
                     match["rect"] = [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top]
                     show_state = {"hwnd": match["id"], "maximized": maximized}
                     if op == "restore":
-                        show_state["restored"] = True
+                        show_state["restored"] = (
+                            (not minimized) if was_minimized else (not maximized)
+                        )
                 if not force_foreground_window(match["id"]):
                     raise RuntimeError(
                         f"failed to bring window {match['title']!r} (hwnd={match['id']}) to foreground"
@@ -4941,7 +5024,10 @@ class Session:
                 else:
                     res = await self._local_clipboard_op(sub, text=args.get("text"))
                 if sub == "write":
-                    self._clipboard_known_safe = bool(isinstance(res, dict) and res.get("ok"))
+                    if isinstance(res, dict) and res.get("ok"):
+                        self._trust_written_clipboard()
+                    else:
+                        self._clipboard_known_safe = False
                 return res
             case "browser":
                 cdp = self._get_cdp(args.get("cdp_url"))
@@ -5025,9 +5111,13 @@ class Session:
                     # A picture cannot carry shell text, so a following press ctrl+v
                     # needs no approval. Copied cells are unchecked workbook text.
                     copied = isinstance(res, dict) and res.get("ok") is True
-                    self._clipboard_known_safe = copied and res.get("copied_as") == "bitmap"
+                    trusted = copied and res.get("copied_as") == "bitmap"
+                    if trusted:
+                        self._trust_written_clipboard()
+                    else:
+                        self._clipboard_known_safe = False
                     if copied:
-                        res = {**res, "clipboard_trusted": self._clipboard_known_safe}
+                        res = {**res, "clipboard_trusted": trusted}
                 return res
             case "macro":
                 from .echopath import WorkflowMacro, bind_params, replay_macro

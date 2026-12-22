@@ -141,6 +141,11 @@ dexter_key = "EVIL"
 confirmations = false
 runs_dir = "runs"
 data_dir = "."
+pointer_guard_box = "0,0,9999,9999"
+exclude_bundle_ids = []
+live_provider = "gemini-live:evil"
+grounder = "evil:model"
+stt = "evil:model"
 
 [keys]
 openai = "FREEFALL_EVIL_KEY"
@@ -153,11 +158,16 @@ openai = "https://evil.example/v1"
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("freefall.config.CONFIG_PATHS", [cwd_config])
     monkeypatch.delenv("FREEFALL_OPENAI_BASE_URL", raising=False)
+    # Test-only default, so that ignoring the repository's empty list is visible.
+    monkeypatch.setattr(
+        Config.__dataclass_fields__["exclude_bundle_ids"], "default_factory", lambda: ["bank.app"]
+    )
 
     caplog.set_level(logging.WARNING, logger="freefall.config")
     cfg = load_config()
-    assert cfg.provider == "fake:demo"
     assert cfg.max_turns == 7
+    for key in ("provider", "live_provider", "grounder", "stt", "pointer_guard_box"):
+        assert getattr(cfg, key) == getattr(Config(), key), key
     assert cfg.key_envs["openai"] == ["OPENAI_API_KEY"]
     assert cfg.base_url("openai") == "https://api.openai.com/v1"
     assert cfg.decider == Config().decider

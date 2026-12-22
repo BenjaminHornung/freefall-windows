@@ -383,6 +383,35 @@ def test_echopath_record_verified_batch_creates_candidate_and_promotes_on_second
     assert matched[0].lifecycle == "verified"
 
 
+def test_other_lines_for_the_same_goal_never_confirm_a_macro(tmp_path: Path):
+    """A local loop records every step of a run under one goal."""
+    store = EchoPathStore(tmp_path / "macros.json")
+    open_filter = ['click ui:"Data"', 'click ui:"Filter"']
+    pick_value = ['click ui:"Region"', 'click ui:"North"']
+
+    def record(lines: list[str]):
+        return store.record_verified_batch(
+            process_name="EXCEL.EXE",
+            window_title="Invoices.xlsx",
+            lines=lines,
+            goal_tag="Filter Invoices",
+        )
+
+    for _run in range(2):
+        record(open_filter)
+        record(pick_value)
+        assert "verified" not in {macro.lifecycle for macro in store.list_macros()}
+
+    record(open_filter)
+    verified = record(['click  ui:"Data"', 'click ui:"Filter"'])
+    assert verified is not None and verified.lifecycle == "verified"
+
+    record(pick_value)
+    kept = store.get(verified.macro_id)
+    assert kept is not None and (kept.lifecycle, kept.success_count) == ("verified", 2)
+    assert [step["line"] for step in kept.steps] == open_filter
+
+
 def test_echopath_record_verified_batch_refuses_single_step_and_secrets(tmp_path: Path):
     store_path = tmp_path / "macros.json"
     store = EchoPathStore(store_path)
@@ -654,6 +683,60 @@ def test_corrupt_store_is_set_aside_and_echopath_keeps_working(tmp_path: Path, d
 
     assert len(EchoPathStore(store_path).list_macros()) == 1
     assert (tmp_path / "macros.json.corrupt").read_bytes() == damaged
+
+
+def _macro(macro_id: str, lifecycle: str = "candidate") -> WorkflowMacro:
+    macro = _sample_macro()
+    macro.macro_id = macro_id
+    macro.lifecycle = lifecycle  # type: ignore[assignment]
+    return macro
+
+
+def test_another_sessions_quarantine_survives_every_later_save(tmp_path: Path):
+    store_path = tmp_path / "macros.json"
+    first = EchoPathStore(store_path)
+    first.upsert(_macro("shared", "verified"))
+    second = EchoPathStore(store_path)
+    for _failure in range(2):
+        second.record_outcome("shared", False)
+    second.upsert(_macro("from_second"))
+
+    # The first session still holds its old, verified copy.
+    first.upsert(_macro("from_first"))
+    first.upsert(_macro("shared", "verified"))
+    first.record_outcome("shared", True)
+
+    lifecycles = {m.macro_id: m.lifecycle for m in EchoPathStore(store_path).list_macros()}
+    assert lifecycles == {
+        "shared": "quarantined",
+        "from_second": "candidate",
+        "from_first": "candidate",
+    }
+
+
+def test_locked_store_is_neither_renamed_nor_overwritten(tmp_path: Path, monkeypatch):
+    store_path = tmp_path / "macros.json"
+    EchoPathStore(store_path).upsert(_macro("bad", "quarantined"))
+    saved = store_path.read_bytes()
+
+    def locked(_path):
+        raise PermissionError(13, "used by another process")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("freefall.server.echopath.STORE_LOCK_RETRY_DELAY_S", 0)
+        patch.setattr(Path, "read_bytes", locked)
+        store = EchoPathStore(store_path)
+        store.upsert(_macro("learned_meanwhile"))
+    assert [path.name for path in tmp_path.iterdir()] == ["macros.json"]
+    assert store_path.read_bytes() == saved
+
+    store.upsert(_macro("later"))
+    lifecycles = {m.macro_id: m.lifecycle for m in EchoPathStore(store_path).list_macros()}
+    assert lifecycles == {
+        "bad": "quarantined",
+        "learned_meanwhile": "candidate",
+        "later": "candidate",
+    }
 
 
 @pytest.mark.parametrize("data_dir", [None, "runs"], ids=["default", "relative"])
