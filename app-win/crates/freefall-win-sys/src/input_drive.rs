@@ -288,6 +288,49 @@ fn confirm_release_on_success(
     }
 }
 
+/// Single-key punctuation characters whose Win32 virtual key varies across
+/// keyboard layouts (e.g. `/` is `VK_OEM_2` on US-QWERTY, but `Shift+7` on
+/// German QWERTZ where `VK_OEM_2` produces `#`).
+fn single_layout_press_char(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    matches!(
+        ch,
+        '/' | '=' | '-' | ';' | '\'' | '[' | ']' | '\\' | ',' | '.' | '`' | '+' | '*'
+    )
+    .then_some(ch)
+}
+
+/// Converts a `VkKeyScanExW` return value for a single layout-dependent
+/// punctuation press into `(vk, ext)` chord keys (modifiers first, then key).
+///
+/// Returns `None` when the key is unmapped, a dead key, CapsLock is active
+/// (which inverts Shift on German layouts), or requires an unsupported
+/// modifier combination; callers then fall back to `KEYEVENTF_UNICODE`.
+fn plan_layout_press_vks(
+    vk_scan_encoded: i16,
+    is_dead_key: bool,
+    caps_lock_on: bool,
+) -> Option<Vec<(u16, bool)>> {
+    if vk_scan_encoded == -1 || is_dead_key || caps_lock_on {
+        return None;
+    }
+    let vk = (vk_scan_encoded & 0xFF) as u16;
+    let shift_state = ((vk_scan_encoded >> 8) & 0xFF) as u8;
+    if vk == 0 {
+        return None;
+    }
+    match shift_state {
+        0 => Some(vec![(vk, false)]),
+        1 => Some(vec![(0xA0, false), (vk, false)]), // VK_LSHIFT + vk (e.g. DE `/` = Shift+7)
+        6 => Some(vec![(0xA5, true), (vk, false)]),  // AltGr (VK_RMENU) + vk (e.g. DE `[`, `]`, `\`)
+        _ => None,
+    }
+}
+
 pub fn win_vk_for_key(name: &str) -> Option<(u16, bool)> {
     let ext = matches!(
         name,
@@ -385,6 +428,10 @@ pub fn win_vk_for_key(name: &str) -> Option<(u16, bool)> {
         "mute" => 0xAD,
         "volumedown" => 0xAE,
         "volumeup" => 0xAF,
+        "divide" | "numpad_divide" => 0x6F,
+        "multiply" | "numpad_multiply" => 0x6A,
+        "add" | "numpad_add" => 0x6B,
+        "subtract" | "numpad_subtract" => 0x6D,
         "cmd" => 0x5B,
         "rightcmd" => 0x5C,
         "shift" => 0xA0,
@@ -1120,6 +1167,45 @@ impl InputActuator for WinDriveActuator {
                     }
                 }
                 ParsedCommand::Press { keys } => {
+                    if keys.len() == 1 {
+                        if let Some(ch) = single_layout_press_char(&keys[0]) {
+                            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                                MapVirtualKeyExW, VkKeyScanExW, MAPVK_VK_TO_CHAR,
+                            };
+                            let hkl = Self::foreground_keyboard_layout();
+                            let caps_lock_on = Self::is_caps_lock_on();
+                            let encoded = unsafe { VkKeyScanExW(ch as u16, hkl) };
+                            let is_dead = if encoded != -1 {
+                                let vk = (encoded & 0xFF) as u32;
+                                (unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, hkl) }
+                                    & 0x8000_0000)
+                                    != 0
+                            } else {
+                                false
+                            };
+                            if let Some(vks) =
+                                plan_layout_press_vks(encoded, is_dead, caps_lock_on)
+                            {
+                                let mut seq = Vec::with_capacity(vks.len() * 2);
+                                for &(vk, ext) in &vks {
+                                    seq.push(Self::key_vk_event(vk, ext, false));
+                                }
+                                for &(vk, ext) in vks.iter().rev() {
+                                    seq.push(Self::key_vk_event(vk, ext, true));
+                                }
+                                Self::dispatch_key_chord(&seq)?;
+                            } else {
+                                let pair = Self::key_unicode_pair(ch as u16);
+                                Self::dispatch_inputs(&pair)?;
+                            }
+                            if let Some(pt) = saved_cursor {
+                                unsafe {
+                                    let _ = SetCursorPos(pt.x, pt.y);
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
                     let mut vks = Vec::with_capacity(keys.len());
                     for k in keys {
                         let pair = win_vk_for_key(k)
@@ -1639,5 +1725,33 @@ mod tests {
         assert_eq!(groups[1], vec!['€' as u16]);
         assert_eq!(groups[2], vec!['5' as u16]);
         assert_eq!(groups[3].len(), 2);
+    }
+
+    #[test]
+    fn single_layout_press_resolves_qwertz_shift_and_altgr_punctuation() {
+        assert_eq!(single_layout_press_char("/"), Some('/'));
+        assert_eq!(single_layout_press_char("="), Some('='));
+        assert_eq!(single_layout_press_char("return"), None);
+        assert_eq!(single_layout_press_char("a"), None);
+
+        // DE-QWERTZ `/` -> VkKeyScanExW returns shift=1, vk='7' (0x37).
+        assert_eq!(
+            plan_layout_press_vks((1 << 8) | 0x37, false, false),
+            Some(vec![(0xA0, false), (0x37, false)])
+        );
+        // US-QWERTY `/` -> VkKeyScanExW returns shift=0, vk=VK_OEM_2 (0xBF).
+        assert_eq!(
+            plan_layout_press_vks(0xBF, false, false),
+            Some(vec![(0xBF, false)])
+        );
+        // DE-QWERTZ `[` -> AltGr (Ctrl+Alt, shift=6) + '8' (0x38).
+        assert_eq!(
+            plan_layout_press_vks((6 << 8) | 0x38, false, false),
+            Some(vec![(0xA5, true), (0x38, false)])
+        );
+        // Dead keys and CapsLock active fall back to None (caller uses KEYEVENTF_UNICODE).
+        assert_eq!(plan_layout_press_vks(0xDC, true, false), None);
+        assert_eq!(plan_layout_press_vks((1 << 8) | 0x37, false, true), None);
+        assert_eq!(plan_layout_press_vks(-1, false, false), None);
     }
 }

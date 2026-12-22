@@ -52,8 +52,8 @@ use freefall_win_sys::window_find::{
     is_hwnd_or_owned_modal_foreground, is_window_maximized, launch_app, launch_app_with_options,
     list_visible_windows, list_visible_windows_cached, match_target_window_preferring_display,
     maximize_window_preferring_display, normalize_window_onto_work_area,
-    restore_window_preferring_display, wait_and_normalize_launched_window_with_options,
-    ShownWindow, VISIBLE_WINDOWS_TTL_MS,
+    restore_window_preferring_display, wait_and_settle_launched_window_with_options, ShownWindow,
+    VISIBLE_WINDOWS_TTL_MS,
 };
 use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
 use serde_json::json;
@@ -4090,7 +4090,7 @@ pub async fn run_client_session_with_drive_options(
                                             Ok(pid) => {
                                                 let exe_for_wait = exe_str.clone();
                                                 let settled = tokio::task::spawn_blocking(move || {
-                                                    wait_and_normalize_launched_window_with_options(
+                                                    wait_and_settle_launched_window_with_options(
                                                         pid,
                                                         &exe_for_wait,
                                                         &before_ids,
@@ -4104,7 +4104,7 @@ pub async fn run_client_session_with_drive_options(
                                                 .flatten();
                                                 let launched_exe = settled
                                                     .as_ref()
-                                                    .map(|w| w.exe.as_str())
+                                                    .map(|outcome| outcome.window.exe.as_str())
                                                     .filter(|exe| !exe.trim().is_empty())
                                                     .or_else(|| {
                                                         std::path::Path::new(&exe_str)
@@ -4118,11 +4118,14 @@ pub async fn run_client_session_with_drive_options(
                                                     &shared_cap,
                                                     &bg_act,
                                                 );
-                                                if let Some(w) = settled {
-                                                    launched_hwnds.push(LaunchedWindow {
-                                                        hwnd: w.id as isize,
-                                                        pid: w.pid,
-                                                    });
+                                                if let Some(outcome) = settled {
+                                                    let w = outcome.window;
+                                                    if !outcome.reused_existing {
+                                                        launched_hwnds.push(LaunchedWindow {
+                                                            hwnd: w.id as isize,
+                                                            pid: w.pid,
+                                                        });
+                                                    }
                                                     bg_act.set_preferred_hwnd(w.id as isize);
                                                     let (display_id_now, display_switched) =
                                                         follow_active_display_for_window(
@@ -4133,13 +4136,14 @@ pub async fn run_client_session_with_drive_options(
                                                             &bg_act,
                                                         );
                                                     Ok(json!({
-                                                        "pid": pid,
+                                                        "pid": w.pid,
                                                         "id": w.id,
                                                         "exe": w.exe,
                                                         "title": w.title,
                                                         "rect": w.rect,
                                                         "focused": is_hwnd_foreground(w.id as usize),
                                                         "maximized": is_window_maximized(w.id as usize),
+                                                        "reused_existing": outcome.reused_existing,
                                                         "target_app": pinned_target,
                                                         "display_id": display_id_now,
                                                         "display_switched": display_switched,
@@ -4147,6 +4151,7 @@ pub async fn run_client_session_with_drive_options(
                                                 } else {
                                                     Ok(json!({
                                                         "pid": pid,
+                                                        "reused_existing": false,
                                                         "target_app": pinned_target,
                                                         "display_id": active_display.id,
                                                         "display_switched": false,

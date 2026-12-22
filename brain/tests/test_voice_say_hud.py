@@ -485,3 +485,51 @@ def test_standalone_speech_starts_a_task_until_one_runs():
 
     asyncio.run(run())
 
+
+def test_say_skips_tts_for_punctuation_only_and_keeps_abbreviations_unsplit():
+    from freefall.server.session import _split_tts_phrases
+
+    assert _split_tts_phrases("Achtung, Nr. 1 ist fertig. Jetzt kommt Paint.") == [
+        "Achtung, Nr. 1 ist fertig.",
+        "Jetzt kommt Paint.",
+    ]
+
+    async def run():
+        ws = FakeWS()
+        adapter = FakeTTS(b"\x00\x01" * 100)
+        session = _speaking_session(ws, adapter)
+        res = await session.say_and_speak("... ✅", speak=True)
+        assert res["ok"] is True
+        assert res["speaking"] is False
+        assert adapter.calls == []
+        assert _say_texts(ws) == ["... ✅"]
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_yielding_flush_never_lets_new_utterance_frames_precede_voice_flush():
+    class YieldingFlushWS(WireWS):
+        async def send(self, data) -> None:
+            parsed = json.loads(str(data))
+            if parsed.get("type") == "voice.flush":
+                # Simulate real async WebSocket flush yielding several ticks before completing.
+                for _ in range(5):
+                    await asyncio.sleep(0)
+            await super().send(data)
+
+    async def run():
+        ws = YieldingFlushWS()
+        adapter = PhraseTTS(stuck=BRAVO)
+        session = _speaking_session(ws, adapter)
+        await session.say_and_speak(SPEECH)
+        await ws.wait_for_voice(2)
+
+        await session.say_and_speak("Neuer Stand.")
+        await asyncio.wait_for(session._tts_task, timeout=1.0)
+        voice = ws.voice()
+        assert voice == ["A", "A", "voice.flush", "N", "N"]
+        await session.close()
+
+    asyncio.run(run())
+

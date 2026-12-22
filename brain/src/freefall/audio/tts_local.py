@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import wave
 from collections.abc import Callable
 from pathlib import Path
@@ -93,6 +94,142 @@ def clean_tts_text(text: str, *, max_chars: int = MAX_TTS_TEXT_CHARS) -> str:
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars].rstrip()
     return cleaned
+
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|file://)[^)]+\)")
+_URL_RE = re.compile(r"https?://([^\s)\]>]+)")
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\[^\s,;()\[\]\"']+")
+_CELL_RANGE_RE = re.compile(
+    r"(?:[\(\[])?\s*(?:[A-Za-z0-9_.-]+!)?[A-Z]{1,3}\d+:[A-Z]{1,3}\d+\s*(?:[\)\]])?"
+)
+_ARROW_RE = re.compile(r"\s*(?:->|=>|<-|<=|[→⇒←])\s*")
+_SEP_RE = re.compile(r"\s*[—–|·•▪▸]+\s*")
+_UNDERSCORE_WORD_RE = re.compile(r"(?<=\w)_(?=\w)")
+
+
+def has_speakable_tts_content(text: str) -> bool:
+    """Return True when `text` contains at least one spoken letter or digit."""
+    return any(ch.isalnum() for ch in str(text or ""))
+
+
+def sanitize_spoken_tts_text(
+    text: str, *, max_chars: int = MAX_TTS_TEXT_CHARS
+) -> str:
+    """Normalize text for neural/espeak-ng TTS so symbols/paths never produce spoken artifacts.
+
+    KittenTTS 2 applies no text normalization for non-English languages (such as German),
+    so raw emojis (`✅` -> "weißes Häkchen"), Windows paths (`\\` -> "Backslash"),
+    cell ranges (`(A1:C11)`), markdown, URLs, and punctuation-only strings (`...` -> "Danke.")
+    turn into audible artifacts unless cleaned before synthesis.
+    """
+    raw = clean_tts_text(text, max_chars=max(max_chars * 2, MAX_TTS_TEXT_CHARS))
+    if not raw:
+        return ""
+    s = _MD_LINK_RE.sub(r"\1", raw)
+
+    def _url_to_host(match: re.Match[str]) -> str:
+        raw_url = match.group(0).rstrip(".,;:!?")
+        tail = match.group(0)[len(raw_url) :]
+        host = urlparse(raw_url).netloc or ""
+        host = host.split("@")[-1].split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        return f"{host}{tail}" if host else tail
+
+    s = _URL_RE.sub(_url_to_host, s)
+
+    def _win_path_to_leaf(match: re.Match[str]) -> str:
+        raw_path = match.group(0)
+        stripped = raw_path.rstrip(".,;:!?")
+        tail = raw_path[len(stripped) :]
+        parts = [p for p in stripped.split("\\") if p]
+        leaf = parts[-1] if parts else ""
+        return f"{leaf}{tail}"
+
+    s = _WIN_PATH_RE.sub(_win_path_to_leaf, s)
+    s = _CELL_RANGE_RE.sub(" ", s)
+    s = re.sub(r"(^|\s)#{1,6}\s+", r"\1", s)
+    s = re.sub(r"\*\*|__|~~", "", s)
+    s = _ARROW_RE.sub(", ", s)
+    s = _SEP_RE.sub(", ", s)
+    s = re.sub(r"\.{2,}|…", ".", s)
+    s = _UNDERSCORE_WORD_RE.sub(" ", s)
+    s = s.replace("\\", " ").replace("[", " ").replace("]", " ")
+
+    filtered: list[str] = []
+    for ch in s:
+        if ch in ("\ufe0e", "\ufe0f", "\u200d"):
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("So", "Sk", "Cf"):
+            filtered.append(" ")
+        else:
+            filtered.append(ch)
+    s = "".join(filtered)
+    s = re.sub(r"\(\s*\)", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+([,.;:!?])", r"\1", s)
+    s = re.sub(r",\s*,+", ", ", s)
+    s = re.sub(r"([:;!?])\s*,", r"\1", s)
+    s = re.sub(r",\s*\.", ".", s)
+    s = s.strip(" ,;:-")
+    if not has_speakable_tts_content(s):
+        return ""
+    if len(s) > max_chars:
+        s = s[:max_chars].rstrip()
+    return s
+
+
+def trim_tts_silence_pcm24k(
+    pcm: bytes,
+    *,
+    threshold: int = 120,
+    pad_ms: int = 50,
+    min_trim_ms: int = 120,
+) -> bytes:
+    """Trim excess leading/trailing dead silence (> `min_trim_ms`) from 24 kHz PCM16LE.
+
+    Leaves short clips untouched and keeps a `pad_ms` margin with a 5 ms fade
+    so speech starts crisply without clipping plosives.
+    """
+    usable = len(pcm) // 2 * 2
+    if usable == 0:
+        return b""
+    samples = array.array("h")
+    samples.frombytes(pcm[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    n = len(samples)
+    min_trim_samples = (TTS_SAMPLE_RATE_HZ * min_trim_ms) // 1000
+    if n <= min_trim_samples * 2:
+        return bytes(pcm[:usable])
+
+    first = -1
+    for i, val in enumerate(samples):
+        if abs(val) > threshold:
+            first = i
+            break
+    if first < 0:
+        return bytes(pcm[:usable])
+    last = n - 1
+    for i in range(n - 1, first - 1, -1):
+        if abs(samples[i]) > threshold:
+            last = i
+            break
+
+    pad_samples = (TTS_SAMPLE_RATE_HZ * pad_ms) // 1000
+    start = max(0, first - pad_samples) if first > min_trim_samples else 0
+    end = min(n, last + 1 + pad_samples) if (n - 1 - last) > min_trim_samples else n
+    if start == 0 and end == n:
+        return bytes(pcm[:usable])
+    trimmed = samples[start:end]
+    fade = min(120, len(trimmed) // 8)
+    for i in range(fade):
+        trimmed[i] = int(trimmed[i] * i / fade)
+        trimmed[-1 - i] = int(trimmed[-1 - i] * i / fade)
+    if sys.byteorder != "little":
+        trimmed.byteswap()
+    return trimmed.tobytes()
 
 
 def _pcm24k_duration_ms(pcm: bytes) -> float:
@@ -626,6 +763,9 @@ class KittenTTS(_LocalTTSBase):
     def _synthesize_engine(
         self, engine: Any, text: str, language: str, voice: str
     ) -> bytes:
+        spoken = sanitize_spoken_tts_text(text)
+        if not spoken:
+            raise ValueError("TTS text has no speakable content")
         generate = getattr(engine, "generate", None)
         if generate is None and callable(engine):
             generate = engine
@@ -641,17 +781,17 @@ class KittenTTS(_LocalTTSBase):
                 kwargs["language"] = language
             if kwargs:
                 try:
-                    result = generate(text, **kwargs)
+                    result = generate(spoken, **kwargs)
                 except TypeError:
                     if voice:
                         try:
-                            result = generate(text, voice=voice)
+                            result = generate(spoken, voice=voice)
                         except TypeError:
-                            result = generate(text)
+                            result = generate(spoken)
                     else:
-                        result = generate(text)
+                        result = generate(spoken)
             else:
-                result = generate(text)
+                result = generate(spoken)
         except TTSUnavailable:
             raise
         except Exception as exc:
@@ -663,7 +803,7 @@ class KittenTTS(_LocalTTSBase):
             or self.default_sample_rate
         )
         result, rate = _extract_audio_rate(result, rate)
-        return _audio_to_pcm24k(result, rate)
+        return trim_tts_silence_pcm24k(_audio_to_pcm24k(result, rate))
 
 
 class KokoroTTS(_LocalTTSBase):

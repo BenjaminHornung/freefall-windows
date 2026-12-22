@@ -724,10 +724,23 @@ fn child_hwnd_priority(class_name: &str) -> u8 {
     match class_name {
         "Chrome_RenderWidgetHostHWND"
         | "MozillaWindowClass"
-        | "MozillaContentWindowClass" => 0,
+        | "MozillaContentWindowClass"
+        | "Windows.UI.Core.CoreWindow" => 0,
         "Intermediate D3D Window" | "Microsoft.UI.Content.DesktopChildSiteBridge" => 1,
         _ => 2,
     }
+}
+
+/// Returns `true` when `run_uia_query` should walk prioritized child HWNDs.
+///
+/// Chromium 138+ background windows yield 0 elements on the top-level HWND.
+/// UWP `ApplicationFrameWindow` hosts (Windows Calculator, Settings) often
+/// yield only the 3 title-bar chrome buttons on the host HWND while the actual
+/// app UI lives inside its `Windows.UI.Core.CoreWindow` child.
+#[cfg(any(windows, test))]
+fn should_walk_uia_child_hwnds(hwnd_class: &str, root_element_count: usize) -> bool {
+    root_element_count == 0
+        || (hwnd_class == "ApplicationFrameWindow" && root_element_count <= 8)
 }
 
 fn map_frame_to_window_px(
@@ -3013,12 +3026,20 @@ mod win_uia {
             );
         }
 
-        // Chromium 138+ orphaned fragment root bug in background mode: when
-        // top-down ElementFromHandle(hwnd) yields 0 interactive elements, walk
-        // prioritized visible child HWNDs (Chrome_RenderWidgetHostHWND,
-        // Intermediate D3D Window, etc.).
-        if elements.is_empty() {
-            let children = collect_prioritized_child_hwnds(hwnd);
+        let hwnd_cls = hwnd_class_name(hwnd);
+
+        // Chromium 138+ orphaned fragment root bug in background mode and UWP
+        // `ApplicationFrameWindow` hosts (Calculator, Settings): when top-down
+        // ElementFromHandle(hwnd) yields 0 elements (or only title-bar chrome
+        // on a UWP frame), walk prioritized visible child HWNDs.
+        if super::should_walk_uia_child_hwnds(&hwnd_cls, elements.len()) {
+            let uwp_only = !elements.is_empty() && hwnd_cls == "ApplicationFrameWindow";
+            let children: Vec<HWND> = collect_prioritized_child_hwnds(hwnd)
+                .into_iter()
+                .filter(|&child| {
+                    !uwp_only || hwnd_class_name(child) == "Windows.UI.Core.CoreWindow"
+                })
+                .collect();
             super::walk_children_within_budget(children, &mut budget, |child| {
                 if super::ax_element_capacity_reached(elements.len()) {
                     return Ok(());
@@ -3057,7 +3078,6 @@ mod win_uia {
 
         // Legacy Win32 / Office dialogs (bosa_sdm_XL9, MsoCommandBarPopup) or
         // empty UIA trees fall back to MSAA (oleacc.dll) IAccessible traversal.
-        let hwnd_cls = hwnd_class_name(hwnd);
         if budget.allows_msaa()
             && !super::ax_element_capacity_reached(elements.len())
             && (elements.is_empty() || super::is_legacy_msaa_class(&hwnd_cls))
@@ -4777,5 +4797,18 @@ mod tests {
         assert_eq!(format_range_value(40.0), "40");
         assert_eq!(format_range_value(0.5), "0.5");
         assert_eq!(format_range_value(-0.0), "0");
+    }
+
+    #[test]
+    fn uwp_core_window_gets_top_child_priority_and_walks_past_host_chrome() {
+        assert_eq!(child_hwnd_priority("Windows.UI.Core.CoreWindow"), 0);
+        assert!(should_walk_uia_child_hwnds("ApplicationFrameWindow", 0));
+        assert!(
+            should_walk_uia_child_hwnds("ApplicationFrameWindow", 3),
+            "UWP host frame with only title-bar buttons must still walk CoreWindow"
+        );
+        assert!(!should_walk_uia_child_hwnds("ApplicationFrameWindow", 25));
+        assert!(should_walk_uia_child_hwnds("Notepad", 0));
+        assert!(!should_walk_uia_child_hwnds("Notepad", 3));
     }
 }

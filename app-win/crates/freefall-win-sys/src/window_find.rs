@@ -379,6 +379,25 @@ pub fn match_target_window_preferring_display_with_focus<'a>(
     )
 }
 
+fn is_uwp_exe_alias(wanted_stem: &str, actual_stem: &str) -> bool {
+    matches!(
+        (wanted_stem, actual_stem),
+        ("calc", "calculatorapp" | "calculator")
+            | ("ms-settings", "systemsettings")
+            | ("photos" | "ms-photos", "photosapp" | "microsoft.photos")
+            | ("wt", "windowsterminal")
+    )
+}
+
+fn launched_exe_matches(wanted_stem: &str, actual_exe: &str) -> bool {
+    if wanted_stem.is_empty() {
+        return false;
+    }
+    let actual_stem = exe_stem_lower(actual_exe);
+    !actual_stem.is_empty()
+        && (actual_stem == wanted_stem || is_uwp_exe_alias(wanted_stem, &actual_stem))
+}
+
 fn match_target_window_ranked<'a>(
     windows: &'a [WindowSummary],
     target_app: &str,
@@ -396,7 +415,7 @@ fn match_target_window_ranked<'a>(
         }
     }
     let allow_pip = needle.contains("freefall pip") || needle.contains("freefall rdp");
-    let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
+    let needle_stem = exe_stem_lower(&needle);
     let exact_matches: Vec<&'a WindowSummary> = windows
         .iter()
         .filter(|w| {
@@ -405,7 +424,9 @@ fn match_target_window_ranked<'a>(
             }
             let exe_low = w.exe.to_ascii_lowercase();
             let exe_stem = exe_low.strip_suffix(".exe").unwrap_or(&exe_low);
-            exe_low == needle || exe_stem == needle_stem
+            exe_low == needle
+                || exe_stem == needle_stem
+                || is_uwp_exe_alias(&needle_stem, exe_stem)
         })
         .collect();
     if let Some(best) = best_window_match(
@@ -547,9 +568,90 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
             PROCESS_QUERY_LIMITED_INFORMATION,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-            IsWindowVisible,
+            EnumChildWindows, EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW,
+            GetWindowThreadProcessId, IsWindowVisible,
         };
+
+        unsafe fn resolve_pid_exe_name(pid: u32) -> String {
+            if pid == 0 {
+                return String::new();
+            }
+            let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return String::new();
+            };
+            let mut path_buf = [0u16; 512];
+            let mut len = path_buf.len() as u32;
+            let exe = if QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(path_buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+            {
+                let full = OsString::from_wide(&path_buf[..len as usize])
+                    .to_string_lossy()
+                    .into_owned();
+                Path::new(&full)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&full)
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let _ = CloseHandle(proc_handle);
+            exe
+        }
+
+        /// UWP apps (Calculator, Settings, Photos) run inside an
+        /// `ApplicationFrameHost.exe` shell window whose `Windows.UI.Core.CoreWindow`
+        /// child belongs to the real app process (e.g. `CalculatorApp.exe`).
+        unsafe fn resolve_uwp_child_pid_and_exe(hwnd: HWND, host_pid: u32) -> Option<(u32, String)> {
+            struct UwpProbe {
+                host_pid: u32,
+                core_pid: Option<u32>,
+                fallback_pid: Option<u32>,
+            }
+            unsafe extern "system" fn enum_uwp_child(child: HWND, lparam: LPARAM) -> BOOL {
+                let probe = &mut *(lparam.0 as *mut UwpProbe);
+                let mut child_pid = 0u32;
+                GetWindowThreadProcessId(child, Some(&mut child_pid));
+                if child_pid == 0 || child_pid == probe.host_pid {
+                    return BOOL(1);
+                }
+                let mut cls_buf = [0u16; 128];
+                let cls_len = GetClassNameW(child, &mut cls_buf);
+                let is_core = cls_len > 0
+                    && String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+                        == "Windows.UI.Core.CoreWindow";
+                if is_core {
+                    probe.core_pid = Some(child_pid);
+                    return BOOL(0);
+                }
+                if probe.fallback_pid.is_none() {
+                    probe.fallback_pid = Some(child_pid);
+                }
+                BOOL(1)
+            }
+            let mut probe = UwpProbe {
+                host_pid,
+                core_pid: None,
+                fallback_pid: None,
+            };
+            let _ = EnumChildWindows(
+                hwnd,
+                Some(enum_uwp_child),
+                LPARAM((&mut probe as *mut UwpProbe) as isize),
+            );
+            let child_pid = probe.core_pid.or(probe.fallback_pid)?;
+            let child_exe = resolve_pid_exe_name(child_pid);
+            if child_exe.is_empty() {
+                None
+            } else {
+                Some((child_pid, child_exe))
+            }
+        }
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let list = &mut *(lparam.0 as *mut Vec<WindowSummary>);
@@ -584,31 +686,11 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
 
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let mut exe = String::new();
-            if pid != 0 {
-                if let Ok(proc_handle) =
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                {
-                    let mut path_buf = [0u16; 512];
-                    let mut len = path_buf.len() as u32;
-                    if QueryFullProcessImageNameW(
-                        proc_handle,
-                        PROCESS_NAME_WIN32,
-                        PWSTR(path_buf.as_mut_ptr()),
-                        &mut len,
-                    )
-                    .is_ok()
-                    {
-                        let full = OsString::from_wide(&path_buf[..len as usize])
-                            .to_string_lossy()
-                            .into_owned();
-                        exe = Path::new(&full)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&full)
-                            .to_string();
-                    }
-                    let _ = CloseHandle(proc_handle);
+            let mut exe = resolve_pid_exe_name(pid);
+            if exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                if let Some((uwp_pid, uwp_exe)) = resolve_uwp_child_pid_and_exe(hwnd, pid) {
+                    pid = uwp_pid;
+                    exe = uwp_exe;
                 }
             }
             if !title.is_empty() || !exe.is_empty() {
@@ -1731,10 +1813,130 @@ fn effective_launch_work_area(
     requested_work
 }
 
+/// Result of waiting for a launched app window to settle.
+///
+/// `reused_existing` is `true` when a single-instance / tabbed app (such as
+/// Win11 Notepad or an already-open browser/UWP app) activated an existing
+/// window instead of creating a new HWND. Reused windows are never moved or
+/// resized, but callers still follow their monitor and pin their target app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSettleOutcome {
+    pub window: WindowSummary,
+    pub reused_existing: bool,
+}
+
+const REUSED_WINDOW_FALLBACK_DELAY: Duration = Duration::from_millis(500);
+
+/// Pure selection rule for [`wait_and_settle_launched_window_with_options`].
+///
+/// 1. Prefers any brand-new substantial window matching `pid` or `wanted_stem`
+///    (including UWP launcher aliases such as `calc` -> `CalculatorApp.exe`).
+/// 2. Falls back to a pre-existing matching window that became foreground after
+///    launch (or remained foreground once `allow_already_foreground_reuse` is
+///    set), marked `reused_existing = true` so callers never move/resize it.
+fn select_launched_window_candidate(
+    wins: &[WindowSummary],
+    pid: u32,
+    wanted_stem: &str,
+    before_ids: &[u64],
+    before_fg: Option<u64>,
+    current_fg: Option<u64>,
+    allow_already_foreground_reuse: bool,
+) -> Option<LaunchSettleOutcome> {
+    if let Some(new_win) = wins.iter().find(|w| {
+        !before_ids.contains(&w.id)
+            && !is_freefall_pip_window(w)
+            && is_substantial_app_window(w)
+            && (w.pid == pid || launched_exe_matches(wanted_stem, &w.exe))
+    }) {
+        return Some(LaunchSettleOutcome {
+            window: new_win.clone(),
+            reused_existing: false,
+        });
+    }
+    let fg_id = current_fg?;
+    let fg_changed = before_fg != Some(fg_id);
+    if !fg_changed && !allow_already_foreground_reuse {
+        return None;
+    }
+    wins.iter()
+        .find(|w| {
+            w.id == fg_id
+                && before_ids.contains(&w.id)
+                && !is_freefall_pip_window(w)
+                && is_substantial_app_window(w)
+                && (w.pid == pid || launched_exe_matches(wanted_stem, &w.exe))
+        })
+        .map(|existing| LaunchSettleOutcome {
+            window: existing.clone(),
+            reused_existing: true,
+        })
+}
+
 /// After a visible `launch_app`, waits briefly for the new top-level window to appear,
 /// normalizes it onto its own monitor's work area only if it opened off-screen or
 /// oversized, optionally maximizes it (`ShowWindow(hwnd, SW_MAXIMIZE)`) before focusing,
-/// and brings it to the foreground. Pre-existing windows (`before_ids`) are never touched.
+/// and brings it to the foreground. Pre-existing windows (`before_ids`) are never moved
+/// or resized; if a single-instance app activates a pre-existing window, it is returned
+/// with `reused_existing = true` so callers can switch capture to its monitor.
+pub fn wait_and_settle_launched_window_with_options(
+    pid: u32,
+    exe: &str,
+    before_ids: &[u64],
+    work: (i32, i32, i32, i32),
+    max_wait: Duration,
+    maximize: bool,
+) -> Option<LaunchSettleOutcome> {
+    let wanted_stem = exe_stem_lower(exe);
+    let started = Instant::now();
+    let deadline = started + max_wait;
+    let before_fg = list_visible_windows()
+        .ok()
+        .and_then(|wins| focused_candidate_id(&wins));
+    loop {
+        invalidate_visible_windows_cache();
+        if let Ok(wins) = list_visible_windows() {
+            let current_fg = focused_candidate_id(&wins);
+            let allow_already_fg = started.elapsed() >= REUSED_WINDOW_FALLBACK_DELAY;
+            if let Some(mut outcome) = select_launched_window_candidate(
+                &wins,
+                pid,
+                &wanted_stem,
+                before_ids,
+                before_fg,
+                current_fg,
+                allow_already_fg,
+            ) {
+                if !outcome.reused_existing {
+                    let land_work = effective_launch_work_area(outcome.window.rect, work);
+                    if let Some(next_rect) =
+                        normalize_window_onto_work_area(outcome.window.id as usize, land_work)
+                    {
+                        outcome.window.rect = next_rect;
+                    }
+                    if maximize {
+                        // The select loop awaits a launch directly, so this keeps the
+                        // short wait instead of blocking Escape for SHOW_STATE_TIMEOUT.
+                        if let Some(max_rect) = maximize_window_hwnd(
+                            outcome.window.id as usize,
+                            FOREGROUND_SETTLE_TIMEOUT,
+                        ) {
+                            outcome.window.rect = max_rect;
+                        }
+                    }
+                    let _ = bring_hwnd_to_foreground(outcome.window.id as usize);
+                }
+                return Some(outcome);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// Backward-compatible wrapper returning only the settled `WindowSummary`.
 pub fn wait_and_normalize_launched_window_with_options(
     pid: u32,
     exe: &str,
@@ -1743,46 +1945,8 @@ pub fn wait_and_normalize_launched_window_with_options(
     max_wait: Duration,
     maximize: bool,
 ) -> Option<WindowSummary> {
-    let wanted_stem = exe_stem_lower(exe);
-    let deadline = Instant::now() + max_wait;
-    loop {
-        invalidate_visible_windows_cache();
-        if let Ok(wins) = list_visible_windows() {
-            let found = wins
-                .iter()
-                .find(|w| {
-                    !before_ids.contains(&w.id)
-                        && !is_freefall_pip_window(w)
-                        && is_substantial_app_window(w)
-                        && (w.pid == pid
-                            || (!wanted_stem.is_empty()
-                                && exe_stem_lower(&w.exe) == wanted_stem))
-                })
-                .cloned();
-            if let Some(mut win) = found {
-                let land_work = effective_launch_work_area(win.rect, work);
-                if let Some(next_rect) = normalize_window_onto_work_area(win.id as usize, land_work)
-                {
-                    win.rect = next_rect;
-                }
-                if maximize {
-                    // The select loop awaits a launch directly, so this keeps the
-                    // short wait instead of blocking Escape for SHOW_STATE_TIMEOUT.
-                    if let Some(max_rect) =
-                        maximize_window_hwnd(win.id as usize, FOREGROUND_SETTLE_TIMEOUT)
-                    {
-                        win.rect = max_rect;
-                    }
-                }
-                let _ = bring_hwnd_to_foreground(win.id as usize);
-                return Some(win);
-            }
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_and_settle_launched_window_with_options(pid, exe, before_ids, work, max_wait, maximize)
+        .map(|outcome| outcome.window)
 }
 
 #[cfg(test)]
@@ -2449,5 +2613,67 @@ mod window_cache_tests {
             (0, 0, 1920, 1152)
         )
         .is_some());
+    }
+
+    #[test]
+    fn uwp_calc_alias_matches_calculator_app_and_reused_notepad_follows_monitor() {
+        let calc = WindowSummary {
+            id: 501,
+            pid: 9001,
+            exe: "CalculatorApp.exe".into(),
+            title: "Rechner".into(),
+            rect: [0, 0, 500, 700],
+        };
+        let notepad_mon2 = WindowSummary {
+            id: 602,
+            pid: 8002,
+            exe: "Notepad.exe".into(),
+            title: "WawiNb.dll.config - Notepad".into(),
+            rect: [-1920, 0, 1920, 1080],
+        };
+        let wins = vec![calc.clone(), notepad_mon2.clone()];
+
+        // UWP launcher stub `calc.exe` resolves the hosted `CalculatorApp.exe` window.
+        assert_eq!(match_target_window(&wins, "calc.exe").unwrap().id, 501);
+        assert_eq!(match_target_window(&wins, "calc").unwrap().id, 501);
+        let new_calc = select_launched_window_candidate(
+            &wins,
+            1234, // stub calc.exe pid already exited
+            "calc",
+            &[602],
+            Some(602),
+            Some(501),
+            false,
+        )
+        .expect("new UWP Calculator window must match calc stub");
+        assert_eq!(new_calc.window.id, 501);
+        assert!(!new_calc.reused_existing);
+
+        // Single-instance Win11 Notepad activated an existing window on Monitor 2:
+        // must return reused_existing=true so runner switches display without resizing it.
+        let reused = select_launched_window_candidate(
+            &wins,
+            7777, // stub notepad.exe pid
+            "notepad",
+            &[501, 602],
+            Some(501),
+            Some(602),
+            false,
+        )
+        .expect("existing Notepad brought to foreground must settle as reused_existing");
+        assert_eq!(reused.window.id, 602);
+        assert!(reused.reused_existing);
+
+        // If foreground did not change yet (still Calculator), do NOT falsely claim Notepad.
+        assert!(select_launched_window_candidate(
+            &wins,
+            7777,
+            "notepad",
+            &[501, 602],
+            Some(501),
+            Some(501),
+            false,
+        )
+        .is_none());
     }
 }

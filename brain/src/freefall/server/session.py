@@ -133,6 +133,12 @@ def encode_voice_pcm24k_frame(pcm_chunk: bytes, *, ts: float, seq: int) -> bytes
     return header + bytes(pcm_chunk)
 
 
+_TTS_NON_SENTENCE_END_RE = re.compile(
+    r"(?:\b(?:z\.B|d\.h|Nr|ca|bzw|usw|Dr|St|u\.a|Prof|Abs|Abb|S)\.$|\b\d+\.$)",
+    re.IGNORECASE,
+)
+
+
 def _split_tts_phrases(text: str, *, min_chunk: int = 12) -> list[str]:
     """Split multi-sentence narration into short clauses for low time-to-first-audio."""
     cleaned = " ".join(str(text or "").split()).strip()
@@ -143,7 +149,10 @@ def _split_tts_phrases(text: str, *, min_chunk: int = 12) -> list[str]:
         return [cleaned]
     merged: list[str] = []
     for part in parts:
-        if merged and len(merged[-1]) < min_chunk:
+        if merged and (
+            len(merged[-1]) < min_chunk
+            or _TTS_NON_SENTENCE_END_RE.search(merged[-1]) is not None
+        ):
             merged[-1] = f"{merged[-1]} {part}"
         else:
             merged.append(part)
@@ -1190,6 +1199,7 @@ class Session:
         self._tts_task: asyncio.Task | None = None
         self._tts_pending: str | None = None
         self._tts_synthesis: asyncio.Task | None = None  # current or prefetched phrase
+        self._tts_generation: int = 0
         self.recent_events = deque(maxlen=16)
         from .candid_control import ActionStateTracker, LocalLstcState
         from .epoch_guard import UiEpochTracker
@@ -1508,7 +1518,7 @@ class Session:
             outcome = await outcome
         return outcome
 
-    async def _stream_tts_pcm(self, adapter, text: str) -> int:
+    async def _stream_tts_pcm(self, adapter, text: str, *, gen: int) -> int:
         """Speak `text` phrase by phrase and synthesize each next phrase ahead.
 
         Short phrases let the first clause start on the client speaker in
@@ -1527,11 +1537,11 @@ class Session:
                     if asyncio.current_task().cancelling():
                         raise
                     break  # A newer utterance cancelled this phrase, not the worker.
-                if self._tts_pending is not None:
+                if gen != self._tts_generation or self._tts_pending is not None:
                     break
                 if next_phrase is not None:
                     synthesis = self._start_tts_synthesis(adapter, next_phrase)
-                sent += await self._send_voice_pcm(result)
+                sent += await self._send_voice_pcm(result, gen=gen)
         finally:
             synthesis.cancel()
             await asyncio.gather(synthesis, return_exceptions=True)
@@ -1544,7 +1554,7 @@ class Session:
         )
         return self._tts_synthesis
 
-    async def _send_voice_pcm(self, result) -> int:
+    async def _send_voice_pcm(self, result, *, gen: int | None = None) -> int:
         """Stream one synthesized phrase until a newer utterance supersedes it."""
         pcm = getattr(result, "pcm24k", None)
         if pcm is None and isinstance(result, (bytes, bytearray, memoryview)):
@@ -1556,7 +1566,7 @@ class Session:
         sent = 0
         for offset in range(0, len(pcm), CHUNK_BYTES):
             # `say_and_speak` flushes the client; no old frame may follow that.
-            if self._tts_pending is not None:
+            if (gen is not None and gen != self._tts_generation) or self._tts_pending is not None:
                 break
             self.media_seq += 1
             frame = encode_voice_pcm24k_frame(
@@ -1596,10 +1606,11 @@ class Session:
             while True:
                 text = self._tts_pending
                 self._tts_pending = None
+                gen = self._tts_generation
                 if not text:
                     break
                 try:
-                    await self._stream_tts_pcm(adapter, text)
+                    await self._stream_tts_pcm(adapter, text, gen=gen)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1676,16 +1687,22 @@ class Session:
             logger.debug("say activity record failed", exc_info=True)
         scheduled = False
         if speak and not is_user:
+            from ..audio.tts_local import sanitize_spoken_tts_text
+
             adapter = self._get_tts_adapter()
-            if adapter is not None:
+            spoken = sanitize_spoken_tts_text(clean)
+            if adapter is not None and spoken:
                 superseding = self._tts_task is not None and not self._tts_task.done()
-                # Queue the new text first: it stops the old utterance's frames, so
-                # none of them can follow the flush.
-                scheduled = self._schedule_tts(adapter, clean)
+                self._tts_generation += 1
                 if superseding:
+                    # Invalidate the old utterance and flush the client BEFORE
+                    # queuing the new text so new PCM frames can never precede
+                    # `voice.flush` on an async WebSocket.
+                    self._tts_pending = None
                     if self._tts_synthesis is not None:
                         self._tts_synthesis.cancel()
                     await self._flush_client_voice()
+                scheduled = self._schedule_tts(adapter, spoken)
         return {
             "ok": True,
             "text": display_text,

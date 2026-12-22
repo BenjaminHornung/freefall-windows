@@ -466,3 +466,47 @@ def test_kittentts_mini_iris_alias_and_kittenml_module(monkeypatch):
         ("init", "KittenML/kitten-tts-2-mini"),
         ("gen", "Oeffne Einstellungen", "Iris", "de"),
     ]
+
+
+def test_sanitize_spoken_tts_text_removes_espeak_artifacts_and_blocks_punctuation_only():
+    sanitize = tts_local.sanitize_spoken_tts_text
+
+    # Emojis, Windows paths, URLs, cell ranges, markdown, and arrows caused
+    # spoken artifacts like "weißes Häkchen", "Backslash", and "also hier".
+    assert sanitize("100% fertig ✅") == "100% fertig"
+    assert (
+        sanitize(r"Gespeichert in C:\Users\hornung\test.pdf.")
+        == "Gespeichert in test.pdf."
+    )
+    assert (
+        sanitize("Öffne https://de.wikipedia.org/wiki/Mond")
+        == "Öffne de.wikipedia.org"
+    )
+    assert (
+        sanitize("Phase 1/3: **Excel** (A1:C11) -> fertig.")
+        == "Phase 1/3: Excel, fertig."
+    )
+    assert (
+        sanitize("Starte freefall_run mit [Strg+S].")
+        == "Starte freefall run mit Strg+S."
+    )
+    # Punctuation/emoji-only input made KittenTTS hallucinate "Danke.".
+    assert sanitize("...") == ""
+    assert sanitize("---") == ""
+    assert sanitize("✅ ⚠️") == ""
+    # Normal German text stays intact.
+    assert sanitize("Excel-Tabelle ist fertig.") == "Excel-Tabelle ist fertig."
+
+
+def test_trim_tts_silence_pcm24k_cuts_excess_dead_air_and_keeps_short_clips():
+    # Short clips (e.g. unit-test fixtures) pass through unchanged.
+    short = array.array("h", [0, 8000, -8000, 0]).tobytes()
+    assert tts_local.trim_tts_silence_pcm24k(short) == short
+
+    # 400 ms silence + 200 ms speech + 400 ms silence -> trimmed to ~300 ms.
+    silence_400ms = [0] * 9600
+    speech_200ms = [6000] * 4800
+    raw = array.array("h", silence_400ms + speech_200ms + silence_400ms).tobytes()
+    trimmed = tts_local.trim_tts_silence_pcm24k(raw)
+    assert len(trimmed) < len(raw) // 2
+    assert len(trimmed) >= len(array.array("h", speech_200ms).tobytes())
