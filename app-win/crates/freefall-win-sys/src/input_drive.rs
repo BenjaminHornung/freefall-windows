@@ -10,11 +10,14 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// restoring too early can paste the old clipboard text instead.
 const FAST_PASTE_RESTORE_DELAY_MS: u64 = 75;
 
-/// Pause between consecutive `KEYEVENTF_UNICODE` characters in `type` commands.
-/// Windows 11 WinUI3 apps (Notepad, Paint dialogs) overwrite earlier characters
-/// in the queue when all `KEYEVENTF_UNICODE` pairs arrive in one `SendInput`
-/// batch on the same tick.
-const UNICODE_KEY_PACE_MS: u64 = 4;
+/// Pause between consecutive `KEYEVENTF_UNICODE` characters in `type` commands
+/// when falling back from fast-paste / hardware VK dispatch.
+/// Must comfortably exceed a 60 Hz frame (16.7 ms) because Windows 11 WinUI3
+/// apps (Notepad, Paint dialogs) reorder or overwrite `VK_PACKET` characters
+/// queued before TSF flushes the previous packet.
+const UNICODE_KEY_PACE_MS: u64 = 35;
+/// Light pause between consecutive hardware virtual-key characters.
+const VK_KEY_PACE_MS: u64 = 2;
 
 // Pacing of `stroke` and `drag`. WinUI3 apps such as Win11 Paint process input
 // once per UI frame (16.7 ms at 60 Hz), so every settle around a button
@@ -133,6 +136,34 @@ impl HeldInputLedger {
         self.held_keys.retain(|key| !keys.contains(key));
         self.held_buttons.retain(|button| !buttons.contains(button));
     }
+}
+
+/// Decides whether `TypeText` should use clipboard `Ctrl+V` fast-paste (with
+/// previous clipboard restoration) instead of per-keystroke injection.
+///
+/// Long strings (>= 32 chars) and non-ASCII strings (e.g. German umlauts / `€`)
+/// use fast-paste because Windows 11 WinUI3 apps (Notepad) corrupt queued
+/// `KEYEVENTF_UNICODE` (`VK_PACKET`) keystrokes, while clipboard paste delivers
+/// arbitrary Unicode atomically in a single `WM_PASTE`.
+fn should_use_fast_paste(text: &str, fast_paste_disabled: bool) -> bool {
+    !fast_paste_disabled
+        && !text.contains('\t')
+        && (text.chars().count() >= 32 || text.chars().any(|c| !c.is_ascii()))
+}
+
+/// Safe non-dead BMP characters that can be dispatched via `VkKeyScanExW`
+/// hardware virtual keys on the foreground keyboard layout (including layout
+/// letters such as German `ÄÖÜäöüß`, while never risking dead-key composition
+/// like `^`, `` ` ``, `~`, `´`, `¨`).
+fn is_safe_hardware_vk_char(ch: char) -> bool {
+    if ch.is_control() || u32::from(ch) > 0xFFFF {
+        return false;
+    }
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            ' ' | '.' | ',' | '-' | '_' | '/' | ':' | ';' | '+' | '=' | '(' | ')' | '!' | '?'
+        )
 }
 
 /// Splits `text` into per-character UTF-16 code-unit groups so BMP characters
@@ -429,6 +460,63 @@ impl WinDriveActuator {
     }
 
     #[cfg(windows)]
+    fn foreground_keyboard_layout() -> windows::Win32::UI::Input::KeyboardAndMouse::HKL {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        unsafe {
+            let fg = GetForegroundWindow();
+            let tid = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            GetKeyboardLayout(tid)
+        }
+    }
+
+    /// Maps a safe BMP character to hardware virtual-key events (plain or
+    /// Shift-only) for `hkl`, avoiding `KEYEVENTF_UNICODE` (`VK_PACKET`).
+    #[cfg(windows)]
+    fn hardware_vk_events_for_char(
+        ch: char,
+        hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
+    ) -> Option<Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MapVirtualKeyExW, VkKeyScanExW, MAPVK_VK_TO_CHAR,
+        };
+        if !is_safe_hardware_vk_char(ch) {
+            return None;
+        }
+        let encoded = unsafe { VkKeyScanExW(ch as u16, hkl) };
+        if encoded == -1 {
+            return None;
+        }
+        let vk = (encoded & 0xFF) as u16;
+        let shift_state = ((encoded >> 8) & 0xFF) as u8;
+        // Only plain (0) or Shift (1); skip Ctrl/AltGr combos to avoid side effects.
+        if shift_state > 1 || vk == 0 {
+            return None;
+        }
+        // Reject any dead key on the active layout (Win32 sets bit 31).
+        let mapped = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_CHAR, hkl) };
+        if (mapped & 0x8000_0000) != 0 {
+            return None;
+        }
+        let mut seq = Vec::with_capacity(if shift_state == 1 { 4 } else { 2 });
+        if shift_state == 1 {
+            seq.push(Self::key_vk_event(0xA0, false, false)); // VK_LSHIFT down
+        }
+        seq.push(Self::key_vk_event(vk, false, false));
+        seq.push(Self::key_vk_event(vk, false, true));
+        if shift_state == 1 {
+            seq.push(Self::key_vk_event(0xA0, false, true)); // VK_LSHIFT up
+        }
+        Some(seq)
+    }
+
+    #[cfg(windows)]
     fn key_unicode_pair(unit: u16) -> [windows::Win32::UI::Input::KeyboardAndMouse::INPUT; 2] {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
@@ -575,6 +663,15 @@ impl Drop for WinDriveActuator {
     fn drop(&mut self) {
         let _ = self.release_held_inputs();
     }
+}
+
+/// Returns `true` when the clipboard currently holds non-text data (such as a
+/// copied screenshot bitmap) that `read_clipboard_text` could not restore.
+#[cfg(windows)]
+fn clipboard_has_non_text_data() -> bool {
+    use windows::Win32::System::DataExchange::{CountClipboardFormats, IsClipboardFormatAvailable};
+    const CF_UNICODETEXT_U32: u32 = 13;
+    unsafe { CountClipboardFormats() > 0 && IsClipboardFormatAvailable(CF_UNICODETEXT_U32).is_err() }
 }
 
 pub fn read_clipboard_text() -> Result<String> {
@@ -780,9 +877,10 @@ impl InputActuator for WinDriveActuator {
                     Self::dispatch_inputs(&seq)?;
                 }
                 ParsedCommand::TypeText { text } => {
-                    let use_fast_paste = text.chars().count() >= 32
-                        && !text.contains('\t')
-                        && std::env::var("FREEFALL_FAST_PASTE").as_deref() != Ok("0");
+                    let fast_paste_disabled =
+                        std::env::var("FREEFALL_FAST_PASTE").as_deref() == Ok("0");
+                    let use_fast_paste = should_use_fast_paste(text, fast_paste_disabled)
+                        && !clipboard_has_non_text_data();
                     let pasted = if use_fast_paste {
                         let prev = read_clipboard_text().ok();
                         if write_clipboard_text(text).is_ok() {
@@ -813,20 +911,46 @@ impl InputActuator for WinDriveActuator {
                     };
                     if !pasted {
                         let start_generation = crate::hooks::interrupt_generation();
+                        let hkl = Self::foreground_keyboard_layout();
                         let groups = unicode_codepoint_units(text);
-                        for (index, units) in groups.iter().enumerate() {
+                        let chars: Vec<char> = text.chars().collect();
+                        let mut prev_was_unicode = false;
+                        for (index, (&ch, units)) in chars.iter().zip(groups.iter()).enumerate() {
                             if crate::hooks::interrupt_generation() != start_generation {
                                 return Err(anyhow!("type interrupted by user input"));
                             }
-                            let mut seq = Vec::with_capacity(units.len() * 2);
-                            for &unit in units {
-                                seq.extend_from_slice(&Self::key_unicode_pair(unit));
-                            }
-                            Self::dispatch_inputs(&seq)?;
-                            if index + 1 < groups.len() {
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    UNICODE_KEY_PACE_MS,
-                                ));
+                            let used_unicode = if let Some(vk_seq) =
+                                Self::hardware_vk_events_for_char(ch, hkl)
+                            {
+                                Self::dispatch_inputs(&vk_seq)?;
+                                false
+                            } else {
+                                // Flush pending hardware VKs before handing a VK_PACKET to WinUI3 TSF.
+                                if index > 0 && !prev_was_unicode {
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        UNICODE_KEY_PACE_MS,
+                                    ));
+                                }
+                                let mut downs = Vec::with_capacity(units.len());
+                                let mut ups = Vec::with_capacity(units.len());
+                                for &unit in units {
+                                    let [down, up] = Self::key_unicode_pair(unit);
+                                    downs.push(down);
+                                    ups.push(up);
+                                }
+                                Self::dispatch_inputs(&downs)?;
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                Self::dispatch_inputs(&ups)?;
+                                true
+                            };
+                            prev_was_unicode = used_unicode;
+                            if index + 1 < chars.len() {
+                                let pace_ms = if used_unicode {
+                                    UNICODE_KEY_PACE_MS
+                                } else {
+                                    VK_KEY_PACE_MS
+                                };
+                                std::thread::sleep(std::time::Duration::from_millis(pace_ms));
                             }
                         }
                     }
@@ -1163,16 +1287,40 @@ mod tests {
 
     /// Win11 WinUI3 apps (Notepad, Paint) garbled short strings such as
     /// `"abc 12345"` -> `"abc 55555"` when all Unicode code units were sent in
-    /// one `SendInput` batch without pacing between characters.
+    /// one `SendInput` batch without hardware-VK or frame-paced fallback.
     #[test]
-    fn unicode_typing_paces_each_character_and_keeps_surrogate_pairs_atomic() {
-        assert!(UNICODE_KEY_PACE_MS >= 2);
+    fn unicode_typing_uses_fast_paste_for_unicode_and_safe_vks_for_ascii() {
+        // Fallback Unicode pacing must outlast a 60 Hz frame (16.7 ms).
+        assert!(UNICODE_KEY_PACE_MS * 60 >= 1000);
+        // Non-ASCII strings use atomic clipboard paste unless disabled or containing Tab.
+        assert!(should_use_fast_paste("Hallo ÄÖÜß € 12345", false));
+        assert!(!should_use_fast_paste("Hallo ÄÖÜß € 12345", true));
+        assert!(!should_use_fast_paste("Hallo ÄÖÜß\t12345", false));
+        // Short pure ASCII stays off the clipboard (uses hardware VKs instead).
+        assert!(!should_use_fast_paste("abc 12345", false));
+        assert!(!should_use_fast_paste("1700", false));
+        // Long pure ASCII (>= 32 chars) still uses fast-paste.
+        assert!(should_use_fast_paste(&"a".repeat(32), false));
+
+        // Dead keys, control chars, and astral emoji must never go through hardware VK mapping.
+        for unsafe_ch in ['^', '`', '~', '\'', '´', '¨', '\t', '\n', '😀', '€'] {
+            assert!(
+                !is_safe_hardware_vk_char(unsafe_ch),
+                "unsafe VK char {unsafe_ch:?}"
+            );
+        }
+        for safe in ['a', 'Z', '0', '5', ' ', '.', '-', 'Ä', 'Ö', 'Ü', 'ß'] {
+            assert!(
+                is_safe_hardware_vk_char(safe),
+                "safe layout VK char {safe:?}"
+            );
+        }
+
         let groups = unicode_codepoint_units("Ä€5😀");
         assert_eq!(groups.len(), 4);
         assert_eq!(groups[0], vec!['Ä' as u16]);
         assert_eq!(groups[1], vec!['€' as u16]);
         assert_eq!(groups[2], vec!['5' as u16]);
-        // Astral emoji stays together as a 2-unit surrogate pair.
         assert_eq!(groups[3].len(), 2);
     }
 }
