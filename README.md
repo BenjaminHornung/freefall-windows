@@ -359,7 +359,7 @@ On Windows, `freefall doctor` prints the GPU recommendation as `Recommended prof
 | `auto` (default) | Picks `rtx4gb` for an NVIDIA GPU with at least 3.5 GB VRAM, `igpu` for Intel/AMD, otherwise `cpu-only` |
 | `cpu-only` | No resident models; UIA, OCR, EchoPath, and the fuzzy matcher need no GPU. Optional on-demand CPU grounder: `-GrounderDevice cpu -GrounderQuant Q4_K_M` |
 | `igpu` | Grounder `Q4_K_M` on the Intel/AMD GPU through Vulkan (nothing else) |
-| `rtx4gb` | Grounder `Q8_0` + Micro-Planner `Q4_K_M` (if installed) on the NVIDIA GPU; d1-2B verifier only when a separate Intel Arc GPU is present |
+| `rtx4gb` | Grounder `Q8_0` on the NVIDIA GPU; d1-2B verifier only when a separate Intel Arc GPU is present. Micro-Planner is opt-in (`-MicroPlannerDevice cuda` or `-MicroPlannerOnly`) |
 
 ```powershell
 .\scripts\start-local-models.ps1 -Action start|stop|status -Profile auto|cpu-only|igpu|rtx4gb

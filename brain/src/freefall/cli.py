@@ -353,12 +353,19 @@ RTX_PROFILE_MIN_VRAM_BYTES = int(3.5 * 1024**3)
 _IGPU_NAME_RE = re.compile(r"\b(intel|amd|radeon)\b", re.IGNORECASE)
 
 
+_PROFILE_RESIDENT_SUMMARY = {
+    "rtx4gb": "grounder Q8_0 on RTX + Intel Arc d1-2B verifier; micro-planner opt-in",
+    "igpu": "grounder Q4_K_M on Vulkan iGPU",
+    "cpu-only": "no resident models (UIA/OCR/EchoPath/fast-router only)",
+}
+
+
 def recommend_hardware_profile(gpus: list[dict]) -> dict:
     """Pick the `start-local-models.ps1 -Profile` that fits the installed GPUs.
 
     `gpus` holds Win32_VideoController rows (`Name`, `AdapterRAM` in bytes, which
     Windows caps just below 4 GB). Same rules as `Get-RecommendedProfile` in
-    scripts/start-local-models.ps1. Returns `{"profile", "reason"}`.
+    scripts/start-local-models.ps1. Returns `{"profile", "reason", "resident"}`.
     """
     igpu_name = ""
     small_nvidia_name = ""
@@ -366,15 +373,31 @@ def recommend_hardware_profile(gpus: list[dict]) -> dict:
         name = str(gpu.get("Name") or "").strip()
         if "nvidia" in name.lower():
             if (gpu.get("AdapterRAM") or 0) >= RTX_PROFILE_MIN_VRAM_BYTES:
-                return {"profile": "rtx4gb", "reason": f"{name}, at least 3.5 GB VRAM"}
+                return {
+                    "profile": "rtx4gb",
+                    "reason": f"{name}, at least 3.5 GB VRAM",
+                    "resident": _PROFILE_RESIDENT_SUMMARY["rtx4gb"],
+                }
             small_nvidia_name = small_nvidia_name or name
         elif _IGPU_NAME_RE.search(name):
             igpu_name = igpu_name or name
     if igpu_name:
-        return {"profile": "igpu", "reason": f"{igpu_name}, no NVIDIA GPU with 3.5 GB VRAM"}
+        return {
+            "profile": "igpu",
+            "reason": f"{igpu_name}, no NVIDIA GPU with 3.5 GB VRAM",
+            "resident": _PROFILE_RESIDENT_SUMMARY["igpu"],
+        }
     if small_nvidia_name:
-        return {"profile": "cpu-only", "reason": f"{small_nvidia_name} has less than 3.5 GB VRAM"}
-    return {"profile": "cpu-only", "reason": "no supported GPU found"}
+        return {
+            "profile": "cpu-only",
+            "reason": f"{small_nvidia_name} has less than 3.5 GB VRAM",
+            "resident": _PROFILE_RESIDENT_SUMMARY["cpu-only"],
+        }
+    return {
+        "profile": "cpu-only",
+        "reason": "no supported GPU found",
+        "resident": _PROFILE_RESIDENT_SUMMARY["cpu-only"],
+    }
 
 
 def _windows_powershell() -> str:
@@ -409,7 +432,10 @@ def _recommended_profile_line() -> str:
     gpus = _probe_video_controllers()
     recommendation = recommend_hardware_profile(gpus or [])
     reason = "GPU detection failed" if gpus is None else recommendation["reason"]
-    return f"Recommended profile: {recommendation['profile']} ({reason})"
+    return (
+        f"Recommended profile: {recommendation['profile']} "
+        f"({reason}; {recommendation['resident']})"
+    )
 
 
 def lane_health(cfg: Config, capabilities: set[str] | tuple[str, ...] = ()) -> dict[str, str]:

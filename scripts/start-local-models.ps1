@@ -9,8 +9,9 @@ Start or stop the local Freefall model stack on Windows:
 Hardware profile that decides which models stay resident:
   cpu-only  no resident models; UIA, OCR, EchoPath and the fuzzy matcher need no GPU
   igpu      grounder Q4_K_M on the Intel/AMD GPU through Vulkan, nothing else
-  rtx4gb    grounder Q8_0 + Micro-Planner Q4_K_M (if installed) on the NVIDIA GPU,
-            d1-2B verifier only when a separate Intel Arc GPU is present
+  rtx4gb    grounder Q8_0 on the NVIDIA GPU, d1-2B verifier only when a separate
+            Intel Arc GPU is present (Micro-Planner is opt-in via -MicroPlannerDevice,
+            -MicroPlannerModelPath, or -MicroPlannerOnly to save ~1.1 GB VRAM)
   auto      picks one of the above from Win32_VideoController (default)
 Explicit -GrounderQuant, -GrounderDevice, -MicroPlannerQuant, -MicroPlannerDevice and
 -MicroPlannerOnly always win over the profile.
@@ -132,7 +133,7 @@ function Get-ProfilePlan([string]$Name) {
         "rtx4gb" {
             return @{
                 Grounder = $true; GrounderQuant = "Q8_0"; GrounderDevice = "auto"
-                MicroPlanner = $true; MicroPlannerDevice = "auto"; Verifier = $true
+                MicroPlanner = $false; MicroPlannerDevice = "auto"; Verifier = $true
             }
         }
         "igpu" {
@@ -255,9 +256,11 @@ if ($GrounderDevice -ne "auto") {
     $plan.Grounder = $true
     $plan.GrounderDevice = $GrounderDevice
 }
-if ($MicroPlannerDevice -ne "auto") {
+if ($MicroPlannerDevice -ne "auto" -or -not [string]::IsNullOrWhiteSpace($MicroPlannerModelPath)) {
     $plan.MicroPlanner = $true
-    $plan.MicroPlannerDevice = $MicroPlannerDevice
+    if ($MicroPlannerDevice -ne "auto") {
+        $plan.MicroPlannerDevice = $MicroPlannerDevice
+    }
 }
 if ($MicroPlannerOnly) {
     $plan.Grounder = $false

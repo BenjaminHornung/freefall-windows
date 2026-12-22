@@ -105,7 +105,45 @@ def test_recommend_hardware_profile_classifies_laptop_gpus():
     assert [item["profile"] for item in recommendations] == [
         expected for _gpus, expected in PROFILE_CASES
     ]
-    assert all(item["reason"] for item in recommendations)
+    assert all(item["reason"] and item["resident"] for item in recommendations)
+    rtx = recommend_hardware_profile([INTEL_IGPU, RTX_4GB])
+    assert "micro-planner opt-in" in rtx["resident"]
+
+
+def test_rtx4gb_default_plan_leaves_microplanner_opt_in(tmp_path):
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell executable is not available")
+    probe = tmp_path / "probe_plan.ps1"
+    probe.write_text(
+        """param([string]$Script)
+$ErrorActionPreference = "Stop"
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+$isPlan = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-ProfilePlan' }
+foreach ($part in $ast.FindAll($isPlan, $true)) { . ([scriptblock]::Create($part.Extent.Text)) }
+[ordered]@{
+    rtx4gb   = Get-ProfilePlan "rtx4gb"
+    igpu     = Get-ProfilePlan "igpu"
+    cpu_only = Get-ProfilePlan "cpu-only"
+} | ConvertTo-Json -Depth 4
+"""
+    )
+    done = subprocess.run(
+        [
+            shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(probe), "-Script", str(START_SCRIPT),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    plans = json.loads(done.stdout)
+    assert plans["rtx4gb"]["Grounder"] is True
+    assert plans["rtx4gb"]["Verifier"] is True
+    assert plans["rtx4gb"]["MicroPlanner"] is False
+    assert plans["igpu"]["MicroPlanner"] is False
+    assert plans["cpu_only"]["MicroPlanner"] is False
 
 
 def test_start_script_parses_and_auto_picks_the_profile_doctor_recommends(tmp_path):
