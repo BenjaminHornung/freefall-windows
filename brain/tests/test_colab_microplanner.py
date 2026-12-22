@@ -174,6 +174,8 @@ def test_grammar_emits_a_command_form_only_when_the_parser_accepts_it(
 def test_readme_documents_microplanner_and_vulkan_launch() -> None:
     readme = README_PATH.read_text(encoding="utf-8")
     for token in (
+        "freefall_grounder_v3_native_crop.ipynb",
+        "freefall_microplanner_v5_sft_dpo.ipynb",
         "freefall_microplanner_sft_dpo.ipynb",
         "LiquidAI/LFM3-1.7B",
         "Qwen/Qwen3.5-0.8B",
@@ -181,6 +183,6 @@ def test_readme_documents_microplanner_and_vulkan_launch() -> None:
         "--grammar-file",
         "batch_grammar.gbnf",
         "Vulkan1",
-        r"C:\IFI_SourceCode\models\microplanner",
+        r"models\microplanner",
     ):
         assert token in readme, f"Missing README documentation token: {token}"
