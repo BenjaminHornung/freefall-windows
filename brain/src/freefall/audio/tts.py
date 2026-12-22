@@ -287,25 +287,43 @@ def float32_to_pcm24k(samples: Sequence[float], src_rate: int) -> bytes:
     """
     if src_rate <= 0:
         raise ValueError("sample rate must be positive")
-    if hasattr(samples, "__array__"):
+    array_source: Any = samples
+    if hasattr(array_source, "__array__"):
         np = _import_numpy()
         if np is not None:
-            arr = np.asarray(samples, dtype=np.float64).ravel()
-            if arr.size == 0:
-                return b""
-            pcm16_arr = np.clip(
-                np.rint(np.clip(arr, -1.0, 1.0) * 32767.0), -32768, 32767
-            ).astype(np.int16)
-            return (
-                _resample_pcm16_mono_numpy(pcm16_arr, src_rate, np)
-                .astype("<i2", copy=False)
-                .tobytes()
-            )
-    values = _flatten_float_samples(samples)
+            if hasattr(array_source, "detach"):
+                try:
+                    array_source = array_source.detach()
+                except Exception:
+                    pass
+            if hasattr(array_source, "cpu"):
+                try:
+                    array_source = array_source.cpu()
+                except Exception:
+                    pass
+            try:
+                arr = np.asarray(array_source, dtype=np.float64).ravel()
+            except (TypeError, RuntimeError):
+                arr = None
+            if arr is not None:
+                if arr.size == 0:
+                    return b""
+                arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+                pcm16_arr = np.clip(
+                    np.rint(np.clip(arr, -1.0, 1.0) * 32767.0), -32768, 32767
+                ).astype(np.int16)
+                return (
+                    _resample_pcm16_mono_numpy(pcm16_arr, src_rate, np)
+                    .astype("<i2", copy=False)
+                    .tobytes()
+                )
+    values = _flatten_float_samples(array_source)
     if not values:
         return b""
     pcm16 = [
-        max(-32768, min(32767, int(round(max(-1.0, min(1.0, value)) * 32767.0))))
+        0
+        if math.isnan(value)
+        else max(-32768, min(32767, int(round(max(-1.0, min(1.0, value)) * 32767.0))))
         for value in values
     ]
     np = _import_numpy()
