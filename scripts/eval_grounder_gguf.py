@@ -74,9 +74,10 @@ WIRE_JPEG_QUALITY = 72
 NATIVE_CROP_JPEG_QUALITY = 88
 
 SYNTHETIC_RESOLUTIONS: tuple[tuple[int, int], ...] = ((1366, 854), (1920, 1200))
-SCREENSPOT_DATASETS: tuple[tuple[str, str, str], ...] = (
-    ("OS-Copilot/ScreenSpot-v2", "default", "test"),
-    ("rootsautomation/ScreenSpot", "default", "test"),
+SCREENSPOT_DATASETS: tuple[tuple[str, str, str, str], ...] = (
+    # (dataset, config, split, default_bbox_format)
+    ("OS-Copilot/ScreenSpot-v2", "default", "test", "px_xywh"),
+    ("rootsautomation/ScreenSpot", "default", "test", "norm_xyxy"),
 )
 
 
@@ -182,6 +183,11 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def compute_pixel_sha256(img: Image.Image) -> str:
+    """Compute SHA-256 of decoded RGB pixels (matches harvest_gui_traces)."""
+    return hashlib.sha256(img.convert("RGB").tobytes()).hexdigest()
 
 
 def compute_image_dhash(img: Image.Image) -> str:
@@ -900,6 +906,7 @@ def _make_positive_record(
     present_labels: Sequence[str],
     image_rel: str,
     image_sha256: str,
+    pixel_sha256: str | None = None,
     image_dhash: str | None = None,
     source: str = "synthetic",
 ) -> dict[str, Any]:
@@ -909,6 +916,7 @@ def _make_positive_record(
         "source": source,
         "image": image_rel,
         "image_sha256": image_sha256,
+        "pixel_sha256": pixel_sha256,
         "image_dhash": image_dhash,
         "width": width,
         "height": height,
@@ -936,6 +944,7 @@ def _make_negative_record(
     present_labels: Sequence[str],
     image_rel: str,
     image_sha256: str,
+    pixel_sha256: str | None = None,
     image_dhash: str | None = None,
     source: str = "synthetic",
 ) -> dict[str, Any]:
@@ -944,6 +953,7 @@ def _make_negative_record(
         "source": source,
         "image": image_rel,
         "image_sha256": image_sha256,
+        "pixel_sha256": pixel_sha256,
         "image_dhash": image_dhash,
         "width": width,
         "height": height,
@@ -1008,6 +1018,7 @@ def _generate_synthetic_cases(
             )
             bbox = boxes[target_index]
             image_rel, image_sha = _save_synthetic_image(img, dataset_dir, case_id)
+            image_pixel_sha = compute_pixel_sha256(img)
             image_dhash = compute_image_dhash(img)
             if image_sha in seen_hashes:
                 raise RuntimeError(f"synthetic image hash collision for {case_id}")
@@ -1026,6 +1037,7 @@ def _generate_synthetic_cases(
                     present_labels=present_labels,
                     image_rel=image_rel,
                     image_sha256=image_sha,
+                    pixel_sha256=image_pixel_sha,
                     image_dhash=image_dhash,
                 )
             )
@@ -1061,6 +1073,7 @@ def _generate_synthetic_cases(
             if neg_label is None:
                 raise RuntimeError("could not find a verified-absent negative label")
             image_rel, image_sha = _save_synthetic_image(img, dataset_dir, case_id)
+            image_pixel_sha = compute_pixel_sha256(img)
             image_dhash = compute_image_dhash(img)
             if image_sha in seen_hashes:
                 raise RuntimeError(f"synthetic image hash collision for {case_id}")
@@ -1077,6 +1090,7 @@ def _generate_synthetic_cases(
                     present_labels=present_labels,
                     image_rel=image_rel,
                     image_sha256=image_sha,
+                    pixel_sha256=image_pixel_sha,
                     image_dhash=image_dhash,
                 )
             )
@@ -1297,7 +1311,8 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
     """Best-effort download of ScreenSpot-v2 metadata and images via HF API."""
     rows_by_url: dict[str, list[dict[str, Any]]] = defaultdict(list)
     last_error: Exception | None = None
-    for dataset, config, split in SCREENSPOT_DATASETS:
+    selected_bbox_format: str | None = None
+    for dataset, config, split, default_bbox_format in SCREENSPOT_DATASETS:
         offset = 0
         page_size = 100
         found_dataset = False
@@ -1329,6 +1344,7 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
                 break
             offset += page_size
         if found_dataset and rows_by_url:
+            selected_bbox_format = default_bbox_format
             break
     if not rows_by_url:
         if last_error is not None:
@@ -1351,6 +1367,7 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
                 rgb = img.convert("RGB")
                 width, height = rgb.size
                 image_dhash = compute_image_dhash(rgb)
+                pixel_sha = compute_pixel_sha256(rgb)
                 out_path = images_dir / f"{_sha256_bytes(raw_bytes)[:24]}.png"
                 if not out_path.exists():
                     rgb.save(out_path, format="PNG")
@@ -1363,6 +1380,7 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
             group = {
                 "image": rel,
                 "image_sha256": sha,
+                "pixel_sha256": pixel_sha,
                 "image_dhash": image_dhash,
                 "width": width,
                 "height": height,
@@ -1379,7 +1397,7 @@ def _download_screenspot_groups(cache_dir: Path, timeout_s: float) -> list[dict[
                 row.get("bbox"),
                 width,
                 height,
-                bbox_format=row.get("bbox_format"),
+                bbox_format=row.get("bbox_format") or selected_bbox_format,
                 stats=bbox_stats,
             )
             if bbox is None:
@@ -1475,12 +1493,15 @@ def build_screenspot_records(
         width = int(group.get("width") or 0)
         height = int(group.get("height") or 0)
         dhash = str(group.get("image_dhash") or "").strip().lower()
-        if width <= 0 or height <= 0 or not dhash:
+        pixel_sha = str(group.get("pixel_sha256") or "").strip().lower()
+        if width <= 0 or height <= 0 or not dhash or not pixel_sha:
             with Image.open(dataset_dir / str(group["image"])) as img:
                 if width <= 0 or height <= 0:
                     width, height = img.size
                 if not dhash:
                     dhash = compute_image_dhash(img)
+                if not pixel_sha:
+                    pixel_sha = compute_pixel_sha256(img)
         label = str(ann.get("label") or "").strip()
         if not label:
             continue
@@ -1501,6 +1522,7 @@ def build_screenspot_records(
                 present_labels=present,
                 image_rel=str(group["image"]),
                 image_sha256=str(group["image_sha256"]),
+                pixel_sha256=pixel_sha,
                 image_dhash=dhash,
                 source="screenspot",
             )
@@ -1531,12 +1553,15 @@ def build_screenspot_records(
         width = int(group.get("width") or 0)
         height = int(group.get("height") or 0)
         dhash = str(group.get("image_dhash") or "").strip().lower()
-        if width <= 0 or height <= 0 or not dhash:
+        pixel_sha = str(group.get("pixel_sha256") or "").strip().lower()
+        if width <= 0 or height <= 0 or not dhash or not pixel_sha:
             with Image.open(dataset_dir / str(group["image"])) as img:
                 if width <= 0 or height <= 0:
                     width, height = img.size
                 if not dhash:
                     dhash = compute_image_dhash(img)
+                if not pixel_sha:
+                    pixel_sha = compute_pixel_sha256(img)
         lang = _detect_lang(neg_label)
         category = str(annotations[0].get("category") or "screenspot")
         case_id = f"ss_neg_{negatives:05d}"
@@ -1552,6 +1577,7 @@ def build_screenspot_records(
                 present_labels=present,
                 image_rel=str(group["image"]),
                 image_sha256=sha,
+                pixel_sha256=pixel_sha,
                 image_dhash=dhash,
                 source="screenspot",
             )
