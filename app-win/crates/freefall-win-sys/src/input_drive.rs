@@ -10,15 +10,25 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// restoring too early can paste the old clipboard text instead.
 const FAST_PASTE_RESTORE_DELAY_MS: u64 = 75;
 
-/// Pause between two interpolated pointer moves of a stroke.
-const STROKE_STEP_MS: u64 = 2;
+// Pacing of `stroke` and `drag`. WinUI3 apps such as Win11 Paint process input
+// once per UI frame (16.7 ms at 60 Hz), so every settle around a button
+// transition must outlast a whole frame.
+
+/// Pause on the start point before LeftDown, so the app hit-tests it first.
+/// Paint grabs a pasted selection only after it switched to the move cursor.
+const STROKE_HOVER_SETTLE_MS: u64 = 24;
 /// Pause after LeftDown, so Win11 Paint starts the stroke at its first point.
-const STROKE_DOWN_SETTLE_MS: u64 = 18;
+const STROKE_DOWN_SETTLE_MS: u64 = 24;
+/// Pause between two interpolated pointer moves of a stroke.
+const STROKE_STEP_MS: u64 = 4;
 /// Pause on every inner corner, so Win11 Paint samples it before the turn.
 const STROKE_VERTEX_DWELL_MS: u64 = 6;
+/// Pause on the last point before LeftUp, so DirectInk flushes the final
+/// samples instead of cutting off the tail of the stroke.
+const STROKE_PRE_UP_SETTLE_MS: u64 = 24;
 /// Pause after LeftUp, so Win11 Paint commits the stroke before the next
 /// command of the batch, for example a click on another color swatch.
-const STROKE_UP_SETTLE_MS: u64 = 12;
+const STROKE_UP_SETTLE_MS: u64 = 24;
 
 fn held_ledger() -> &'static Mutex<HeldInputLedger> {
     static LEDGER: OnceLock<Mutex<HeldInputLedger>> = OnceLock::new();
@@ -160,12 +170,12 @@ struct StrokeMove {
     pause_ms: u64,
 }
 
-/// Plans the moves after LeftDown: evenly interpolated samples with a longer
-/// pause on every inner corner of the polyline.
+/// Plans the moves between LeftDown and LeftUp: evenly interpolated samples with
+/// a longer pause on every inner corner of the polyline and a full settle on its
+/// last point.
 fn plan_stroke_moves(points: &[(i32, i32)]) -> Vec<StrokeMove> {
     let mut moves = Vec::new();
-    let segment_count = points.len().saturating_sub(1);
-    for (index, segment) in points.windows(2).enumerate() {
+    for segment in points.windows(2) {
         moves.extend(
             interpolate_stroke_points(segment)
                 .into_iter()
@@ -175,10 +185,12 @@ fn plan_stroke_moves(points: &[(i32, i32)]) -> Vec<StrokeMove> {
                     pause_ms: STROKE_STEP_MS,
                 }),
         );
-        let ends_on_corner = index + 1 < segment_count;
-        if let Some(corner) = moves.last_mut().filter(|_| ends_on_corner) {
+        if let Some(corner) = moves.last_mut() {
             corner.pause_ms = STROKE_VERTEX_DWELL_MS;
         }
+    }
+    if let Some(last) = moves.last_mut() {
+        last.pause_ms = STROKE_PRE_UP_SETTLE_MS;
     }
     moves
 }
@@ -466,6 +478,63 @@ impl WinDriveActuator {
         Ok(())
     }
 
+    /// Presses the left button on the first point, moves along `points` and
+    /// releases it on the last one. A user interrupt stops the gesture before the
+    /// next event and releases the button. `gesture` names the command in errors.
+    #[cfg(windows)]
+    fn drag_left_button_along(
+        gesture: &str,
+        points: &[(i32, i32)],
+        desktop: VirtualDesktopBounds,
+    ) -> Result<()> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_VIRTUALDESK,
+        };
+
+        let &[start, .., end] = points else {
+            return Err(anyhow!("{gesture} needs at least 2 points"));
+        };
+        let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        let event_at = |(px, py): (i32, i32), flags| {
+            let (ax, ay) = to_sendinput_abs(px, py, desktop);
+            Self::mouse_event(ax, ay, 0, flags)
+        };
+        let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let start_generation = crate::hooks::interrupt_generation();
+        let ensure_not_interrupted = || {
+            if crate::hooks::interrupt_generation() == start_generation {
+                Ok(())
+            } else {
+                Err(anyhow!("{gesture} interrupted by user input"))
+            }
+        };
+
+        Self::dispatch_inputs(&[event_at(start, move_flags)])?;
+        pause(STROKE_HOVER_SETTLE_MS);
+        ensure_not_interrupted()?;
+        Self::dispatch_inputs(&[event_at(start, move_flags | MOUSEEVENTF_LEFTDOWN)])?;
+        with_held_ledger(|ledger| ledger.mark_mouse_down(MouseButton::Left));
+        pause(STROKE_DOWN_SETTLE_MS);
+        let held_result = (|| -> Result<()> {
+            for stroke_move in plan_stroke_moves(points) {
+                // Checked after every pause, including the settle above.
+                ensure_not_interrupted()?;
+                Self::dispatch_inputs(&[event_at(stroke_move.point, move_flags)])?;
+                pause(stroke_move.pause_ms);
+            }
+            ensure_not_interrupted()?;
+            Self::dispatch_inputs(&[event_at(end, move_flags | MOUSEEVENTF_LEFTUP)])
+        })();
+        if let Err(err) = held_result {
+            let _ = Self::release_aborted_left_button();
+            return Err(err);
+        }
+        with_held_ledger(|ledger| ledger.mark_mouse_up(MouseButton::Left));
+        pause(STROKE_UP_SETTLE_MS);
+        Ok(())
+    }
+
     fn release_held_inputs(&mut self) -> Result<()> {
         #[cfg(windows)]
         {
@@ -668,107 +737,18 @@ impl InputActuator for WinDriveActuator {
                     Self::dispatch_click(&seq, up)?;
                 }
                 ParsedCommand::Drag { x1, y1, x2, y2 } => {
-                    let (px1, py1) = mapping.to_physical_px(*x1 as f64, *y1 as f64);
-                    let (px2, py2) = mapping.to_physical_px(*x2 as f64, *y2 as f64);
-                    let (a1, b1) = to_sendinput_abs(px1, py1, desktop);
-                    let (a2, b2) = to_sendinput_abs(px2, py2, desktop);
-                    let steps = drag_step_count_px((px2 - px1) as f64, (py2 - py1) as f64);
-                    // Settle cursor at the start point for one UI frame (~16 ms)
-                    // before pressing down so WinUI3 / XAML canvases (e.g. Paint)
-                    // process pointer-enter at (x1, y1) instead of latching on
-                    // the first interpolated step.
-                    Self::dispatch_inputs(&[Self::mouse_event(a1, b1, 0, abs_flags)])?;
-                    std::thread::sleep(std::time::Duration::from_millis(16));
-                    Self::dispatch_inputs(&[Self::mouse_event(
-                        a1,
-                        b1,
-                        0,
-                        abs_flags | MOUSEEVENTF_LEFTDOWN,
-                    )])?;
-                    with_held_ledger(|ledger| ledger.mark_mouse_down(MouseButton::Left));
-                    std::thread::sleep(std::time::Duration::from_millis(16));
-                    let drag_result = (|| -> Result<()> {
-                        for step in 1..=steps {
-                            let ix = a1 + ((a2 - a1) * step) / steps;
-                            let iy = b1 + ((b2 - b1) * step) / steps;
-                            Self::dispatch_inputs(&[Self::mouse_event(ix, iy, 0, abs_flags)])?;
-                            std::thread::sleep(std::time::Duration::from_millis(2));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(8));
-                        Self::dispatch_inputs(&[Self::mouse_event(
-                            a2,
-                            b2,
-                            0,
-                            abs_flags | MOUSEEVENTF_LEFTUP,
-                        )])?;
-                        Ok(())
-                    })();
-                    if let Err(err) = drag_result {
-                        let _ = Self::release_aborted_left_button();
-                        return Err(err);
-                    }
-                    with_held_ledger(|ledger| ledger.mark_mouse_up(MouseButton::Left));
+                    let physical_points = [
+                        mapping.to_physical_px(*x1 as f64, *y1 as f64),
+                        mapping.to_physical_px(*x2 as f64, *y2 as f64),
+                    ];
+                    Self::drag_left_button_along("drag", &physical_points, desktop)?;
                 }
                 ParsedCommand::Stroke { points } => {
-                    if points.len() < 2 {
-                        return Err(anyhow!("stroke needs at least 2 points"));
-                    }
-                    let start_generation = crate::hooks::interrupt_generation();
                     let physical_points: Vec<(i32, i32)> = points
                         .iter()
                         .map(|&(x, y)| mapping.to_physical_px(x as f64, y as f64))
                         .collect();
-                    let (start_x, start_y) = physical_points[0];
-                    let (a1, b1) = to_sendinput_abs(start_x, start_y, desktop);
-                    Self::dispatch_inputs(&[Self::mouse_event(a1, b1, 0, abs_flags)])?;
-                    std::thread::sleep(std::time::Duration::from_millis(16));
-                    if crate::hooks::interrupt_generation() != start_generation {
-                        return Err(anyhow!("stroke interrupted by user input"));
-                    }
-                    Self::dispatch_inputs(&[Self::mouse_event(
-                        a1,
-                        b1,
-                        0,
-                        abs_flags | MOUSEEVENTF_LEFTDOWN,
-                    )])?;
-                    with_held_ledger(|ledger| ledger.mark_mouse_down(MouseButton::Left));
-                    std::thread::sleep(std::time::Duration::from_millis(STROKE_DOWN_SETTLE_MS));
-                    let stroke_result = (|| -> Result<()> {
-                        for stroke_move in plan_stroke_moves(&physical_points) {
-                            // Checked after every pause, including the settle above.
-                            if crate::hooks::interrupt_generation() != start_generation {
-                                return Err(anyhow!("stroke interrupted by user input"));
-                            }
-                            let (px, py) = stroke_move.point;
-                            let (ax, ay) = to_sendinput_abs(px, py, desktop);
-                            Self::dispatch_inputs(&[Self::mouse_event(ax, ay, 0, abs_flags)])?;
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                stroke_move.pause_ms,
-                            ));
-                        }
-                        let (end_x, end_y) = physical_points
-                            .last()
-                            .copied()
-                            .unwrap_or((start_x, start_y));
-                        let (end_ax, end_ay) = to_sendinput_abs(end_x, end_y, desktop);
-                        std::thread::sleep(std::time::Duration::from_millis(8));
-                        if crate::hooks::interrupt_generation() != start_generation {
-                            return Err(anyhow!("stroke interrupted by user input"));
-                        }
-                        Self::dispatch_inputs(&[Self::mouse_event(
-                            end_ax,
-                            end_ay,
-                            0,
-                            abs_flags | MOUSEEVENTF_LEFTUP,
-                        )])?;
-                        Ok(())
-                    })();
-                    if let Err(err) = stroke_result {
-                        let _ = Self::release_aborted_left_button();
-                        return Err(err);
-                    }
-                    with_held_ledger(|ledger| ledger.mark_mouse_up(MouseButton::Left));
-                    std::thread::sleep(std::time::Duration::from_millis(STROKE_UP_SETTLE_MS));
+                    Self::drag_left_button_along("stroke", &physical_points, desktop)?;
                 }
                 ParsedCommand::Scroll { x, y, dx, dy } => {
                     let (ax, ay) = map_xy(*x, *y);
@@ -1004,10 +984,35 @@ mod tests {
             .collect();
         assert_eq!(dwells, vec![(40, 0), (40, 30)]);
 
-        // A straight line has no corner and keeps the plain step pacing.
-        assert!(plan_stroke_moves(&[(0, 0), (80, 0)])
+        // A straight line has no corner and keeps the plain step pacing up to
+        // its last point.
+        let line = plan_stroke_moves(&[(0, 0), (80, 0)]);
+        assert!(line[..line.len() - 1]
             .iter()
             .all(|stroke_move| stroke_move.pause_ms == STROKE_STEP_MS));
+    }
+
+    /// Win11 Paint cut off stroke tails and missed selections because it had not
+    /// processed a pointer position before the button changed on it.
+    #[test]
+    fn stroke_and_drag_rest_a_full_frame_around_button_transitions() {
+        let outlasts_60hz_frame = |pause_ms: u64| pause_ms * 60 >= 1000;
+        for (settle, pause_ms) in [
+            ("hover", STROKE_HOVER_SETTLE_MS),
+            ("down", STROKE_DOWN_SETTLE_MS),
+            ("up", STROKE_UP_SETTLE_MS),
+        ] {
+            assert!(outlasts_60hz_frame(pause_ms), "{settle}: {pause_ms} ms");
+        }
+
+        let drag = vec![(200, 150), (90, 40)];
+        let chimney = vec![(300, 80), (300, 40), (320, 40), (320, 87)];
+        for points in [drag, chimney] {
+            let moves = plan_stroke_moves(&points);
+            let last = moves.last().expect("a stroke has moves");
+            assert_eq!(Some(&last.point), points.last());
+            assert!(outlasts_60hz_frame(last.pause_ms), "{points:?}: {last:?}");
+        }
     }
 
     #[cfg(windows)]

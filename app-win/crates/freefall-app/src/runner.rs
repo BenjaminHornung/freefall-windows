@@ -46,8 +46,8 @@ use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor, WinEv
 use freefall_win_sys::window_find::{
     display_for_window_rect, display_physical_rect, focus_window_preferring_display,
     hwnd_matches_target, invalidate_visible_windows_cache, is_hwnd_foreground,
-    is_window_maximized, launch_app, launch_app_with_options, list_visible_windows,
-    list_visible_windows_cached, match_target_window_preferring_display,
+    is_hwnd_or_owned_modal_foreground, is_window_maximized, launch_app, launch_app_with_options,
+    list_visible_windows, list_visible_windows_cached, match_target_window_preferring_display,
     maximize_window_preferring_display, normalize_window_onto_work_area,
     restore_window_preferring_display, wait_and_normalize_launched_window_with_options,
     VISIBLE_WINDOWS_TTL_MS,
@@ -752,6 +752,9 @@ fn plan_set_target_auto_follow<'a>(
     }
 }
 
+/// Reply of `window.op` `focus`, `maximize` and `restore`. `focused` is also true
+/// while a modal dialog of `window` holds the foreground, because activating a
+/// window that its dialog disabled activates that dialog.
 fn focused_window_json(
     window: &WindowSummary,
     display_id: u32,
@@ -763,7 +766,7 @@ fn focused_window_json(
         "exe": window.exe,
         "title": window.title,
         "rect": window.rect,
-        "focused": is_hwnd_foreground(window.id as usize),
+        "focused": is_hwnd_or_owned_modal_foreground(window.id as usize),
         "display_id": display_id,
         "display_switched": display_switched,
     })
