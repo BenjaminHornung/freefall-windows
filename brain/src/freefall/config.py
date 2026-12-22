@@ -97,6 +97,9 @@ CWD_CONFIG_UNTRUSTED: frozenset[str] = frozenset(
         "microplanner_url",
         "confirmations",
         "approval_mode",
+        # Replayable macros and the task store live below these directories.
+        "runs_dir",
+        "data_dir",
         # Voice can launch subscription CLIs and shell hooks. A cloned repo's
         # freefall.toml must never be able to configure or auto-arm those.
         "voice",

@@ -366,10 +366,10 @@ class _SessionBridge:
         pass
 
 
-def test_excel_copy_range_marks_clipboard_safe_for_ctrl_v():
+def test_excel_copy_range_trusts_only_a_picture_for_ctrl_v():
     async def _run():
         sess = Session(Config(decider="local"))
-        fake = _FakeOffice({"ok": True, "op": "excel_copy_range"})
+        fake = _FakeOffice({"ok": True, "op": "excel_copy_range", "copied_as": "bitmap"})
         sess._office_com = fake
         server = build(_SessionBridge(sess))
         ui_fn = server._tool_manager._tools["freefall_ui"].fn
@@ -380,6 +380,12 @@ def test_excel_copy_range_marks_clipboard_safe_for_ctrl_v():
             gate = WireGate(sess, None)
             assert gate.clipboard_known_safe is True
             assert gate.rule_check(parse_line("press ctrl+v")) is None
+
+            # Copied cells are workbook text that nobody checked.
+            fake.result = {"ok": True, "copied_as": "cells_fallback", "clipboard_trusted": True}
+            cells = await sess.call("office", subop="excel_copy_range")
+            assert cells["clipboard_trusted"] is False
+            assert WireGate(sess, None).rule_check(parse_line("press ctrl+v")).action == "confirm"
 
             fake.result = {"ok": False, "error": "nothing selected"}
             failed = await sess.call("office", subop="excel_copy_range")

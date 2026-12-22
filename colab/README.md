@@ -54,7 +54,11 @@ python scripts/harvest_gui_traces.py `
   --zip
 ```
 
-Outputs `train.jsonl`, `val.jsonl`, `manifest.json`, `images/`, and `harvested_traces.zip` (3-stage hard negatives, secret redaction, SHA-256/dHash eval dedup). Upload the zip to `MyDrive/freefall/harvested_traces.zip`. Options include `--val-ratio`, `--neg-ratio`, `--image-format png|jpg`, `--num-frames` (default 10), `--interval` (default 1.0), and `--seed` (default 42).
+Outputs `train.jsonl`, `val.jsonl`, `manifest.json`, `images/`, and `harvested_traces.zip` (3-stage hard negatives, text-only secret redaction, SHA-256/dHash eval dedup).
+
+> **Review the images before uploading.** `redact_secrets` only cleans text metadata such as labels, instructions, and OCR/UIA strings. It does not change screenshot pixels: passwords, mail, or customer data visible in `images/` stay readable in the zip.
+
+Upload the zip to `MyDrive/freefall/harvested_traces.zip`. Options include `--val-ratio`, `--neg-ratio`, `--image-format png|jpg`, `--num-frames` (default 10), `--interval` (default 1.0), and `--seed` (default 42).
 
 ### Honest Local GGUF Evaluation (`eval_grounder_gguf.py`)
 

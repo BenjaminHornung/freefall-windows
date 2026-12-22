@@ -14,8 +14,9 @@ from PIL import Image
 
 from freefall.config import Config
 from freefall.mcp import build
+from freefall.point.dexter import PointResult
 from freefall.point.grounder import GroundPointer
-from freefall.server.program import ALLOWED_PROGRAM_OPS, run_program
+from freefall.server.program import ALLOWED_PROGRAM_OPS, act_line_error, run_program
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -46,8 +47,9 @@ class FakeSession:
         self._epoch_tracker = SimpleNamespace(
             foreground_title="Book1 - Excel", foreground_exe="excel.exe"
         )
+        self._stop_generation = 0
 
-    async def _call(self, op: str, **kwargs):
+    async def call(self, op: str, **kwargs):
         self.calls.append((op, kwargs))
         queue = self.responses.get(op)
         if not queue:
@@ -255,6 +257,10 @@ def test_run_program_rejects_disallowed_or_invalid_steps_before_execution():
                     {"op": "say", "args": {"text": "b"}},
                 ],
                 max_steps=1,
+            )
+        with pytest.raises(ValueError, match="max_steps=100"):
+            await run_program(
+                fake, [{"op": "say", "args": {"text": "a"}}] * 101, max_steps=10_000
             )
         with pytest.raises(ValueError, match="on_fail"):
             await run_program(
@@ -572,3 +578,194 @@ def test_stringified_return_frame_reaches_act_as_a_clean_mode():
         assert [args["return_frame"] for _, args in fake.calls] == bridge.modes
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("line", "failed"),
+    [
+        ('click text:"Retry (failed)" (ok)', False),
+        ('type "status (error 5)" (ok, simulated)', False),
+        ('click ui:"Save" (ok) [strategy=uia, attempts=2, readback=Last run (failed)]', False),
+        (f'point "Open (error) log" ({PointResult("pressed", "zoom (2 probes)").summary()})', False),
+        ('click ui:"Save (ok)" (error: not_found: no match (hint: observe again))', True),
+        ('click ui:"Save" (error: timeout) [strategy=uia, readback=Saved (ok)]', True),
+        ('type "a" (denied: dangerous shell text)', True),
+        (f'point "Save (ok)" ({PointResult("error", "cascade_disagreement").summary()})', True),
+        (f'point "Save" ({PointResult("timeout").summary()})', True),
+        (f'point "Save" ({PointResult("stopped", "interrupted").summary()})', True),
+    ],
+)
+def test_act_line_error_reads_only_the_closing_status(line, failed):
+    assert act_line_error(line) == (line if failed else None)
+
+
+class _DesktopSession(Session):
+    """Real lease, ledger, stop and voice handling with recorded input."""
+
+    def __init__(self):
+        super().__init__(Config(decider="local", log_sessions=False))
+        self.local = False
+        self.mode = "drive"
+        self.modes = {"dry-run", "drive"}
+        self.consent = True
+        self.sent: list[str] = []
+        self.on_read = None
+        self.on_line = None
+
+    async def fresh(self):
+        return None
+
+    async def ax_query(self, *, fresh: bool = False):
+        return []
+
+    async def _local_clipboard_op(self, op, text=None):
+        if self.on_read is not None:
+            await self.on_read()
+        return {"ok": True, "text": ""}
+
+    def brain(self, **_kwargs):
+        async def raw(lines):
+            for line in lines:
+                self.sent.append(line)
+                if self.on_line is not None:
+                    await self.on_line(line)
+            return [f"{line} (ok)" for line in lines]
+
+        return SimpleNamespace(raw=raw)
+
+
+@pytest.mark.parametrize("on_fail", ["stop", "skip", "retry"])
+@pytest.mark.parametrize("moment", ["during_act", "between_steps"])
+@pytest.mark.parametrize("source", ["stop", "voice", "steer"])
+def test_user_stop_and_voice_end_the_program_whatever_on_fail_says(source, moment, on_fail):
+    async def _run():
+        sess = _DesktopSession()
+
+        async def interrupt():
+            sess.on_read = sess.on_line = None
+            if source == "stop":
+                await sess.stop()
+            elif source == "voice":
+                await sess.live_act(["press f5"])
+                sess.lease.clear_cooldown()  # The halt must not depend on the short cooldown.
+            else:
+                await sess.steer("stopp", mode="auto")
+
+        background: list[asyncio.Task] = []
+
+        async def interrupt_running_act(_line):
+            background.append(asyncio.create_task(interrupt()))
+            await asyncio.Event().wait()
+
+        if moment == "during_act":
+            sess.on_line = interrupt_running_act
+        else:
+            sess.on_read = interrupt
+        steps = [
+            # A read holds no lease that voice could preempt.
+            {"op": "clipboard", "args": {"op": "read"}},
+            {"op": "act", "args": {"lines": ["press enter"]}, "on_fail": on_fail},
+            {"op": "act", "args": {"lines": ["press delete"]}, "on_fail": on_fail},
+        ]
+        res = await run_program(sess, steps, return_final="none")
+        await asyncio.gather(*background)
+
+        program_input = [line for line in sess.sent if line != "press f5"]
+        assert program_input == (["press enter"] if moment == "during_act" else [])
+        assert res["ok"] is False
+        assert res["failed_step_index"] == 1
+        assert "interrupted" in res["failed_step"]["error"]
+        await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_run_program_steps_respect_the_voice_cooldown_and_reach_the_ledger():
+    async def _run():
+        sess = _DesktopSession()
+        steps = [
+            {"op": "act", "args": {"lines": ["press enter"]}, "on_fail": "skip"},
+            {"op": "act", "args": {"lines": ["press tab"]}, "on_fail": "skip"},
+        ]
+        await sess.live_act(["press f5"])
+        blocked = await run_program(sess, steps, return_final="none")
+        assert blocked["ok"] is False
+        assert blocked["failed_step_index"] == 0
+        assert "busy_voice" in blocked["failed_step"]["error"]
+        assert sess.sent == ["press f5"]
+
+        sess.lease.clear_cooldown()
+        assert (await run_program(sess, steps, return_final="none"))["ok"] is True
+        entries, _seq = sess.ledger.read_since(0, sources={"mcp"})
+        assert [entry["lines"] for entry in entries if entry["lines"]] == [
+            ["press enter"],
+            ["press tab"],
+        ]
+        await sess.close()
+
+    asyncio.run(_run())
+
+
+def test_act_retry_resumes_at_the_failed_line():
+    async def _run():
+        lines = ['point "Open"', 'type "42"', 'click ui:"Pay"', "press enter"]
+        fake = FakeSession(
+            {
+                "act": [
+                    [
+                        # A point line reports the click it made before its own status.
+                        "click 10 20 (ok)",
+                        'point "Open" (pointer pressed, setup 3 ms)',
+                        'type "42" (ok)',
+                        'click ui:"Pay" (error: occluded)',
+                    ],
+                    ['click ui:"Pay" (ok)', "press enter (ok)"],
+                ]
+            }
+        )
+        res = await run_program(
+            fake, [{"op": "act", "args": {"lines": lines}, "on_fail": "retry"}], return_final="none"
+        )
+        assert [args["lines"] for _op, args in fake.calls] == [lines, lines[2:]]
+        assert res["ok"] is True
+        assert res["results"][0]["retried_lines"] == lines[2:]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("step", "outcome"),
+    [
+        (
+            {"op": "window", "args": {"op": "launch", "exe": "excel.exe"}},
+            {"ok": False, "error": "window.op timed out"},
+        ),
+        # The connection broke, so nobody knows which lines already ran.
+        ({"op": "act", "args": {"lines": ["press enter"]}}, RuntimeError("connection lost")),
+    ],
+    ids=["launch-timeout", "act-unknown-progress"],
+)
+def test_retry_never_repeats_a_step_that_may_have_run(step, outcome):
+    fake = FakeSession({step["op"]: [outcome]})
+    res = asyncio.run(run_program(fake, [{**step, "on_fail": "retry"}], return_final="none"))
+    assert res["ok"] is False
+    assert len(fake.calls) == 1
+
+
+def test_freefall_run_returns_step_images_as_image_content():
+    class ImageBridge:
+        async def call(self, op, **kwargs):
+            return {
+                "ok": True,
+                "results": [
+                    {"op": "observe", "result": {"seq": 1, "jpeg": "T0JTRVJWRQ=="}},
+                    {"op": "act", "result": {"results": ["press a (ok)"], "frame": {"jpeg": "QUNU"}}},
+                ],
+                "final_state": {"jpeg": "RklOQUw="},
+            }
+
+    content = asyncio.run(build(ImageBridge())._tool_manager._tools["freefall_run"].fn(steps=[]))
+    images = [item.data for item in content if item.type == "image"]
+    assert images == ["T0JTRVJWRQ==", "QUNU", "RklOQUw="]
+    assert not any(image in content[0].text for image in images)
+    assert json.loads(content[0].text)["results"][0]["result"]["seq"] == 1

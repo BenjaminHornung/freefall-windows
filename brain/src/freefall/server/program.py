@@ -8,6 +8,8 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from ..capture.annotate import format_ui_tree_compact
+from ..commands import Command, parse_line
+from .lease import BusyVoiceError
 
 if TYPE_CHECKING:
     from .session import Session
@@ -37,13 +39,25 @@ ON_FAIL_MODES: frozenset[str] = frozenset({"stop", "skip", "retry"})
 SUBOP_LANES: frozenset[str] = frozenset({"window", "ui", "browser", "clipboard"})
 
 DEFAULT_MAX_STEPS = 32
+MAX_PROGRAM_STEPS = 100
 
 RETRY_DELAY_S = 0.12
 FAILURE_SNAPSHOT_ELEMENTS = 25
 ACT_FAILURE_SNAPSHOT_ELEMENTS = 20
 
-_ACT_FAILURE_LINE_RE = re.compile(
-    r"\((?:failed|error|denied|not[_ ]found|occluded|ambiguous|time(?:d)?[_ ]?out|skipped|stale_(?:state|target))\b",
+INTERRUPTED_ERROR = "interrupted: the user stopped the session or voice took over"
+
+_TIMEOUT_RE = re.compile(r"time(?:d)?[_ ]?out", re.IGNORECASE)
+# The brain appends "[strategy=..., attempts=..., readback=...]" after the status.
+_ACT_LINE_SUFFIX_RE = re.compile(r"(?<=\)) \[(?:strategy|attempts|readback)=.*\]$", re.DOTALL)
+# A clean status closes the line: "(ok)", "(ok, simulated)" or "(pointer pressed, setup 3 ms)".
+_ACT_LINE_OK_RE = re.compile(
+    r"\((?:ok\b[^()]*|pointer (?:done|pressed)\b(?:(?!\(pointer ).)*)\)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ACT_LINE_FAILURE_RE = re.compile(
+    r"\((?:failed|error|denied|not[_ ]found|occluded|ambiguous|time(?:d)?[_ ]?out|skipped|stale_(?:state|target)"
+    r"|pointer (?!done\b|pressed\b)\w+)\b",
     re.IGNORECASE,
 )
 
@@ -58,6 +72,21 @@ def _dict_error_message(value: dict, default: str = "step failed") -> str:
     if isinstance(status, str) and status.strip():
         return status.strip()
     return default
+
+
+def act_line_error(line: str) -> str | None:
+    """Return the stripped act result line when its status reports a failure.
+
+    The status is the group that closes the line, so quoted command text such as
+    `click text:"Retry (failed)" (ok)` never counts as a failure.
+    """
+    text = str(line or "").strip()
+    if text.lower() in FAILED_STEP_STATUSES:
+        return text
+    status_line = _ACT_LINE_SUFFIX_RE.sub("", text)
+    if _ACT_LINE_OK_RE.search(status_line):
+        return None
+    return text if _ACT_LINE_FAILURE_RE.search(status_line) else None
 
 
 def _act_item_error(item: Any) -> str | None:
@@ -82,14 +111,7 @@ def _act_item_error(item: Any) -> str | None:
             parts.append(detail)
         return ": ".join(parts) or status or "step failed"
     if isinstance(item, (str, bytes)):
-        text = item.decode() if isinstance(item, bytes) else item
-        stripped = text.strip()
-        if not stripped:
-            return None
-        if stripped.lower() in FAILED_STEP_STATUSES:
-            return stripped
-        if _ACT_FAILURE_LINE_RE.search(stripped):
-            return stripped
+        return act_line_error(item.decode() if isinstance(item, bytes) else item)
     return None
 
 
@@ -115,6 +137,8 @@ def _focus_failure(result: dict) -> str | None:
 def _step_failure(op: str, result: Any, *, subop: str = "") -> str | None:
     """Classify a lane result as success (None) or a short failure message."""
     if isinstance(result, dict):
+        if result.get("replayed") is True and result.get("passed") is False:
+            return _dict_error_message(result, default="macro replay did not pass")
         if result.get("ok") is False:
             return _dict_error_message(result)
         if op == "window" and subop == "focus":
@@ -151,6 +175,11 @@ def _step_failure(op: str, result: Any, *, subop: str = "") -> str | None:
     return None
 
 
+def _is_point_line(line: str) -> bool:
+    parsed = parse_line(line)
+    return isinstance(parsed, Command) and parsed.verb == "point"
+
+
 def extract_act_failure_context(lines, results) -> dict | None:
     """Locate the first failed `act` step and the unexecuted lines after it.
 
@@ -162,16 +191,25 @@ def extract_act_failure_context(lines, results) -> dict | None:
     if not isinstance(results, (list, tuple)):
         return None
     line_list = [str(line) for line in (lines or [])]
-    for index, item in enumerate(results):
+    index = 0
+    for item in results:
+        failed_line = line_list[index] if index < len(line_list) else ""
         error = _act_item_error(item)
-        if error is None:
-            continue
-        return {
-            "failed_step_index": index,
-            "remaining_lines": line_list[index + 1 :],
-            "failed_line": line_list[index] if index < len(line_list) else "",
-            "error": error,
-        }
+        if error is not None:
+            return {
+                "failed_step_index": index,
+                "remaining_lines": line_list[index + 1 :],
+                "failed_line": failed_line,
+                "error": error,
+            }
+        # A `point` line first reports each pointer command it ran, then itself.
+        is_pointer_substep = (
+            isinstance(item, str)
+            and not item.lstrip().lower().startswith("point")
+            and _is_point_line(failed_line)
+        )
+        if not is_pointer_substep:
+            index += 1
     return None
 
 
@@ -324,6 +362,7 @@ def validate_program_steps(steps: Any, *, max_steps: Any = DEFAULT_MAX_STEPS) ->
         raise ValueError("max_steps must be a positive integer") from None
     if limit < 1:
         raise ValueError("max_steps must be a positive integer")
+    limit = min(limit, MAX_PROGRAM_STEPS)
     if len(steps) > limit:
         raise ValueError(f"program has {len(steps)} steps, exceeding max_steps={limit}")
 
@@ -370,6 +409,33 @@ def _exception_message(exc: BaseException) -> str:
     return f"{name}: {text}" if text else name
 
 
+def _is_user_halt(exc: BaseException) -> bool:
+    """True when the user stopped the step or voice owns the desktop."""
+    return isinstance(exc, BusyVoiceError) or (
+        isinstance(exc, ValueError) and str(exc) == "interrupted"
+    )
+
+
+def _retry_call_args(lane: str, call_args: dict, result: Any, error: str) -> dict | None:
+    """Return the kwargs for the `on_fail="retry"` attempt.
+
+    None means that a retry could repeat something that already happened: a
+    launch that timed out may still open its window, and an `act` without a known
+    failed line may already have sent its input.
+    """
+    if call_args.get("subop") == "launch" and _TIMEOUT_RE.search(error):
+        return None
+    if lane != "act":
+        return call_args
+    results = result.get("results") if isinstance(result, dict) else result
+    if results == []:
+        return call_args  # Rejected before the first line ran.
+    context = extract_act_failure_context(call_args.get("lines"), results)
+    if context is None or not context["failed_line"]:
+        return None
+    return {**call_args, "lines": [context["failed_line"], *context["remaining_lines"]]}
+
+
 def _step_summary(index: int, step: dict) -> dict:
     return {
         "index": index,
@@ -389,6 +455,7 @@ def _step_record(
     attempt: int,
     ms: float,
     skipped: bool = False,
+    retried_lines: list[str] | None = None,
 ) -> dict:
     record: dict = {
         "index": index,
@@ -400,6 +467,8 @@ def _step_record(
         record["error"] = error
     if attempt > 1:
         record["attempts"] = attempt
+    if retried_lines is not None:
+        record["retried_lines"] = retried_lines
     if skipped:
         record["skipped_on_fail"] = True
     record["result"] = result
@@ -419,12 +488,16 @@ async def run_program(
     Validates every step up front, retries/skips/stops according to each step's
     `on_fail`, and returns a full diagnostic snapshot on stop so the caller does
     not need a follow-up `observe` round-trip.
+
+    A user stop or a voice preemption always ends the program, whatever `on_fail`
+    says: no further step or retry may send input after it.
     """
     started = time.perf_counter()
     final_mode = _normalize_return_final(return_final)
     normalized = validate_program_steps(steps, max_steps=max_steps)
     # Resolve every call before running any, so a malformed step cannot fail halfway.
     calls = [resolve_step_call(step["op"], step["args"]) for step in normalized]
+    stop_generation = session._stop_generation
     results: list[dict] = []
     steps_ms = 0.0
     completed = 0
@@ -435,15 +508,21 @@ async def run_program(
         label = step["label"]
         on_fail = step["on_fail"]
         attempt = 0
+        retried_lines: list[str] | None = None
         while True:
             attempt += 1
             attempt_started = time.perf_counter()
             raw_result = None
             error: str | None = None
-            try:
-                raw_result = await session._call(lane, **call_args)
-            except Exception as exc:
-                error = _exception_message(exc)
+            halted = session._stop_generation != stop_generation
+            if halted:
+                error = INTERRUPTED_ERROR
+            else:
+                try:
+                    raw_result = await session.call(lane, **call_args)
+                except Exception as exc:
+                    error = _exception_message(exc)
+                    halted = _is_user_halt(exc)
             attempt_ms = _elapsed_ms(attempt_started)
             steps_ms = round(steps_ms + attempt_ms, 1)
             if error is None:
@@ -460,14 +539,19 @@ async def run_program(
                         error=None,
                         attempt=attempt,
                         ms=attempt_ms,
+                        retried_lines=retried_lines,
                     )
                 )
                 completed += 1
                 break
-            if on_fail == "retry" and attempt == 1:
-                await asyncio.sleep(RETRY_DELAY_S)
-                continue
-            if on_fail == "skip":
+            if on_fail == "retry" and attempt == 1 and not halted:
+                retry_args = _retry_call_args(lane, call_args, raw_result, error)
+                if retry_args is not None:
+                    call_args = retry_args
+                    retried_lines = call_args["lines"] if lane == "act" else None
+                    await asyncio.sleep(RETRY_DELAY_S)
+                    continue
+            if on_fail == "skip" and not halted:
                 results.append(
                     _step_record(
                         index,
@@ -490,6 +574,7 @@ async def run_program(
                     error=error,
                     attempt=attempt,
                     ms=attempt_ms,
+                    retried_lines=retried_lines,
                 )
             )
             remaining_steps = [
@@ -530,7 +615,7 @@ async def run_program(
         )
     elif final_mode == "image":
         try:
-            final_state = await session._call("observe", mode="image", detail="normal")
+            final_state = await session.call("observe", mode="image", detail="normal")
         except Exception as exc:
             final_state = {"error": _exception_message(exc)}
 

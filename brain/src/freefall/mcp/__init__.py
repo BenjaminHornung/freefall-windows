@@ -74,6 +74,22 @@ def _compact_act_results(results):
     return out
 
 
+def _detach_images(value, images: list[str]):
+    """Copy `value` with a short note for each base64 `jpeg`, collecting them in order."""
+    if isinstance(value, dict):
+        detached = {}
+        for key, item in value.items():
+            if key == "jpeg" and isinstance(item, str) and item:
+                images.append(item)
+                detached[key] = "[image attached]"
+            else:
+                detached[key] = _detach_images(item, images)
+        return detached
+    if isinstance(value, (list, tuple)):
+        return [_detach_images(item, images) for item in value]
+    return value
+
+
 def _tool_json(value) -> str:
     """Compact UTF-8 JSON for host-model tool results."""
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
@@ -390,22 +406,22 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         Batch mixed lanes instead of paying a model round-trip per lane: `window` (list/launch/focus/maximize/restore), `ui` (tree/act/office/macro/plan), `office` (shorthand for ui office), `act` (keyboard/mouse/stroke/point DSL lines), `browser` (CDP DOM), `point` (pointer lane), `say` (HUD/TTS), `observe` (screen/OCR/UIA), `clipboard` (read/write), and `read`.
         Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry"}. Steps run sequentially via their lane args. Name a lane's sub-operation `op` or `subop`, e.g. {"op":"window","args":{"op":"focus","target":"Excel"}} or {"op":"office","args":{"subop":"excel_write_range","start_cell":"A1","rows":[["A","B"]]}}.
         A `window` focus that does not reach the foreground fails its step, so by default the program stops before typing into another window. `launch` does not prove the foreground: add a focus step before `act`. To maximize, use {"op":"window","args":{"op":"maximize","target":"Paint"}}, never `press win+up` (it opens Snap Assist and loses the focus).
-        `on_fail="retry"` retries once after 120 ms, `"skip"` continues past a failure, and `"stop"` (default) halts immediately and returns failed_step_index, failed_step, remaining_steps, results, state and timings for diagnosis without a follow-up observe.
-        On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Unknown/disallowed ops or programs over max_steps are rejected before any step executes."""
+        `on_fail="retry"` retries once after 120 ms, `"skip"` continues past a failure, and `"stop"` (default) halts immediately and returns failed_step_index, failed_step, remaining_steps, results, state and timings for diagnosis without a follow-up observe. An `act` retry resumes at the failed line (see retried_lines) and never repeats lines that ran; a `launch` that timed out is not retried. A user stop or voice action halts the program whatever on_fail says.
+        On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Images from steps and final_state follow the JSON as image content, in the order of their "[image attached]" notes. Unknown/disallowed ops or programs over max_steps (at most 100) are rejected before any step executes."""
         res = await bridge.call(
             "run_program",
             steps=steps,
             return_final=return_final,
             max_steps=max_steps,
         )
-        if isinstance(res, dict):
-            final_state = res.get("final_state")
-            if isinstance(final_state, dict) and final_state.get("jpeg"):
-                jpeg = final_state.pop("jpeg")
-                content = [TextContent(type="text", text=_tool_json(res))]
-                content.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
-                return content
-        return res
+        images: list[str] = []
+        res = _detach_images(res, images)
+        if not images:
+            return res
+        return [
+            TextContent(type="text", text=_tool_json(res)),
+            *(ImageContent(type="image", data=jpeg, mimeType="image/jpeg") for jpeg in images),
+        ]
 
     @m.tool()
     async def freefall_say(text: str, speak: bool = True) -> dict:

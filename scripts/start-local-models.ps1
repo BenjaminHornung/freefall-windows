@@ -15,6 +15,10 @@ Hardware profile that decides which models stay resident:
 Explicit -GrounderQuant, -GrounderDevice, -MicroPlannerQuant, -MicroPlannerDevice and
 -MicroPlannerOnly always win over the profile.
 
+.PARAMETER GrounderMmprojPath
+Vision projector for the grounder. By default the projector next to the grounder model
+is used: a projector from another model version makes the grounder click wrong places.
+
 .EXAMPLE
 .\start-local-models.ps1 -Profile cpu-only -GrounderDevice cpu -GrounderQuant Q4_K_M
 Runs only the grounder, on the CPU.
@@ -39,6 +43,7 @@ param(
     [ValidateSet("auto", "cuda", "vulkan", "cpu")]
     [string]$GrounderDevice = "auto",
     [string]$GrounderModelPath = "",
+    [string]$GrounderMmprojPath = "",
     [switch]$MicroPlannerOnly
 )
 
@@ -86,7 +91,19 @@ function Resolve-GrounderModel([string]$ExplicitPath, [string]$Quant) {
     return "C:\IFI_SourceCode\models\grounder-v2\grounder-$Quant-a0.7.gguf"
 }
 
-$GroundMmproj = "C:\IFI_SourceCode\models\grounder-v2\mmproj-F16.gguf"
+function Resolve-GrounderMmproj([string]$ExplicitPath, [string]$ModelPath) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        return $ExplicitPath
+    }
+    $dir = Split-Path -Parent $ModelPath
+    if ([string]::IsNullOrEmpty($dir)) { $dir = "." }
+    foreach ($filter in @("mmproj-F16.gguf", "*mmproj*.gguf")) {
+        $match = Get-ChildItem -LiteralPath $dir -Filter $filter -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($match) { return $match.FullName }
+    }
+    return "C:\IFI_SourceCode\models\grounder-v2\mmproj-F16.gguf"
+}
+
 $IgpuNamePattern = "\b(intel|amd|radeon)\b"
 $RtxNamePattern = "nvidia"
 
@@ -169,15 +186,44 @@ function Test-HttpHealth([string]$Url) {
     }
 }
 
+# Windows reuses PIDs, so a saved PID counts only while it still runs one of our servers.
+function Get-ModelServerProcess([int]$ProcId) {
+    return Get-Process -Id $ProcId -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessName -in @("llama-server", "dexter-server") }
+}
+
+function Read-ServerPids {
+    $saved = [ordered]@{}
+    if (Test-Path $PidFile) {
+        try {
+            $json = Get-Content $PidFile -Raw | ConvertFrom-Json
+            foreach ($prop in $json.PSObject.Properties) { $saved[$prop.Name] = [int]$prop.Value }
+        } catch {
+            Write-Host "Ignoring unreadable PID file $PidFile ($($_.Exception.Message))"
+        }
+    }
+    return $saved
+}
+
+# Saved per server, so a later start or a failed one never loses a running server.
+function Save-ServerPid([string]$Name, [int]$ProcId) {
+    $saved = Read-ServerPids
+    $saved[$Name] = $ProcId
+    $saved | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
+}
+
 if ($Action -eq "stop") {
     if (Test-Path $PidFile) {
-        $saved = Get-Content $PidFile -Raw | ConvertFrom-Json
-        foreach ($prop in $saved.PSObject.Properties) {
-            $procId = [int]$prop.Value
-            try {
-                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-                Write-Host "Stopped $($prop.Name) (PID $procId)"
-            } catch {}
+        $saved = Read-ServerPids
+        foreach ($name in $saved.Keys) {
+            $procId = $saved[$name]
+            $process = Get-ModelServerProcess $procId
+            if ($process) {
+                $process | Stop-Process -Force -ErrorAction SilentlyContinue
+                Write-Host "Stopped $name (PID $procId)"
+            } else {
+                Write-Host "SKIP $name`: PID $procId is no longer a model server"
+            }
         }
         Remove-Item -Force $PidFile -ErrorAction SilentlyContinue
     } else {
@@ -229,8 +275,11 @@ if (-not ($plan.Grounder -or $plan.MicroPlanner -or $plan.Verifier)) {
 
 $MpModel = Resolve-MicroPlannerModel -ExplicitPath $MicroPlannerModelPath -Quant $MicroPlannerQuant
 $GroundModel = Resolve-GrounderModel -ExplicitPath $GrounderModelPath -Quant $plan.GrounderQuant
+$GroundMmproj = Resolve-GrounderMmproj -ExplicitPath $GrounderMmprojPath -ModelPath $GroundModel
+if ($plan.Grounder -and $GrounderMmprojPath -and -not (Test-Path $GroundMmproj)) {
+    throw "Grounder mmproj not found at $GroundMmproj"
+}
 
-$pids = @{}
 $expectVerifier = $false
 $expectMicroPlanner = $false
 $expectDexter = $false
@@ -259,7 +308,7 @@ if ($plan.Verifier) {
             $p = Start-Process -FilePath $LlamaVulkan -ArgumentList $vArgs -WindowStyle Hidden `
                 -RedirectStandardOutput (Join-Path $LogDir "d1-verifier.out.log") `
                 -RedirectStandardError (Join-Path $LogDir "d1-verifier.err.log") -PassThru
-            $pids["d1_verifier"] = $p.Id
+            Save-ServerPid "d1_verifier" $p.Id
             Write-Host "Started d1-2B Verifier on $arcDevice :$VerifierPort (PID $($p.Id))"
         } else {
             Write-Host "d1-2B Verifier already healthy on :$VerifierPort"
@@ -330,7 +379,7 @@ if ($expectMicroPlanner -and -not (Test-HttpHealth "http://127.0.0.1:$MicroPlann
     $p = Start-Process -FilePath $mpExe -ArgumentList $mpArgs -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $LogDir "microplanner.out.log") `
         -RedirectStandardError (Join-Path $LogDir "microplanner.err.log") -PassThru
-    $pids["microplanner"] = $p.Id
+    Save-ServerPid "microplanner" $p.Id
     Write-Host "Started Micro-Planner ($mpLabel) on $mpDeviceLabel :$MicroPlannerPort (PID $($p.Id))"
 } elseif ($expectMicroPlanner) {
     Write-Host "Micro-Planner already healthy on :$MicroPlannerPort"
@@ -388,7 +437,7 @@ if ($plan.Grounder) {
             $p = Start-Process -FilePath $grExe -ArgumentList $grArgs -WindowStyle Hidden `
                 -RedirectStandardOutput (Join-Path $LogDir "grounder-v2.out.log") `
                 -RedirectStandardError (Join-Path $LogDir "grounder-v2.err.log") -PassThru
-            $pids["grounder_v2"] = $p.Id
+            Save-ServerPid "grounder_v2" $p.Id
             Write-Host "Started Grounder v2 ($grLabel) on $grDeviceLabel :$DexterPort (PID $($p.Id))"
         } else {
             Write-Host "Grounder already healthy on :$DexterPort"
@@ -409,18 +458,14 @@ if ($plan.Grounder) {
                 -WorkingDirectory (Join-Path $RepoRoot "dexter-server\server") -WindowStyle Hidden `
                 -RedirectStandardOutput (Join-Path $LogDir "dexter-server.out.log") `
                 -RedirectStandardError (Join-Path $LogDir "dexter-server.err.log") -PassThru
-            $pids["dexter_server"] = $p.Id
+            Save-ServerPid "dexter_server" $p.Id
             Write-Host "Started dexter-server (Holo v2 GRPO Q8_0 on CUDA0) :$DexterPort (PID $($p.Id))"
         } else {
             Write-Host "dexter-server already healthy on :$DexterPort"
         }
     } else {
-        Write-Host "SKIP Grounder: neither grounder-v2 GGUF ($GroundModel) nor dexter-server installed"
+        Write-Host "SKIP Grounder: neither grounder GGUF ($GroundModel) with mmproj ($GroundMmproj) nor dexter-server installed"
     }
-}
-
-if ($pids.Count -gt 0) {
-    $pids | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
 }
 
 $deadline = (Get-Date).AddSeconds(60)

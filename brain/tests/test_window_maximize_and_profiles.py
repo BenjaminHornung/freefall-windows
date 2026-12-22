@@ -5,10 +5,12 @@ import asyncio
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from freefall import cli
 from freefall.cli import recommend_hardware_profile
 from freefall.config import Config
 from freefall.mcp import build
@@ -139,3 +141,76 @@ foreach ($case in (Get-Content -Raw $Cases | ConvertFrom-Json)) { Write-Output (
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout.split() == [expected for _gpus, expected in PROFILE_CASES]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows searches the working directory")
+def test_doctor_never_runs_a_powershell_from_the_working_directory(tmp_path, monkeypatch):
+    for name in ("pwsh.exe", "pwsh.cmd", "powershell.exe"):
+        (tmp_path / name).write_text("planted")
+    monkeypatch.chdir(tmp_path)
+    started: list[str] = []
+
+    def _record(argv, **_kwargs):
+        started.append(argv[0])
+        raise OSError("not started in this test")
+
+    monkeypatch.setattr(cli.subprocess, "run", _record)
+    assert cli._probe_video_controllers() is None
+    assert len(started) == 1
+    assert started[0].lower().endswith(r"\system32\windowspowershell\v1.0\powershell.exe")
+    assert Path(started[0]).is_absolute()
+
+
+def test_start_script_pairs_the_projector_and_never_kills_a_reused_pid(tmp_path):
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell executable is not available")
+    v3 = tmp_path / "grounder-v3"
+    other = tmp_path / "other"
+    empty = tmp_path / "empty"
+    for folder in (v3, other, empty):
+        folder.mkdir()
+    (v3 / "a-mmproj.gguf").touch()
+    (v3 / "mmproj-F16.gguf").touch()
+    (other / "model-mmproj-Q8.gguf").touch()
+    probe = tmp_path / "probe.ps1"
+    # Loads only the helper functions, so no model server starts or stops.
+    probe.write_text(
+        """param([string]$Script, [string]$Root)
+$ErrorActionPreference = "Stop"
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+$isFunction = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($part in $ast.FindAll($isFunction, $true)) { . ([scriptblock]::Create($part.Extent.Text)) }
+$PidFile = Join-Path $Root "pids.json"
+Save-ServerPid "microplanner" 111
+Save-ServerPid "grounder_v2" 222
+$saved = Read-ServerPids
+[ordered]@{
+    sibling  = Resolve-GrounderMmproj "" (Join-Path $Root "grounder-v3/model.gguf")
+    pattern  = Resolve-GrounderMmproj "" (Join-Path $Root "other/model.gguf")
+    fallback = Resolve-GrounderMmproj "" (Join-Path $Root "empty/model.gguf")
+    explicit = Resolve-GrounderMmproj "D:\\mine.gguf" (Join-Path $Root "grounder-v3/model.gguf")
+    pids     = "$($saved['microplanner']),$($saved['grounder_v2'])"
+    unrelated_process_is_server = [bool](Get-ModelServerProcess $PID)
+} | ConvertTo-Json
+"""
+    )
+    done = subprocess.run(
+        [
+            shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(probe), "-Script", str(START_SCRIPT), "-Root", str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    result = json.loads(done.stdout)
+    assert result == {
+        "sibling": str(v3 / "mmproj-F16.gguf"),
+        "pattern": str(other / "model-mmproj-Q8.gguf"),
+        "fallback": r"C:\IFI_SourceCode\models\grounder-v2\mmproj-F16.gguf",
+        "explicit": r"D:\mine.gguf",
+        "pids": "111,222",
+        "unrelated_process_is_server": False,
+    }

@@ -1033,6 +1033,8 @@ class Session:
         self.job = None
         self.current = None
         self.stopping = False
+        # Counts user stops and voice takeovers, so `run_program` never outlives one.
+        self._stop_generation: int = 0
         self.stopped = set()
         self.state = {}
         self.held = set()
@@ -1160,9 +1162,15 @@ class Session:
         if self._echopath is None:
             from pathlib import Path
 
+            from ..config import _default_data_dir
             from .echopath import EchoPathStore
 
-            self._echopath = EchoPathStore(Path(self.cfg.runs_dir) / "echopath_macros.json")
+            # Verified macros replay without asking, so they never load from the
+            # working directory, where a cloned repository could plant them.
+            data_dir = Path(self.cfg.data_dir).expanduser()
+            if not data_dir.is_absolute():
+                data_dir = Path(_default_data_dir())
+            self._echopath = EchoPathStore(data_dir / "echopath_macros.json")
         return self._echopath
 
     def _maybe_record_echopath_batch(
@@ -2525,7 +2533,8 @@ class Session:
     async def _ax_query_live(self, fresh: bool = False):
         key = "ax_" + uuid.uuid4().hex
         reply = await self.request(key, "ax.query", 2.0, query_id=key, fresh=bool(fresh))
-        if not reply:
+        if not reply or reply.get("error"):
+            # A failed UIA walk says nothing about the screen: keep the cached tree.
             return None
         state_id = reply.get("state_id")
         self._last_ax_state_id = (
@@ -3314,6 +3323,8 @@ class Session:
         token = self.lease.acquire("voice", preempt_cb=self._preempt_for_voice)
         try:
             async with token:
+                # A program between two steps holds no lease that voice could preempt.
+                self._stop_generation += 1
                 # Cover a task job created just before it acquired its task lease.
                 if self.job and not self.job.done() and self.job is not asyncio.current_task():
                     await self._preempt_for_voice()
@@ -3351,6 +3362,7 @@ class Session:
 
     async def _preempt_for_voice(self):
         """Stop an in-flight MCP action or planner task before voice acts."""
+        self._stop_generation += 1
         self.stopping = True
         try:
             self.audio.clear()
@@ -3373,6 +3385,7 @@ class Session:
             self.stopping = False
 
     async def stop(self, notify=True):
+        self._stop_generation += 1
         self.stopping = True
         self.audio.clear()
         if self.live is not None:
@@ -3454,6 +3467,7 @@ class Session:
 
     async def _cancel_active_job(self) -> bool:
         """Cancel the running act/plan job; True when one was live."""
+        self._stop_generation += 1
         self.stopping = True
         try:
             jobs = [
@@ -5008,11 +5022,12 @@ class Session:
                 }
                 res = await asyncio.to_thread(self._office_com.execute, sub, **call_kwargs)
                 if sub == "excel_copy_range":
-                    # The COM copy wrote the clipboard inside this session; trust a
-                    # following press ctrl+v even without approval_mode=auto.
-                    self._clipboard_known_safe = bool(
-                        isinstance(res, dict) and res.get("ok") is True
-                    )
+                    # A picture cannot carry shell text, so a following press ctrl+v
+                    # needs no approval. Copied cells are unchecked workbook text.
+                    copied = isinstance(res, dict) and res.get("ok") is True
+                    self._clipboard_known_safe = copied and res.get("copied_as") == "bitmap"
+                    if copied:
+                        res = {**res, "clipboard_trusted": self._clipboard_known_safe}
                 return res
             case "macro":
                 from .echopath import WorkflowMacro, bind_params, replay_macro
@@ -5168,7 +5183,6 @@ class Session:
                         replayed = await self._replay_program_macro(store, macro, params)
                         return {
                             **replayed,
-                            "ok": True,
                             "matched": True,
                             "replayed": not replayed.get("dry_run", False),
                             "macro_id": macro.macro_id,
@@ -5253,7 +5267,7 @@ class Session:
                         passed = False
                     store.record_outcome(macro.macro_id, passed)
                     return {
-                        "ok": True,
+                        "ok": passed,
                         "matched": True,
                         "replayed": True,
                         "macro_id": macro.macro_id,
