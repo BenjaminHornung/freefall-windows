@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+import weakref
 from typing import Callable
 
 from PIL import Image
@@ -11,6 +12,43 @@ from ..clock import SessionClock
 from ..types import DisplayGeometry, Frame
 from .gate import ChangeGate, encode_jpeg
 from .ring import FrameRing
+
+_ACTIVE_CAPTURERS_LOCK = threading.Lock()
+_ACTIVE_CAPTURERS: "weakref.WeakSet[Capturer]" = weakref.WeakSet()
+
+
+def stop_active_capturers() -> int:
+    """Stop all currently tracked Capturer background loops and return the count."""
+    with _ACTIVE_CAPTURERS_LOCK:
+        active = list(_ACTIVE_CAPTURERS)
+    stopped = 0
+    for cap in active:
+        if cap._thread is not None:
+            cap.stop()
+            stopped += 1
+    return stopped
+
+
+def _capture_loop(
+    capturer_ref: "weakref.ref[Capturer]",
+    stop_event: threading.Event,
+    period: float,
+) -> None:
+    """Run capture ticks without holding a strong reference to `Capturer`."""
+    while not stop_event.is_set():
+        cap = capturer_ref()
+        if cap is None:
+            break
+        start = time.monotonic()
+        try:
+            cap.capture_once()
+        except Exception as exc:  # keep capturing; surface the last error
+            cap.stats["errors"] += 1
+            cap.last_error = str(exc)
+        finally:
+            del cap
+        elapsed = time.monotonic() - start
+        stop_event.wait(max(0.0, period - elapsed))
 
 
 class Capturer:
@@ -41,6 +79,7 @@ class Capturer:
         self.on_frame = on_frame
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._finalizer = weakref.finalize(self, self._stop.set)
         self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
         self.last_error: str | None = None
 
@@ -77,21 +116,18 @@ class Capturer:
             self.on_frame(frame)
         return frame
 
-    def _run(self) -> None:
-        period = 1.0 / max(self.fps, 0.1)
-        while not self._stop.is_set():
-            start = time.monotonic()
-            try:
-                self.capture_once()
-            except Exception as exc:  # keep capturing; surface the last error
-                self.stats["errors"] += 1
-                self.last_error = str(exc)
-            elapsed = time.monotonic() - start
-            self._stop.wait(max(0.0, period - elapsed))
-
     def start(self) -> "Capturer":
         if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="freefall-capture", daemon=True)
+            period = 1.0 / max(self.fps, 0.1)
+            self._stop.clear()
+            with _ACTIVE_CAPTURERS_LOCK:
+                _ACTIVE_CAPTURERS.add(self)
+            self._thread = threading.Thread(
+                target=_capture_loop,
+                args=(weakref.ref(self), self._stop, period),
+                name="freefall-capture",
+                daemon=True,
+            )
             self._thread.start()
         return self
 
@@ -100,3 +136,5 @@ class Capturer:
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
+        with _ACTIVE_CAPTURERS_LOCK:
+            _ACTIVE_CAPTURERS.discard(self)
