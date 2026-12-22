@@ -19,8 +19,10 @@ import inspect
 import math
 import os
 import re
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -44,6 +46,7 @@ ALLOWLIST_OPS: frozenset[str] = frozenset(
         "word_insert_table",
         "word_find_replace",
         "word_export_pdf",
+        "office_batch",
     }
 )
 
@@ -62,8 +65,24 @@ MUTATING_OFFICE_OPS: frozenset[str] = frozenset(
         "word_insert_table",
         "word_find_replace",
         "word_export_pdf",
+        "office_batch",
     }
 )
+
+# Nested batches are forbidden; excel_copy_range stays outside so Session can manage
+# clipboard trust on its individual return value.
+BATCHABLE_OFFICE_OPS: frozenset[str] = ALLOWLIST_OPS - {"office_batch", "excel_copy_range"}
+MAX_BATCH_OPS = 32
+
+_RANGE_PARAM_BY_OP: dict[str, str] = {
+    "excel_read_range": "cell_range",
+    "excel_write_range": "start_cell",
+    "excel_auto_fit": "cell_range",
+    "excel_set_layout": "cell_range",
+    "excel_add_formula": "cell_ref",
+}
+
+_BATCH_STATE = threading.local()
 
 MAX_CELLS = 5000
 MAX_COLUMNS = 16384  # XFD
@@ -992,13 +1011,74 @@ def _remove_duplicate_numbering(paragraph: Any) -> bool:
     return True
 
 
+@dataclass
+class _BatchContext:
+    """Thread-local COM attach cache scoped strictly to a single ``office_batch`` call."""
+
+    owner: OfficeComAdapter
+    apps: dict[str, Any] = field(default_factory=dict)
+    acquisitions: int = 0
+    current_op_mutating: bool = False
+    screen_updating_checked: set[str] = field(default_factory=set)
+    saved_screen_updating: dict[str, tuple[Any, Any]] = field(default_factory=dict)
+
+
+def _op_prog_id(op: str) -> str | None:
+    if op.startswith("excel_"):
+        return _EXCEL_PROG_ID
+    if op.startswith("word_"):
+        return _WORD_PROG_ID
+    return None
+
+
+def _suppress_screen_updating(batch_ctx: _BatchContext, prog_id: str, app: Any) -> None:
+    if prog_id in batch_ctx.screen_updating_checked:
+        return
+    batch_ctx.screen_updating_checked.add(prog_id)
+    try:
+        original = app.ScreenUpdating
+    except Exception:
+        return
+    try:
+        app.ScreenUpdating = False
+    except Exception:
+        return
+    batch_ctx.saved_screen_updating[prog_id] = (app, original)
+
+
+def _validate_range_sheet_conflict(
+    op: str, call_kwargs: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    range_key = _RANGE_PARAM_BY_OP.get(op)
+    if range_key is None or range_key not in call_kwargs:
+        return None
+    raw_range = call_kwargs[range_key]
+    if not isinstance(raw_range, str):
+        return _error("invalid_range", f"{range_key} must be a string", op=op)
+    range_sheet, _ = _split_sheet_prefix(raw_range)
+    try:
+        _resolve_range_sheet(call_kwargs.get("sheet"), range_sheet)
+    except ValueError as exc:
+        return _error("invalid_args", str(exc), op=op)
+    return None
+
+
 class OfficeComAdapter:
     """Scoped, allowlisted Windows COM adapter for Excel and Word."""
 
     def __init__(self, com_factory: Callable[[str], Any] | None = None) -> None:
         self._com_factory = com_factory
 
+    def _active_batch_context(self) -> _BatchContext | None:
+        ctx = getattr(_BATCH_STATE, "context", None)
+        if ctx is not None and ctx.owner is self:
+            return ctx
+        return None
+
     def _get_app(self, prog_id: str, op: str) -> tuple[Any | None, dict[str, Any] | None]:
+        batch_ctx = self._active_batch_context()
+        if batch_ctx is not None and prog_id in batch_ctx.apps:
+            return batch_ctx.apps[prog_id], None
         factory = self._com_factory or _default_com_factory
         try:
             app = factory(prog_id)
@@ -1010,6 +1090,11 @@ class OfficeComAdapter:
             return None, _error("com_error", f"failed to acquire {prog_id}: {exc}", op=op)
         if app is None:
             return None, _error("com_unavailable", f"no COM instance for {prog_id}", op=op)
+        if batch_ctx is not None:
+            batch_ctx.apps[prog_id] = app
+            batch_ctx.acquisitions += 1
+            if batch_ctx.current_op_mutating:
+                _suppress_screen_updating(batch_ctx, prog_id, app)
         return app, None
 
     def _get_word_document(self, op: str) -> tuple[Any | None, dict[str, Any] | None]:
@@ -1024,14 +1109,22 @@ class OfficeComAdapter:
             return None, _error("no_active_document", "No active Word document", op=op)
         return doc, None
 
-    def execute(self, op: str, **kwargs: Any) -> dict[str, Any]:
-        """Dispatch an allowlisted Office COM operation."""
-        if op not in ALLOWLIST_OPS:
-            return _error(
-                "unsupported_op",
-                f"Operation {op!r} is not allowed; permitted ops: {sorted(ALLOWLIST_OPS)}",
-                op=op,
-            )
+    def _prepare_call(
+        self,
+        op: str,
+        kwargs: Mapping[str, Any],
+        *,
+        allowed_ops: frozenset[str] = ALLOWLIST_OPS,
+        default_sheet: str | None = None,
+    ) -> tuple[Callable[..., dict[str, Any]] | None, dict[str, Any] | None, dict[str, Any] | None]:
+        if not isinstance(op, str) or op not in allowed_ops:
+            if allowed_ops is BATCHABLE_OFFICE_OPS and op == "office_batch":
+                msg = "nested office_batch is not allowed"
+            elif allowed_ops is BATCHABLE_OFFICE_OPS and op == "excel_copy_range":
+                msg = "excel_copy_range is not allowed inside office_batch"
+            else:
+                msg = f"Operation {op!r} is not allowed; permitted ops: {sorted(allowed_ops)}"
+            return None, None, _error("unsupported_op", msg, op=op)
         call_kwargs = dict(kwargs)
         if "range" in call_kwargs:
             if op in {
@@ -1057,14 +1150,243 @@ class OfficeComAdapter:
         if op == "excel_apply_theme" and "theme" in call_kwargs and "theme_path_or_name" not in call_kwargs:
             call_kwargs["theme_path_or_name"] = call_kwargs.pop("theme")
         handler = getattr(self, op)
+        sig = inspect.signature(handler)
+        if default_sheet is not None and "sheet" in sig.parameters and "sheet" not in call_kwargs:
+            call_kwargs["sheet"] = default_sheet
         try:
-            inspect.signature(handler).bind(**call_kwargs)
+            sig.bind(**call_kwargs)
         except TypeError as exc:
-            return _error("invalid_args", str(exc), op=op)
+            return None, None, _error("invalid_args", str(exc), op=op)
+        return handler, call_kwargs, None
+
+    def execute(self, op: str, **kwargs: Any) -> dict[str, Any]:
+        """Dispatch an allowlisted Office COM operation."""
+        handler, call_kwargs, err = self._prepare_call(op, kwargs)
+        if err is not None:
+            return err
+        assert handler is not None and call_kwargs is not None
         try:
             return handler(**call_kwargs)
         except Exception as exc:
             return _error("com_error", str(exc), op=op)
+
+    def _batch_validation_error(
+        self,
+        code: str,
+        message: str,
+        *,
+        ops_total: int,
+        failed_index: int | None,
+        started: float,
+    ) -> dict[str, Any]:
+        return _error(
+            code,
+            message,
+            op="office_batch",
+            ops_total=ops_total,
+            completed=0,
+            failed_index=failed_index,
+            not_run=ops_total,
+            acquisitions=0,
+            ms=round((time.perf_counter() - started) * 1000.0, 3),
+            results=[],
+        )
+
+    def office_batch(
+        self,
+        ops: Sequence[Mapping[str, Any]],
+        sheet: str | None = None,
+        stop_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Run up to ``MAX_BATCH_OPS`` allowlisted Office ops reusing one COM attach per app.
+
+        Validates every item upfront before acquiring any COM object. Reuses a
+        thread-local app handle strictly for the duration of this call (never cached
+        across calls) and suppresses/restores ``ScreenUpdating`` around mutations.
+
+        There is no rollback: if an item fails mid-batch, changes made by earlier
+        items remain in the open document or workbook (still unsaved).
+        """
+        started = time.perf_counter()
+        if not isinstance(ops, (list, tuple)):
+            return self._batch_validation_error(
+                "invalid_args",
+                "ops must be a non-empty list of operation objects",
+                ops_total=0,
+                failed_index=None,
+                started=started,
+            )
+        ops_total = len(ops)
+        if ops_total < 1 or ops_total > MAX_BATCH_OPS:
+            return self._batch_validation_error(
+                "invalid_args",
+                f"office_batch accepts between 1 and {MAX_BATCH_OPS} ops (got {ops_total})",
+                ops_total=ops_total,
+                failed_index=None,
+                started=started,
+            )
+        if sheet is not None and not isinstance(sheet, str):
+            return self._batch_validation_error(
+                "invalid_args",
+                "sheet must be a string",
+                ops_total=ops_total,
+                failed_index=None,
+                started=started,
+            )
+        try:
+            halt_on_error = _required_bool("stop_on_error", stop_on_error)
+        except ValueError as exc:
+            return self._batch_validation_error(
+                "invalid_args",
+                str(exc),
+                ops_total=ops_total,
+                failed_index=None,
+                started=started,
+            )
+
+        prepared: list[tuple[str, Callable[..., dict[str, Any]], dict[str, Any]]] = []
+        for idx, item in enumerate(ops):
+            if not isinstance(item, dict):
+                return self._batch_validation_error(
+                    "invalid_args",
+                    f"item {idx}: each batch op must be a dict",
+                    ops_total=ops_total,
+                    failed_index=idx,
+                    started=started,
+                )
+            has_op = "op" in item
+            has_subop = "subop" in item
+            if not has_op and not has_subop:
+                return self._batch_validation_error(
+                    "invalid_args",
+                    f"item {idx}: batch op must specify 'op' or 'subop'",
+                    ops_total=ops_total,
+                    failed_index=idx,
+                    started=started,
+                )
+            if has_op and has_subop and item["op"] != item["subop"]:
+                return self._batch_validation_error(
+                    "invalid_args",
+                    f"item {idx}: conflicting 'op' ({item['op']!r}) and 'subop' ({item['subop']!r})",
+                    ops_total=ops_total,
+                    failed_index=idx,
+                    started=started,
+                )
+            raw_op = item["op"] if has_op else item["subop"]
+            if not isinstance(raw_op, str) or not raw_op.strip():
+                return self._batch_validation_error(
+                    "invalid_args",
+                    f"item {idx}: op must be a non-empty string",
+                    ops_total=ops_total,
+                    failed_index=idx,
+                    started=started,
+                )
+            item_op = raw_op.strip()
+            item_kwargs = {k: v for k, v in item.items() if k not in ("op", "subop")}
+            handler, call_kwargs, err = self._prepare_call(
+                item_op,
+                item_kwargs,
+                allowed_ops=BATCHABLE_OFFICE_OPS,
+                default_sheet=sheet,
+            )
+            if err is not None:
+                return self._batch_validation_error(
+                    str(err["code"]),
+                    f"item {idx} ({item_op}): {err['error']}",
+                    ops_total=ops_total,
+                    failed_index=idx,
+                    started=started,
+                )
+            assert handler is not None and call_kwargs is not None
+            conflict_err = _validate_range_sheet_conflict(item_op, call_kwargs)
+            if conflict_err is not None:
+                return self._batch_validation_error(
+                    str(conflict_err["code"]),
+                    f"item {idx} ({item_op}): {conflict_err['error']}",
+                    ops_total=ops_total,
+                    failed_index=idx,
+                    started=started,
+                )
+            prepared.append((item_op, handler, call_kwargs))
+
+        prev_ctx = getattr(_BATCH_STATE, "context", None)
+        batch_ctx = _BatchContext(owner=self)
+        _BATCH_STATE.context = batch_ctx
+        results: list[dict[str, Any]] = []
+        completed = 0
+        failed_index: int | None = None
+        first_error: dict[str, Any] | None = None
+        try:
+            for idx, (item_op, handler, call_kwargs) in enumerate(prepared):
+                is_mutating = item_op in MUTATING_OFFICE_OPS
+                batch_ctx.current_op_mutating = is_mutating
+                prog_id = _op_prog_id(item_op)
+                if is_mutating and prog_id is not None and prog_id in batch_ctx.apps:
+                    _suppress_screen_updating(batch_ctx, prog_id, batch_ctx.apps[prog_id])
+                try:
+                    payload = handler(**call_kwargs)
+                except Exception as exc:
+                    payload = _error("com_error", str(exc), op=item_op)
+                if isinstance(payload, dict) and payload.get("ok") is True:
+                    completed += 1
+                    results.append(
+                        {"index": idx, "op": item_op, "ok": True, "payload": payload}
+                    )
+                else:
+                    code = (
+                        str(payload.get("code") or "com_error")
+                        if isinstance(payload, dict)
+                        else "com_error"
+                    )
+                    error_msg = (
+                        str(payload.get("error") or "operation failed")
+                        if isinstance(payload, dict)
+                        else "operation failed"
+                    )
+                    entry = {
+                        "index": idx,
+                        "op": item_op,
+                        "ok": False,
+                        "code": code,
+                        "error": error_msg,
+                        "payload": payload,
+                    }
+                    results.append(entry)
+                    if failed_index is None:
+                        failed_index = idx
+                        first_error = entry
+                    if halt_on_error:
+                        break
+        finally:
+            acquisitions = batch_ctx.acquisitions
+            for _prog_id, (app, original) in list(batch_ctx.saved_screen_updating.items()):
+                try:
+                    app.ScreenUpdating = original
+                except Exception:
+                    pass
+            batch_ctx.saved_screen_updating.clear()
+            batch_ctx.apps.clear()
+            _BATCH_STATE.context = prev_ctx
+
+        not_run = ops_total - len(results) if halt_on_error else 0
+        out: dict[str, Any] = {
+            "ok": failed_index is None,
+            "op": "office_batch",
+            "ops_total": ops_total,
+            "completed": completed,
+            "failed_index": failed_index,
+            "not_run": not_run,
+            "acquisitions": acquisitions,
+            "ms": round((time.perf_counter() - started) * 1000.0, 3),
+            "saved": False,
+            "results": results,
+        }
+        if first_error is not None:
+            out["code"] = first_error["code"]
+            out["error"] = (
+                f"item {failed_index} ({first_error['op']}): {first_error['error']}"
+            )
+        return out
 
     def excel_inspect(self) -> dict[str, Any]:
         """Read active Excel workbook/sheet, used range, and ListObject tables."""

@@ -372,6 +372,24 @@ def _program_control_fields(step: Mapping[str, Any]) -> list[tuple[str, str]]:
     return [(key, text) for key, text in _iter_scalars(step) if key in _PROGRAM_CONTROL_KEYS]
 
 
+def _literal_input_rejection(
+    lane: str, subop: str, inputs: Mapping[str, Any]
+) -> str | None:
+    """Return why literal input fields (including inside ``ops[]``) cannot be stored."""
+    for literal_arg in _PROGRAM_LITERAL_INPUTS.get((lane, subop), ()):
+        literal = inputs.get(literal_arg)
+        if literal and not _PROGRAM_PLACEHOLDER_RE.search(str(literal)):
+            return f"{lane} {subop} {literal_arg} must come from a {{{{placeholder}}}}"
+    nested_ops = inputs.get("ops")
+    if isinstance(nested_ops, (list, tuple)):
+        for item_index, item in enumerate(nested_ops):
+            if isinstance(item, Mapping):
+                reason = _literal_input_rejection(lane, subop, item)
+                if reason is not None:
+                    return f"ops[{item_index}]: {reason}"
+    return None
+
+
 def _open_quote(prefix: str) -> str:
     """Return the quote character that is still open at the end of ``prefix``, or ''."""
     quote = ""
@@ -1080,11 +1098,7 @@ class EchoPathStore:
         inputs = (call_args.get("params") or {}) if subop == "office" else call_args
         if not isinstance(inputs, Mapping):
             return "office params must be an object"
-        for literal_arg in _PROGRAM_LITERAL_INPUTS.get((lane, subop), ()):
-            literal = inputs.get(literal_arg)
-            if literal and not _PROGRAM_PLACEHOLDER_RE.search(str(literal)):
-                return f"{lane} {subop} {literal_arg} must come from a {{{{placeholder}}}}"
-        return None
+        return _literal_input_rejection(lane, subop, inputs)
 
     def _checked_program(self, steps: Any) -> list[dict[str, Any]]:
         """Return the normalized program steps, or raise ``ValueError`` if any is unsafe."""
