@@ -438,6 +438,26 @@ fn bilinear_coord(dst_idx: usize, src_len: usize, dst_len: usize) -> u64 {
         .min(((src_len as u64) - 1) << 16)
 }
 
+/// Source pixels of one output column: byte offsets inside a row and the 16-bit
+/// weight of the right pixel.
+struct BilinearColumn {
+    left: usize,
+    right: usize,
+    right_weight: u32,
+}
+
+/// Stretches one source row to the output width, in 16.16 fixed point.
+fn stretch_row(src_row: &[u8], columns: &[BilinearColumn], out: &mut [u32]) {
+    for (pixel, column) in out.chunks_exact_mut(4).zip(columns) {
+        let left = &src_row[column.left..column.left + 4];
+        let right = &src_row[column.right..column.right + 4];
+        for c in 0..4 {
+            pixel[c] = u32::from(left[c]) * (65536 - column.right_weight)
+                + u32::from(right[c]) * column.right_weight;
+        }
+    }
+}
+
 fn upscale_4ch_bilinear(
     pixels: &[u8],
     src_w: u32,
@@ -449,31 +469,38 @@ fn upscale_4ch_bilinear(
     let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
-    let mut out = vec![0u8; dw * dh * 4];
-    for y in 0..dh {
-        let fy = bilinear_coord(y, sh, dh);
-        let y0 = (fy >> 16) as usize;
-        let y1 = (y0 + 1).min(sh.saturating_sub(1));
-        let ty = (fy & 0xffff) as u64;
-        let row0 = y0 * sw * 4;
-        let row1 = y1 * sw * 4;
-        let dst_row = y * dw * 4;
-        for x in 0..dw {
+    let columns: Vec<BilinearColumn> = (0..dw)
+        .map(|x| {
             let fx = bilinear_coord(x, sw, dw);
             let x0 = (fx >> 16) as usize;
             let x1 = (x0 + 1).min(sw.saturating_sub(1));
-            let tx = (fx & 0xffff) as u64;
-            let i00 = row0 + x0 * 4;
-            let i01 = row0 + x1 * 4;
-            let i10 = row1 + x0 * 4;
-            let i11 = row1 + x1 * 4;
-            let o = dst_row + x * 4;
-            for c in 0..4 {
-                let top = pixels[i00 + c] as u64 * (65536 - tx) + pixels[i01 + c] as u64 * tx;
-                let bottom = pixels[i10 + c] as u64 * (65536 - tx) + pixels[i11 + c] as u64 * tx;
-                let value = (top * (65536 - ty) + bottom * ty) >> 32;
-                out[o + c] = value.min(255) as u8;
+            BilinearColumn {
+                left: x0 * 4,
+                right: x1 * 4,
+                right_weight: (fx & 0xffff) as u32,
             }
+        })
+        .collect();
+    let src_row = |y: usize| &pixels[y * sw * 4..(y + 1) * sw * 4];
+
+    let mut out = vec![0u8; dw * dh * 4];
+    // Neighboring output rows blend the same two source rows, so those are only
+    // stretched again when the source row changes.
+    let mut top = vec![0u32; dw * 4];
+    let mut bottom = vec![0u32; dw * 4];
+    let mut stretched_y: Option<usize> = None;
+    for (y, dst_row) in out.chunks_exact_mut(dw * 4).enumerate() {
+        let fy = bilinear_coord(y, sh, dh);
+        let y0 = (fy >> 16) as usize;
+        let y1 = (y0 + 1).min(sh.saturating_sub(1));
+        let ty = fy & 0xffff;
+        if stretched_y != Some(y0) {
+            stretch_row(src_row(y0), &columns, &mut top);
+            stretch_row(src_row(y1), &columns, &mut bottom);
+            stretched_y = Some(y0);
+        }
+        for ((value, &above), &below) in dst_row.iter_mut().zip(&top).zip(&bottom) {
+            *value = ((u64::from(above) * (65536 - ty) + u64::from(below) * ty) >> 32) as u8;
         }
     }
     out
@@ -609,6 +636,26 @@ mod tests {
         assert_eq!(out.len(), 4 * 4 * 4);
         for px in out.chunks_exact(4) {
             assert_eq!(px, [17u8, 34, 51, 255]);
+        }
+    }
+
+    /// A wrong row or column leaves solid colors intact but garbles small text.
+    #[test]
+    fn bilinear_upscale_blends_neighboring_columns_and_rows() {
+        // Red rises to the right, green downwards. Output centers of a 2x upscale
+        // lie at 0 (clamped), 1/4, 3/4 and 1 between the two source pixels.
+        let src = [
+            [0u8, 0, 9, 255],
+            [100, 0, 9, 255],
+            [0, 200, 9, 255],
+            [100, 200, 9, 255],
+        ]
+        .concat();
+        let out = upscale_4ch_bilinear(&src, 2, 2, 4, 4);
+        for (index, px) in out.chunks_exact(4).enumerate() {
+            let red = [0u8, 25, 75, 100][index % 4];
+            let green = [0u8, 50, 150, 200][index / 4];
+            assert_eq!(px, [red, green, 9, 255], "output pixel {index}");
         }
     }
 
