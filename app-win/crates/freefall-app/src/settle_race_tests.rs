@@ -97,7 +97,7 @@ fn click_pixels(t_ms: u64, local: bool) -> Vec<u8> {
 
 fn click_frame(pixels: Vec<u8>) -> LastFrameForOcr {
     LastFrameForOcr {
-        pixels,
+        pixels: pixels.into(),
         width: CLICK_W,
         height: CLICK_H,
         is_bgra: true,
