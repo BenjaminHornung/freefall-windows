@@ -3492,7 +3492,7 @@ class Session:
             if reply and reply.get("ok"):
                 if sub == "set_target":
                     self.target_app = reply.get("data", {}).get("target_app")
-                elif sub == "launch":
+                elif sub in {"launch", "focus"}:
                     pinned = (reply.get("data") or {}).get("target_app")
                     if pinned:
                         self.target_app = pinned
