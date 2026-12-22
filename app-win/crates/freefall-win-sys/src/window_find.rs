@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -59,8 +61,15 @@ pub fn classify_point_hit(
     false
 }
 
+static EXE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of Win32 PID -> executable name lookups performed so far.
+pub fn exe_lookups() -> u64 {
+    EXE_LOOKUPS.load(Ordering::Relaxed)
+}
+
 #[cfg(windows)]
-fn resolve_window_exe_and_title(hwnd: windows::Win32::Foundation::HWND) -> (String, String) {
+fn query_exe_name(pid: u32) -> String {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::Path;
@@ -70,6 +79,114 @@ fn resolve_window_exe_and_title(hwnd: windows::Win32::Foundation::HWND) -> (Stri
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    if pid == 0 {
+        return String::new();
+    }
+    EXE_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut path_buf = [0u16; 512];
+        let mut len = path_buf.len() as u32;
+        let exe = if QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+        {
+            let full = OsString::from_wide(&path_buf[..len as usize])
+                .to_string_lossy()
+                .into_owned();
+            Path::new(&full)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&full)
+                .to_string()
+        } else {
+            String::new()
+        };
+        let _ = CloseHandle(proc_handle);
+        exe
+    }
+}
+
+/// Caches PID -> executable name lookups within and across window enumerations.
+///
+/// Persisted entries are keyed by `(hwnd, pid)` because a window's owning
+/// process never changes, while a recycled HWND with a new PID misses and
+/// re-queries. Empty results are never persisted so transient lookup failures
+/// retry on the next pass. `resolve_pid_only` uses only the per-pass memo so
+/// `ApplicationFrameHost` child mappings are never persisted across passes.
+#[derive(Debug, Default)]
+pub struct ExeNameCache {
+    persisted: HashMap<(usize, u32), String>,
+    pass_memo: HashMap<u32, String>,
+    seen: HashSet<(usize, u32)>,
+}
+
+impl ExeNameCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn resolve_window_exe(
+        &mut self,
+        hwnd: usize,
+        pid: u32,
+        lookup: &mut impl FnMut(u32) -> String,
+    ) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        let key = (hwnd, pid);
+        self.seen.insert(key);
+        if let Some(exe) = self.persisted.get(&key) {
+            return exe.clone();
+        }
+        let exe = self.resolve_pid_only(pid, lookup);
+        if !exe.is_empty() {
+            self.persisted.insert(key, exe.clone());
+        }
+        exe
+    }
+
+    pub fn resolve_pid_only(
+        &mut self,
+        pid: u32,
+        lookup: &mut impl FnMut(u32) -> String,
+    ) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        if let Some(exe) = self.pass_memo.get(&pid) {
+            return exe.clone();
+        }
+        let exe = lookup(pid);
+        self.pass_memo.insert(pid, exe.clone());
+        exe
+    }
+
+    pub fn finish_pass(&mut self) {
+        self.persisted.retain(|key, _| self.seen.contains(key));
+        self.pass_memo.clear();
+        self.seen.clear();
+    }
+}
+
+static EXE_NAMES: OnceLock<Mutex<ExeNameCache>> = OnceLock::new();
+
+fn exe_name_cache() -> &'static Mutex<ExeNameCache> {
+    EXE_NAMES.get_or_init(|| Mutex::new(ExeNameCache::new()))
+}
+
+#[cfg(windows)]
+fn resolve_window_exe_and_title(hwnd: windows::Win32::Foundation::HWND) -> (String, String) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
 
     unsafe {
@@ -84,31 +201,7 @@ fn resolve_window_exe_and_title(hwnd: windows::Win32::Foundation::HWND) -> (Stri
         };
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let mut exe = String::new();
-        if pid != 0 {
-            if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut path_buf = [0u16; 512];
-                let mut len = path_buf.len() as u32;
-                if QueryFullProcessImageNameW(
-                    proc_handle,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(path_buf.as_mut_ptr()),
-                    &mut len,
-                )
-                .is_ok()
-                {
-                    let full = OsString::from_wide(&path_buf[..len as usize])
-                        .to_string_lossy()
-                        .into_owned();
-                    exe = Path::new(&full)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&full)
-                        .to_string();
-                }
-                let _ = CloseHandle(proc_handle);
-            }
-        }
+        let exe = query_exe_name(pid);
         (exe, title)
     }
 }
@@ -795,55 +888,26 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
         use std::ffi::OsString;
         use std::mem::size_of;
         use std::os::windows::ffi::OsStringExt;
-        use std::path::Path;
-        use windows::core::PWSTR;
-        use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
         use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-        use windows::Win32::System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION,
-        };
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumChildWindows, EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW,
             GetWindowThreadProcessId, IsWindowVisible,
         };
 
-        unsafe fn resolve_pid_exe_name(pid: u32) -> String {
-            if pid == 0 {
-                return String::new();
-            }
-            let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return String::new();
-            };
-            let mut path_buf = [0u16; 512];
-            let mut len = path_buf.len() as u32;
-            let exe = if QueryFullProcessImageNameW(
-                proc_handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(path_buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok()
-            {
-                let full = OsString::from_wide(&path_buf[..len as usize])
-                    .to_string_lossy()
-                    .into_owned();
-                Path::new(&full)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&full)
-                    .to_string()
-            } else {
-                String::new()
-            };
-            let _ = CloseHandle(proc_handle);
-            exe
+        struct EnumCtx<'a> {
+            list: &'a mut Vec<WindowSummary>,
+            cache: &'a mut ExeNameCache,
         }
 
         /// UWP apps (Calculator, Settings, Photos) run inside an
         /// `ApplicationFrameHost.exe` shell window whose `Windows.UI.Core.CoreWindow`
         /// child belongs to the real app process (e.g. `CalculatorApp.exe`).
-        unsafe fn resolve_uwp_child_pid_and_exe(hwnd: HWND, host_pid: u32) -> Option<(u32, String)> {
+        unsafe fn resolve_uwp_child_pid_and_exe(
+            hwnd: HWND,
+            host_pid: u32,
+            cache: &mut ExeNameCache,
+        ) -> Option<(u32, String)> {
             struct UwpProbe {
                 host_pid: u32,
                 core_pid: Option<u32>,
@@ -881,7 +945,7 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
                 LPARAM((&mut probe as *mut UwpProbe) as isize),
             );
             let child_pid = probe.core_pid.or(probe.fallback_pid)?;
-            let child_exe = resolve_pid_exe_name(child_pid);
+            let child_exe = cache.resolve_pid_only(child_pid, &mut query_exe_name);
             if child_exe.is_empty() {
                 None
             } else {
@@ -890,7 +954,7 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
         }
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let list = &mut *(lparam.0 as *mut Vec<WindowSummary>);
+            let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
             if !IsWindowVisible(hwnd).as_bool() {
                 return BOOL(1);
             }
@@ -922,15 +986,19 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
 
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let mut exe = resolve_pid_exe_name(pid);
+            let mut exe = ctx
+                .cache
+                .resolve_window_exe(hwnd.0 as usize, pid, &mut query_exe_name);
             if exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
-                if let Some((uwp_pid, uwp_exe)) = resolve_uwp_child_pid_and_exe(hwnd, pid) {
+                if let Some((uwp_pid, uwp_exe)) =
+                    resolve_uwp_child_pid_and_exe(hwnd, pid, ctx.cache)
+                {
                     pid = uwp_pid;
                     exe = uwp_exe;
                 }
             }
             if !title.is_empty() || !exe.is_empty() {
-                list.push(WindowSummary {
+                ctx.list.push(WindowSummary {
                     id: hwnd.0 as usize as u64,
                     pid,
                     exe,
@@ -941,9 +1009,34 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
             BOOL(1)
         }
 
+        let mut cache = {
+            let mut guard = exe_name_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
         let mut windows = Vec::new();
-        unsafe {
-            let _ = EnumWindows(Some(enum_proc), LPARAM((&mut windows as *mut _) as isize));
+        {
+            let mut ctx = EnumCtx {
+                list: &mut windows,
+                cache: &mut cache,
+            };
+            unsafe {
+                let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut EnumCtx<'_>) as isize));
+            }
+        }
+        cache.finish_pass();
+        {
+            let mut guard = exe_name_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.persisted.is_empty() {
+                *guard = cache;
+            } else {
+                for (key, exe) in cache.persisted {
+                    guard.persisted.entry(key).or_insert(exe);
+                }
+            }
         }
         Ok(windows)
     }
@@ -2960,5 +3053,95 @@ mod window_cache_tests {
             false,
         )
         .is_none());
+    }
+
+    #[test]
+    fn exe_name_cache_memoizes_per_pass_and_persists_seen_hwnd_pid_pairs() {
+        let mut cache = ExeNameCache::new();
+        let calls = std::cell::Cell::new(0u32);
+        let mut lookup = |pid: u32| {
+            calls.set(calls.get() + 1);
+            format!("proc_{pid}.exe")
+        };
+
+        // Five HWNDs sharing one PID trigger exactly one lookup in pass 1.
+        for hwnd in 1..=5 {
+            assert_eq!(cache.resolve_window_exe(hwnd, 100, &mut lookup), "proc_100.exe");
+        }
+        assert_eq!(calls.get(), 1);
+        cache.finish_pass();
+
+        // Second pass with the same HWNDs reuses persisted entries with zero lookups.
+        for hwnd in 1..=5 {
+            assert_eq!(cache.resolve_window_exe(hwnd, 100, &mut lookup), "proc_100.exe");
+        }
+        assert_eq!(calls.get(), 1);
+        cache.finish_pass();
+    }
+
+    #[test]
+    fn exe_name_cache_misses_on_recycled_hwnd_and_prunes_vanished_windows() {
+        let mut cache = ExeNameCache::new();
+        let calls = std::cell::Cell::new(0u32);
+        let mut lookup = |pid: u32| {
+            calls.set(calls.get() + 1);
+            format!("proc_{pid}.exe")
+        };
+
+        assert_eq!(cache.resolve_window_exe(1, 100, &mut lookup), "proc_100.exe");
+        assert_eq!(cache.resolve_window_exe(2, 200, &mut lookup), "proc_200.exe");
+        assert_eq!(calls.get(), 2);
+        cache.finish_pass();
+
+        // HWND 1 recycled with PID 300 misses; HWND 2 is absent and gets pruned.
+        assert_eq!(cache.resolve_window_exe(1, 300, &mut lookup), "proc_300.exe");
+        assert_eq!(calls.get(), 3);
+        cache.finish_pass();
+
+        assert_eq!(cache.persisted.len(), 1);
+        assert!(cache.persisted.contains_key(&(1, 300)));
+        // Returning old (1, 100) or vanished (2, 200) must re-query.
+        assert_eq!(cache.resolve_window_exe(1, 100, &mut lookup), "proc_100.exe");
+        assert_eq!(cache.resolve_window_exe(2, 200, &mut lookup), "proc_200.exe");
+        assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
+    fn exe_name_cache_does_not_persist_empty_or_afh_child_lookups() {
+        let mut cache = ExeNameCache::new();
+        let fail_calls = std::cell::Cell::new(0u32);
+        let mut fail_lookup = |pid: u32| {
+            if pid == 300 {
+                fail_calls.set(fail_calls.get() + 1);
+                String::new()
+            } else {
+                format!("proc_{pid}.exe")
+            }
+        };
+
+        // Empty result is memoized within the pass, never persisted across passes.
+        assert_eq!(cache.resolve_window_exe(10, 300, &mut fail_lookup), "");
+        assert_eq!(cache.resolve_window_exe(11, 300, &mut fail_lookup), "");
+        assert_eq!(fail_calls.get(), 1);
+        cache.finish_pass();
+
+        assert_eq!(cache.resolve_window_exe(10, 300, &mut fail_lookup), "");
+        assert_eq!(fail_calls.get(), 2);
+        cache.finish_pass();
+
+        // ApplicationFrameHost child PID uses per-pass memo only.
+        let afh_calls = std::cell::Cell::new(0u32);
+        let mut afh_lookup = |pid: u32| {
+            afh_calls.set(afh_calls.get() + 1);
+            format!("uwp_{pid}.exe")
+        };
+        assert_eq!(cache.resolve_pid_only(500, &mut afh_lookup), "uwp_500.exe");
+        assert_eq!(cache.resolve_pid_only(500, &mut afh_lookup), "uwp_500.exe");
+        assert_eq!(afh_calls.get(), 1);
+        cache.finish_pass();
+        assert!(cache.persisted.is_empty());
+
+        assert_eq!(cache.resolve_pid_only(500, &mut afh_lookup), "uwp_500.exe");
+        assert_eq!(afh_calls.get(), 2);
     }
 }

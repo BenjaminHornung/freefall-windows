@@ -565,6 +565,13 @@ mod platform {
             self.running.store(false, Ordering::Relaxed);
             if let Some(join) = self.join.take() {
                 let _ = join.join();
+                let dropped = self.dropped_chunks();
+                if dropped > 0 {
+                    tracing::warn!(
+                        dropped_chunks = dropped,
+                        "microphone capture dropped PCM chunks while channel was full"
+                    );
+                }
             }
         }
     }
