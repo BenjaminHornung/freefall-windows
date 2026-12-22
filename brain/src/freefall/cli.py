@@ -377,18 +377,21 @@ def recommend_hardware_profile(gpus: list[dict]) -> dict:
     return {"profile": "cpu-only", "reason": "no supported GPU found"}
 
 
+def _windows_powershell() -> str:
+    """Absolute path: on Windows `shutil.which` searches the working directory first."""
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return str(Path(system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
+
+
 def _probe_video_controllers() -> list[dict] | None:
     """Win32_VideoController rows, or None when Windows cannot be asked."""
-    shell = shutil.which("pwsh") or shutil.which("powershell")
-    if not shell:
-        return None
     script = (
         "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_VideoController "
         "-ErrorAction Stop | Select-Object Name, AdapterRAM)"
     )
     try:
         done = subprocess.run(
-            [shell, "-NoProfile", "-NonInteractive", "-Command", script],
+            [_windows_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
             timeout=10,
             check=True,

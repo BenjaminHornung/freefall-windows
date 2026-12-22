@@ -564,3 +564,22 @@ def test_single_step_plan_falls_back_to_zero_llm_fast_router_when_offline() -> N
 
     asyncio.run(_run())
 
+
+
+def test_failed_uia_walk_keeps_the_cached_elements():
+    async def _run():
+        sess = Session(Config(decider="local", log_sessions=False))
+        sess.local = False
+        sess.capabilities = {"ax.query"}
+        cached = [{"id": "e1", "role": "Button", "title": "Save"}]
+        sess.ax_elements = list(cached)
+
+        async def _request(*_args, **_kwargs):
+            return {"error": "UIA walk failed", "elements": [], "windows": []}
+
+        sess.request = _request  # type: ignore[method-assign]
+        assert await sess.ax_query(fresh=True) is None
+        assert sess.ax_elements == cached
+        await sess.close()
+
+    asyncio.run(_run())

@@ -235,8 +235,10 @@ def _finite_confidence(value: Any) -> float | None:
     return conf if math.isfinite(conf) else None
 
 
-def _validate_done_output(data: dict[str, Any], *, min_confidence: float) -> MicroPlanResult:
-    """Validate a `done` proposal; `confidence` is optional and stays 0.0 when not reported."""
+def _validate_done_output(
+    data: dict[str, Any], *, min_confidence: float, confidence_required: bool
+) -> MicroPlanResult:
+    """Validate a `done` proposal; an optional `confidence` stays 0.0 when not reported."""
     if data.get("lines") not in (None, []):
         # Claiming completion while still proposing actions is contradictory.
         return _escalate("parse_error")
@@ -248,6 +250,8 @@ def _validate_done_output(data: dict[str, Any], *, min_confidence: float) -> Mic
         if reported < min_confidence:
             return _escalate("low_confidence", confidence=reported)
         conf = reported
+    elif confidence_required:
+        return _escalate("low_confidence")
     return MicroPlanResult(
         action="done",
         lines=[],
@@ -264,10 +268,18 @@ def validate_microplanner_output(
     raw_text: str,
     *,
     a11y_tree: str,
-    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    min_confidence: float | None = None,
+    default_min_confidence: float = DEFAULT_MIN_CONFIDENCE,
 ) -> MicroPlanResult:
-    """Strictly validate micro-planner JSON output and UI-ID grounding; fail closed on any anomaly."""
-    min_conf_num = _finite_confidence(min_confidence)
+    """Strictly validate micro-planner JSON output and UI-ID grounding; fail closed on any anomaly.
+
+    `min_confidence` is the threshold the caller asked for: a `done` proposal
+    must then report a confidence that meets it. Without one,
+    `default_min_confidence` applies and `done` may omit its confidence.
+    """
+    min_conf_num = _finite_confidence(
+        default_min_confidence if min_confidence is None else min_confidence
+    )
     if min_conf_num is None or min_conf_num < 0.0 or min_conf_num > 1.0:
         return _escalate("parse_error")
     text = str(raw_text or "").strip()
@@ -287,7 +299,11 @@ def validate_microplanner_output(
         return _escalate(reason)
 
     if action == "done":
-        return _validate_done_output(data, min_confidence=min_conf_num)
+        return _validate_done_output(
+            data,
+            min_confidence=min_conf_num,
+            confidence_required=min_confidence is not None,
+        )
 
     if action != "batch":
         return _escalate("parse_error")
@@ -499,9 +515,8 @@ class MicroPlannerClient:
             result = validate_microplanner_output(
                 raw_text,
                 a11y_tree=compacted_tree,
-                min_confidence=(
-                    self.min_confidence if min_confidence is None else min_confidence
-                ),
+                min_confidence=min_confidence,
+                default_min_confidence=self.min_confidence,
             )
             return replace(result, available=True, ms=elapsed_ms)
 

@@ -21,6 +21,7 @@ from ..clock import ActionTiming
 from ..commands import MUTATING, POINTER, Command, Target, normalize_batch_line, parse_line
 from ..safety.gate import SafetyGate
 from ..trace import current_trace
+from .program import _focus_failure
 
 SEMANTIC_VERIFY_TIMEOUT_S = 0.5
 SEMANTIC_MAX_CLICK_ATTEMPTS = 3
@@ -490,6 +491,16 @@ def _has_destructive_label(el: dict) -> bool:
     )
 
 
+def _is_interactive_control(el: dict) -> bool:
+    """True when a click inside this element's box is meant for the element itself."""
+    role = _normalize_ui_role(el.get("role"))
+    if role in _SNAP_ROLES or _ui_role_score(el) > 0:
+        return True
+    # Unlisted roles (DataItem, ToggleButton, ...) count once UIA offers an action on them.
+    # Passive roles never do: a browser Document has a value but contains every button.
+    return role not in _UI_ROLE_PRIORITY and _actionable_pattern_count(el) > 0
+
+
 def _compact_uia_element(el: dict) -> dict:
     """Describe one control as ``{id, title, role, box}``; never exposes its value."""
     title = " ".join(str(el.get("title") or el.get("description") or "").split())
@@ -513,36 +524,39 @@ def _snap_point_to_uia(
 ) -> tuple[int, int, dict | None]:
     """Snap a vision hit to the center of the compact interactive control it landed on.
 
-    The smallest control containing the point wins; otherwise the nearest one
-    within ``margin_px``. A point on a disabled or password control stays
-    untouched instead of jumping to a neighbour, and a near miss never becomes
-    a hit on a destructive control.
+    The smallest interactive control containing the point wins; only a point
+    outside all of them moves to the nearest one within ``margin_px``. A point
+    on a control that must not be snapped (disabled, password, oversized or
+    another role) stays untouched instead of jumping to a neighbour, and a near
+    miss never becomes a hit on a destructive control.
     """
     inside: list[tuple[float, bool, dict]] = []
     nearby: list[tuple[float, float, dict]] = []
     for el in elements or []:
         if not isinstance(el, dict) or el.get("occluded") is True:
             continue
-        if _normalize_ui_role(el.get("role")) not in _SNAP_ROLES:
-            continue
         rect = _element_box_rect(el)
-        if rect is None:
+        if rect is None or not _is_interactive_control(el):
             continue
         left, top, width, height = rect
-        protected = el.get("enabled") is False or bool(el.get("is_password"))
-        if not protected and (width > max_box_w or height > max_box_h):
-            continue
+        snappable = (
+            _normalize_ui_role(el.get("role")) in _SNAP_ROLES
+            and width <= max_box_w
+            and height <= max_box_h
+            and el.get("enabled") is not False
+            and not el.get("is_password")
+        )
         distance = math.hypot(
             max(left - x, 0.0, x - (left + width)),
             max(top - y, 0.0, y - (top + height)),
         )
         if distance == 0:
-            inside.append((width * height, protected, el))
-        elif distance <= margin_px and not protected and not _has_destructive_label(el):
+            inside.append((width * height, snappable, el))
+        elif distance <= margin_px and snappable and not _has_destructive_label(el):
             nearby.append((distance, width * height, el))
     if inside:
-        _area, protected, matched = min(inside, key=lambda item: item[0])
-        if protected:
+        _area, snappable, matched = min(inside, key=lambda item: item[0])
+        if not snappable:
             return x, y, None
     elif nearby:
         _distance, _area, matched = min(nearby, key=lambda item: item[:2])
@@ -1007,8 +1021,8 @@ def _recover_fuzzy_uia_lookup(
     """Resolve a paraphrased ``ui:"..."`` label with the zero-LLM fast router.
 
     Runs only after a definitive UIA miss, on the elements already queried, and
-    keeps the router's destructive/password/top-1-margin guards. The router
-    checks the requested label only, so the matched control is checked as well.
+    keeps the router's destructive/password/top-1-margin guards. The control is
+    looked up again by its id, so its own label is checked once more.
     """
     if target_value.kind != "ui" or lookup.reason_code != "not_found" or not lookup.elements:
         return None
@@ -1633,6 +1647,12 @@ def _ax_result_is_stale(res) -> bool:
     return error == "stale_state" or error.startswith("stale_state:")
 
 
+def _ax_outcome_unknown(res) -> bool:
+    """True when ``ax.act`` timed out: the action may already have taken effect."""
+    error = str(res.get("error") or "").strip().lower() if isinstance(res, dict) else ""
+    return error.startswith(("uia action timed out", "ax.act timed out"))
+
+
 def _compact_readback(value) -> str:
     if value is None or value is False:
         return ""
@@ -1822,6 +1842,23 @@ class WireSink(Executor):
                     attempts=attempts,
                 )
         if not isinstance(res, dict) or res.get("ok") is not True:
+            if _ax_outcome_unknown(res):
+                # Clicking or typing now could repeat an action that already happened.
+                failure = action_failure(
+                    "timeout",
+                    str(res["error"]),
+                    hint="The action may already have taken effect; observe fresh state before repeating it.",
+                )
+                attempts.append(
+                    {
+                        "strategy": "uia",
+                        "status": "error",
+                        "reason_code": failure.reason_code,
+                        "detail": failure.detail,
+                        **lookup.attempt_meta,
+                    }
+                )
+                return self._failure_result(cmd, failure, attempts)
             return None
         readback = _compact_readback(res.get("readback"))
         detail = f"native UIA {action} on {el_id}"
@@ -2218,6 +2255,9 @@ class WireSink(Executor):
                 return self._error_result(
                     cmd, str(res.get("error") or f"window not found: {cmd.args['text']}")
                 )
+            focus_error = _focus_failure(res) if isinstance(res, dict) else None
+            if focus_error is not None:
+                return self._error_result(cmd, focus_error)
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
             return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb == "expect":
@@ -2384,6 +2424,14 @@ class SessionBrain(Brain):
             else:
                 self.killswitch.trigger("command failed or denied")
 
+    def _point_failed(self, timing) -> bool:
+        """True when the `point` line just dispatched did not end in a click."""
+        return (
+            bool(timing.extra.get("error"))
+            or self.last_point is None
+            or self.last_point.status not in ("done", "pressed")
+        )
+
     async def report(self, timing):
         c = timing.clocks()
         await self.executor.s.emit(
@@ -2469,6 +2517,9 @@ class SessionBrain(Brain):
                     assessments[i - 1] if i <= len(assessments) else None,
                 )
                 if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
+                    break
+                if cmd.verb == "point" and self._point_failed(self.timings[-1]):
+                    # The next lines assume this click; typing now would hit the wrong focus.
                     break
         finally:
             for assessment in assessments:

@@ -940,7 +940,8 @@ def test_local_loop_fast_router_tier1_zero_llm_and_done_visual_guard() -> None:
     asyncio.run(_run())
 
 
-def test_local_loop_fast_router_click_uses_unique_session_element() -> None:
+@pytest.mark.parametrize("effective", [True, False])
+def test_local_loop_fast_router_click_uses_unique_session_element(effective: bool) -> None:
     class _ElementSession:
         def __init__(self) -> None:
             self.ax_queries = 0
@@ -957,13 +958,15 @@ def test_local_loop_fast_router_click_uses_unique_session_element() -> None:
 
     async def _run() -> None:
         sess = _ElementSession()
-        snap = LoopUiSnapshot(
-            ui_epoch=2,
-            active_window="Settings",
-            a11y_tree="button#e5 'System'",
-            a11y_digest="d2",
-        )
         acts: list[list[str]] = []
+
+        async def read_state(*, fresh: bool = True) -> LoopUiSnapshot:
+            return LoopUiSnapshot(
+                ui_epoch=2,
+                active_window="Settings",
+                a11y_tree="button#e5 'System'",
+                a11y_digest="d3" if effective and acts else "d2",
+            )
 
         async def act_fn(*, lines: list[str], **_kwargs):
             acts.append(lines)
@@ -976,15 +979,16 @@ def test_local_loop_fast_router_click_uses_unique_session_element() -> None:
             sess,
             "click System",
             max_steps=3,
-            read_state=lambda *, fresh=True: asyncio.sleep(0, result=snap),
+            read_state=read_state,
             plan_fn=plan_fn,
             act_fn=act_fn,
         )
-        assert res["status"] == "done"
+        # A click without any visible effect is executed, but never claimed as done.
+        assert res["status"] == ("done" if effective else "escalated")
+        assert res["done_verified"] is effective
         assert res["via"] == "fast_router"
         assert res["llm_calls"] == 0
         assert res["steps_executed"] == 1
-        assert res["done_verified"] is True
         assert acts == [["click ui#e5"]]
         assert sess.ax_queries == 1
 
@@ -1088,22 +1092,26 @@ def test_local_loop_smart_verify_skips_inline_verify_on_uia_progress_and_re_enab
 
 
 @pytest.mark.parametrize(
-    ("act_outcome", "status", "reason"),
+    ("line", "act_outcome", "changes_state", "status"),
     [
-        ("(ok)", "done", ""),
-        ("(error: not_found: no UIA element)", "escalated", "done_unverified_no_evidence"),
+        ("click ui#e1", "(ok)", True, "done"),
+        ("click ui#e1", "(ok)", False, "escalated"),
+        ("click ui#e1", "(error: not_found: no UIA element)", True, "escalated"),
+        ('point "Click Next"', "(pointer error (pace_refused), setup 0 ms)", True, "escalated"),
+        # Typed text that only looks like a failure is not one.
+        ('type ui#e1 "error: (failed) not_found"', "(ok) [strategy=uia]", True, "done"),
     ],
 )
 def test_local_loop_planner_done_ends_loop_only_after_a_verified_step(
-    act_outcome: str, status: str, reason: str
+    line: str, act_outcome: str, changes_state: bool, status: str
 ) -> None:
     """Without done_visual the loop used to keep clicking after the goal was reached."""
 
     async def _run() -> None:
         planned = [
             # Below the client default of 0.75: only the per-call override lets it run.
-            {"action": "batch", "lines": ["click ui#e1"], "confidence": 0.6},
-            {"action": "done", "lines": [], "reason": "goal_reached"},
+            {"action": "batch", "lines": [line], "confidence": 0.6},
+            {"action": "done", "lines": [], "confidence": 0.6, "reason": "goal_reached"},
         ]
         prompts: list[str] = []
 
@@ -1115,7 +1123,7 @@ def test_local_loop_planner_done_ends_loop_only_after_a_verified_step(
         acted: list[list[str]] = []
 
         async def read_state(*, fresh: bool = True) -> LoopUiSnapshot:
-            epoch = len(acted) + 1
+            epoch = len(acted) + 1 if changes_state else 1
             return LoopUiSnapshot(
                 ui_epoch=epoch,
                 active_window=f"Wizard {epoch}",
@@ -1139,9 +1147,10 @@ def test_local_loop_planner_done_ends_loop_only_after_a_verified_step(
                 act_fn=act_fn,
             )
 
-        assert acted == [["click ui#e1"]]
+        assert acted == [[line]]
         assert len(prompts) == 2
-        assert (res["status"], res["reason"]) == (status, reason)
+        assert res["status"] == status
+        assert res["reason"] == ("" if status == "done" else "done_unverified_no_evidence")
         assert res["done_verified"] is (status == "done")
         assert res["done_gate"]["approved"] is (status == "done")
 

@@ -689,6 +689,9 @@ class GroundPointer:
         except Exception as exc:
             return None, _failure_result("error", f"error: {type(exc).__name__}")
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if resp.status_code == 404:
+            # Not a llama-server (any more), so /v1/ground has to be probed again.
+            self._direct_llama = False
         if resp.status_code == 503:
             return None, _failure_result("error", "busy")
         if resp.status_code != 200:
@@ -747,10 +750,14 @@ class GroundPointer:
         if self._direct_llama:
             try:
                 w, h = _resolve_dims()
-                return await self._post_llama_chat(payload, width=w, height=h)
+                body, failure = await self._post_llama_chat(payload, width=w, height=h)
             finally:
                 if trace is not None:
                     trace.add_since("ground_ms", http_mark)
+            if body is not None or self._direct_llama:
+                return body, failure
+            # The chat endpoint is gone: retry this request once on /v1/ground.
+            http_mark = trace.mark() if trace is not None else None
 
         try:
             try:
@@ -955,6 +962,8 @@ class GroundPointer:
             return _failure_result("error", "parse_error")
         if confidence < self.min_confidence:
             return _failure_result("error", "low_confidence")
+        if body.get("pace_decision") == "refuse":
+            return _failure_result("error", "pace_refused")
 
         cascade_stage: str | None = None
         cascade_probes = 1

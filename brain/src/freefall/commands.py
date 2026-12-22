@@ -4,7 +4,7 @@ One command per line; a line is executed as soon as its newline arrives.
 
     move X Y            click X Y [left|right|middle] [xN]     double X Y
     drag X1 Y1 X2 Y2    stroke X1 Y1 X2 Y2 [X3 Y3 ...]
-    scroll X Y DX DY     type "text"
+    scroll X Y DX DY | scroll up|down|left|right [N]            type "text"
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
     wait_settle [QUIET_MS] [MAX_MS]    expect ui:".."|text:".."|window:".."|visual:".." [MS]
     click ui:"Name" | ui#e12 | text:"OK"    type ui:"Name" "value"
@@ -52,6 +52,9 @@ MAX_CLIPBOARD_CHARS = 16_000
 MAX_POINT_CHARS = 200
 STROKE_MAX_COORDS = 128
 POINT_LANES = {"auto", "ground", "dexter"}
+DEFAULT_SCROLL_PX = 400
+# Unit (DX, DY) per direction; DY > 0 scrolls down and DX > 0 scrolls right.
+SCROLL_DIRECTIONS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
 
 
 class _PointInstruction(str):
@@ -418,10 +421,24 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad(error_message("offscreen", "stroke point outside screenshot"))
         return Command("stroke", {"points": points}, raw, index)
 
+    if verb == "scroll" and tokens and tokens[0].lower() in SCROLL_DIRECTIONS:
+        amount = _nums(tokens[1:], 1) if len(tokens) > 1 else [DEFAULT_SCROLL_PX]
+        if len(tokens) > 2 or amount is None or amount[0] < 0:
+            return bad("scroll up|down|left|right takes one optional amount in pixels")
+        unit_x, unit_y = SCROLL_DIRECTIONS[tokens[0].lower()]
+        delta = {"dx": unit_x * amount[0], "dy": unit_y * amount[0]}
+        if width is None or height is None:
+            # There is no center to aim at yet: the line stays directional until
+            # it is parsed again for a frame.
+            return Command("scroll", delta, raw, index)
+        command = Command("scroll", {"x": width // 2, "y": height // 2, **delta}, raw, index, source=raw)
+        command.raw = format_command(command)
+        return command
+
     if verb == "scroll":
         v = _nums(tokens, 4)
         if v is None:
-            return bad("scroll needs X Y DX DY")
+            return bad("scroll needs X Y DX DY or up|down|left|right [N]")
         if not in_bounds(v[0], v[1]):
             return bad(error_message("offscreen", "scroll point outside screenshot"))
         return Command("scroll", {"x": v[0], "y": v[1], "dx": v[2], "dy": v[3]}, raw, index)
@@ -651,7 +668,7 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
             a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
     if cmd.verb == "inspect":
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
-    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw)
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.as_written)
     out.raw = format_command(out)
     return out
 

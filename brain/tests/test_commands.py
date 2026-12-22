@@ -35,6 +35,24 @@ def test_basic_verbs():
     assert cmd("task done 3").args == {"op": "done", "id": 3}
 
 
+def test_directional_scroll_becomes_a_canonical_scroll_at_the_frame_center():
+    size = {"width": 1000, "height": 600}
+    for line, canonical in (
+        ("scroll down 300", "scroll 500 300 0 300"),
+        ("scroll up 300", "scroll 500 300 0 -300"),
+        ("scroll right 50", "scroll 500 300 50 0"),
+        ("scroll left", "scroll 500 300 -400 0"),
+    ):
+        assert (cmd(line, **size).raw, cmd(line, **size).as_written) == (canonical, line)
+        # Models that aim on the 0-1000 grid get the same place and the same amount.
+        [on_grid] = parse_all(line, **size, space="norm1000")
+        assert (on_grid.raw, on_grid.as_written) == (canonical, line)
+    # Without a frame the line stays valid but unresolved.
+    assert cmd("scroll down 300").raw == "scroll down 300"
+    assert isinstance(parse_line("scroll down fast", **size), Rejected)
+    assert isinstance(parse_line("scroll down 300 40", **size), Rejected)
+
+
 def test_lenient_forms():
     assert cmd("- click 10, 20").args["x"] == 10
     assert cmd("1. click(10, 20)").args["y"] == 20

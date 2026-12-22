@@ -407,6 +407,46 @@ def test_point_confident_stage1_falls_back_when_stage2_disagrees() -> None:
     assert cache_entries[0].timings["cascade_stage"] == "stage1_zoom_fallback_stage1"
 
 
+def test_point_never_clicks_a_refused_low_confidence_answer() -> None:
+    result, dispatched, requests, _, cache_entries = _run_direct_point(
+        "Click Save", [_confident_response('{"x": 500, "y": 500}', 0.24)]
+    )
+    assert (result.status, result.detail) == ("error", "pace_refused")
+    assert dispatched == []
+    assert len(requests) == 1
+    assert cache_entries == []
+
+
+def test_point_returns_to_v1_ground_once_when_the_chat_endpoint_is_gone() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/v1/ground":
+            return httpx.Response(200, json={"found": True, "x": 250, "y": 300, "confidence": 0.9})
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        gp = GroundPointer("http://127.0.0.1:8771", client=client, cache_enabled=False)
+        gp._direct_llama = True  # learned from a llama-server that has since been replaced
+        frame = Frame(t=1.0, width=1000, height=600, jpeg=_dummy_jpeg(1000, 600))
+        dispatched: list[str] = []
+
+        async def _dispatch(line: str) -> bool:
+            dispatched.append(line)
+            return True
+
+        for _ in range(2):
+            res = await gp.point("Click Save", frames=_FakeRing(frame), dispatch=_dispatch)
+            assert res.status == "done"
+        assert dispatched == ["click 250 300"] * 2
+        assert calls == ["/v1/chat/completions", "/v1/ground", "/v1/ground"]
+        await gp.close()
+
+    asyncio.run(_run())
+
+
 def test_ground_pointer_falls_back_to_llama_server_chat_completions_on_404() -> None:
     calls: list[str] = []
 

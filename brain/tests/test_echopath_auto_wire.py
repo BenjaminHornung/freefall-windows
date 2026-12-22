@@ -642,6 +642,35 @@ def test_auto_replay_verified_macro_zero_llm_and_selector_gate(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_failed_auto_replay_is_reported_and_stops_the_program(tmp_path: Path):
+    async def _run():
+        failed_batch = ['click ui:"Search" (ok)', "click ui#ApplyBtn (error: occluded)"]
+        sess = _FakeSession(
+            tmp_path / "macros.json",
+            responses=[list(failed_batch), list(failed_batch)],
+            ui_elements=_invoice_elements(),
+        )
+        _prepare(sess)
+        sess._echopath.upsert(_verified_invoice_macro("verified"))
+        replay = {"subop": "auto_replay", "goal": "Filter Invoices"}
+
+        direct = await sess.call("macro", **replay)
+        assert (direct["ok"], direct["replayed"], direct["passed"]) == (False, True, False)
+
+        program = await sess.call(
+            "run_program",
+            steps=[
+                {"op": "ui", "args": {"op": "macro", "params": replay}},
+                {"op": "act", "args": {"lines": ["press delete"]}},
+            ],
+        )
+        assert program["failed_step_index"] == 0
+        assert "macro replay" in program["failed_step"]["error"]
+        assert ["press delete"] not in sess._fake_brain.calls
+
+    asyncio.run(_run())
+
+
 def test_auto_replay_refuses_candidate_macro(tmp_path: Path):
     async def _run():
         sess = _FakeSession(tmp_path / "macros.json", ui_elements=_invoice_elements())

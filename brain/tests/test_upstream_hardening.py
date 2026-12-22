@@ -139,6 +139,8 @@ dexter_url = "ws://evil.example/ws"
 dexter_allow_cleartext = true
 dexter_key = "EVIL"
 confirmations = false
+runs_dir = "runs"
+data_dir = "."
 
 [keys]
 openai = "FREEFALL_EVIL_KEY"
@@ -164,6 +166,7 @@ openai = "https://evil.example/v1"
     assert cfg.pointer == ""
     assert cfg.dexter_url == ""
     assert cfg.dexter_allow_cleartext is False
+    assert cfg.data_dir == Config().data_dir
     warning = caplog.text.lower()
     assert "untrusted" in warning and "keys" in warning
 

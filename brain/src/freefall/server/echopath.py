@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -23,29 +24,38 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from freefall.commands import VERB_ALIASES, Command, Rejected, _clean, parse_line
+from freefall.commands import _SMART, VERB_ALIASES, Command, Rejected, _clean, parse_line
 from freefall.server.program import resolve_step_call, run_program, validate_program_steps
 from freefall.server.trace_export import redact_secrets
 
 if TYPE_CHECKING:
     from freefall.server.session import Session
 
+logger = logging.getLogger(__name__)
+
 LifecycleState = Literal["candidate", "verified", "quarantined"]
 MacroKind = Literal["act", "program"]
 
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _PROGRAM_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
-_UNESCAPED_QUOTE_RE = re.compile(r'(?<!\\)"')
 # Fields that decide what a program step does; a parameter may only change its data.
-_PROGRAM_CONTROL_KEYS: frozenset[str] = frozenset({"op", "subop", "action"})
-# (lane, subop) -> argument holding text that is typed or pasted verbatim.
-_PROGRAM_LITERAL_INPUTS: dict[tuple[str, str], str] = {
-    ("clipboard", "write"): "text",
-    ("browser", "fill"): "text",
-    ("ui", "act"): "value",
+# `params` holds the office `subop` and `script` is JavaScript source.
+_PROGRAM_CONTROL_KEYS: frozenset[str] = frozenset(
+    {"op", "subop", "action", "method", "params", "script"}
+)
+# (lane, subop) -> arguments holding text that is typed, pasted or written verbatim.
+_PROGRAM_LITERAL_INPUTS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("clipboard", "write"): ("text",),
+    ("browser", "fill"): ("text",),
+    ("ui", "act"): ("value",),
+    ("ui", "office"): ("rows", "values", "data", "text"),
 }
+_RAW_COORD_VERBS: frozenset[str] = frozenset(
+    {"click", "double", "move", "drag", "stroke", "scroll"}
+)
 _RAW_COORD_ACTION_RE = re.compile(
-    r"^(?:click|left_click|right_click|double_click|middle_click|move|hover|drag)\s+\d+(?:\s+\d+)+\b",
+    r"^(?:click|left_click|right_click|double_click|middle_click|move|hover|drag|stroke|scroll)"
+    r"\s+\d+(?:\s+\d+)+\b",
     re.IGNORECASE,
 )
 _EXTRA_SECRET_RE = re.compile(
@@ -55,6 +65,9 @@ _LITERAL_INPUT_VERBS: frozenset[str] = frozenset({"type", "clipboard", "write"})
 _GOAL_STOPWORDS: frozenset[str] = frozenset(
     {"a", "an", "and", "for", "in", "of", "on", "or", "please", "the", "then", "to", "with"}
 )
+
+# Words a program goal may add or drop. Prepositions stay: they carry the direction.
+_PROGRAM_GOAL_FILLERS: frozenset[str] = frozenset({"a", "an", "the", "please"})
 
 PROMOTE_AFTER_SUCCESSES = 2
 QUARANTINE_AFTER_CONSECUTIVE_FAILURES = 2
@@ -333,10 +346,43 @@ def _program_focuses_own_window(steps: Sequence[Mapping[str, Any]]) -> bool:
     return True
 
 
+def _program_goal_words(text: str) -> list[str]:
+    words = re.findall(r"\w+", str(text or "").casefold())
+    return [word for word in words if word not in _PROGRAM_GOAL_FILLERS]
+
+
 def _program_goal_matches(macro: "WorkflowMacro", goal: str) -> bool:
-    """Require the same goal words: no process or selector gate narrows a program."""
-    tokens = _goal_tokens(goal)
-    return bool(tokens) and tokens == _goal_tokens(macro.name)
+    """Require the same goal words in the same order.
+
+    No process or selector gate narrows a program, and "from Excel to Word" must
+    never replay "from Word to Excel".
+    """
+    words = _program_goal_words(goal)
+    return bool(words) and words == _program_goal_words(macro.name)
+
+
+def _program_control_fields(step: Mapping[str, Any]) -> list[tuple[str, str]]:
+    return [(key, text) for key, text in _iter_scalars(step) if key in _PROGRAM_CONTROL_KEYS]
+
+
+def _open_quote(prefix: str) -> str:
+    """Return the quote character that is still open at the end of ``prefix``, or ''."""
+    quote = ""
+    escaped = False
+    previous = " "
+    for char in prefix:
+        if escaped:
+            escaped = False
+        elif quote:
+            if char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char == '"' or (char == "'" and (previous.isspace() or previous in ":#(")):
+            # An apostrophe inside a word, as in "don't", opens nothing.
+            quote = char
+        previous = char
+    return quote
 
 
 def _bind_program_value(
@@ -375,15 +421,18 @@ def _bind_program_value(
 
     def render(match: re.Match[str]) -> str:
         text = str(params[match.group(1)])
-        inside_quotes = len(_UNESCAPED_QUOTE_RE.findall(value, 0, match.start())) % 2 == 1
-        if not (command_text and inside_quotes):
+        # The command parser straightens smart quotes, so they open and close quotes too.
+        quote = _open_quote(value[: match.start()].translate(_SMART)) if command_text else ""
+        if not quote:
             return text
         # The command parser unescapes quoted text: keep C:\new from typing a newline.
         return (
-            text.replace("\\", "\\\\")
-            .replace('"', '\\"')
+            text.translate(_SMART)
+            .replace("\\", "\\\\")
+            .replace(quote, f"\\{quote}")
             .replace("\r\n", "\\n")
             .replace("\n", "\\n")
+            .replace("\r", "\\n")
             .replace("\t", "\\t")
         )
 
@@ -396,8 +445,9 @@ def bind_program_steps(
 ) -> list[dict[str, Any]]:
     """Return a copy of program ``steps`` with every ``{{param}}`` in their args bound.
 
-    Raises ``ValueError`` for a missing parameter and for a placeholder in a
-    control field. The given steps are never mutated.
+    Raises ``ValueError`` for a missing parameter, for a placeholder in a control
+    field and for a parameter value that would add or change a control field.
+    The given steps are never mutated.
     """
     supplied = dict(params or {})
     bound_steps: list[dict[str, Any]] = []
@@ -412,6 +462,8 @@ def bind_program_steps(
             )
             for key, value in (step.get("args") or {}).items()
         }
+        if _program_control_fields(bound) != _program_control_fields(step):
+            raise ValueError("Parameters cannot change the control fields of a program step")
         bound_steps.append(bound)
     return bound_steps
 
@@ -493,16 +545,56 @@ class EchoPathStore:
             self._load()
 
     def _load(self) -> None:
-        raw = self.path.read_text(encoding="utf-8")
-        if not raw.strip():
-            self._macros = {}
-            return
-        data = json.loads(raw)
-        items = data.get("macros", []) if isinstance(data, dict) else data
+        """Load every usable macro; a damaged file or entry never disables EchoPath."""
         self._macros = {}
-        for item in items:
-            macro = WorkflowMacro.from_dict(item)
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            data = json.loads(raw) if raw.strip() else []
+            items = data.get("macros", []) if isinstance(data, dict) else data
+            if not isinstance(items, list):
+                raise ValueError("the macro list is missing")
+        except (OSError, ValueError) as exc:  # ValueError covers invalid JSON and UTF-8.
+            self._set_aside_corrupt_file(exc)
+            return
+        for index, item in enumerate(items):
+            try:
+                macro = self._loaded_macro(item)
+            except (KeyError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "Skipped EchoPath macro %d in %s: %s: %s",
+                    index,
+                    self.path,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
             self._macros[macro.macro_id] = macro
+
+    def _loaded_macro(self, item: Any) -> WorkflowMacro:
+        """Parse one stored macro and hold programs to the same rules as a save."""
+        if not isinstance(item, Mapping):
+            raise TypeError("a macro must be an object")
+        macro = WorkflowMacro.from_dict(item)
+        if macro.kind == "program":
+            macro.steps = self._checked_program(macro.steps)
+        elif not all(isinstance(step, Mapping) for step in macro.steps):
+            raise TypeError("macro steps must be objects")
+        return macro
+
+    def _set_aside_corrupt_file(self, reason: Exception) -> None:
+        """Keep the unreadable file as ``.corrupt`` so the next save cannot overwrite it."""
+        backup = self.path.with_name(f"{self.path.name}.corrupt")
+        try:
+            os.replace(self.path, backup)
+        except OSError as exc:
+            logger.warning(
+                "EchoPath store %s is unreadable (%s) and could not be renamed: %s",
+                self.path,
+                reason,
+                exc,
+            )
+            return
+        logger.warning("EchoPath store %s is unreadable (%s); moved to %s", self.path, reason, backup)
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -673,7 +765,11 @@ class EchoPathStore:
 
     @staticmethod
     def _is_raw_coord_step(line: str) -> bool:
-        return bool(_RAW_COORD_ACTION_RE.match(line))
+        parsed = parse_line(line)
+        if isinstance(parsed, Command):
+            has_coords = not parsed.args.keys().isdisjoint(("x", "x1", "points"))
+            return parsed.verb in _RAW_COORD_VERBS and has_coords
+        return bool(_RAW_COORD_ACTION_RE.match(_clean(line)))
 
     @staticmethod
     def _is_literal_input_step(line: str) -> bool:
@@ -792,11 +888,7 @@ class EchoPathStore:
         if _PROGRAM_PLACEHOLDER_RE.match(cleaned):
             return "the command verb cannot be a {{placeholder}}"
         parsed = parse_line(cleaned)
-        if (
-            isinstance(parsed, Command)
-            and parsed.verb in ("click", "double", "move", "drag")
-            and ("x" in parsed.args or "x1" in parsed.args)
-        ):
+        if self._is_raw_coord_step(cleaned):
             return "raw screen coordinates need a semantic target or a {{placeholder}}"
         if self._is_literal_input_step(line):
             text = str(parsed.args["text"]) if isinstance(parsed, Command) else cleaned
@@ -820,6 +912,8 @@ class EchoPathStore:
             return "a program macro cannot nest macro or plan steps"
         if lane == "window" and subop in ("focus", "launch") and step["on_fail"] == "skip":
             return "window focus/launch must not use on_fail='skip'"
+        if lane == "browser" and subop == "eval":
+            return "a program macro cannot store browser eval scripts"
         if lane == "act":
             lines = call_args.get("lines")
             if (
@@ -832,11 +926,25 @@ class EchoPathStore:
                 reason = self._program_line_rejection(line)
                 if reason is not None:
                     return reason
-        literal_arg = _PROGRAM_LITERAL_INPUTS.get((lane, subop))
-        literal = str(call_args.get(literal_arg) or "") if literal_arg else ""
-        if literal and not _PROGRAM_PLACEHOLDER_RE.search(literal):
-            return f"{lane} {subop} text must come from a {{{{placeholder}}}}"
+        inputs = (call_args.get("params") or {}) if subop == "office" else call_args
+        if not isinstance(inputs, Mapping):
+            return "office params must be an object"
+        for literal_arg in _PROGRAM_LITERAL_INPUTS.get((lane, subop), ()):
+            literal = inputs.get(literal_arg)
+            if literal and not _PROGRAM_PLACEHOLDER_RE.search(str(literal)):
+                return f"{lane} {subop} {literal_arg} must come from a {{{{placeholder}}}}"
         return None
+
+    def _checked_program(self, steps: Any) -> list[dict[str, Any]]:
+        """Return the normalized program steps, or raise ``ValueError`` if any is unsafe."""
+        program = validate_program_steps(copy.deepcopy(steps))
+        if not program:
+            raise ValueError("a program macro needs at least one step")
+        for index, step in enumerate(program):
+            reason = self._program_step_rejection(step)
+            if reason is not None:
+                raise ValueError(f"step {index} is not allowed: {reason}")
+        return program
 
     def save_program(
         self,
@@ -857,13 +965,7 @@ class EchoPathStore:
         clean_name = str(name or "").strip()
         if not clean_name:
             raise ValueError("a program macro needs a name or goal")
-        program = validate_program_steps(copy.deepcopy(steps))
-        if not program:
-            raise ValueError("a program macro needs at least one step")
-        for index, step in enumerate(program):
-            reason = self._program_step_rejection(step)
-            if reason is not None:
-                raise ValueError(f"step {index} was not saved: {reason}")
+        program = self._checked_program(steps)
 
         placeholders = _program_placeholders(program)
         allowed = (

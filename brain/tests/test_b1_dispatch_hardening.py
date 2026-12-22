@@ -250,6 +250,33 @@ async def _click(session: _SemanticSession, line: str):
             (424, 207, None),
             id="near-miss-of-a-destructive-button",
         ),
+        pytest.param(
+            (696, 115),
+            [
+                _control("e1", "Edit", "Address", (100, 100, 600, 30)),
+                _control("e2", "Button", "Bookmark", (702, 100, 30, 30)),
+            ],
+            (696, 115, None),
+            id="oversized-edit-next-to-a-button",
+        ),
+        pytest.param(
+            (412, 207),
+            [
+                _control("e1", "TreeItem", "Folder", (300, 185, 118, 30)),
+                _control("e2", "Button", "More", (418, 185, 30, 30)),
+            ],
+            (412, 207, None),
+            id="unlisted-tree-item-next-to-a-button",
+        ),
+        pytest.param(
+            (424, 207),
+            [
+                _control("e1", "Document", "Page", (0, 0, 1000, 700), patterns=["value"]),
+                _control("e2", "Button", "Bold", (380, 185, 40, 30)),
+            ],
+            (400, 200, "e2"),
+            id="near-miss-inside-a-browser-document",
+        ),
     ],
 )
 def test_snap_point_to_uia_only_moves_onto_the_compact_control_that_was_hit(
@@ -353,6 +380,60 @@ def test_semantic_paraphrase_recovery_fails_closed(line, title) -> None:
         assert result.reason_code == "not_found"
         assert session.requested_lines == []
         assert session.ocr_calls, "the regular OCR/grounder fallback must still run"
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("line", "error"),
+    [
+        (
+            'click ui:"AutoSave"',
+            "UIA action timed out (outcome unknown; skipping fallback to avoid duplicate input)",
+        ),
+        ('type ui:"Search" "abc"', "ax.act timed out"),
+    ],
+)
+def test_uia_timeout_never_repeats_the_action_through_coordinates_or_keyboard(line, error) -> None:
+    async def _run() -> None:
+        session = _SemanticSession(
+            elements=[
+                _control("e1", "CheckBox", "AutoSave", (20, 20, 40, 40), patterns=["toggle"]),
+                _control("e2", "Edit", "Search", (20, 80, 90, 30), patterns=["value"]),
+            ]
+        )
+        session.capabilities = {"ax.act"}
+        native: list[str] = []
+
+        async def ax_act(element_id, action="click", value=None, *, state_id=None):
+            native.append(action)
+            return {"ok": False, "error": error}
+
+        session.ax_act = ax_act
+        result = await _click(session, line)
+
+        assert result.reason_code == "timeout" and error in result.error
+        assert len(native) == 1
+        assert session.requested_lines == []
+        assert session.ocr_calls == [] and session.pointer_calls == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("focused", [True, False])
+def test_focus_line_fails_when_the_window_did_not_reach_the_foreground(focused: bool) -> None:
+    async def _run() -> None:
+        session = _SemanticSession()
+
+        async def _call(op, **_kwargs):
+            assert op == "window"
+            return {"ok": True, "data": {"focused": focused, "title": "Editor"}}
+
+        session._call = _call
+        result = await WireSink(session).execute(parse_line('focus "Editor"'), session.frame)
+
+        assert (result.error is None) is focused
+        assert len(session.acted) == int(focused)
 
     asyncio.run(_run())
 

@@ -11,10 +11,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .dispatch import _NEVER_DISAMBIGUATE_TITLES
+from ..commands import DEFAULT_SCROLL_PX
+from .dispatch import _NEVER_DISAMBIGUATE_TITLES, _has_destructive_label
 
 MAX_GOAL_CHARS = 80
-DEFAULT_SCROLL_PX = 400
 MIN_SCROLL_PX = 100
 MAX_SCROLL_PX = 2000
 MIN_MATCH_SCORE = 50.0
@@ -22,10 +22,14 @@ MIN_TOP1_MARGIN = 10.0
 INTERACTIVE_ROLE_BONUS = 12.0
 
 _CONNECTORS = (" and ", " then ", " und ", " dann ", "->", ",", ";")
+# Checked against goals here and against control labels by `_has_destructive_label`.
 _DESTRUCTIVE_RE = re.compile(
     r"\b(?:"
     r"delete|remove|erase|format|reset|send|submit|publish|close|exit|quit|"
-    r"loeschen|löschen|entfernen|senden|schliessen|schließen|beenden"
+    r"clear|discard|overwrite|uninstall|pay|buy|purchase|"
+    r"loeschen|löschen|entfernen|senden|schliessen|schließen|beenden|"
+    r"absenden|abschicken|verwerfen|zuruecksetzen|zurücksetzen|formatieren|"
+    r"deinstallieren|bezahlen|kaufen|ueberweisen|überweisen|abmelden"
     r")\b",
     re.IGNORECASE,
 )
@@ -362,6 +366,8 @@ def _click_match(low: str, elements: list[dict] | None) -> FastRouteMatch | None
     if len(exact_matches) > 1:
         return None
     if len(exact_matches) == 1:
+        if _has_destructive_label(exact_matches[0]):
+            return None
         line = _click_line_for_element(exact_matches[0])
         if line is None:
             return None
@@ -382,6 +388,10 @@ def _click_match(low: str, elements: list[dict] | None) -> FastRouteMatch | None
     scored.sort(key=lambda item: item[0], reverse=True)
     best_score, best_el = scored[0]
     if len(scored) > 1 and (best_score - scored[1][0]) <= MIN_TOP1_MARGIN:
+        return None
+    if _has_destructive_label(best_el):
+        # The goal never named the destructive action, and `ui#id` would hide it
+        # from the risk gate: leave the click to the planner.
         return None
     line = _click_line_for_element(best_el)
     if line is None:

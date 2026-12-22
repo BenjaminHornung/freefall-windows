@@ -6,6 +6,10 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
+from freefall.commands import Command, parse_line
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NOTEBOOK_PATH = REPO_ROOT / "colab" / "freefall_microplanner_sft_dpo.ipynb"
 GRAMMAR_PATH = REPO_ROOT / "brain" / "src" / "freefall" / "server" / "batch_grammar.gbnf"
@@ -116,13 +120,55 @@ def test_gbnf_grammar_structural_validity() -> None:
         "clipboard",
         "expect",
         "ui:",
-        "ocr:",
-        "pt:",
         "visual:",
         "window:",
         "escalate_cloud",
     ):
         assert required_token in text, f"Missing DSL/grammar token in batch_grammar.gbnf: {required_token}"
+
+
+def _gbnf_rule_regex(rules: dict[str, str], name: str) -> str:
+    """Translate one non-recursive GBNF rule into an equivalent Python regex."""
+
+    def convert(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token[0] == '"':
+            return re.escape(re.sub(r"\\(.)", r"\1", token[1:-1]))
+        if token[0] == "[" or token in "()|?*+":
+            return token
+        return f"(?:{_gbnf_rule_regex(rules, token)})"
+
+    token_re = rf"{_QUOTED_RE.pattern}|{_CHAR_CLASS_RE.pattern}|[a-zA-Z][a-zA-Z0-9_-]*|[()|?*+]"
+    return re.sub(rf"\s+|({token_re})", lambda m: convert(m) if m.group(1) else "", rules[name])
+
+
+@pytest.mark.parametrize(
+    ("line", "supported"),
+    [
+        ("click ui#e5", True),
+        ('click text:"OK"', True),
+        ("double_click 10 20", True),
+        ("scroll down 400", True),
+        ("scroll left", True),
+        ('expect visual:"Saved badge" 500', True),
+        ('type ui:"Name" "Ada"', True),
+        ('click ocr:"OK"', False),
+        ('click pt:"10,20"', False),
+        ('double_click ui:"Save"', False),
+        ("double_click ui#e5", False),
+        ("expect ui#e5", False),
+        ('expect ocr:"OK"', False),
+        ('type ""', False),
+    ],
+)
+def test_grammar_emits_a_command_form_only_when_the_parser_accepts_it(
+    line: str, supported: bool
+) -> None:
+    rules = _parse_gbnf_rules(GRAMMAR_PATH.read_text(encoding="utf-8"))
+    dsl_command = re.compile(_gbnf_rule_regex(rules, "dsl-command"))
+    json_escaped = json.dumps(line)[1:-1]
+    assert (dsl_command.fullmatch(json_escaped) is not None) is supported
+    assert isinstance(parse_line(line, width=1000, height=600), Command) is supported
 
 
 def test_readme_documents_microplanner_and_vulkan_launch() -> None:
