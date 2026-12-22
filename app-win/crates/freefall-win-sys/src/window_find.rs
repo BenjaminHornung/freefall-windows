@@ -872,6 +872,11 @@ pub fn launch_app_with_options(
 const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(60);
 const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How long `maximize` / `restore` wait for the new show state. `ShowWindowAsync`
+/// only posts the request, so a busy UI thread applies it much later than an idle
+/// one. Only for callers that run off the session's select loop.
+const SHOW_STATE_TIMEOUT: Duration = Duration::from_millis(1500);
+
 fn wait_for_condition(
     mut done: impl FnMut() -> bool,
     timeout: Duration,
@@ -1068,8 +1073,7 @@ pub fn bring_hwnd_to_foreground(_hwnd_raw: usize) -> bool {
 fn activate_window(win: WindowSummary) -> Result<WindowSummary> {
     #[cfg(windows)]
     {
-        let activate_hwnd = unsafe { window_show_targets(win.id as usize).activate };
-        let focused = bring_hwnd_to_foreground(activate_hwnd);
+        let focused = bring_hwnd_to_foreground(activation_target(win.id as usize));
         // The next observe/UIA query must see the new foreground window, not
         // a cached list with the previous app still marked focused.
         invalidate_visible_windows_cache();
@@ -1092,82 +1096,106 @@ pub fn focus_window(target: &str) -> Result<WindowSummary> {
     activate_window(win)
 }
 
-/// Foreground dialog or popup owned by `hwnd`, if one is open.
-#[cfg(windows)]
-fn foreground_popup_owned_by(hwnd: isize) -> Option<isize> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, GA_ROOTOWNER,
-    };
-    unsafe {
-        let foreground = GetForegroundWindow();
-        if foreground.0.is_null() || foreground.0 as isize == hwnd {
-            return None;
-        }
-        let root_owner = GetAncestor(foreground, GA_ROOTOWNER);
-        (root_owner.0 as isize == hwnd).then_some(foreground.0 as isize)
-    }
-}
-
-#[cfg(not(windows))]
-fn foreground_popup_owned_by(_hwnd: isize) -> Option<isize> {
-    None
-}
-
+/// State of the popup that was last active among the windows of one root owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WindowShowTargets {
-    owner: usize,
-    activate: usize,
-}
-
-/// Resolves which HWND receives ShowWindowAsync (the root owner, falling back
-/// to `hwnd`) and which HWND should be activated (the owner's last active
-/// popup, falling back to the owner) so modal dialogs keep focus.
-fn resolve_window_show_targets(
+struct LastActivePopup {
     hwnd: usize,
-    root_owner: Option<usize>,
-    last_active_popup: Option<usize>,
-) -> WindowShowTargets {
-    let owner = root_owner.filter(|id| *id != 0).unwrap_or(hwnd);
-    let activate = last_active_popup
-        .filter(|id| *id != 0)
-        .unwrap_or(owner);
-    WindowShowTargets { owner, activate }
+    visible: bool,
+    enabled: bool,
 }
 
-#[cfg(windows)]
-unsafe fn window_show_targets(hwnd_raw: usize) -> WindowShowTargets {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetLastActivePopup, IsWindow, GA_ROOTOWNER,
-    };
-    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-    if hwnd_raw == 0 || !IsWindow(hwnd).as_bool() {
-        return WindowShowTargets {
-            owner: hwnd_raw,
-            activate: hwnd_raw,
-        };
-    }
-    let root = GetAncestor(hwnd, GA_ROOTOWNER);
-    let root_owner = (!root.0.is_null()).then_some(root.0 as usize);
-    let owner_raw = root_owner.unwrap_or(hwnd_raw);
-    let owner = HWND(owner_raw as *mut core::ffi::c_void);
-    let popup = if IsWindow(owner).as_bool() {
-        GetLastActivePopup(owner)
+/// Picks the window to activate for a request to focus `hwnd`.
+///
+/// An enabled window takes the focus itself, even while a Find/Replace dialog or
+/// a sibling form of the same app is open. Only a window that a modal dialog
+/// disabled hands the focus to that dialog, and only if the dialog can take it.
+fn select_activation_target(hwnd: usize, hwnd_enabled: bool, popup: LastActivePopup) -> usize {
+    if !hwnd_enabled && popup.visible && popup.enabled {
+        popup.hwnd
     } else {
-        owner
-    };
-    let last_active_popup = (!popup.0.is_null() && IsWindow(popup).as_bool())
-        .then_some(popup.0 as usize);
-    resolve_window_show_targets(hwnd_raw, root_owner, last_active_popup)
+        hwnd
+    }
 }
 
 #[cfg(windows)]
-fn window_owner_raw(hwnd_raw: usize) -> usize {
-    unsafe { window_show_targets(hwnd_raw).owner }
+fn activation_target(hwnd_raw: usize) -> usize {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetLastActivePopup, IsWindow, IsWindowVisible, GA_ROOTOWNER,
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return hwnd_raw;
+        }
+        let popup = GetLastActivePopup(GetAncestor(hwnd, GA_ROOTOWNER));
+        select_activation_target(
+            hwnd_raw,
+            IsWindowEnabled(hwnd).as_bool(),
+            LastActivePopup {
+                hwnd: popup.0 as usize,
+                visible: IsWindowVisible(popup).as_bool(),
+                enabled: IsWindowEnabled(popup).as_bool(),
+            },
+        )
+    }
 }
 
 #[cfg(not(windows))]
-fn window_owner_raw(hwnd_raw: usize) -> usize {
+fn activation_target(hwnd_raw: usize) -> usize {
+    hwnd_raw
+}
+
+/// State of the root owner of a window that should be maximized or restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootOwner {
+    hwnd: usize,
+    visible: bool,
+    /// `[x, y, width, height]`
+    rect: [i32; 4],
+}
+
+/// Picks the window that receives a maximize or restore request for `hwnd`.
+///
+/// A dialog passes the request on to the app's main window. Some frameworks own
+/// their main window by a hidden or zero-sized helper window instead; showing
+/// that helper would do nothing visible, so `hwnd` itself is used then.
+fn select_show_target(hwnd: usize, root_owner: RootOwner) -> usize {
+    let [_, _, width, height] = root_owner.rect;
+    if root_owner.visible && width > 0 && height > 0 {
+        root_owner.hwnd
+    } else {
+        hwnd
+    }
+}
+
+#[cfg(windows)]
+fn show_target(hwnd_raw: usize) -> usize {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowRect, IsWindowVisible, GA_ROOTOWNER,
+    };
+
+    unsafe {
+        let root = GetAncestor(HWND(hwnd_raw as *mut core::ffi::c_void), GA_ROOTOWNER);
+        let mut rc = RECT::default();
+        // A failed read leaves the rect empty, which rules the root owner out.
+        let _ = GetWindowRect(root, &mut rc);
+        select_show_target(
+            hwnd_raw,
+            RootOwner {
+                hwnd: root.0 as usize,
+                visible: IsWindowVisible(root).as_bool(),
+                rect: [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top],
+            },
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn show_target(hwnd_raw: usize) -> usize {
     hwnd_raw
 }
 
@@ -1181,26 +1209,16 @@ pub fn focus_window_preferring_display(
     preferred_hwnd: Option<isize>,
 ) -> Result<WindowSummary> {
     let wins = list_visible_windows()?;
-    // A dialog of the launched window keeps the focus it already has. Activating
-    // its disabled owner instead would take the keyboard away from the dialog.
-    let preferred_hwnd = preferred_hwnd
-        .map(|preferred| {
-            #[cfg(windows)]
-            {
-                let active = unsafe {
-                    window_show_targets(preferred.max(0) as usize).activate as isize
-                };
-                if active != preferred && hwnd_matches_target(&wins, active, target) {
-                    return active;
-                }
-            }
-            if let Some(popup) = foreground_popup_owned_by(preferred) {
-                if hwnd_matches_target(&wins, popup, target) {
-                    return popup;
-                }
-            }
+    // A modal dialog of the launched window keeps the focus it already has.
+    // Activating its disabled owner instead would take the keyboard away from it.
+    let preferred_hwnd = preferred_hwnd.map(|preferred| {
+        let active = activation_target(preferred.max(0) as usize) as isize;
+        if hwnd_matches_target(&wins, active, target) {
+            active
+        } else {
             preferred
-        });
+        }
+    });
     let win =
         match_target_window_preferring_display(&wins, target, active_display_rect, preferred_hwnd)
             .cloned()
@@ -1236,15 +1254,11 @@ pub fn maximize_window_preferring_display(
 ) -> Result<WindowSummary> {
     let mut win = find_window_to_show(target, active_display, displays, preferred_hwnd)?;
     let hwnd = win.id as usize;
-    win.rect = maximize_window_hwnd(hwnd)
+    win.rect = maximize_window_hwnd(hwnd, SHOW_STATE_TIMEOUT)
         .ok_or_else(|| anyhow::anyhow!("window {:?} (hwnd={}) is gone", win.title, win.id))?;
     // Windows ignores the request silently for windows of an elevated process.
     anyhow::ensure!(
-        wait_for_condition(
-            || is_window_maximized(window_owner_raw(hwnd)),
-            FOREGROUND_SETTLE_TIMEOUT,
-            FOREGROUND_POLL_INTERVAL,
-        ),
+        is_window_maximized(show_target(hwnd)),
         "window {:?} (hwnd={}) did not maximize",
         win.title,
         win.id
@@ -1263,7 +1277,7 @@ pub fn restore_window_preferring_display(
     preferred_hwnd: Option<isize>,
 ) -> Result<WindowSummary> {
     let mut win = find_window_to_show(target, active_display, displays, preferred_hwnd)?;
-    win.rect = restore_window_hwnd(win.id as usize)
+    win.rect = restore_window_hwnd(win.id as usize, SHOW_STATE_TIMEOUT)
         .ok_or_else(|| anyhow::anyhow!("window {:?} (hwnd={}) is gone", win.title, win.id))?;
     activate_window(win)
 }
@@ -1368,10 +1382,13 @@ fn exe_stem_lower(path_or_name: &str) -> String {
     file.strip_suffix(".exe").unwrap_or(&file).to_string()
 }
 
+/// Posts `show_command` to the show target of `hwnd_raw`, waits up to `timeout`
+/// until it took effect and returns the resulting window rect.
 #[cfg(windows)]
 fn show_window_and_measure(
     hwnd_raw: usize,
     show_command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+    timeout: Duration,
 ) -> Option<[i32; 4]> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1383,28 +1400,28 @@ fn show_window_and_measure(
         if !IsWindow(hwnd).as_bool() {
             return None;
         }
-        let owner_raw = window_show_targets(hwnd_raw).owner;
-        let owner = HWND(owner_raw as *mut core::ffi::c_void);
-        if owner_raw == 0 || !IsWindow(owner).as_bool() {
-            return None;
-        }
-        let _ = ShowWindowAsync(owner, show_command);
+        let shown = HWND(show_target(hwnd_raw) as *mut core::ffi::c_void);
+        let was_minimized = IsIconic(shown).as_bool();
+        let _ = ShowWindowAsync(shown, show_command);
         let _ = wait_for_condition(
             || {
-                if show_command.0 == SW_MAXIMIZE.0 {
-                    IsZoomed(owner).as_bool()
-                } else if show_command.0 == SW_RESTORE.0 {
-                    !IsZoomed(owner).as_bool() && !IsIconic(owner).as_bool()
+                if show_command == SW_MAXIMIZE {
+                    IsZoomed(shown).as_bool()
+                } else if show_command == SW_RESTORE && was_minimized {
+                    // It may come back maximized, so only the minimized state counts.
+                    !IsIconic(shown).as_bool()
+                } else if show_command == SW_RESTORE {
+                    !IsZoomed(shown).as_bool()
                 } else {
                     true
                 }
             },
-            FOREGROUND_SETTLE_TIMEOUT,
+            timeout,
             FOREGROUND_POLL_INTERVAL,
         );
         invalidate_visible_windows_cache();
         let mut rc = RECT::default();
-        if GetWindowRect(owner, &mut rc).is_ok() {
+        if GetWindowRect(shown, &mut rc).is_ok() {
             Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
         } else {
             None
@@ -1412,36 +1429,40 @@ fn show_window_and_measure(
     }
 }
 
-/// Maximizes `hwnd_raw` via `ShowWindow(hwnd, SW_MAXIMIZE)` and returns its
-/// updated `[x, y, width, height]` bounding rectangle when available.
-pub fn maximize_window_hwnd(hwnd_raw: usize) -> Option<[i32; 4]> {
+/// Maximizes `hwnd_raw` via `ShowWindowAsync(hwnd, SW_MAXIMIZE)`, waiting up to
+/// `timeout` for the new state, and returns its updated `[x, y, width, height]`
+/// bounding rectangle when available.
+pub fn maximize_window_hwnd(hwnd_raw: usize, timeout: Duration) -> Option<[i32; 4]> {
     #[cfg(windows)]
     {
         show_window_and_measure(
             hwnd_raw,
             windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE,
+            timeout,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = hwnd_raw;
+        let _ = (hwnd_raw, timeout);
         None
     }
 }
 
-/// Restores `hwnd_raw` via `ShowWindow(hwnd, SW_RESTORE)` and returns its
-/// updated `[x, y, width, height]` bounding rectangle when available.
-pub fn restore_window_hwnd(hwnd_raw: usize) -> Option<[i32; 4]> {
+/// Restores `hwnd_raw` via `ShowWindowAsync(hwnd, SW_RESTORE)`, waiting up to
+/// `timeout` for the new state, and returns its updated `[x, y, width, height]`
+/// bounding rectangle when available.
+pub fn restore_window_hwnd(hwnd_raw: usize, timeout: Duration) -> Option<[i32; 4]> {
     #[cfg(windows)]
     {
         show_window_and_measure(
             hwnd_raw,
             windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            timeout,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = hwnd_raw;
+        let _ = (hwnd_raw, timeout);
         None
     }
 }
@@ -1540,7 +1561,11 @@ pub fn wait_and_normalize_launched_window_with_options(
                     win.rect = next_rect;
                 }
                 if maximize {
-                    if let Some(max_rect) = maximize_window_hwnd(win.id as usize) {
+                    // The select loop awaits a launch directly, so this keeps the
+                    // short wait instead of blocking Escape for SHOW_STATE_TIMEOUT.
+                    if let Some(max_rect) =
+                        maximize_window_hwnd(win.id as usize, FOREGROUND_SETTLE_TIMEOUT)
+                    {
                         win.rect = max_rect;
                     }
                 }
@@ -1715,39 +1740,35 @@ mod tests {
     }
 
     #[test]
-    fn show_targets_follow_root_owner_and_last_active_modal_popup() {
-        // Modal dialog owned by the app's main window: maximize/restore the
-        // owner, then move focus to the dialog so it keeps keyboard focus.
-        assert_eq!(
-            resolve_window_show_targets(100, Some(200), Some(300)),
-            WindowShowTargets {
-                owner: 200,
-                activate: 300,
-            }
-        );
-        // Null root owner falls back to the requested window; null popup falls
-        // back to the owner.
-        assert_eq!(
-            resolve_window_show_targets(100, None, None),
-            WindowShowTargets {
-                owner: 100,
-                activate: 100,
-            }
-        );
-        assert_eq!(
-            resolve_window_show_targets(100, Some(200), None),
-            WindowShowTargets {
-                owner: 200,
-                activate: 200,
-            }
-        );
-        assert_eq!(
-            resolve_window_show_targets(100, Some(0), Some(0)),
-            WindowShowTargets {
-                owner: 100,
-                activate: 100,
-            }
-        );
+    fn focus_leaves_an_enabled_window_only_for_a_usable_modal_dialog() {
+        let popup = |visible: bool, enabled: bool| LastActivePopup {
+            hwnd: 300,
+            visible,
+            enabled,
+        };
+        // Find/Replace or a sibling form is open, but the requested window is
+        // enabled: it gets the focus that was asked for.
+        assert_eq!(select_activation_target(100, true, popup(true, true)), 100);
+        // A modal dialog disabled the requested window: the dialog gets it.
+        assert_eq!(select_activation_target(100, false, popup(true, true)), 300);
+        // A hidden or disabled popup can never take the focus.
+        assert_eq!(select_activation_target(100, false, popup(false, true)), 100);
+        assert_eq!(select_activation_target(100, false, popup(true, false)), 100);
+    }
+
+    #[test]
+    fn maximize_and_restore_skip_a_hidden_or_empty_helper_owner() {
+        let owner = |visible: bool, rect: [i32; 4]| RootOwner {
+            hwnd: 200,
+            visible,
+            rect,
+        };
+        // A dialog of a real main window: the main window is maximized.
+        assert_eq!(select_show_target(100, owner(true, [0, 0, 1200, 800])), 200);
+        // Hidden helper owner, and the visible zero-sized one of Delphi apps.
+        assert_eq!(select_show_target(100, owner(false, [0, 0, 1200, 800])), 100);
+        assert_eq!(select_show_target(100, owner(true, [960, 540, 0, 0])), 100);
+        assert_eq!(select_show_target(100, owner(true, [0, 0, 1200, 0])), 100);
     }
 }
 

@@ -729,24 +729,26 @@ fn follow_active_display_for_window(
 }
 
 /// Pure planning step for `window.op="set_target"`: find the visible window
-/// matching `target` (never moving or resizing it) and decide whether its
-/// monitor differs from the active display. The caller executes the actual
-/// switch with [`follow_active_display_for_window`].
-fn plan_set_target_auto_follow(
+/// matching `target` (never moving or resizing it), preferring one launched in
+/// this session over older twins, and decide whether its monitor differs from
+/// the active display. The caller executes the actual switch with
+/// [`follow_active_display_for_window`].
+fn plan_set_target_auto_follow<'a>(
     target: &str,
-    windows: &[WindowSummary],
+    windows: &'a [WindowSummary],
+    launched_hwnds: &[LaunchedWindow],
     displays: &[DisplayInfo],
     active_display: &DisplayInfo,
-) -> Option<([i32; 4], u32, bool)> {
+) -> Option<(&'a WindowSummary, u32, bool)> {
     let matched = match_target_window_preferring_display(
         windows,
         target,
         Some(display_physical_rect(active_display)),
-        None,
+        preferred_launched_hwnd(target, windows, launched_hwnds),
     )?;
     match auto_follow_display_id(matched.rect, displays, active_display.id) {
-        Some(id) => Some((matched.rect, id, true)),
-        None => Some((matched.rect, active_display.id, false)),
+        Some(id) => Some((matched, id, true)),
+        None => Some((matched, active_display.id, false)),
     }
 }
 
@@ -914,24 +916,23 @@ fn show_target_window_native(
     }
 }
 
-fn focus_target_window(
+/// Focuses `target`, first bringing `unpark` back on screen. The Win32 calls wait
+/// for the UI thread of the target, so this must run off the select loop.
+fn focus_target_window_native(
     target: &str,
-    active_display_rect: Option<[i32; 4]>,
+    unpark: Option<&WindowSummary>,
     preferred_hwnd: Option<isize>,
     fallback_displays: &[DisplayInfo],
-    active_display: &mut DisplayInfo,
-    shared_cap: &SharedCapture,
-    bg_act: &SharedBgActuator,
-) -> Result<serde_json::Value> {
-    let window = focus_window_preferring_display(target, active_display_rect, preferred_hwnd)?;
-    let (display_id, display_switched) = follow_active_display_for_window(
-        window.rect,
-        fallback_displays,
-        active_display,
-        shared_cap,
-        bg_act,
-    );
-    Ok(focused_window_json(&window, display_id, display_switched))
+    active_display: &DisplayInfo,
+) -> Result<WindowSummary> {
+    if let Some(parked) = unpark {
+        unpark_target_window(parked, fallback_displays, active_display.id);
+    }
+    focus_window_preferring_display(
+        target,
+        Some(display_physical_rect(active_display)),
+        preferred_hwnd,
+    )
 }
 
 fn display_work_area(display_id: Option<u32>, active_display_id: u32) -> (i32, i32, i32, i32) {
@@ -2546,6 +2547,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                     ocr.clear();
                     capturer.prepare_for_fresh_capture();
                     gate = FrameGate::new(fps, 1.0);
+                    pending_os_rect = None;
                     first = true;
                 }
                 let (display_id, target_app, working, triggered, urgent) = {
@@ -2614,14 +2616,23 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                     frame_changed,
                 );
                 pending_os_frame = Some(frame_dims);
-                let os_rect = pending_os_rect;
-                let gate_result = if urgent || triggered || os_rect.is_some() {
+                let gate_result = if urgent || triggered || pending_os_rect.is_some() {
                     gate.evaluate_unthrottled(&raw.pixels, raw.width, raw.height, ts)
                 } else {
                     gate.evaluate(&raw.pixels, raw.width, raw.height, ts, working)
                 };
+                if raw.os_changed_rect.is_none() {
+                    // GDI frames and the first frame of another monitor carry no OS
+                    // rect. The gate's rect is the change then; a caret rect that is
+                    // still pending may widen it but never replace it.
+                    pending_os_rect = accumulate_pending_os_rect(
+                        pending_os_rect,
+                        gate_result.flatten(),
+                        false,
+                    );
+                }
                 let changed_rect =
-                    filter_os_changed_rect(os_rect, gate_result, raw.width, raw.height);
+                    filter_os_changed_rect(pending_os_rect, gate_result, raw.width, raw.height);
 
                 if let Some(gate_rect) = changed_rect {
                     let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
@@ -4170,22 +4181,62 @@ pub async fn run_client_session_with_drive_options(
                                         matched => {
                                             // Drive mode: auto-unpark a parked off-screen target window only.
                                             // Existing visible user windows are NEVER moved or resized by focus.
-                                            if let Some(matched) = matched.filter(|_| !is_background) {
-                                                unpark_target_window(
-                                                    matched,
-                                                    &displays,
-                                                    active_display.id,
-                                                );
-                                            }
-                                            focus_target_window(
-                                                t,
-                                                Some(active_display_rect),
-                                                focus_preferred_hwnd,
-                                                &displays,
-                                                &mut active_display,
-                                                &shared_cap,
-                                                &bg_act,
+                                            let unpark = matched.filter(|_| !is_background).cloned();
+                                            let target_str = t.to_string();
+                                            let fallback_displays = displays.clone();
+                                            let active_for_focus = active_display.clone();
+                                            run_blocking_responsive(
+                                                move || {
+                                                    focus_target_window_native(
+                                                        &target_str,
+                                                        unpark.as_ref(),
+                                                        focus_preferred_hwnd,
+                                                        &fallback_displays,
+                                                        &active_for_focus,
+                                                    )
+                                                },
+                                                &mut interrupt_rx,
+                                                Some(VoiceLane {
+                                                    cmd_rx: &mut cmd_rx,
+                                                    deferred: &mut deferred_cmds,
+                                                    handle: &handle,
+                                                }),
+                                                |intr| {
+                                                    let suppress_user_input =
+                                                        suppress_user_input_until.is_some_and(
+                                                            |until| Instant::now() < until,
+                                                        );
+                                                    if respond_to_interrupt(
+                                                        intr,
+                                                        &config.mode,
+                                                        working_flag.load(Ordering::Relaxed),
+                                                        suppress_user_input,
+                                                        &mut held,
+                                                        &mut drive_act,
+                                                        &ui_tx,
+                                                        &handle,
+                                                    ) {
+                                                        drive_prompt_gate.reset_on_pause();
+                                                    }
+                                                },
                                             )
+                                            .await
+                                            .and_then(|res| res)
+                                            .map(|window| {
+                                                let (display_id_now, display_switched) =
+                                                    follow_active_display_for_window(
+                                                        window.rect,
+                                                        &displays,
+                                                        &mut active_display,
+                                                        &shared_cap,
+                                                        &bg_act,
+                                                    );
+                                                focused_window_json(
+                                                    &window,
+                                                    display_id_now,
+                                                    display_switched,
+                                                )
+                                            })
                                         }
                                     }
                                 }
@@ -4203,36 +4254,27 @@ pub async fn run_client_session_with_drive_options(
                                     bg_act.invalidate_cache();
                                     let windows = list_visible_windows().unwrap_or_default();
                                     prune_launched_hwnds(&windows, &mut launched_hwnds);
-                                    let preferred_hwnd = next.as_deref().and_then(|needle| {
-                                        match_target_window_preferring_display(
-                                            &windows,
-                                            needle,
-                                            Some(display_physical_rect(&active_display)),
-                                            None,
-                                        )
-                                        .map(|w| w.id as isize)
-                                    });
-                                    bg_act.set_preferred_hwnd(preferred_hwnd.unwrap_or(0));
-                                    let (display_id, display_switched) = match next.as_deref() {
-                                        Some(needle) => {
-                                            let matched_rect = plan_set_target_auto_follow(
+                                    let matched = next
+                                        .as_deref()
+                                        .and_then(|needle| {
+                                            plan_set_target_auto_follow(
                                                 needle,
                                                 &windows,
+                                                &launched_hwnds,
                                                 &displays,
                                                 &active_display,
                                             )
-                                            .map(|(rect, _, _)| rect);
-                                            match matched_rect {
-                                                Some(rect) => follow_active_display_for_window(
-                                                    rect,
-                                                    &displays,
-                                                    &mut active_display,
-                                                    &shared_cap,
-                                                    &bg_act,
-                                                ),
-                                                None => (active_display.id, false),
-                                            }
-                                        }
+                                        })
+                                        .map(|(window, _, _)| window);
+                                    bg_act.set_preferred_hwnd(matched.map_or(0, |w| w.id as isize));
+                                    let (display_id, display_switched) = match matched {
+                                        Some(window) => follow_active_display_for_window(
+                                            window.rect,
+                                            &displays,
+                                            &mut active_display,
+                                            &shared_cap,
+                                            &bg_act,
+                                        ),
                                         None => (active_display.id, false),
                                     };
                                     Ok(json!({
@@ -4306,34 +4348,35 @@ pub async fn run_client_session_with_drive_options(
                                         if let Some(launched) = pruned_opt {
                                             launched_hwnds = launched;
                                         }
-                                        match window_res {
-                                            Ok(window) => {
-                                                bg_act.set_preferred_hwnd(window.id as isize);
-                                                bg_act.invalidate_cache();
-                                                shared_cap.trigger_now();
-                                                let (display_id_now, display_switched) =
-                                                    follow_active_display_for_window(
-                                                        window.rect,
-                                                        &displays,
-                                                        &mut active_display,
-                                                        &shared_cap,
-                                                        &bg_act,
-                                                    );
-                                                let mut data = focused_window_json(
-                                                    &window,
-                                                    display_id_now,
-                                                    display_switched,
-                                                );
-                                                data["hwnd"] = json!(window.id);
-                                                data["maximized"] =
-                                                    json!(is_window_maximized(window.id as usize));
-                                                if show_op == WindowShowOp::Restore {
-                                                    data["restored"] = json!(true);
-                                                }
-                                                Ok(data)
-                                            }
-                                            Err(err) => Err(err),
+                                        if let Ok(window) = &window_res {
+                                            bg_act.set_preferred_hwnd(window.id as isize);
                                         }
+                                        // Also after an error: the show request is asynchronous
+                                        // and a busy app may still apply it after the timeout.
+                                        bg_act.invalidate_cache();
+                                        shared_cap.trigger_now();
+                                        window_res.map(|window| {
+                                            let (display_id_now, display_switched) =
+                                                follow_active_display_for_window(
+                                                    window.rect,
+                                                    &displays,
+                                                    &mut active_display,
+                                                    &shared_cap,
+                                                    &bg_act,
+                                                );
+                                            let mut data = focused_window_json(
+                                                &window,
+                                                display_id_now,
+                                                display_switched,
+                                            );
+                                            data["hwnd"] = json!(window.id);
+                                            data["maximized"] =
+                                                json!(is_window_maximized(window.id as usize));
+                                            if show_op == WindowShowOp::Restore {
+                                                data["restored"] = json!(true);
+                                            }
+                                            data
+                                        })
                                     }
                                     None => Err(anyhow!("unknown window.op {other:?}")),
                                 },
@@ -5048,6 +5091,122 @@ mod tests {
         )
         .expect("connect must deliver a captured frame within 1s");
         assert!(elapsed < Duration::from_millis(1000));
+        shared.stop();
+        handle.join().expect("capture thread exits");
+    }
+
+    const SCRIPT_FRAME_SIDE: i32 = 64;
+
+    /// One captured frame: a flat gray level plus the dirty rect the OS reported.
+    struct ScriptedFrame {
+        gray: u8,
+        os_changed_rect: Option<[i32; 4]>,
+    }
+
+    /// Plays queued frames and reports an unchanged screen once it runs dry.
+    struct ScriptedCaptureSource {
+        script: Arc<Mutex<VecDeque<ScriptedFrame>>>,
+    }
+
+    impl CaptureSource for ScriptedCaptureSource {
+        fn capture_raw_tick(&mut self, display_id: u32, _target_app: Option<&str>) -> Result<CaptureTick> {
+            let Some(frame) = self.script.lock().unwrap().pop_front() else {
+                return Ok(CaptureTick::Unchanged);
+            };
+            let side = SCRIPT_FRAME_SIDE as u32;
+            Ok(CaptureTick::Frame(RawFrame {
+                width: side,
+                height: side,
+                format: PixelFormat::Bgra,
+                pixels: vec![frame.gray; (side * side * 4) as usize],
+                display_id,
+                scale: 1.0,
+                region: Some([0, 0, SCRIPT_FRAME_SIDE, SCRIPT_FRAME_SIDE]),
+                windows: Some(Vec::new()),
+                os_changed_rect: frame.os_changed_rect,
+            }))
+        }
+
+        fn capture_hwnd_raw(&mut self, _hwnd: isize) -> Result<RawFrame> {
+            Err(anyhow!("not used"))
+        }
+
+        fn read_native_pixels(&mut self, _out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+            Ok(None)
+        }
+
+        fn max_edge(&self) -> Option<u32> {
+            None
+        }
+
+        fn quality(&self) -> u8 {
+            72
+        }
+    }
+
+    #[test]
+    fn suppressed_caret_rect_never_replaces_a_later_change_or_outlives_a_lock() {
+        const CARET: [i32; 4] = [31, 10, 1, 20];
+        const FULL_FRAME: [i32; 4] = [0, 0, SCRIPT_FRAME_SIDE, SCRIPT_FRAME_SIDE];
+        let activity = Arc::new(ActivityGate::new());
+        activity.set_session_connected(true);
+        let shared = mock_shared_capture(Arc::clone(&activity));
+        let script = Arc::new(Mutex::new(VecDeque::new()));
+        let handle = spawn_capture_thread(
+            ScriptedCaptureSource {
+                script: Arc::clone(&script),
+            },
+            Arc::clone(&shared),
+            SharedNativeFrame::default(),
+            Arc::new(OcrWorker::new()),
+            30.0,
+            false,
+        );
+        let play = |frames: &[(u8, Option<[i32; 4]>)]| {
+            script
+                .lock()
+                .unwrap()
+                .extend(frames.iter().map(|&(gray, os_changed_rect)| ScriptedFrame {
+                    gray,
+                    os_changed_rect,
+                }));
+        };
+        let published_after = |seq: u64| {
+            wait_for(
+                || shared.changed_seq.load(Ordering::Acquire) > seq,
+                Duration::from_secs(2),
+            )
+            .expect("the scripted change is published");
+            let wire = shared.latest_wire.lock().unwrap();
+            wire.as_ref().expect("wire frame").meta.changed_rect
+        };
+
+        play(&[(10, None)]);
+        assert_eq!(published_after(0), Some(FULL_FRAME));
+
+        // A blinking caret is suppressed and stays pending. Then the whole screen
+        // changes on a frame without an OS rect (GDI, equal-size monitor switch).
+        let seq = shared.changed_seq.load(Ordering::Acquire);
+        play(&[(10, Some(CARET)), (200, None)]);
+        assert_eq!(published_after(seq), Some(FULL_FRAME));
+
+        // The caret is pending again when the session locks. The first rect after
+        // the unlock must not include it.
+        play(&[(200, Some(CARET))]);
+        wait_for(|| script.lock().unwrap().is_empty(), Duration::from_secs(2))
+            .expect("the caret frame is captured");
+        std::thread::sleep(Duration::from_millis(80));
+        activity.set_locked(true);
+        wait_for(
+            || shared.latest_wire.lock().unwrap().is_none(),
+            Duration::from_secs(2),
+        )
+        .expect("the lock clears the queued frame");
+        let seq = shared.changed_seq.load(Ordering::Acquire);
+        play(&[(50, Some([40, 40, 10, 10]))]);
+        activity.set_locked(false);
+        assert_eq!(published_after(seq), Some([40, 40, 10, 10]));
+
         shared.stop();
         handle.join().expect("capture thread exits");
     }
@@ -5836,10 +5995,11 @@ mod settle_sampling_tests {
             title: "Einstellungen".into(),
             rect: [-4720, -2264, 2160, 3768],
         };
-        let (rect, display_id, display_switched) =
-            plan_set_target_auto_follow("Einstellungen", &[settings_on_display2], &displays, active)
+        let windows = [settings_on_display2];
+        let (window, display_id, display_switched) =
+            plan_set_target_auto_follow("Einstellungen", &windows, &[], &displays, active)
                 .expect("target window must match");
-        assert_eq!(rect, [-4720, -2264, 2160, 3768]);
+        assert_eq!(window.rect, [-4720, -2264, 2160, 3768]);
         assert_eq!(display_id, 2);
         assert!(display_switched, "target on Display 2 must switch capture");
 
@@ -5850,18 +6010,30 @@ mod settle_sampling_tests {
             title: "Notes".into(),
             rect: [100, 100, 1200, 800],
         };
-        let (_, display_id, display_switched) = plan_set_target_auto_follow(
-            "notepad.exe",
-            &[notepad_on_display1],
-            &displays,
-            active,
-        )
-        .expect("target window must match");
-        assert_eq!(display_id, 1);
+        // An older twin on the active display outranks this window on its own,
+        // but the one launched in this session is the one the agent works in.
+        let launched_on_display2 = WindowSummary {
+            id: 12,
+            pid: 102,
+            rect: [-4000, -1000, 1200, 800],
+            ..notepad_on_display1.clone()
+        };
+        let windows = [notepad_on_display1, launched_on_display2];
+        let (window, display_id, display_switched) =
+            plan_set_target_auto_follow("notepad.exe", &windows, &[], &displays, active)
+                .expect("target window must match");
+        assert_eq!((window.id, display_id), (11, 1));
         assert!(!display_switched, "target on active Display 1 must not switch");
 
+        let launched = [LaunchedWindow { hwnd: 12, pid: 102 }];
+        let (window, display_id, display_switched) =
+            plan_set_target_auto_follow("notepad.exe", &windows, &launched, &displays, active)
+                .expect("target window must match");
+        assert_eq!((window.id, display_id), (12, 2));
+        assert!(display_switched, "the launched window's display must be followed");
+
         assert!(
-            plan_set_target_auto_follow("missing-app", &[], &displays, active).is_none(),
+            plan_set_target_auto_follow("missing-app", &[], &[], &displays, active).is_none(),
             "unmatched target must leave display untouched"
         );
     }

@@ -41,6 +41,11 @@ pub const MAX_RETAINED_LOOKS: usize = 8;
 /// hung provider cannot stall the UIA worker indefinitely.
 pub const UIA_CONNECTION_TIMEOUT_MS: u32 = 500;
 pub const UIA_TRANSACTION_TIMEOUT_MS: u32 = 1_200;
+/// Time after which one UIA query starts no further fallback step.
+const UIA_WALK_BUDGET: Duration = Duration::from_millis(1_500);
+/// How long an unfinished `Invoke()` may run before it is checked for a modal
+/// dialog or menu that keeps it open.
+const INVOKE_MODAL_GRACE: Duration = Duration::from_millis(650);
 /// Maximum number of UI Automation elements collected per query.
 pub const MAX_AX_ELEMENTS: usize = 768;
 
@@ -61,6 +66,100 @@ fn is_uia_timeout_hr(hr: i32) -> bool {
 
 fn uia_action_timeout_error() -> anyhow::Error {
     anyhow!(UIA_ACTION_TIMEOUT_MESSAGE)
+}
+
+/// Time budget that all steps of one UIA query share. Every step can block for
+/// its own UIA timeout, so without a common deadline a hung app would hold the
+/// single UIA worker for the sum of all of them.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct UiaWalkBudget {
+    deadline: Instant,
+    timed_out: bool,
+}
+
+#[cfg(any(windows, test))]
+impl UiaWalkBudget {
+    fn starting_at(start: Instant) -> Self {
+        Self {
+            deadline: start + UIA_WALK_BUDGET,
+            timed_out: false,
+        }
+    }
+
+    fn record_error(&mut self, hr: i32) {
+        self.timed_out |= is_uia_timeout_hr(hr);
+    }
+
+    fn is_spent(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// MSAA calls have no timeout of their own. After a UIA timeout they could
+    /// block the worker for as long as the app hangs.
+    fn allows_msaa(&self) -> bool {
+        !self.timed_out && !self.is_spent()
+    }
+}
+
+/// Runs `walk_child` for each child window until the budget is spent. `walk_child`
+/// fails with the HRESULT of the UIA call. The first timeout ends the walk: child
+/// windows normally share one UI thread, so the next one would hang as well.
+#[cfg(any(windows, test))]
+fn walk_children_within_budget<T>(
+    children: impl IntoIterator<Item = T>,
+    budget: &mut UiaWalkBudget,
+    mut walk_child: impl FnMut(T) -> Result<(), i32>,
+) {
+    for child in children {
+        if budget.is_spent() {
+            return;
+        }
+        if let Err(hr) = walk_child(child) {
+            budget.record_error(hr);
+            if is_uia_timeout_hr(hr) {
+                return;
+            }
+        }
+    }
+}
+
+/// Waits for an `Invoke()` that runs on a helper thread.
+///
+/// An invoke that opens a modal dialog or menu stays open until the user closes
+/// it, so it counts as done once `modal_opened` confirms that. Any other invoke
+/// without an answer within `timeout` is reported as timed out.
+#[cfg(any(windows, test))]
+fn await_invoke_outcome(
+    rx: &mpsc::Receiver<Result<(), String>>,
+    modal_grace: Duration,
+    timeout: Duration,
+    modal_opened: impl Fn() -> bool,
+) -> Result<()> {
+    let outcome = match rx.recv_timeout(modal_grace) {
+        Err(mpsc::RecvTimeoutError::Timeout) if modal_opened() => return Ok(()),
+        // The app may just be slow: only UIA's own timeout makes it a failure.
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            rx.recv_timeout(timeout.saturating_sub(modal_grace))
+        }
+        outcome => outcome,
+    };
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(msg)) if !uia_action_skips_fallback(&msg) => {
+            Err(anyhow!("UIA Invoke failed: {msg}"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(anyhow!("UIA invoke helper exited unexpectedly"))
+        }
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {
+            if modal_opened() {
+                Ok(())
+            } else {
+                Err(uia_action_timeout_error())
+            }
+        }
+    }
 }
 
 fn uia_action_skips_fallback(message: &str) -> bool {
@@ -1340,10 +1439,11 @@ mod win_uia {
         UIA_RangeValueMinimumPropertyId, UIA_RangeValueSmallChangePropertyId,
         UIA_RangeValueValuePropertyId,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, EnumChildWindows, GetClassNameW, GetWindow, GetWindowRect,
-        GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
-        CWP_SKIPDISABLED,
+        ChildWindowFromPointEx, EnumChildWindows, EnumThreadWindows, GetClassNameW, GetWindow,
+        GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+        SendMessageTimeoutW, CWP_SKIPDISABLED,
         CWP_SKIPINVISIBLE, GW_OWNER, OBJID_CLIENT, SMTO_ABORTIFHUNG, STATE_SYSTEM_CHECKED,
         STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
         STATE_SYSTEM_INDETERMINATE, STATE_SYSTEM_SELECTED, WM_CHAR, WM_GETOBJECT, WM_KEYDOWN,
@@ -1627,14 +1727,63 @@ mod win_uia {
     // without marshaling and released before `CoUninitialize()`.
     unsafe impl Send for SendInvokePattern {}
 
+    /// Windows of an app before an action, to tell afterwards whether the action
+    /// opened a modal dialog or menu. Reads window state only, so it never waits
+    /// for the app's UI thread.
+    struct ModalProbe {
+        root: HWND,
+        root_was_enabled: bool,
+        popups_before: HashSet<isize>,
+    }
+
+    impl ModalProbe {
+        unsafe fn capture(root: HWND) -> Self {
+            Self {
+                root,
+                root_was_enabled: IsWindowEnabled(root).as_bool(),
+                popups_before: usable_popups_beside(root),
+            }
+        }
+
+        /// A modal dialog disables `root`. A menu does not, but like a dialog it
+        /// shows up as a new window on the same UI thread. A `root` that the
+        /// action closed also counts, because then the action took effect.
+        unsafe fn modal_opened(&self) -> bool {
+            (self.root_was_enabled && !IsWindowEnabled(self.root).as_bool())
+                || !usable_popups_beside(self.root).is_subset(&self.popups_before)
+        }
+    }
+
+    /// Visible, enabled top-level windows on the UI thread of `root`, without
+    /// `root` itself.
+    unsafe fn usable_popups_beside(root: HWND) -> HashSet<isize> {
+        unsafe extern "system" fn enum_thread_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool() {
+                let popups = &mut *(lparam.0 as *mut HashSet<isize>);
+                popups.insert(hwnd.0 as isize);
+            }
+            BOOL(1)
+        }
+
+        let mut popups: HashSet<isize> = HashSet::new();
+        let _ = EnumThreadWindows(
+            GetWindowThreadProcessId(root, None),
+            Some(enum_thread_proc),
+            LPARAM((&mut popups as *mut HashSet<isize>) as isize),
+        );
+        popups.remove(&(root.0 as isize));
+        popups
+    }
+
     /// Run `IUIAutomationInvokePattern::Invoke()` on a detached MTA thread with
     /// a bounded wait so buttons that open a modal dialog (e.g. Excel
     /// "Weitere Farben..." / "Formatieren...") never wedge the shared UIA
     /// query worker thread for the lifetime of the modal dialog.
     unsafe fn invoke_pattern_nonblocking(
         inv: IUIAutomationInvokePattern,
-        timeout: Duration,
+        root: HWND,
     ) -> Result<()> {
+        let probe = ModalProbe::capture(root);
         let send_inv = SendInvokePattern(inv);
         let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
         std::thread::Builder::new()
@@ -1655,20 +1804,12 @@ mod win_uia {
                 let _ = tx.send(res);
             })
             .map_err(|e| anyhow!("failed to spawn UIA invoke helper: {e}"))?;
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(msg)) if super::uia_action_skips_fallback(&msg) => {
-                Err(super::uia_action_timeout_error())
-            }
-            Ok(Err(msg)) => Err(anyhow!("UIA Invoke failed: {msg}")),
-            // Modal dialog is holding Invoke() open on the helper thread: the
-            // click/invoke succeeded and the UIA worker stays free to inspect
-            // the newly opened modal dialog immediately.
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(anyhow!("UIA invoke helper exited unexpectedly"))
-            }
-        }
+        super::await_invoke_outcome(
+            &rx,
+            super::INVOKE_MODAL_GRACE,
+            Duration::from_millis(u64::from(super::UIA_TRANSACTION_TIMEOUT_MS)),
+            || probe.modal_opened(),
+        )
     }
 
     fn is_value_mutating_action(action: &str) -> bool {
@@ -1760,6 +1901,7 @@ mod win_uia {
 
     unsafe fn try_invoke_element(
         el: &IUIAutomationElement,
+        root: HWND,
         action: &str,
         value: Option<&str>,
     ) -> Result<Option<String>> {
@@ -1871,7 +2013,7 @@ mod win_uia {
                 if let Ok(inv) =
                     el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 {
-                    match invoke_pattern_nonblocking(inv, Duration::from_millis(650)) {
+                    match invoke_pattern_nonblocking(inv, root) {
                         Ok(()) => return Ok(None),
                         Err(err) if should_propagate_act_error(&err.to_string()) => return Err(err),
                         Err(_) => {}
@@ -2340,11 +2482,12 @@ mod win_uia {
         hwnd_raw: usize,
         target_pid: u32,
         window_is_offscreen: bool,
+        budget: &super::UiaWalkBudget,
         state: &mut WorkerState,
         elements: &mut Vec<AxElement>,
         next_id: &mut usize,
     ) {
-        if super::ax_element_capacity_reached(elements.len()) || depth > 12 {
+        if super::ax_element_capacity_reached(elements.len()) || depth > 12 || budget.is_spent() {
             return;
         }
         let child_var = VARIANT::from(child_id);
@@ -2495,6 +2638,7 @@ mod win_uia {
                                     hwnd_raw,
                                     target_pid,
                                     window_is_offscreen,
+                                    budget,
                                     state,
                                     elements,
                                     next_id,
@@ -2510,6 +2654,7 @@ mod win_uia {
                                     hwnd_raw,
                                     target_pid,
                                     window_is_offscreen,
+                                    budget,
                                     state,
                                     elements,
                                     next_id,
@@ -2528,6 +2673,7 @@ mod win_uia {
         hwnd_raw: usize,
         target_pid: u32,
         window_is_offscreen: bool,
+        budget: &super::UiaWalkBudget,
         state: &mut WorkerState,
         elements: &mut Vec<AxElement>,
         next_id: &mut usize,
@@ -2556,6 +2702,7 @@ mod win_uia {
             hwnd_raw,
             target_pid,
             window_is_offscreen,
+            budget,
             state,
             elements,
             next_id,
@@ -2609,6 +2756,7 @@ mod win_uia {
             };
             return Ok(finish_uia_query(state, cache, 0, empty));
         };
+        let mut budget = super::UiaWalkBudget::starting_at(Instant::now());
         wake_accessibility(state, hwnd);
 
         let cond = match state.interactive_cond.as_ref() {
@@ -2633,11 +2781,13 @@ mod win_uia {
                         used_cache = cached;
                     }
                     Err(err) => {
+                        budget.record_error(err.code().0);
                         last_error = Some(anyhow!("UIA descendant walk failed: {err}"));
                     }
                 }
             }
             Err(err) => {
+                budget.record_error(err.code().0);
                 last_error = Some(anyhow!("UIA ElementFromHandle failed: {err}"));
             }
         }
@@ -2645,7 +2795,7 @@ mod win_uia {
         // take focus while exposing 0 interactive UIA children on the popup HWND
         // itself. Fall back to walking the owning top-level window when empty,
         // whether target_app is foreground or pinned to an exe.
-        if array.as_ref().map_or(true, |a| a.Length().unwrap_or(0) == 0) {
+        if !budget.is_spent() && array.as_ref().map_or(true, |a| a.Length().unwrap_or(0) == 0) {
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
                 if !owner.0.is_null() && IsWindow(owner).as_bool() && owner != hwnd {
                     wake_accessibility(state, owner);
@@ -2694,12 +2844,14 @@ mod win_uia {
                                     }
                                 }
                                 Err(err) => {
+                                    budget.record_error(err.code().0);
                                     last_error =
                                         Some(anyhow!("UIA owner walk failed: {err}"));
                                 }
                             }
                         }
                         Err(err) => {
+                            budget.record_error(err.code().0);
                             last_error = Some(anyhow!(
                                 "UIA owner ElementFromHandle failed: {err}"
                             ));
@@ -2745,17 +2897,15 @@ mod win_uia {
         // prioritized visible child HWNDs (Chrome_RenderWidgetHostHWND,
         // Intermediate D3D Window, etc.).
         if elements.is_empty() {
-            for child in collect_prioritized_child_hwnds(hwnd) {
+            let children = collect_prioritized_child_hwnds(hwnd);
+            super::walk_children_within_budget(children, &mut budget, |child| {
                 if super::ax_element_capacity_reached(elements.len()) {
-                    break;
+                    return Ok(());
                 }
-                let child_root = match uia.ElementFromHandle(child) {
-                    Ok(root) => root,
-                    Err(err) => {
-                        last_error = Some(anyhow!("UIA child ElementFromHandle failed: {err}"));
-                        continue;
-                    }
-                };
+                let child_root = uia.ElementFromHandle(child).map_err(|err| {
+                    last_error = Some(anyhow!("UIA child ElementFromHandle failed: {err}"));
+                    err.code().0
+                })?;
                 let child_res = if let Some(req) = state.cache_req.as_ref() {
                     child_root
                         .FindAllBuildCache(TreeScope_Descendants, &cond, req)
@@ -2765,31 +2915,30 @@ mod win_uia {
                         .FindAll(TreeScope_Descendants, &cond)
                         .map(|a| (a, false))
                 };
-                match child_res {
-                    Ok((child_arr, child_cached)) => {
-                        collect_uia_array_elements(
-                            &child_arr,
-                            child_cached,
-                            rect,
-                            hwnd_raw,
-                            target_pid,
-                            window_is_offscreen,
-                            state,
-                            &mut elements,
-                            &mut next_id,
-                        );
-                    }
-                    Err(err) => {
-                        last_error = Some(anyhow!("UIA child walk failed: {err}"));
-                    }
-                }
-            }
+                let (child_arr, child_cached) = child_res.map_err(|err| {
+                    last_error = Some(anyhow!("UIA child walk failed: {err}"));
+                    err.code().0
+                })?;
+                collect_uia_array_elements(
+                    &child_arr,
+                    child_cached,
+                    rect,
+                    hwnd_raw,
+                    target_pid,
+                    window_is_offscreen,
+                    state,
+                    &mut elements,
+                    &mut next_id,
+                );
+                Ok(())
+            });
         }
 
         // Legacy Win32 / Office dialogs (bosa_sdm_XL9, MsoCommandBarPopup) or
         // empty UIA trees fall back to MSAA (oleacc.dll) IAccessible traversal.
         let hwnd_cls = hwnd_class_name(hwnd);
-        if !super::ax_element_capacity_reached(elements.len())
+        if budget.allows_msaa()
+            && !super::ax_element_capacity_reached(elements.len())
             && (elements.is_empty() || super::is_legacy_msaa_class(&hwnd_cls))
         {
             collect_msaa_elements(
@@ -2798,6 +2947,7 @@ mod win_uia {
                 hwnd_raw,
                 target_pid,
                 window_is_offscreen,
+                &budget,
                 state,
                 &mut elements,
                 &mut next_id,
@@ -2869,7 +3019,8 @@ mod win_uia {
         match &target {
             CachedTarget::Uia(el) => {
                 state.last_target_element = Some(el.clone());
-                match try_invoke_element(el, action, value) {
+                let root = HWND(look_root_hwnd as *mut core::ffi::c_void);
+                match try_invoke_element(el, root, action, value) {
                     Ok(readback) => return Ok(readback),
                     Err(err) if should_propagate_act_error(&err.to_string()) => return Err(err),
                     Err(_) => {}
@@ -2998,7 +3149,7 @@ mod win_uia {
                                     CachedTarget::Uia(el) => {
                                         let el = el.clone();
                                         state.last_target_element = Some(el.clone());
-                                        match try_invoke_element(&el, "invoke", None) {
+                                        match try_invoke_element(&el, hwnd, "invoke", None) {
                                             Ok(_) => return Ok(()),
                                             Err(err)
                                                 if should_propagate_act_error(&err.to_string()) =>
@@ -4186,6 +4337,73 @@ mod tests {
         assert_eq!(uia_action_timeout_error().to_string(), UIA_ACTION_TIMEOUT_MESSAGE);
         assert!(uia_action_skips_fallback(UIA_ACTION_TIMEOUT_MESSAGE));
         assert!(!uia_action_skips_fallback("UIA Invoke failed: other"));
+    }
+
+    #[test]
+    fn uia_fallback_walk_stops_at_the_first_timeout_and_at_the_shared_deadline() {
+        const E_FAIL_HR: i32 = 0x8000_4005_u32 as i32;
+        let visited_children = |budget: &mut UiaWalkBudget, results: [Result<(), i32>; 4]| {
+            let mut visited = 0;
+            walk_children_within_budget(results, budget, |result| {
+                visited += 1;
+                result
+            });
+            visited
+        };
+
+        // An ordinary failure of one child must not hide the remaining ones.
+        let mut budget = UiaWalkBudget::starting_at(Instant::now());
+        assert_eq!(
+            visited_children(&mut budget, [Ok(()), Err(E_FAIL_HR), Ok(()), Ok(())]),
+            4
+        );
+        assert!(budget.allows_msaa());
+
+        // A hung app: no further child, and no MSAA call that could block forever.
+        let mut budget = UiaWalkBudget::starting_at(Instant::now());
+        assert_eq!(
+            visited_children(&mut budget, [Ok(()), Err(UIA_E_TIMEOUT_HR), Ok(()), Ok(())]),
+            2
+        );
+        assert!(!budget.allows_msaa());
+
+        // The deadline also ends a walk that is under way.
+        let mut budget = UiaWalkBudget {
+            deadline: Instant::now() + Duration::from_millis(150),
+            timed_out: false,
+        };
+        let mut visited = 0;
+        walk_children_within_budget(0..4, &mut budget, |_| {
+            visited += 1;
+            std::thread::sleep(Duration::from_millis(160));
+            Ok(())
+        });
+        assert_eq!(visited, 1);
+        assert!(!budget.allows_msaa());
+    }
+
+    #[test]
+    fn unanswered_invoke_succeeds_only_when_a_modal_opened() {
+        const GRACE: Duration = Duration::from_millis(10);
+        const TIMEOUT: Duration = Duration::from_millis(20);
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+        let hung = await_invoke_outcome(&rx, GRACE, TIMEOUT, || false)
+            .expect_err("a hung provider must not count as a click");
+        assert!(uia_action_skips_fallback(&hung.to_string()));
+        assert!(await_invoke_outcome(&rx, GRACE, TIMEOUT, || true).is_ok());
+
+        // UIA gave up on its own while the dialog kept the call open.
+        tx.send(Err(UIA_ACTION_TIMEOUT_MESSAGE.to_string())).unwrap();
+        assert!(await_invoke_outcome(&rx, GRACE, TIMEOUT, || true).is_ok());
+
+        // A slow app that answers after the grace period still succeeds.
+        let slow_app = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            tx.send(Ok(())).unwrap();
+        });
+        assert!(await_invoke_outcome(&rx, GRACE, Duration::from_secs(5), || false).is_ok());
+        slow_app.join().unwrap();
     }
 
     #[test]
