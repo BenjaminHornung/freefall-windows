@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import base64
+import io
 import json
 import sys
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageDraw
+
+import freefall.mcp
+from freefall.capture.annotate import format_ui_tree_compact
+from freefall.config import Config
+from freefall.server import Hub
+from freefall.server.ipc import start_control_server
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -102,7 +112,7 @@ def test_multilingual_multiapp_harvest_and_secret_redaction(tmp_path: Path) -> N
     manifest = hgt.harvest_frames(loaded, out_dir, val_ratio=0.2, neg_ratio=0.0, seed=7)
 
     assert manifest["resolution"] == "960x600"
-    assert manifest["positive_records"] == 5
+    assert manifest["positive_records"] == 9  # 4 controls x (descriptive + short) + 1 redacted OCR line
     assert manifest["processes"] == ["Code.exe", "SystemSettings.exe", "WINWORD.EXE", "msedge.exe"]
 
     all_rows = [
@@ -223,8 +233,188 @@ def test_eval_hash_deduplication(tmp_path: Path) -> None:
     out_dir = tmp_path / "out_dedup"
     manifest = hgt.harvest_frames(frames, out_dir, eval_hashes_path=eval_hash_file, neg_ratio=0.0, val_ratio=0.0)
     assert manifest["eval_duplicates_skipped"] == 1
-    assert manifest["positive_records"] == 1
+    assert manifest["positive_records"] == 2  # "KeepMe (Button)" and "KeepMe"
     assert manifest["processes"] == ["keep.exe"]
+
+
+# ------------------------------------------------- Freefall elements, short prompts, same-app negatives
+PENCIL = {"id": "e17", "role": "Button", "title": "Bleistift", "box": [214, 65, 28, 28]}
+
+
+def _rows(out_dir: Path) -> list[dict]:
+    return [
+        json.loads(line)
+        for name in ("train.jsonl", "val.jsonl")
+        for line in (out_dir / name).read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def _screen_b64(seed: int, size: tuple[int, int] = (1366, 854)) -> str:
+    img = Image.new("RGB", size, (240, 240, 240))
+    draw = ImageDraw.Draw(img)
+    for i in range(8):  # different per seed, so that no two frames share a hash
+        draw.rectangle((i * 150, 100 + 37 * seed, i * 150 + 20 + 9 * seed, 400), fill=(20 * i, 60, 25 * seed))
+    buffer = io.BytesIO()
+    img.save(buffer, format="JPEG", quality=90)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def _app_frame(seed: int, process: str, title: str, names: list[str], **extra) -> dict:
+    elements = [
+        {"id": f"e{i}", "role": "Button", "title": name, "box": [20 + 60 * (i % 20), 65 + 40 * (i // 20), 28, 28]}
+        for i, name in enumerate(names)
+    ]
+    return {"process_name": process, "window_title": title, "screenshot_b64": _screen_b64(seed), "ui_elements": elements, **extra}
+
+
+def test_freefall_box_is_read_as_x_y_width_height() -> None:
+    def corners(**elem) -> list[int]:
+        frame = {"ui_elements": [{"role": "Button", "title": "Bleistift", **elem}]}
+        return [cand["box_px"] for cand in hgt.extract_candidates(frame, 1366, 854)]
+
+    assert corners(**PENCIL) == [[214, 65, 242, 93]]
+    assert corners(bbox=[214, 65, 242, 93]) == corners(rect=[214, 65, 242, 93]) == [[214, 65, 242, 93]]  # corners stay corners
+    assert corners(box=[214, 65, 0, 0]) == corners(box=[None, 65, 28, 28]) == corners() == []
+    assert corners(box=[214, 65, 28, 28], occluded=True) == []
+
+    # The hub may ship a smaller image than the frame its boxes refer to.
+    (half,) = hgt.extract_candidates({"ui_elements": [PENCIL], "coord_frame": [1366, 854]}, 683, 427)
+    assert half["box_px"] == [107, 32, 121, 46]
+
+
+def test_prompts_are_descriptive_and_short_unless_the_name_is_ambiguous(tmp_path: Path) -> None:
+    for label, short in (
+        ("Fett (Strg+Umschalt+F)", "Fett"),
+        ("Speichern Strg+S", "Speichern"),
+        ("Speichern unter\u2026", "Speichern unter"),
+        ("Format (Text)", "Format (Text)"),
+        ("x", None),
+        ("eins zwei drei vier fünf sechs sieben", None),
+        ("api_key=[REDACTED]", None),
+    ):
+        assert hgt.short_prompt(label) == short
+
+    frame = _app_frame(1, "mspaint.exe", "Unbenannt - Paint", ["Pinsel", "Schließen", "Radierer", "Schließen"])
+    frame["ui_elements"].append(PENCIL | {"box": [400, 65, 28, 28]})
+    hgt.harvest_frames([frame], tmp_path, neg_ratio=0.0)
+    unique = {row["instruction"]: row["name_is_unique"] for row in _rows(tmp_path)}
+    assert {name for name, is_unique in unique.items() if is_unique} == {
+        *("Bleistift", "Pinsel", "Radierer"), *("Bleistift (Button)", "Pinsel (Button)", "Radierer (Button)"),
+    }
+    assert unique["Schließen (Button)"] is False and "Schließen" not in unique, "two separate buttons share this name"
+
+
+def test_same_app_negatives_never_name_something_on_the_screenshot(tmp_path: Path) -> None:
+    assert len(format_ui_tree_compact([{}] * 500)) == hgt.UI_TREE_LIMIT
+    filler = [f"Zelle {i:03d}" for i in range(hgt.UI_TREE_LIMIT)]
+    frames = [
+        _app_frame(1, "WINWORD.EXE", "Start - Word", ["Fett", "Zentriert", "Speichern unter"]),
+        _app_frame(2, "WINWORD.EXE", "Layout - Word", ["Ränder", "Spalten", "Speichern"], visible_text=["Zentriert drucken"]),
+        _app_frame(3, "WINWORD.EXE", "Tabelle - Word", filler),
+        _app_frame(4, "mspaint.exe", "Unbenannt - Paint", ["Bleistift", "Pinsel"]),
+    ]
+    frames[1]["ui_elements"].append({"role": "Button", "title": "Fett", "box": [900, 65, 28, 28], "occluded": True})
+    hgt.harvest_frames(frames, tmp_path, neg_ratio=20.0)
+    negatives = [row for row in _rows(tmp_path) if row["negative_type"] == "tab_swap"]
+
+    absent = {title: {r["label"] for r in negatives if r["window_title"] == title} for title in {r["window_title"] for r in negatives}}
+    # "Speichern" is part of "Speichern unter"; "Zentriert" is on screen as text and "Fett" is only half covered.
+    assert absent == {"Start - Word": {"Ränder", "Spalten", *filler}, "Layout - Word": {*filler}}
+    assert {row["view"] for row in negatives} == {"full", "native_crop"}
+    assert {row["prompt_style"] for row in negatives} == {"descriptive", "short"}, "a short prompt must not reveal the answer"
+    for row in negatives:
+        with Image.open(tmp_path / row["image"]) as image:
+            assert image.size == (row["width"], row["height"]) == ((960, 600) if row["view"] == "full" else (512, 320))
+
+
+def test_a_window_is_never_in_train_and_val(tmp_path: Path) -> None:
+    frames = [_app_frame(i, "mspaint.exe", f"Fenster {i % 4}", [f"Knopf {i}", f"Regler {i}"]) for i in range(8)]
+    manifest = hgt.harvest_frames(frames, tmp_path, val_ratio=0.25, neg_ratio=1.0)
+    sides = [
+        {json.loads(line)["window_title"] for line in (tmp_path / name).read_text(encoding="utf-8").splitlines()}
+        for name in ("train.jsonl", "val.jsonl")
+    ]
+    assert sides[0] and sides[1] and not sides[0] & sides[1]
+    assert manifest["val_records"] < manifest["train_records"]
+
+
+# ------------------------------------------------------------------------------------ live capture
+class _FakePaintSession:
+    """Answers like Session.call with a connected Windows app. `moved` lists the frames whose screen changes."""
+
+    def __init__(self, moved: tuple[int, ...] = ()) -> None:
+        self.calls: list[tuple] = []
+        self.moved, self.frame = moved, 0
+
+    async def call(self, op, **args):
+        self.calls.append((op, args.get("subop") or args.get("mode")))
+        match op, args:
+            case "observe", {"mode": "image", "detail": "normal"}:
+                self.frame += 1
+                return {"jpeg": _screen_b64(self.frame, (683, 427)), "frame_size": [1366, 854], "ocr": [{"text": "Farben"}]}
+            case "observe", {"mode": "diff"}:
+                rect = [0, 0, 1366, 700] if self.frame in self.moved else [500, 300, 240, 240]
+                return {"unchanged": False, "crop_rect": rect, "frame_size": [1366, 854]}
+            case "ui", {"subop": "tree", "fresh": True}:
+                return {"elements": [PENCIL], "frame": [1366, 854], "root_hwnd": 7}
+            case "window", {"subop": "list"}:
+                windows = [
+                    {"id": 3, "exe": "Code.exe", "title": "main.py", "focused": True},
+                    {"id": 7, "exe": "mspaint.exe", "title": "Unbenannt - Paint", "focused": False},
+                ]
+                return {"ok": True, "data": {"windows": windows}}
+        raise AssertionError(f"a harvest must not call {op} {args}")
+
+
+@pytest.fixture
+def hub(tmp_path, monkeypatch) -> Hub:
+    """A real Hub whose control file is private to the test. No in-process session may ever start."""
+
+    def no_local_session(*_args):
+        raise AssertionError("a harvest must not fall back to an in-process session")
+
+    monkeypatch.setattr(freefall.mcp, "socket_path", lambda port: tmp_path / "control.json")
+    monkeypatch.setattr(freefall.mcp, "Session", no_local_session)
+    monkeypatch.setenv("PASEO_AGENT_ID", "11111111-2222-3333-4444-555555555555")
+    return Hub(Config(provider="fake", decider="fake"))
+
+
+def _capture(hub: Hub, tmp_path: Path, **kwargs) -> list[dict]:
+    async def run() -> list[dict]:
+        async with start_control_server(hub.control, tmp_path / "control.json"):
+            return await asyncio.to_thread(hgt.capture_from_bridge, interval_s=0, **kwargs)
+
+    return asyncio.run(run())
+
+
+def test_live_capture_reads_image_tree_and_window_from_the_hub(hub, tmp_path, capsys) -> None:
+    session = _FakePaintSession(moved=(2,))
+    hub.sessions.add(session)
+    frames = _capture(hub, tmp_path, num_frames=3)
+
+    assert len(frames) == 2 and "Frame 2/3 skipped: the screen changed" in capsys.readouterr().err
+    assert {op for op, _ in session.calls} == {"observe", "ui", "window"}
+    assert hub.voice_host_registry == {}, "a harvest must not take over the agent's voice routing"
+
+    manifest = hgt.harvest_frames(frames, tmp_path / "out", preserve_native=True, neg_ratio=0.0)
+    assert manifest["processes"] == ["mspaint.exe"], "the window of the UIA tree counts, not the focused one"
+    rows = _rows(tmp_path / "out")
+    assert {row["instruction"] for row in rows} == {"Bleistift", "Bleistift (Button)"}
+    assert all(row["box_px"] == [107, 32, 121, 46] and row["window_title"] == "Unbenannt - Paint" for row in rows)
+    (first, _) = (tmp_path / "out" / "frames.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(first)["visible_labels"] == ["Bleistift", "Farben", "Unbenannt - Paint"]
+
+
+def test_live_capture_stops_cleanly_without_a_hub_or_a_connected_app(hub, tmp_path, monkeypatch, capsys) -> None:
+    with pytest.raises(hgt.HubOfflineError, match="start Freefall first"):
+        hgt.capture_from_bridge(num_frames=1)  # no control file
+    with pytest.raises(hgt.HubOfflineError):
+        _capture(hub, tmp_path, num_frames=1)  # hub is up, but no app is connected
+
+    monkeypatch.setenv("FREEFALL_PORT", "8765")  # restored after main() overwrites it
+    out_dir = tmp_path / "out"
+    assert hgt.main(["--bridge-url", "http://127.0.0.1:9123", "--output-dir", str(out_dir)]) == 2
+    assert "port 9123" in capsys.readouterr().err and not out_dir.exists()
 
 
 def test_colab_notebook_valid_nbformat4_and_ast_parse() -> None:

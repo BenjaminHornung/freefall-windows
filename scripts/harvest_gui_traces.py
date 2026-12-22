@@ -1,37 +1,44 @@
 """App-agnostic, language-agnostic Windows GUI trace & grounding dataset harvester.
 
 Captures or processes ``(screenshot, process_name, window_title, ui_elements, ocr_lines)``
-either live via Freefall Bridge or offline from recorded session directories
-(``--offline-dir``), producing normalized 0..1000 grounding records with:
+either live from the running Freefall hub (``--live``) or offline from recorded session
+directories (``--offline-dir``), producing normalized 0..1000 grounding records with:
 - Full native UI language preservation (EN, DE, FR, ES, CJK, etc.)
 - Native pixel dimensions and exact ``box_px`` metadata preserved alongside
   normalized ``norm_box`` (and ``--preserve-native`` saves native-resolution images)
-- Universal 3-stage Hard Negative generation (50% Tab-Swap, 30% Erased-Box
-  Inpainting using pure Pillow, 20% Modal/Overlay Occlusion)
+- A descriptive prompt (``"Fett (Button)"``) and, when it is unambiguous on the
+  screenshot, the short name a person would use (``"Fett"``)
+- Universal 3-stage Hard Negative generation (50% Same-App State/Tab-Swap on the
+  full frame or a zoom crop, 30% Erased-Box Inpainting using pure Pillow, 20%
+  Modal/Overlay Occlusion)
 - Perceptual (dHash) + SHA-256 deduplication against eval holdouts
 - Secret redaction via ``freefall.server.trace_export.redact_secrets``
-- Clean ``train.jsonl``, ``val.jsonl``, ``manifest.json``, and relative ``images/``
+- Clean ``train.jsonl``, ``val.jsonl`` (no window on both sides), ``frames.jsonl``
+  (all labels per screenshot), ``manifest.json``, and relative ``images/``
+
+Live capture only reads, but it shares the hub session: an ``observe`` also hands out
+pending events and voice steering. Do not harvest while an agent is working.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import io
 import json
 import os
 import random
+import re
 import statistics
 import sys
-import time
-import urllib.error
-import urllib.request
 import zipfile
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw
 
@@ -41,6 +48,8 @@ _BRAIN_SRC = _REPO_ROOT / "brain" / "src"
 if _BRAIN_SRC.is_dir() and str(_BRAIN_SRC) not in sys.path:
     sys.path.insert(0, str(_BRAIN_SRC))
 
+from freefall.point.ground_cascade import compute_shift_crop  # noqa: E402
+from freefall.point.grounder import SMALL_TARGET_CROP_FRAC, SMALL_TARGET_CROP_MIN_PX  # noqa: E402
 from freefall.server.trace_export import redact_secrets, redact_structure  # noqa: E402
 
 TARGET_WIDTH = 960
@@ -55,6 +64,24 @@ NEGATIVE_WEIGHTS: tuple[tuple[str, float], ...] = (
     ("erased_inpaint", 0.30),
     ("modal_occlusion", 0.20),
 )
+
+# Freefall's `ui tree` reply stops after this many elements (format_ui_tree_compact).
+# A frame with exactly this many may show controls that are missing from the list.
+UI_TREE_LIMIT = 120
+MAX_SHORT_PROMPT_WORDS = 6
+MAX_SHORT_PROMPT_CHARS = 40
+# Share of the screen that may change between screenshot and UIA walk before the boxes count as stale.
+# `observe(mode="diff")` reports at least 240x240 px, so a blinking caret is already 10% of a 960x600 frame.
+MAX_CHANGED_AREA = 0.12
+
+_SHORTCUT_KEYS = r"(?:Strg|Ctrl|Alt|Umschalt|Shift|Win)"
+_SHORTCUT_SUFFIX = re.compile(
+    rf"\s*(?:\((?:{_SHORTCUT_KEYS}\+[^()]*|F\d{{1,2}})\)|\b{_SHORTCUT_KEYS}\+\S+)$", re.IGNORECASE
+)
+
+
+class HubOfflineError(RuntimeError):
+    """No running Freefall hub with a connected app answers on the control port."""
 
 
 def _clamp(value: int, lo: int, hi: int) -> int:
@@ -177,6 +204,25 @@ def _parse_bbox_raw(raw: Any) -> tuple[float, float, float, float] | None:
     return None
 
 
+def element_corners(elem: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
+    """Return an element's ``(x1, y1, x2, y2)`` from any supported box field.
+
+    ``bbox``/``rect``/``bounds`` lists hold corners. Freefall's own UIA elements
+    carry ``box: [x, y, width, height]`` instead.
+    """
+    raw_corners = elem.get("bbox") or elem.get("rect") or elem.get("bounds")
+    box = elem.get("box")
+    try:
+        if raw_corners:
+            return _parse_bbox_raw(raw_corners)
+        if isinstance(box, Sequence) and not isinstance(box, (str, bytes)) and len(box) == 4:
+            x, y, width, height = (float(v) for v in box)
+            return x, y, x + width, y + height
+        return _parse_bbox_raw(box)
+    except (TypeError, ValueError):
+        return None
+
+
 def normalize_bbox(
     raw_bbox: Any,
     src_width: int,
@@ -274,6 +320,80 @@ def _build_instruction(label: str, role: str) -> str:
     return label
 
 
+def short_prompt(label: str) -> str | None:
+    """Return the 1-6 word name a person would say, without shortcut hint or ellipsis."""
+    name = _SHORTCUT_SUFFIX.sub("", label).rstrip(" .:\u2026")
+    if not 2 <= len(name) <= MAX_SHORT_PROMPT_CHARS or len(name.split()) > MAX_SHORT_PROMPT_WORDS:
+        return None
+    if "[REDACTED]" in name or not any(char.isalnum() for char in name):
+        return None
+    return name
+
+
+def _boxes_overlap(a: Sequence[int], b: Sequence[int]) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _add_short_instructions(candidates: list[dict[str, Any]]) -> None:
+    """Set ``name_is_unique`` and ``short_instruction``.
+
+    A name that two separate controls share has no single right answer, so it is no short prompt.
+    """
+    by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for cand in candidates:
+        cand["short_instruction"] = short_prompt(cand["label"])
+        by_name[(cand["short_instruction"] or cand["label"]).casefold()].append(cand)
+    for same_name in by_name.values():
+        is_unique = all(_boxes_overlap(same_name[0]["bbox"], other["bbox"]) for other in same_name[1:])
+        for cand in same_name:
+            cand["name_is_unique"] = is_unique
+            if not is_unique:
+                cand["short_instruction"] = None
+
+
+def _element_label(elem: Mapping[str, Any]) -> str:
+    return _clean_text(elem.get("name") or elem.get("label") or elem.get("title") or elem.get("text"))
+
+
+def collect_visible_labels(frame: Mapping[str, Any]) -> list[str]:
+    """Every text that may be readable on the screenshot, including elements that are no valid target."""
+    labels = [
+        _element_label(elem)
+        for field in ("ui_elements", "ocr_lines")
+        for elem in frame.get(field) or []
+        if isinstance(elem, Mapping) and elem.get("visible") is not False and elem.get("is_visible") is not False
+    ]
+    labels += [_clean_text(text) for text in frame.get("visible_text") or []]
+    labels.append(_clean_text(frame.get("window_title")))
+    return list(dict.fromkeys(label for label in labels if label))
+
+
+def _normalize_label(label: str) -> str:
+    return " ".join(label.casefold().split())
+
+
+def label_is_visible(label: str, visible: Collection[str]) -> bool:
+    """Substring check in both directions: "Speichern" counts as visible next to "Speichern unter".
+
+    ``visible`` holds normalized labels. One- and two-letter captions ("x", "B") sit
+    inside almost every word, so they only count as an exact match.
+    """
+    needle = _normalize_label(label)
+    return any(needle in other or (len(other) >= 3 and other in needle) for other in visible)
+
+
+def _scale_to_image(
+    corners: tuple[float, float, float, float], frame: Mapping[str, Any], width: int, height: int
+) -> tuple[float, float, float, float]:
+    """Map a pixel box from ``coord_frame`` (the hub's wire frame) onto the possibly smaller screenshot."""
+    coord_frame = frame.get("coord_frame")
+    if not coord_frame:
+        return corners
+    scale_x, scale_y = width / float(coord_frame[0]), height / float(coord_frame[1])
+    x1, y1, x2, y2 = corners
+    return x1 * scale_x, y1 * scale_y, x2 * scale_x, y2 * scale_y
+
+
 def extract_candidates(
     frame: Mapping[str, Any],
     src_width: int,
@@ -289,14 +409,15 @@ def extract_candidates(
         for elem in items:
             if not isinstance(elem, Mapping):
                 continue
-            if elem.get("visible") is False or elem.get("is_visible") is False:
+            if elem.get("visible") is False or elem.get("is_visible") is False or elem.get("occluded") is True:
                 continue
-            raw_label = elem.get("name") or elem.get("label") or elem.get("title") or elem.get("text")
-            label = _clean_text(raw_label)
+            label = _element_label(elem)
             if not label:
                 continue
             role = _clean_text(elem.get("role") or elem.get("control_type") or elem.get("type") or ("ocr" if source_name == "ocr" else ""))
-            raw_bbox = elem.get("bbox") or elem.get("rect") or elem.get("bounds")
+            raw_bbox = element_corners(elem)
+            if raw_bbox is not None and coord_space != "norm1000":
+                raw_bbox = _scale_to_image(raw_bbox, frame, src_width, src_height)
             bbox_norm = normalize_bbox(raw_bbox, src_width, src_height, coord_space=coord_space)
             if bbox_norm is None:
                 continue
@@ -319,6 +440,7 @@ def extract_candidates(
                     "source": source_name,
                 }
             )
+    _add_short_instructions(candidates)
     return candidates
 
 
@@ -438,7 +560,7 @@ def load_offline_frames(offline_dir: Path) -> list[dict[str, Any]]:
         raise FileNotFoundError(f"Offline directory does not exist: {offline_dir}")
 
     for jsonl_path in sorted(offline_dir.rglob("*.jsonl")):
-        if jsonl_path.name in ("train.jsonl", "val.jsonl"):
+        if jsonl_path.name in ("train.jsonl", "val.jsonl", "frames.jsonl"):
             continue
         for line in jsonl_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -466,27 +588,106 @@ def load_offline_frames(offline_dir: Path) -> list[dict[str, Any]]:
     return frames
 
 
+class _NoLocalSession:
+    """Takes the place of ``Bridge.local``.
+
+    Without a hub, ``Bridge.call`` starts a second in-process session. That one grabs
+    the screen itself and has no UIA tree, so a harvest must stop instead.
+    """
+
+    async def call(self, op: str, **_args: Any) -> Any:
+        raise HubOfflineError(
+            f"no Freefall app is connected to a hub on port {os.getenv('FREEFALL_PORT', '8765')} ({op} refused); "
+            "start Freefall first"
+        )
+
+    async def close(self) -> None:
+        return None
+
+
+async def _hub_call(bridge: Any, op: str, **args: Any) -> Any:
+    bridge.local = _NoLocalSession()  # set every time: Bridge drops it after each hub reply
+    return await bridge.call(op, **args)
+
+
+def _captured_window(window_reply: Any, root_hwnd: Any) -> Mapping[str, Any]:
+    """The window whose UIA tree was read, else the focused one."""
+    reply = window_reply if isinstance(window_reply, Mapping) else {}
+    windows = [w for w in (reply.get("data") or {}).get("windows") or [] if isinstance(w, Mapping)]
+    for window in windows:
+        if root_hwnd is not None and window.get("id") == root_hwnd:
+            return window
+    return next((w for w in windows if w.get("focused") is True), {})
+
+
+def _screen_moved(diff: Mapping[str, Any]) -> bool:
+    """True when more than a caret or a clock changed since the last observed image."""
+    if diff.get("unchanged"):
+        return False
+    rect, frame_size = diff.get("crop_rect"), diff.get("frame_size")
+    if not rect or not frame_size:
+        return True
+    return rect[2] * rect[3] > MAX_CHANGED_AREA * frame_size[0] * frame_size[1]
+
+
+async def _capture_live_frame(bridge: Any) -> dict[str, Any]:
+    """Read one screenshot with its UIA tree and window from the hub."""
+    screen = await _hub_call(bridge, "observe", mode="image", detail="normal", include_ocr=True)
+    tree = await _hub_call(bridge, "ui", subop="tree", fresh=True)
+    diff = await _hub_call(bridge, "observe", mode="diff", detail="brief")
+    if _screen_moved(diff):
+        raise ValueError("the screen changed while its UIA tree was read, so the boxes would be off")
+    if not tree.get("elements"):
+        raise ValueError("the UIA tree is empty")
+    window = _captured_window(await _hub_call(bridge, "window", subop="list"), tree.get("root_hwnd"))
+    return {
+        "process_name": window.get("exe") or "unknown.exe",
+        "window_title": window.get("title") or "",
+        "screenshot_b64": screen["jpeg"],
+        "coord_frame": tree.get("frame") or screen["frame_size"],
+        "ui_elements": tree["elements"],
+        "visible_text": [line["text"] for line in screen.get("ocr") or [] if line.get("text")],
+    }
+
+
+async def _capture_live_frames(bridge: Any, num_frames: int, interval_s: float) -> list[dict[str, Any]]:
+    frames: list[dict[str, Any]] = []
+    try:
+        for idx in range(num_frames):
+            if idx and interval_s > 0:
+                await asyncio.sleep(interval_s)
+            try:
+                frames.append(await _capture_live_frame(bridge))
+            except HubOfflineError as exc:
+                if not frames:
+                    raise
+                print(f"Hub went offline, keeping {len(frames)} captured frames: {exc}", file=sys.stderr)
+                break
+            except (ValueError, OSError) as exc:
+                print(f"Frame {idx + 1}/{num_frames} skipped: {exc}", file=sys.stderr)
+    finally:
+        await bridge.close()
+    return frames
+
+
 def capture_from_bridge(
-    bridge_url: str,
+    bridge: Any = None,
     *,
     num_frames: int = 10,
     interval_s: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """Poll Freefall Bridge ``/snapshot`` endpoint for live GUI frames."""
-    endpoint = bridge_url.rstrip("/") + "/snapshot"
-    frames: list[dict[str, Any]] = []
-    for idx in range(num_frames):
-        req = urllib.request.Request(endpoint, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            if isinstance(payload, dict):
-                frames.append(payload)
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Failed to capture from Freefall Bridge at {endpoint}: {exc}") from exc
-        if idx + 1 < num_frames and interval_s > 0:
-            time.sleep(interval_s)
-    return frames
+    """Capture frames from the running Freefall hub through its control bridge.
+
+    Raises ``HubOfflineError`` when no hub with a connected app is running. Never
+    starts Freefall or any other app.
+    """
+    if bridge is None:
+        from freefall.mcp import Bridge
+
+        bridge = Bridge()
+        # A harvest must not take over the voice routing of the agent that started it.
+        bridge._voice_host_registered = True
+    return asyncio.run(_capture_live_frames(bridge, num_frames, interval_s))
 
 
 def _allocate_negative_counts(total_neg: int) -> dict[str, int]:
@@ -501,6 +702,59 @@ def _allocate_negative_counts(total_neg: int) -> dict[str, int]:
         counts[name] += 1
         remainder -= 1
     return counts
+
+
+def _zoom_crop_around(image: Image.Image, bbox_norm: Sequence[int]) -> tuple[int, int, int, int]:
+    """Corners of the Stage-2 zoom crop the runtime Grounder would cut around this control."""
+    width, height = image.size
+    frac = min(1.0, max(SMALL_TARGET_CROP_FRAC, SMALL_TARGET_CROP_MIN_PX / min(width, height)))
+    center_x = (bbox_norm[0] + bbox_norm[2]) * width / 2000.0
+    center_y = (bbox_norm[1] + bbox_norm[3]) * height / 2000.0
+    left, top, crop_w, crop_h = compute_shift_crop(width, height, center_x, center_y, crop_frac=frac)
+    return left, top, left + crop_w, top + crop_h
+
+
+def _pick_instruction(cand: Mapping[str, Any], rng: random.Random) -> dict[str, str]:
+    """Short names on half of the negatives too: a short prompt must not imply a visible target."""
+    if cand["short_instruction"] and rng.random() < 0.5:
+        return {"instruction": cand["short_instruction"], "prompt_style": "short"}
+    return {"instruction": cand["instruction"], "prompt_style": "descriptive"}
+
+
+def _same_app_absent_controls(app_frames: Sequence[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """``(frame, control)`` pairs: the control exists in another window or state of the app, not on this frame."""
+    app_controls: dict[str, dict[str, Any]] = {}
+    for frame_info in app_frames:
+        for cand in frame_info["candidates"]:
+            app_controls.setdefault(_normalize_label(cand["label"]), cand)
+    return [
+        (frame_info, cand)
+        for frame_info in app_frames
+        if frame_info["labels_complete"]
+        for label, cand in app_controls.items()
+        if not label_is_visible(label, frame_info["visible_keys"])
+    ]
+
+
+def _split_by_window(records: Sequence[dict[str, Any]], val_ratio: float, rng: random.Random) -> tuple[list, list]:
+    """Split into (train, val) by whole windows: captures of one window are near-identical."""
+    sizes: dict[str, int] = defaultdict(int)
+    for rec in records:
+        sizes[rec["split_group"]] += 1
+    wanted = len(records) * max(0.0, min(0.5, val_ratio))
+    windows = sorted(sizes)
+    rng.shuffle(windows)
+    val_windows: set[str] = set()
+    taken = 0
+    for window in windows:
+        if taken < wanted and taken + sizes[window] <= 1.5 * wanted:
+            val_windows.add(window)
+            taken += sizes[window]
+    if wanted and not val_windows and len(windows) > 1:
+        val_windows.add(min(windows, key=sizes.__getitem__))
+    train = [rec for rec in records if rec["split_group"] not in val_windows]
+    val = [rec for rec in records if rec["split_group"] in val_windows]
+    return train, val
 
 
 def harvest_frames(
@@ -550,6 +804,7 @@ def harvest_frames(
         if not candidates:
             continue
 
+        visible_labels = collect_visible_labels(frame)
         rel_img = _save_image_rel(saved_img, output_dir, f"frame_{frame_idx:06d}", fmt=image_format)
         frame_info = {
             "frame_idx": frame_idx,
@@ -563,43 +818,57 @@ def harvest_frames(
             "dhash": dhash_hex,
             "process_name": process_name,
             "window_title": window_title,
+            "split_group": f"{process_name}|{window_title}".casefold(),
             "candidates": candidates,
-            "label_set": {c["label"].casefold() for c in candidates},
+            "visible_labels": visible_labels,
+            "visible_keys": {_normalize_label(label) for label in visible_labels},
+            "labels_complete": len(frame.get("ui_elements") or []) != UI_TREE_LIMIT,
         }
         processed_frames.append(frame_info)
 
         for cand_idx, cand in enumerate(candidates):
-            pair_key = (sha256_hex, cand["instruction"].casefold())
-            if pair_key in seen_pos_pairs:
-                continue
-            seen_pos_pairs.add(pair_key)
             cand_box_px = cand.get("box_px") or native_box_px(
                 cand["bbox"], orig_w, orig_h, coord_space="norm1000"
             )
-            positives.append(
-                {
-                    "id": f"pos_{frame_idx:06d}_{cand_idx:04d}",
-                    "image": rel_img,
-                    "width": saved_img.width,
-                    "height": saved_img.height,
-                    "native_width": orig_w,
-                    "native_height": orig_h,
-                    "process_name": process_name,
-                    "window_title": window_title,
-                    "instruction": cand["instruction"],
-                    "role": cand["role"],
-                    "label": cand["label"],
-                    "source": cand["source"],
-                    "is_negative": False,
-                    "negative_type": None,
-                    "target": cand["target"],
-                    "bbox": cand["bbox"],
-                    "norm_box": cand["bbox"],
-                    "box_px": list(cand_box_px) if cand_box_px else None,
-                    "image_sha256": sha256_hex,
-                    "image_dhash": dhash_hex,
-                }
-            )
+            for prompt_style, instruction in (
+                ("descriptive", cand["instruction"]),
+                ("short", cand["short_instruction"]),
+            ):
+                if instruction is None:
+                    continue
+                pair_key = (sha256_hex, instruction.casefold())
+                if pair_key in seen_pos_pairs:
+                    continue
+                seen_pos_pairs.add(pair_key)
+                suffix = "_short" if prompt_style == "short" else ""
+                positives.append(
+                    {
+                        "id": f"pos_{frame_idx:06d}_{cand_idx:04d}{suffix}",
+                        "image": rel_img,
+                        "width": saved_img.width,
+                        "height": saved_img.height,
+                        "native_width": orig_w,
+                        "native_height": orig_h,
+                        "process_name": process_name,
+                        "window_title": window_title,
+                        "split_group": frame_info["split_group"],
+                        "view": "full",
+                        "instruction": instruction,
+                        "prompt_style": prompt_style,
+                        "role": cand["role"],
+                        "label": cand["label"],
+                        "name_is_unique": cand["name_is_unique"],
+                        "source": cand["source"],
+                        "is_negative": False,
+                        "negative_type": None,
+                        "target": cand["target"],
+                        "bbox": cand["bbox"],
+                        "norm_box": cand["bbox"],
+                        "box_px": list(cand_box_px) if cand_box_px else None,
+                        "image_sha256": sha256_hex,
+                        "image_dhash": dhash_hex,
+                    }
+                )
 
     # Generate universal 3-stage hard negatives
     target_neg_total = int(round(len(positives) * max(0.0, neg_ratio))) if positives else 0
@@ -610,31 +879,32 @@ def harvest_frames(
     for pf in processed_frames:
         by_process[pf["process_name"].casefold()].append(pf)
 
-    # Stage 1: 50% Same-App State/Tab-Swap
-    tab_swap_pairs: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
-    for proc_frames in by_process.values():
-        if len(proc_frames) < 2:
-            continue
-        for src_f in proc_frames:
-            for dst_f in proc_frames:
-                if src_f["frame_idx"] == dst_f["frame_idx"]:
-                    continue
-                for cand in src_f["candidates"]:
-                    if cand["label"].casefold() not in dst_f["label_set"]:
-                        tab_swap_pairs.append((src_f, dst_f, cand))
+    # Stage 1: 50% Same-App State/Tab-Swap, alternating between the full frame and a zoom crop of it
+    tab_swap_pairs = [pair for app_frames in by_process.values() for pair in _same_app_absent_controls(app_frames)]
     rng.shuffle(tab_swap_pairs)
-    for idx, (src_f, dst_f, cand) in enumerate(tab_swap_pairs[: neg_plan["tab_swap"]]):
+    for idx, (dst_f, cand) in enumerate(tab_swap_pairs[: neg_plan["tab_swap"]]):
+        view, image, rel_img = "full", dst_f["image"], dst_f["rel_img"]
+        sha256_hex, dhash_hex = dst_f["sha256"], dst_f["dhash"]
+        if idx % 2:
+            view = "native_crop"
+            image = dst_f["image"].crop(_zoom_crop_around(dst_f["image"], rng.choice(dst_f["candidates"])["bbox"]))
+            sha256_hex, dhash_hex = compute_image_hashes(image)
+            if is_eval_duplicate(sha256_hex, dhash_hex, eval_sha256, eval_dhashes):
+                continue
+            rel_img = _save_image_rel(image, output_dir, f"neg_tab_crop_{idx:06d}", fmt=image_format)
         negatives.append(
             {
                 "id": f"neg_tab_{idx:06d}",
-                "image": dst_f["rel_img"],
-                "width": dst_f["width"],
-                "height": dst_f["height"],
+                "image": rel_img,
+                "width": image.width,
+                "height": image.height,
                 "native_width": dst_f["native_width"],
                 "native_height": dst_f["native_height"],
                 "process_name": dst_f["process_name"],
                 "window_title": dst_f["window_title"],
-                "instruction": cand["instruction"],
+                "split_group": dst_f["split_group"],
+                "view": view,
+                **_pick_instruction(cand, rng),
                 "role": cand["role"],
                 "label": cand["label"],
                 "source": cand["source"],
@@ -644,8 +914,8 @@ def harvest_frames(
                 "bbox": None,
                 "norm_box": None,
                 "box_px": None,
-                "image_sha256": dst_f["sha256"],
-                "image_dhash": dst_f["dhash"],
+                "image_sha256": sha256_hex,
+                "image_dhash": dhash_hex,
             }
         )
 
@@ -681,7 +951,9 @@ def harvest_frames(
                 "native_height": pf["native_height"],
                 "process_name": pf["process_name"],
                 "window_title": pf["window_title"],
-                "instruction": cand["instruction"],
+                "split_group": pf["split_group"],
+                "view": "full",
+                **_pick_instruction(cand, rng),
                 "role": cand["role"],
                 "label": cand["label"],
                 "source": cand["source"],
@@ -725,7 +997,9 @@ def harvest_frames(
                 "native_height": pf["native_height"],
                 "process_name": pf["process_name"],
                 "window_title": pf["window_title"],
-                "instruction": cand["instruction"],
+                "split_group": pf["split_group"],
+                "view": "full",
+                **_pick_instruction(cand, rng),
                 "role": cand["role"],
                 "label": cand["label"],
                 "source": cand["source"],
@@ -744,11 +1018,7 @@ def harvest_frames(
     rng.shuffle(all_records)
     all_records = [redact_structure(rec) for rec in all_records]
 
-    val_count = int(round(len(all_records) * max(0.0, min(0.5, val_ratio))))
-    if val_ratio > 0 and len(all_records) >= 2 and val_count == 0:
-        val_count = 1
-    val_records = all_records[:val_count]
-    train_records = all_records[val_count:]
+    train_records, val_records = _split_by_window(all_records, val_ratio, rng)
 
     def _write_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
         with path.open("w", encoding="utf-8") as fh:
@@ -757,6 +1027,11 @@ def harvest_frames(
 
     _write_jsonl(output_dir / "train.jsonl", train_records)
     _write_jsonl(output_dir / "val.jsonl", val_records)
+    frame_fields = ("process_name", "window_title", "labels_complete", "visible_labels")
+    _write_jsonl(
+        output_dir / "frames.jsonl",
+        [redact_structure({"image": pf["rel_img"], **{k: pf[k] for k in frame_fields}}) for pf in processed_frames],
+    )
 
     neg_breakdown = defaultdict(int)
     for rec in negatives:
@@ -773,6 +1048,7 @@ def harvest_frames(
         "train_records": len(train_records),
         "val_records": len(val_records),
         "positive_records": len(positives),
+        "short_prompt_records": sum(rec["prompt_style"] == "short" for rec in all_records),
         "negative_records": len(negatives),
         "negative_breakdown": dict(neg_breakdown),
         "eval_duplicates_skipped": dedup_eval_skipped,
@@ -796,7 +1072,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Universal Windows GUI trace & grounding harvester.")
     src_group = parser.add_mutually_exclusive_group(required=True)
     src_group.add_argument("--offline-dir", type=Path, help="Recorded session directory with JSON/JSONL + images.")
-    src_group.add_argument("--bridge-url", type=str, help="Live Freefall Bridge URL (e.g. http://127.0.0.1:8765).")
+    src_group.add_argument("--live", action="store_true", help="Capture from the running Freefall hub (read-only).")
+    src_group.add_argument(
+        "--bridge-url", type=str, help="Older spelling of --live --port; only the port of the loopback URL is used."
+    )
+    parser.add_argument("--port", type=int, default=None, help="Hub port for --live (default: FREEFALL_PORT or 8765).")
     parser.add_argument("--output-dir", type=Path, required=True, help="Output dataset directory.")
     parser.add_argument("--eval-hashes", type=Path, default=None, help="Optional eval holdout SHA-256/dHash file.")
     parser.add_argument("--val-ratio", type=float, default=DEFAULT_VAL_RATIO)
@@ -809,11 +1089,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Save native-resolution images and native pixel boxes (default: False; metadata is always preserved).",
     )
-    parser.add_argument("--num-frames", type=int, default=10, help="Frames to capture in live --bridge-url mode.")
-    parser.add_argument("--interval", type=float, default=1.0, help="Seconds between live bridge captures.")
+    parser.add_argument("--num-frames", type=int, default=10, help="Frames to capture in live mode.")
+    parser.add_argument("--interval", type=float, default=1.0, help="Seconds between live captures.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--zip", action="store_true", help="Create a .zip archive next to --output-dir.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.bridge_url is not None:
+        url = urlsplit(args.bridge_url)
+        if url.hostname not in ("127.0.0.1", "localhost", "::1"):
+            parser.error("--bridge-url must be a loopback URL such as http://127.0.0.1:8765")
+        args.port = args.port or url.port
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -821,7 +1107,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.offline_dir is not None:
         frames = load_offline_frames(args.offline_dir)
     else:
-        frames = capture_from_bridge(args.bridge_url, num_frames=args.num_frames, interval_s=args.interval)
+        if args.port is not None:
+            os.environ["FREEFALL_PORT"] = str(args.port)  # Bridge reads the hub port from here
+        try:
+            frames = capture_from_bridge(num_frames=args.num_frames, interval_s=args.interval)
+        except HubOfflineError as exc:
+            print(f"Live capture failed: {exc}", file=sys.stderr)
+            return 2
+        if not frames:
+            print("Live capture failed: no usable frame", file=sys.stderr)
+            return 2
 
     manifest = harvest_frames(
         frames,
