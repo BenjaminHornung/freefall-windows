@@ -15,6 +15,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import re
@@ -68,6 +69,17 @@ MAX_CELLS = 5000
 MAX_COLUMNS = 16384  # XFD
 MAX_FORMULA_CELLS = 500
 MAX_FORMULA_CHARS = 8192
+_READBACK_MAX_VALUES_CELLS = 100
+_READBACK_MAX_ERRORS = 20
+_EXCEL_CVERR: dict[int, str] = {
+    -2146826281: "#DIV/0!",
+    -2146826246: "#N/A",
+    -2146826259: "#NAME?",
+    -2146826288: "#NULL!",
+    -2146826252: "#NUM!",
+    -2146826265: "#REF!",
+    -2146826273: "#VALUE!",
+}
 MAX_WORD_PARAGRAPHS = 200
 DEFAULT_WORD_PARAGRAPHS = 50
 MAX_WORD_PARAGRAPH_CHARS = 32000
@@ -309,6 +321,41 @@ def _normalize_2d_values(raw: Any) -> list[list[Any]]:
     if not isinstance(raw[0], (tuple, list)):
         return [[_json_scalar(v) for v in raw]]
     return [[_json_scalar(v) for v in row] for row in raw]
+
+
+def _readback_range(
+    rng: Any,
+    start_row: int,
+    start_col: int,
+    total_cells: int,
+) -> dict[str, Any]:
+    """Read back written cells in one COM call without ever failing the write."""
+    try:
+        raw_rows = _normalize_2d_values(rng.Value)
+    except Exception as exc:
+        return {"errors": [], "readback_error": str(exc)}
+    include_values = total_cells <= _READBACK_MAX_VALUES_CELLS
+    values: list[list[Any]] = []
+    errors: list[dict[str, str]] = []
+    for row_offset, row in enumerate(raw_rows):
+        mapped_row: list[Any] | None = [] if include_values else None
+        for col_offset, val in enumerate(row):
+            # Only exact ints map to CVErr; pywin32 returns numeric cells as float.
+            if type(val) is int and val in _EXCEL_CVERR:
+                err_text = _EXCEL_CVERR[val]
+                if mapped_row is not None:
+                    mapped_row.append(err_text)
+                if len(errors) < _READBACK_MAX_ERRORS:
+                    cell_addr = f"{_index_to_col(start_col + col_offset)}{start_row + row_offset}"
+                    errors.append({"cell": cell_addr, "error": err_text})
+            elif mapped_row is not None:
+                mapped_row.append(val)
+        if mapped_row is not None:
+            values.append(mapped_row)
+    out: dict[str, Any] = {"errors": errors}
+    if include_values:
+        out["values"] = values
+    return out
 
 
 def _flatten_row(raw: Any) -> list[Any]:
@@ -1011,9 +1058,11 @@ class OfficeComAdapter:
             call_kwargs["theme_path_or_name"] = call_kwargs.pop("theme")
         handler = getattr(self, op)
         try:
-            return handler(**call_kwargs)
+            inspect.signature(handler).bind(**call_kwargs)
         except TypeError as exc:
             return _error("invalid_args", str(exc), op=op)
+        try:
+            return handler(**call_kwargs)
         except Exception as exc:
             return _error("com_error", str(exc), op=op)
 
@@ -1071,11 +1120,16 @@ class OfficeComAdapter:
             "tables": tables,
         }
 
-    def excel_read_range(self, cell_range: str) -> dict[str, Any]:
+    def excel_read_range(
+        self,
+        cell_range: str,
+        sheet: str | None = None,
+    ) -> dict[str, Any]:
         """Read 2D values from a bounded A1 range (max ``MAX_CELLS`` cells)."""
         op = "excel_read_range"
+        range_sheet, a1_range = _split_sheet_prefix(cell_range)
         try:
-            count = _range_cell_count(cell_range)
+            count = _range_cell_count(a1_range)
         except ValueError as exc:
             return _error("invalid_range", str(exc), op=op)
         if count > MAX_CELLS:
@@ -1084,18 +1138,17 @@ class OfficeComAdapter:
                 f"Range {cell_range!r} has {count} cells (max {MAX_CELLS})",
                 op=op,
             )
+        effective_sheet = _resolve_range_sheet(sheet, range_sheet)
 
         app, err = self._get_app(_EXCEL_PROG_ID, op)
         if err is not None:
             return err
         wb = getattr(app, "ActiveWorkbook", None)
-        ws = (getattr(wb, "ActiveSheet", None) if wb is not None else None) or getattr(
-            app, "ActiveSheet", None
-        )
-        if ws is None:
-            return _error("no_active_sheet", "No active Excel worksheet", op=op)
+        ws, err = _resolve_worksheet(app, wb, effective_sheet, op)
+        if err is not None:
+            return err
 
-        rng = ws.Range(cell_range.strip())
+        rng = ws.Range(a1_range)
         rows = _normalize_2d_values(getattr(rng, "Value", None))
         actual_cells = sum(len(r) for r in rows)
         if actual_cells > MAX_CELLS:
@@ -1107,7 +1160,8 @@ class OfficeComAdapter:
         return {
             "ok": True,
             "op": op,
-            "range": str(getattr(rng, "Address", cell_range.strip())),
+            "sheet": str(getattr(ws, "Name", "")),
+            "range": str(getattr(rng, "Address", a1_range)),
             "rows": rows,
             "row_count": len(rows),
             "col_count": max((len(r) for r in rows), default=0),
@@ -1117,13 +1171,16 @@ class OfficeComAdapter:
         self,
         start_cell: str,
         rows: Sequence[Sequence[Any]],
+        sheet: str | None = None,
     ) -> dict[str, Any]:
         """Write 2D table values atomically in one COM call (max ``MAX_CELLS`` cells)."""
         op = "excel_write_range"
+        range_sheet, a1_cell = _split_sheet_prefix(start_cell)
         try:
-            start_row, start_col = _parse_cell(start_cell)
+            start_row, start_col = _parse_cell(a1_cell)
         except ValueError as exc:
             return _error("invalid_cell", str(exc), op=op)
+        effective_sheet = _resolve_range_sheet(sheet, range_sheet)
 
         if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or not rows:
             return _error("invalid_rows", "rows must be a non-empty 2D sequence", op=op)
@@ -1163,11 +1220,9 @@ class OfficeComAdapter:
         if err is not None:
             return err
         wb = getattr(app, "ActiveWorkbook", None)
-        ws = (getattr(wb, "ActiveSheet", None) if wb is not None else None) or getattr(
-            app, "ActiveSheet", None
-        )
-        if ws is None:
-            return _error("no_active_sheet", "No active Excel worksheet", op=op)
+        ws, err = _resolve_worksheet(app, wb, effective_sheet, op)
+        if err is not None:
+            return err
 
         end_row = start_row + num_rows - 1
         end_col = start_col + num_cols - 1
@@ -1175,13 +1230,16 @@ class OfficeComAdapter:
 
         rng = ws.Range(target_range)
         rng.Value = rect_rows
+        readback = _readback_range(rng, start_row, start_col, total_cells)
         return {
             "ok": True,
             "op": op,
+            "sheet": str(getattr(ws, "Name", "")),
             "range": str(getattr(rng, "Address", target_range)),
             "rows_written": num_rows,
             "cols_written": num_cols,
             "cells_written": total_cells,
+            **readback,
         }
 
     def excel_format_table(
@@ -1604,6 +1662,7 @@ class OfficeComAdapter:
             target_range = f"{_index_to_col(c1)}{r1}:{_index_to_col(c2)}{r2}"
         rng = ws.Range(target_range)
         rng.Formula = formula_text
+        readback = _readback_range(rng, r1, c1, count)
 
         return {
             "ok": True,
@@ -1614,6 +1673,7 @@ class OfficeComAdapter:
             "formula": formula_text,
             "cells_written": count,
             "saved": False,
+            **readback,
         }
 
     def excel_apply_theme(self, theme_path_or_name: str) -> dict[str, Any]:
