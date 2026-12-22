@@ -330,7 +330,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def freefall_act(
         lines: list[str],
-        return_frame: ReturnFrame = False,
+        return_frame: ReturnFrame = "text",
         wait_change_ms: int = 800,
         annotate_ui: bool = False,
         verify_inline: bool = False,
@@ -345,7 +345,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         Semantic clicks (click ui:"..." / click text:"...") self-heal locally via UIA -> OCR -> local Deixis-0.8B (~150 ms, 0 cloud tokens), so prefer them over guessing pixel coordinates.
         Compound visual assertions separated by `&&` are verified in one single local d1-2B forward pass (0 cloud vision tokens).
         Pass base_epoch from freefall_observe to abort cleanly before destructive steps if an unexpected popup shifts the UI epoch during deliberation.
-        Keep wait_settle quiet_ms small (100-250 ms). Ending a batch with wait_settle already settles, so Brain skips its redundant post-act settle. Avoid follow-up freefall_observe calls: pass return_frame="image" (exact 1:1 frame pixels, 1366px on the 1366x854 client) or return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens) or verify_inline=True (0 vision tokens) directly on freefall_act.
+        Keep wait_settle quiet_ms small (100-250 ms). Ending a batch with wait_settle already settles, so Brain skips its redundant post-act settle. Avoid follow-up freefall_observe calls: the default return_frame="text" already returns the settled screen as `frame` (focused window, top UIA elements, UIA/OCR changes; 0 vision tokens). Pass return_frame="diff" (sharp changed-region crop, ~80% fewer vision tokens), return_frame="image" (exact 1:1 frame pixels, 1366px on the 1366x854 client) or verify_inline=True (0 vision tokens) when text is not enough, and return_frame=False to skip the settle and state entirely.
         Pass `say="..."` to show and (when TTS is configured) speak a short pre-batch status line in the top HUD. Without `say`, Freefall still narrates a concise HUD-only action summary.
         By default compact=True summarizes consecutive plain `(ok)` lines into `ok (N steps)` while keeping errors, strategies and steering intact.
         When a step fails and a dict is returned, failure_context carries failed_step_index, remaining_lines, active_window and top UIA elements so no extra observe is needed.
@@ -372,15 +372,18 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
                 res = _compact_act_results(res)
             elif isinstance(res, dict) and isinstance(res.get("results"), list):
                 res = {**res, "results": _compact_act_results(res["results"])}
-        if background or not return_frame:
+        # A batch aborted by the epoch guard ran nothing and comes back without a frame.
+        if background or not return_frame or not isinstance(res, dict) or "frame" not in res:
             return res
         frame = res.pop("frame")
         jpeg = frame.pop("jpeg", None)
         payload = {"results": res["results"], "frame": frame}
         if "verify" in res:
             payload["verify"] = res["verify"]
-        if "steering" in res:
-            payload["steering"] = res["steering"]
+        # The user may also speak while the screen settles; the frame carries those notes.
+        steering = [*(res.get("steering") or []), *(frame.pop("steering", None) or [])]
+        if steering:
+            payload["steering"] = steering
         if "failure_context" in res:
             payload["failure_context"] = res["failure_context"]
         if "trace_ms" in res:
@@ -400,6 +403,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         steps: list[dict],
         return_final: Literal["text", "image", "none"] = "text",
         max_steps: int = 32,
+        yield_on_steer: bool = False,
     ):
         """Run a multi-lane program in ONE cloud round-trip.
 
@@ -407,13 +411,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         Each step is {"op": <lane>, "args": {...}, "label": "optional", "on_fail": "stop"|"skip"|"retry"}. Steps run sequentially via their lane args. Name a lane's sub-operation `op` or `subop`, e.g. {"op":"window","args":{"op":"focus","target":"Excel"}} or {"op":"office","args":{"subop":"excel_write_range","start_cell":"A1","rows":[["A","B"]]}}.
         A `window` focus that does not reach the foreground fails its step, so by default the program stops before typing into another window. `launch` does not prove the foreground: add a focus step before `act`. To maximize, use {"op":"window","args":{"op":"maximize","target":"Paint"}}, never `press win+up` (it opens Snap Assist and loses the focus).
         `on_fail="retry"` retries once after 120 ms, `"skip"` continues past a failure, and `"stop"` (default) halts immediately and returns failed_step_index, failed_step, remaining_steps, results, state and timings for diagnosis without a follow-up observe. An `act` retry resumes at the failed line (see retried_lines) and never repeats lines that ran; a `launch` that timed out is not retried. A user stop or voice action halts the program whatever on_fail says.
-        On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Images from steps and final_state follow the JSON as image content, in the order of their "[image attached]" notes. Unknown/disallowed ops or programs over max_steps (at most 100) are rejected before any step executes."""
-        res = await bridge.call(
-            "run_program",
-            steps=steps,
-            return_final=return_final,
-            max_steps=max_steps,
-        )
+        On success `return_final="text"` attaches a lightweight final_state (active_window + top UIA elements); `"image"` attaches a fresh observe image; `"none"` skips it. Images from steps and final_state follow the JSON as image content, in the order of their "[image attached]" notes. Unknown/disallowed ops or programs over max_steps (at most 100) are rejected before any step executes.
+        `yield_on_steer=True` asks the hub to hand back control between steps when the user speaks a live correction, instead of finishing the program first. Such a program is not done even if `ok` is true: apply the returned `steering`, then send the `remaining_steps` that still fit."""
+        program_kwargs: dict = dict(steps=steps, return_final=return_final, max_steps=max_steps)
+        if yield_on_steer:
+            program_kwargs["yield_on_steer"] = True
+        res = await bridge.call("run_program", **program_kwargs)
         images: list[str] = []
         res = _detach_images(res, images)
         if not images:

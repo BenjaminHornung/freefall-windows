@@ -318,7 +318,9 @@ def test_mcp_act_forwards_verify_inline_and_keeps_exactly_14_tools():
             assert len(server._tool_manager._tools) == 16
             act = server._tool_manager._tools["freefall_act"].fn
 
-            payload = await act(lines=["wait 10"], verify_inline=True, wait_change_ms=0)
+            payload = await act(
+                lines=["wait 10"], return_frame=False, verify_inline=True, wait_change_ms=0
+            )
             assert bridge.calls[-1][0] == "act"
             assert bridge.calls[-1][1]["verify_inline"] is True
             assert isinstance(payload, dict)
@@ -328,7 +330,7 @@ def test_mcp_act_forwards_verify_inline_and_keeps_exactly_14_tools():
                 "Farbe 1: Schwarz -> Farbe 1: Gr\u00fcn"
             ]
 
-            plain = await act(lines=["wait 10"], wait_change_ms=0)
+            plain = await act(lines=["wait 10"], return_frame=False, wait_change_ms=0)
             assert bridge.calls[-1][1]["verify_inline"] is False
             assert plain == ["wait 10 (ok)"]
         finally:

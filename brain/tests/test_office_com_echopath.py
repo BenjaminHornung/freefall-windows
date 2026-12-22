@@ -646,6 +646,63 @@ def test_program_goal_must_keep_its_word_order(tmp_path: Path):
     assert match("Copy totals from Excel to Word") is None
 
 
+def _verify(store: EchoPathStore, macro: WorkflowMacro) -> None:
+    for _ in range(2):
+        store.record_outcome(macro.macro_id, True)
+
+
+def test_program_match_needs_one_verified_unquarantined_program(tmp_path: Path):
+    store = EchoPathStore(tmp_path / "macros.json")
+    goal = "Repo report to Excel"
+    saved = store.save_program(name=goal, steps=_REPO_REPORT_STEPS)
+    # A verified act macro replays inside one app and must never pose as a program.
+    act_macro = _macro("act_macro", "verified")
+    act_macro.name = goal
+    store.upsert(act_macro)
+
+    assert store.find_verified_program_match(goal) is None, "a candidate must not match"
+    _verify(store, saved)
+    assert store.find_verified_program_match(f"Please {goal}").macro_id == saved.macro_id
+    assert store.find_verified_program_match("Excel report to repo") is None
+
+    other_session = EchoPathStore(store.path)
+    for _ in range(2):
+        other_session.record_outcome(saved.macro_id, False)
+    assert store.find_verified_program_match(goal) is None, "a quarantined program must not match"
+
+
+def test_program_match_refuses_to_choose_between_two_programs(tmp_path: Path):
+    store = EchoPathStore(tmp_path / "macros.json")
+    first = store.save_program(name="Repo report to Excel", steps=_REPO_REPORT_STEPS)
+    second = store.save_program(name="The repo report to Excel", steps=_REPO_REPORT_STEPS[:1])
+    _verify(store, first)
+    assert store.find_verified_program_match("Repo report to Excel").macro_id == first.macro_id
+
+    _verify(store, second)
+    # A longer track record is no evidence that the caller means this program.
+    _verify(store, first)
+    assert store.find_verified_program_match("Repo report to Excel") is None
+
+
+def test_program_match_needs_evidence_for_window_dependent_programs(tmp_path: Path):
+    store = EchoPathStore(tmp_path / "macros.json")
+    foreground_steps = [{"op": "act", "args": {"lines": ["press ctrl+s"]}}]
+    bound = store.save_program(name="Save it", steps=foreground_steps, process_name="EXCEL.EXE")
+    gated = store.save_program(
+        name="Send report",
+        steps=_REPO_REPORT_STEPS,
+        preconditions={"window_title_substring": "Report"},
+    )
+    _verify(store, bound)
+    _verify(store, gated)
+
+    assert store.find_verified_program_match("Save it") is None
+    assert store.find_verified_program_match("Save it", process_name="winword.exe") is None
+    matched = store.find_verified_program_match("Save it", process_name="excel.exe")
+    assert matched.macro_id == bound.macro_id
+    assert store.find_verified_program_match("Send report") is None
+
+
 def _stored_program(macro_id: str, *steps: dict) -> dict:
     return {
         "macro_id": macro_id,

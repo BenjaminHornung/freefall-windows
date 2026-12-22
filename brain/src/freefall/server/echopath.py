@@ -799,6 +799,39 @@ class EchoPathStore:
         )
         return matches[0][1]
 
+    def find_verified_program_match(
+        self,
+        goal: str,
+        *,
+        process_name: str | None = None,
+    ) -> WorkflowMacro | None:
+        """Return the one verified cross-app program for ``goal``, or None when in doubt.
+
+        The goal needs the program's words in the same order; only filler words may
+        differ. Two matching programs differ too little to choose between, so unlike
+        ``find_verified_match`` neither success counts nor ids break the tie.
+
+        A program that relies on the window in front at replay start matches only with
+        that window's ``process_name``. A program with preconditions never matches here:
+        checking them takes the live window, which ``find_verified_match`` receives.
+        """
+        # Another session may have quarantined a program since the last read.
+        self._sync_from_disk()
+        proc = str(process_name or "").strip().lower()
+        matches: list[WorkflowMacro] = []
+        for macro in self._macros.values():
+            if macro.kind != "program" or macro.lifecycle != "verified":
+                continue
+            if not _program_goal_matches(macro, goal):
+                continue
+            runs_in_process = bool(proc) and macro.process_name.strip().lower() == proc
+            if not runs_in_process and not _program_focuses_own_window(macro.steps):
+                continue
+            matches.append(macro)
+        if len(matches) != 1 or matches[0].preconditions:
+            return None
+        return copy.deepcopy(matches[0])
+
     def bind_params(
         self,
         macro: WorkflowMacro,
