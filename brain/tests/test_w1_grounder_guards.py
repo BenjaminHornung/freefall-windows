@@ -197,3 +197,42 @@ def test_explicit_ground_lane_reports_a_click_without_effect(reacts: bool) -> No
 def test_launcher_does_not_upscale_stage2_crops() -> None:
     script = START_SCRIPT.read_text(encoding="utf-8")
     assert re.findall(r'"--image-min-tokens", "(\d+)"', script) == ["256"]
+
+
+def test_auto_lane_routes_bare_target_to_ground_without_dexter_but_blocks_servo():
+    import asyncio
+    from freefall.point.dexter import PointResult
+    from freefall.point.router import DualLanePointer
+
+    class _StubGround:
+        name = "ground"
+
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def point(self, instruction, *, frames, dispatch, **_kw):
+            self.calls.append(instruction)
+            await dispatch("click 20 30")
+            return PointResult("done", steps=1, lines=["click 20 30"], lane="ground")
+
+    class _EmptyRing:
+        def newest(self):
+            return None
+
+    ground = _StubGround()
+    router = DualLanePointer(ground=ground, dexter=None, verify_change=False)
+    lines: list[str] = []
+
+    async def dispatch(line: str) -> bool:
+        lines.append(line)
+        return True
+
+    bare = asyncio.run(router.point("Bold", frames=_EmptyRing(), dispatch=dispatch, lane="auto"))
+    assert bare.status == "done" and bare.lane == "ground"
+    assert ground.calls == ["Bold"] and lines == ["click 20 30"]
+
+    servo = asyncio.run(
+        router.point("drag the volume slider right", frames=_EmptyRing(), dispatch=dispatch, lane="auto")
+    )
+    assert servo.status == "error" and "dexter lane not configured" in servo.detail
+    assert ground.calls == ["Bold"]

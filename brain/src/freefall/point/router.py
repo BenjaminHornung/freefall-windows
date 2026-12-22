@@ -300,9 +300,23 @@ class DualLanePointer:
             return result
 
         if route_instruction(instruction) == "dexter":
-            before_frame = await _read_frame(frames) if self.verify_change and not stop_after_press else None
-            result = await call_dexter(dispatch)
-            return await self._verify_low_risk(frames, before_frame, result)
+            # On Grounder-only stacks (no Dexter configured), route bare target
+            # labels like "Bold" or "Red color circle" to Ground instead of
+            # failing with "dexter lane not configured". Real continuous servo
+            # gestures (drag/scroll/draw) still require Dexter and fail closed.
+            can_ground_bare_target = (
+                self.dexter is None
+                and self.ground is not None
+                and not _has_servo_action(_strip_quoted_labels(instruction))
+            )
+            if not can_ground_bare_target:
+                before_frame = (
+                    await _read_frame(frames)
+                    if self.verify_change and not stop_after_press
+                    else None
+                )
+                result = await call_dexter(dispatch)
+                return await self._verify_low_risk(frames, before_frame, result)
 
         if self.ground is None:
             if self.dexter is not None:
