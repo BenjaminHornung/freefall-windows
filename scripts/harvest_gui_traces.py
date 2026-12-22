@@ -28,6 +28,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import os
 import random
 import re
@@ -78,6 +79,7 @@ _SHORTCUT_SUFFIX = re.compile(
     rf"\s*(?:\((?:{_SHORTCUT_KEYS}\+[^()]*|F\d{{1,2}})\)|\b{_SHORTCUT_KEYS}\+\S+)$", re.IGNORECASE
 )
 _WINDOW_TITLE_SEP = re.compile(r"\s+[-\u2013\u2014|]\s+")
+logger = logging.getLogger(__name__)
 
 
 class HubOfflineError(RuntimeError):
@@ -126,8 +128,10 @@ def load_eval_hashes(path: str | Path | None) -> tuple[set[str], set[str]]:
     if not raw:
         return sha_set, dhash_set
     manifest_dir = p.parent
+    unreadable_images = 0
 
     def _collect(item: Any) -> None:
+        nonlocal unreadable_images
         if isinstance(item, str):
             val = item.strip().lower()
             if len(val) == 64:
@@ -135,7 +139,11 @@ def load_eval_hashes(path: str | Path | None) -> tuple[set[str], set[str]]:
             elif len(val) == 16:
                 dhash_set.add(val)
         elif isinstance(item, Mapping):
+            has_pixel_sha = False
             has_dhash = False
+            if item.get("pixel_sha256"):
+                sha_set.add(str(item["pixel_sha256"]).strip().lower())
+                has_pixel_sha = True
             for k in ("sha256", "image_sha256"):
                 if k in item and item[k]:
                     sha_set.add(str(item[k]).strip().lower())
@@ -143,34 +151,50 @@ def load_eval_hashes(path: str | Path | None) -> tuple[set[str], set[str]]:
                 if k in item and item[k]:
                     dhash_set.add(str(item[k]).strip().lower())
                     has_dhash = True
-            if not has_dhash and item.get("image"):
+            if (not has_pixel_sha or not has_dhash) and item.get("image"):
                 img_path = Path(str(item["image"]))
                 if not img_path.is_absolute():
                     img_path = manifest_dir / img_path
                 if img_path.is_file():
-                    with Image.open(img_path) as img:
-                        img_sha, img_dhash = compute_image_hashes(img)
-                    sha_set.add(img_sha)
-                    dhash_set.add(img_dhash)
+                    try:
+                        with Image.open(img_path) as img:
+                            img_sha, img_dhash = compute_image_hashes(img)
+                    except (OSError, ValueError):
+                        unreadable_images += 1
+                    else:
+                        if not has_pixel_sha:
+                            sha_set.add(img_sha)
+                        if not has_dhash:
+                            dhash_set.add(img_dhash)
+                else:
+                    unreadable_images += 1
         elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
             for sub in item:
                 _collect(sub)
 
+    parsed_json = False
     if raw.startswith("{") or raw.startswith("["):
         try:
             _collect(json.loads(raw))
-            return sha_set, dhash_set
+            parsed_json = True
         except json.JSONDecodeError:
             pass
+    if not parsed_json:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                _collect(json.loads(line))
+            else:
+                _collect(line)
 
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith("{"):
-            _collect(json.loads(line))
-        else:
-            _collect(line)
+    if unreadable_images:
+        logger.warning(
+            "Eval manifest %s had %d missing or unreadable image(s)",
+            p,
+            unreadable_images,
+        )
     return sha_set, dhash_set
 
 
@@ -518,16 +542,23 @@ def synthesize_modal_occlusion(
     out = img.copy().convert("RGB")
     w, h = out.size
     x1, y1, x2, y2 = box_px
+    x1 = _clamp(int(x1), 0, max(0, w - 1))
+    y1 = _clamp(int(y1), 0, max(0, h - 1))
+    x2 = _clamp(int(x2), x1 + 1, w)
+    y2 = _clamp(int(y2), y1 + 1, h)
     cx = (x1 + x2) // 2
     cy = (y1 + y2) // 2
 
-    modal_w = max(240, (x2 - x1) + 120)
-    modal_h = max(140, (y2 - y1) + 90)
-    mx1 = _clamp(cx - modal_w // 2, 8, max(8, w - modal_w - 8))
-    my1 = _clamp(cy - modal_h // 2, 8, max(8, h - modal_h - 8))
+    modal_w = min(w, max(240, (x2 - x1) + 120))
+    modal_h = min(h, max(140, (y2 - y1) + 90))
+    min_mx1 = 0 if x1 < 8 else 8
+    min_my1 = 0 if y1 < 8 else 8
     max_mx2 = w if x2 >= w - 8 else w - 8
-    mx2 = _clamp(max(mx1 + modal_w, x2 + 12), mx1 + 80, max_mx2)
-    my2 = _clamp(max(my1 + modal_h, y2 + 12), my1 + 60, h - 8)
+    max_my2 = h if y2 >= h - 8 else h - 8
+    mx1 = _clamp(cx - modal_w // 2, min_mx1, max(min_mx1, min(x1, max_mx2 - modal_w)))
+    my1 = _clamp(cy - modal_h // 2, min_my1, max(min_my1, min(y1, max_my2 - modal_h)))
+    mx2 = _clamp(max(mx1 + modal_w, x2 + 12), min(max_mx2, mx1 + 80), max_mx2)
+    my2 = _clamp(max(my1 + modal_h, y2 + 12), min(max_my2, my1 + 60), max_my2)
 
     # Subtle neutral palette (light or dark) so no language/app bias is introduced
     dark_mode = rng.random() < 0.35
@@ -536,15 +567,19 @@ def synthesize_modal_occlusion(
     border = (87, 96, 106) if dark_mode else (148, 163, 184)
     btn_fill = (59, 130, 246)
 
+    # Avoid rounded-corner cutouts leaving edge-flush target pixels exposed.
+    corner_radius = 0 if (x1 - mx1 < 8 or y1 - my1 < 8 or mx2 - x2 < 8 or my2 - y2 < 8) else 8
     draw = ImageDraw.Draw(out)
-    draw.rounded_rectangle((mx1, my1, mx2, my2), radius=8, fill=bg, outline=border, width=2)
+    draw.rounded_rectangle((mx1, my1, mx2, my2), radius=corner_radius, fill=bg, outline=border, width=2)
     header_h = min(30, (my2 - my1) // 4)
-    draw.rectangle((mx1 + 1, my1 + 1, mx2 - 1, my1 + header_h), fill=header)
+    if header_h > 0 and mx2 - mx1 > 2:
+        draw.rectangle((mx1 + 1, my1 + 1, mx2 - 1, my1 + header_h), fill=header)
     # Neutral placeholder button inside modal
     bw, bh = 72, 26
     bx2 = mx2 - 16
     by2 = my2 - 14
-    draw.rounded_rectangle((bx2 - bw, by2 - bh, bx2, by2), radius=5, fill=btn_fill)
+    if bx2 - bw >= mx1 + 2 and by2 - bh >= my1 + header_h + 2:
+        draw.rounded_rectangle((bx2 - bw, by2 - bh, bx2, by2), radius=5, fill=btn_fill)
     return out
 
 
@@ -1015,6 +1050,8 @@ def harvest_frames(
                 box_px = tuple(int(v) for v in cand["box_px"])
             else:
                 box_px = bbox_to_pixel_box(cand["bbox"], pf["width"], pf["height"])
+            if not (0 <= box_px[0] < box_px[2] <= pf["width"] and 0 <= box_px[1] < box_px[3] <= pf["height"]):
+                continue
             native_box = cand.get("box_px") or native_box_px(
                 cand["bbox"], pf["native_width"], pf["native_height"], coord_space="norm1000"
             )
