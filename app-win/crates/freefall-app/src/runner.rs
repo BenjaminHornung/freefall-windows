@@ -5489,7 +5489,7 @@ mod responsiveness_tests {
         for index in 0..2 {
             let lane = Arc::clone(&lane);
             let release_first = Arc::clone(&release_first);
-            let first_started = Arc::clone(&first_started);
+            let started = Arc::clone(&first_started);
             let active = Arc::clone(&active);
             let max_active = Arc::clone(&max_active);
             let completed = Arc::clone(&completed);
@@ -5501,7 +5501,7 @@ mod responsiveness_tests {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(now, Ordering::SeqCst);
                     if index == 0 {
-                        first_started.notify_one();
+                        started.notify_one();
                         release_first.notified().await;
                     }
                     active.fetch_sub(1, Ordering::SeqCst);
@@ -5509,9 +5509,13 @@ mod responsiveness_tests {
                     Ok(())
                 },
             ));
+            if index == 0 {
+                // The second job may only compete once the first holds the permit;
+                // two workers could otherwise start them in either order.
+                first_started.notified().await;
+            }
         }
 
-        first_started.notified().await;
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(
             max_active.load(Ordering::SeqCst),
