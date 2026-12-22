@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ..capture.annotate import format_ui_tree_compact
 from ..commands import Command, parse_line
 from .lease import BusyVoiceError
+from .office_com import MUTATING_OFFICE_OPS
 
 if TYPE_CHECKING:
     from .session import Session
@@ -38,10 +39,15 @@ ON_FAIL_MODES: frozenset[str] = frozenset({"stop", "skip", "retry"})
 # Lanes whose MCP tool calls its sub-operation `op` while `Session._call` reads `subop`.
 SUBOP_LANES: frozenset[str] = frozenset({"window", "ui", "browser", "clipboard"})
 
+# Window sub-operations that leave the captured screen as it is.
+READ_ONLY_WINDOW_OPS: frozenset[str] = frozenset({"list", "set_target"})
+
 DEFAULT_MAX_STEPS = 32
 MAX_PROGRAM_STEPS = 100
 
 RETRY_DELAY_S = 0.12
+# Same bound as the post-act frame wait in `Session._call`.
+POST_MUTATION_FRAME_TIMEOUT_S = 0.35
 FAILURE_SNAPSHOT_ELEMENTS = 25
 ACT_FAILURE_SNAPSHOT_ELEMENTS = 20
 
@@ -436,6 +442,39 @@ def _retry_call_args(lane: str, call_args: dict, result: Any, error: str) -> dic
     return {**call_args, "lines": [context["failed_line"], *context["remaining_lines"]]}
 
 
+def _repaints_after_reply(lane: str, call_args: dict) -> bool:
+    """True when the step changes the screen but replies before the app repaints.
+
+    Office COM and window calls return as soon as the app accepted the change, so
+    the newest captured frame can still show the old screen.
+    """
+    subop = str(call_args.get("subop") or "")
+    if lane == "window":
+        return bool(subop) and subop not in READ_ONLY_WINDOW_OPS
+    if lane == "ui" and subop == "office":
+        params = call_args.get("params")
+        return isinstance(params, dict) and params.get("subop") in MUTATING_OFFICE_OPS
+    return False
+
+
+def _newest_frame_seq(session: "Session") -> int | None:
+    """Return the sequence number of the newest frame, None without any frame."""
+    newest = getattr(getattr(session, "ring", None), "newest", None)
+    frame = newest() if callable(newest) else None
+    return None if frame is None else frame.seq
+
+
+async def _wait_post_mutation_frame(
+    session: "Session", seq_after: int, timeout_s: float = POST_MUTATION_FRAME_TIMEOUT_S
+) -> None:
+    """Wait briefly for a frame that arrived after the mutating step replied.
+
+    A screen that already repainted sends no further frame, so running into the
+    timeout is normal and the newest frame is used either way.
+    """
+    await session.ring.wait_for(lambda frame: frame.seq > seq_after, timeout_s)
+
+
 def _step_summary(index: int, step: dict) -> dict:
     return {
         "index": index,
@@ -501,6 +540,9 @@ async def run_program(
     results: list[dict] = []
     steps_ms = 0.0
     completed = 0
+    # Newest frame when the last office/window mutation replied. Input steps settle in
+    # their own lane, so a later act or point clears it.
+    stale_frame_seq: int | None = None
 
     for index, step in enumerate(normalized):
         op = step["op"]
@@ -523,6 +565,11 @@ async def run_program(
                 except Exception as exc:
                     error = _exception_message(exc)
                     halted = _is_user_halt(exc)
+                # A failed step counts too: it may have changed the screen halfway.
+                if _repaints_after_reply(lane, call_args):
+                    stale_frame_seq = _newest_frame_seq(session)
+                elif lane in ("act", "point"):
+                    stale_frame_seq = None
             attempt_ms = _elapsed_ms(attempt_started)
             steps_ms = round(steps_ms + attempt_ms, 1)
             if error is None:
@@ -615,6 +662,8 @@ async def run_program(
         )
     elif final_mode == "image":
         try:
+            if stale_frame_seq is not None:
+                await _wait_post_mutation_frame(session, stale_frame_seq)
             final_state = await session.call("observe", mode="image", detail="normal")
         except Exception as exc:
             final_state = {"error": _exception_message(exc)}

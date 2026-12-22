@@ -1148,6 +1148,84 @@ fn activation_target(hwnd_raw: usize) -> usize {
     hwnd_raw
 }
 
+/// State of the window that currently holds the foreground.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ForegroundWindow {
+    hwnd: usize,
+    /// `GA_ROOT` of `hwnd`; the fields below describe this top-level window.
+    root: usize,
+    /// Owner chain of `root`, nearest owner first.
+    owners: Vec<usize>,
+    visible: bool,
+    enabled: bool,
+}
+
+/// Decides whether a request to focus `hwnd` reached the foreground.
+///
+/// Counterpart of [`select_activation_target`]: besides the window itself, only a
+/// usable dialog that it owns counts, and only while a modal dialog disabled it.
+fn is_window_or_owned_modal_foreground(
+    hwnd: usize,
+    hwnd_enabled: bool,
+    foreground: &ForegroundWindow,
+) -> bool {
+    foreground_matches_target(hwnd, foreground.hwnd, foreground.root)
+        || (hwnd != 0
+            && !hwnd_enabled
+            && foreground.visible
+            && foreground.enabled
+            && foreground.owners.contains(&hwnd))
+}
+
+/// Upper bound for owner chains, in case a window is re-owned during the walk.
+#[cfg(windows)]
+const MAX_OWNER_DEPTH: usize = 16;
+
+/// Whether `hwnd_raw`, or the modal dialog that [`focus_window`] activates in its
+/// place, holds the foreground.
+#[cfg(windows)]
+pub fn is_hwnd_or_owned_modal_foreground(hwnd_raw: usize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindow, IsWindow, IsWindowVisible, GA_ROOT, GW_OWNER,
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        let owner_of = |window: &HWND| {
+            GetWindow(*window, GW_OWNER)
+                .ok()
+                .filter(|owner| !owner.0.is_null())
+        };
+        let owners = std::iter::successors(owner_of(&root), owner_of)
+            .take(MAX_OWNER_DEPTH)
+            .map(|owner| owner.0 as usize)
+            .collect();
+        is_window_or_owned_modal_foreground(
+            hwnd_raw,
+            IsWindowEnabled(hwnd).as_bool(),
+            &ForegroundWindow {
+                hwnd: fg.0 as usize,
+                root: root.0 as usize,
+                owners,
+                visible: IsWindowVisible(root).as_bool(),
+                enabled: IsWindowEnabled(root).as_bool(),
+            },
+        )
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_hwnd_or_owned_modal_foreground(_hwnd_raw: usize) -> bool {
+    false
+}
+
 /// State of the root owner of a window that should be maximized or restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RootOwner {
@@ -1754,6 +1832,48 @@ mod tests {
         // A hidden or disabled popup can never take the focus.
         assert_eq!(select_activation_target(100, false, popup(false, true)), 100);
         assert_eq!(select_activation_target(100, false, popup(true, false)), 100);
+    }
+
+    /// A wrong `false` fails the DSL `focus` line of an app with an open modal
+    /// dialog; a wrong `true` lets the next keystrokes go to another window.
+    #[test]
+    fn focus_counts_as_reached_for_the_window_or_its_usable_modal_dialog() {
+        let dialog = |owners: &[usize], visible: bool, enabled: bool| ForegroundWindow {
+            hwnd: 300,
+            root: 300,
+            owners: owners.to_vec(),
+            visible,
+            enabled,
+        };
+        let main_window = ForegroundWindow {
+            hwnd: 100,
+            root: 100,
+            owners: Vec::new(),
+            visible: true,
+            enabled: true,
+        };
+        assert!(is_window_or_owned_modal_foreground(100, true, &main_window));
+
+        // A modal dialog, also one opened by another dialog of the window.
+        assert!(is_window_or_owned_modal_foreground(100, false, &dialog(&[100], true, true)));
+        assert!(is_window_or_owned_modal_foreground(
+            100,
+            false,
+            &dialog(&[200, 100], true, true)
+        ));
+
+        for (case, hwnd_enabled, foreground) in [
+            ("unrelated window without owner", false, dialog(&[], true, true)),
+            ("dialog of another window", false, dialog(&[900], true, true)),
+            ("hidden dialog", false, dialog(&[100], false, true)),
+            ("disabled dialog", false, dialog(&[100], true, false)),
+            ("modeless dialog of an enabled window", true, dialog(&[100], true, true)),
+        ] {
+            assert!(
+                !is_window_or_owned_modal_foreground(100, hwnd_enabled, &foreground),
+                "{case}"
+            );
+        }
     }
 
     #[test]
