@@ -1,38 +1,47 @@
-# Freefall All-in-One Colab Pipeline (Micro-Planner v5 + Grounder v2)
+# Freefall Colab Training: Grounder v3 + Micro-Planner v5
 
-Run both small, portable Freefall models sequentially in one Google Colab **L4** or **A100** session (`bf16` required; T4 is refused):
+Train the portable Freefall models on Google Colab **L4** or **A100** (`bf16` required, `sm_80+`; T4 is refused). The Grounder v3 and Micro-Planner v5 notebooks run with `dataloader_num_workers=0` and Drive checkpoints so a disconnect can be resumed with **Run All**.
 
-- **Notebook:** `colab/freefall_all_in_one_v5_and_grounder.ipynb`
-- **Colab Direct Link:** https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_all_in_one_v5_and_grounder.ipynb
-- **Stage 1 (`RUN_STAGE_1_MICROPLANNER_V5 = True`):** `LiquidAI/LFM3-1.7B` -> `microplanner-v5-Q4_K_M.gguf` (~1.0 GB) + `microplanner-v5-Q6_K.gguf` (~1.4 GB)
-- **Stage Barrier:** Releases GPU VRAM + Stage 1 temp HF scratch files after verifying Drive exports.
-- **Stage 2 (`RUN_STAGE_2_GROUNDER_V2 = True`):** `Hcompany/Holo-3.1-0.8B` (or `eschatialabs/Deixis-0.8B`) -> `grounder-Q8_0-a<alpha>.gguf` (~1.45 GB) + portable `grounder-Q4_K_M-a<alpha>.gguf` (~0.60 GB) + `mmproj-F16.gguf`
-- **Shared `llama.cpp`:** Compiled once and reused across both stages. Set `AUTO_DISCONNECT_AT_END = True` for unattended overnight runs.
+## 1. Grounder v3 - Native-Crop (Current Recommended Grounder)
 
-### Standalone Crash-Proof Grounder v2 Resume Notebook
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v3_native_crop.ipynb)
 
-When Micro-Planner v5 is already finished on Drive (or if Grounder v2 was interrupted by a Colab disconnect), run the dedicated resume notebook instead:
+- **Notebook:** `colab/freefall_grounder_v3_native_crop.ipynb`
+- **Colab Direct Link:** https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v3_native_crop.ipynb
+- **Runtime:** Colab **L4** or **A100** (`bf16` required; T4 is refused)
+- **Base models:** `Hcompany/Holo-3.1-0.8B` (default), `eschatialabs/Deixis-0.8B`, `inclusionAI/UI-Venus-1.5-2B`, `mPLUG/GUI-Owl-1.5-2B-Instruct` (override with `FREEFALL_BASE_MODEL`)
+- **Pipeline:** LoRA-SFT -> GRPO -> WiSE-FT -> independent eval gate -> GGUF export (`Q8_0` + `Q4_K_M` + `mmproj-F16`)
+- **Drive output:** `MyDrive/freefall/grounder_runs_v3/<base-model>/<RUN_TAG>/` (`RUN_TAG` default `native_crop`). Exports `grounder-v3-Q8_0-<winner>.gguf`, `grounder-v3-Q4_K_M-<winner>.gguf`, `mmproj-F16.gguf`, and `eval_metrics.json`; a failed gate prefixes the GGUF names with `REJECTED-`.
 
-- **Notebook:** `colab/freefall_grounder_v2_resume.ipynb`
-- **Colab Direct Link:** https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v2_resume.ipynb
-- **Anti-abort fixes:** `dataloader_num_workers=0` (prevents `/dev/shm` SIGBUS crashes on Colab VMs), `TOTAL_SAMPLES=4800` (~300 SFT steps), Drive checkpoints every `50` SFT steps and every `25` GRPO steps, full automatic resume across SFT -> GRPO -> WiSE-FT -> Dual GGUF (`Q8_0` + portable `Q4_K_M`).
+### What v3 fixes over v2
 
----
+- **Dynamic hybrid LoRA discovery:** `discover_hybrid_lora_targets` walks the real linear modules instead of assuming `q/k/v/o_proj`, covering all **18 linear-attention + 6 full-attention** decoder layers (`in_proj_*`/`out_proj` and MLP) plus the **last 3 vision blocks + merger**; training aborts if any decoder layer would miss an attention or MLP adapter.
+- **Native-resolution crop pairs:** small targets (and a random share of larger ones) get jittered native-resolution 40% crop pairs (minimum 320 px, q88 4:2:0) whose geometry matches runtime `_zoom_crop_box` / `capture.crop` for the Stage-2 Grounder probe.
+- **Small targets and German UI:** 20% synthetic mix for `<= 24 px` hard-twin targets (18-px color swatches, toggles, sliders, toolbar icons with same-family hard neighbors) plus 10% German UI with real umlauts (TrueType font glyph check).
+- **Real annotated boxes only:** `agentnet-clicks` (click +-12 px pseudo-boxes) is removed; point rows and pseudo-boxes are rejected.
+- **Exact KL GRPO:** full-vocabulary token KL against the merged **SFT reference** model (not the gradient-free sampled shortcut used in v2).
+- **WiSE-FT with cache isolation:** alpha sweep `(1.0, 0.7, 0.5)`; merged and eval cache paths include `ADAPTERS_ID` (digests of the SFT and GRPO adapter weights) so a second run in the same runtime cannot reuse stale artifacts.
+- **Independent eval gate:** a 120 positive + 50 negative tune split picks the winner; an untouched **400 positive + 150 verified-absent** gate with Wilson 95% CIs judges base, SFT, and the best GRPO candidate. Gate failures still export (training is expensive) but under the `REJECTED-` prefix.
+- **Crash-proof Drive resume:** `dataloader_num_workers=0`, SFT checkpoints every 50 steps, GRPO every 25 steps, atomic `_COMPLETE.json` markers (partial checkpoint folders are ignored), and skipped finished stages on **Run All**. Change `FREEFALL_RUN_TAG` for a fresh run.
 
-# Freefall Universal Grounder — Colab Training & Deployment
+**Data mix** (`TOTAL_SAMPLES=30000`, `VAL_RATIO=0.12`, `NEGATIVE_RATIO=0.18`):
 
-Universal, app-agnostic, multilingual (`960x600`) GUI grounder pipeline (`LoRA-SFT` -> `GRPO` -> `WiSE-FT` -> `GGUF`).
+- **40%** ScaleCUA desktop (Windows only) + browser rows, only rows with real boxes
+- **30%** harvested UIA traces (`harvested_traces.zip` if present), completed from `ServiceNow/GroundCUA` desktop screenshots with element lists
+- **20%** synthetic small-target scenes, **10%** German UI
+- Holdout dedup uses Screenshot SHA-256/dHash against ScreenSpot-v2 plus an out-of-distribution ScreenSpot-v2 desktop eval
 
-## 1. Harvest Local Traces (Optional, 20% Mix)
+### Feed Real Native-Resolution Windows Traces (`harvest_gui_traces.py`)
 
-Run `scripts/harvest_gui_traces.py` either offline from recorded session directories or live against Freefall Bridge:
+Use `scripts/harvest_gui_traces.py` with `--preserve-native --zip` to save original native-resolution screenshots and pixel boxes (without `--preserve-native` images are normalized to 960x600 and cannot provide native crops):
 
 ```powershell
 # Offline from recorded sessions
 python scripts/harvest_gui_traces.py `
-  --offline-dir C:\path\to\recorded_sessions `
-  --output-dir C:\temp\harvested_traces `
-  --eval-hashes C:\path\to\eval_hashes.json `
+  --offline-dir <recorded-sessions-dir> `
+  --output-dir <harvested-traces-dir> `
+  --eval-hashes <eval-hashes.json> `
+  --preserve-native `
   --zip
 
 # Live via Freefall Bridge
@@ -40,69 +49,49 @@ python scripts/harvest_gui_traces.py `
   --bridge-url http://127.0.0.1:8765 `
   --num-frames 50 `
   --interval 1.0 `
-  --output-dir C:\temp\harvested_traces `
+  --output-dir <harvested-traces-dir> `
+  --preserve-native `
   --zip
 ```
 
-This generates `train.jsonl`, `val.jsonl`, `manifest.json`, `images/`, and `harvested_traces.zip` with:
-- Normalized `0..1000` coordinates at `960x600` preserving all native UI languages
-- 3-stage hard negatives (`50%` Same-App Tab-Swap, `30%` Erased-Box Inpainting, `20%` Modal Occlusion)
-- Secret redaction and SHA-256 / perceptual dHash eval deduplication
+Outputs `train.jsonl`, `val.jsonl`, `manifest.json`, `images/`, and `harvested_traces.zip` (3-stage hard negatives, secret redaction, SHA-256/dHash eval dedup). Upload the zip to `MyDrive/freefall/harvested_traces.zip`. Options include `--val-ratio`, `--neg-ratio`, `--image-format png|jpg`, `--num-frames` (default 10), `--interval` (default 1.0), and `--seed` (default 42).
 
-## 2. Upload to Google Drive
+### Honest Local GGUF Evaluation (`eval_grounder_gguf.py`)
 
-Upload `harvested_traces.zip` to:
-`MyDrive/freefall/harvested_traces.zip`
+`scripts/eval_grounder_gguf.py` evaluates a live llama-server Grounder through the real `freefall.point.grounder.GroundPointer` runtime (HTTP + logprobs + PACE 2-stage zoom cascade), with deterministic manifest dedup (max one sample per screenshot) and at least 400 positives + 150 verified-absent negatives:
 
-*(If omitted, Notebook #1 v2 automatically loads verified 2025/2026 direct-Parquet desktop/browser mixes: `cua-lite/ScaleCUA` (`desktop.grounding.point`, `desktop.grounding.bbox`, `browser.grounding.point`) + `mlfoundations-cua-dev/agentnet-clicks` with exact Holo-3.1/Deixis native prompting, aspect-preserving resize, 15% hard-negative synthesis, `HongxinLi/ScreenSpot_v2` dedup/eval, and multi-alpha WiSE-FT winner selection. Notebook #2 v2 loads 2026 desktop action trajectories from `cua-lite/OpenCUA` and `cua-lite/ScaleCUA` `desktop.use`.)*
-
-## 3. Run in Google Colab (L4 or A100)
-
-1. Open `colab/freefall_grounder_sft_grpo.ipynb` in Google Colab.
-2. Set Runtime -> Change runtime type -> **L4** or **A100** (T4 is explicitly refused because `bf16` is required).
-3. Choose `BASE_MODEL`:
-   - `Hcompany/Holo-3.1-0.8B` (`Q8_0` + `mmproj-F16`, ~1.39 GB VRAM)
-   - `inclusionAI/UI-Venus-1.5-2B` (`Q6_K` + `mmproj-F16`, ~3.00 GB VRAM)
-   - `mPLUG/GUI-Owl-1.5-2B-Instruct` (`Q6_K` + `mmproj-F16`)
-4. Run all cells. The notebook trains LoRA-SFT, runs GRPO abstention-tuning, exports WiSE-FT (`alpha=1.0` and `alpha=0.6`), evaluates on holdout, quantizes to `Q8_0`/`Q6_K`, smoke-tests with `llama-mtmd-cli`, saves artifacts to Google Drive, and calls `runtime.unassign()` automatically.
-
-## 4. Deploy Locally
-
-Download `grounder-Q8_0.gguf` (or `grounder-Q6_K.gguf`) and `mmproj-F16.gguf` from `MyDrive/freefall/grounder_runs/<model>/` into:
-
-```text
-C:\IFI_SourceCode\models\
+```powershell
+python scripts/eval_grounder_gguf.py `
+  --url http://127.0.0.1:8771 `
+  --dataset-dir <eval-cache-dir> `
+  --source auto `
+  --compare-cascade `
+  --out report.json
 ```
+
+`--compare-cascade` runs single-shot and 2-stage cascade on the exact same manifest and reports `single`, `cascade`, and `zoom_delta`. Other useful flags: `--cascade` (default true), `--no-cascade`, `--compare-url` (baseline URL), `--n-positive` (default 400), `--n-negative` (default 150), `--limit`, `--source auto|screenspot|synthetic`, `--seed` (default 42), `--min-confidence`, and `--timeout-s` (default 30).
 
 ---
 
-# Freefall Universal Micro-Planner (Notebook #2)
+## 2. Micro-Planner v5 (Current Recommended Micro-Planner)
 
-Text-only, app-agnostic, multilingual action-batch planner & cloud-escalation router (`Completion-Only LoRA-SFT` -> `Execution-Verified DPO` -> `GGUF` + `GBNF`).
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_microplanner_v5_sft_dpo.ipynb)
 
-## When to Use Notebook #2
+- **Notebook:** `colab/freefall_microplanner_v5_sft_dpo.ipynb`
+- **Colab Direct Link:** https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_microplanner_v5_sft_dpo.ipynb
+- **Runtime:** Colab **L4** or **A100** (`bf16` required; T4 is refused)
+- **Base model:** `LiquidAI/LFM3-1.7B` (portable sub-2B model for CPU, iGPU, and RTX)
+- **Exports:** `microplanner-v5-Q4_K_M.gguf` (~1.0 GB, primary laptop target) and `microplanner-v5-Q6_K.gguf` (~1.4 GB)
+- **Drive output:** `/content/drive/MyDrive/freefall/FreefallModels/microplanner_v5/LFM3-1.7B`
+- **Key v5 upgrades:** high-signal ~14k SFT mix (6,000 real 2026 OpenCUA/ScaleCUA grounded trajectories + 5,000 bilingual DE/EN Windows UIA rows + 30% hard-negative/risky `escalate_cloud` records), realistic Windows 11 Settings / Office ribbon / browser / dialog UIA coverage, 2,400 Contrastive-ID DPO pairs, and a strict 20-case exact-ID + escalation gate through `llama-server` selecting the winner by `0.45 * exact_id_acc + 0.30 * escalate_f1 + 0.15 * validity + 0.10 * (1 - hallucination_rate)`.
 
-Use `colab/freefall_microplanner_sft_dpo.ipynb` when training or updating the local text-only micro-planner that converts `[Compressed A11y Tree + Active Window + ui_epoch + Task Goal]` into either a grounded Freefall DSL batch (`{"action": "batch", "lines": [...], "confidence": ...}`) or a cloud handoff (`{"action": "escalate_cloud", "reason": "..."}`) across **all languages** and **all desktop apps**.
+### Deploy Micro-Planner v5
 
-- **Runtime:** Google Colab **L4** or **A100** (`bf16` required; T4 is refused).
-- **Estimated L4 Credit Cost:** ~5–12 Colab compute units (~30–45 min run, ~$0.50–$1.50; calls `runtime.unassign()` automatically on completion).
-- **Supported `BASE_MODEL` options:**
-  - `LiquidAI/LFM3-1.7B` (recommended for Intel Arc Pro 140T Vulkan1, exports `Q6_K` ~1.67 GB)
-  - `Qwen/Qwen3.5-0.8B` (ultra-compact text-only option, exports `Q8_0` ~1.00 GB)
-
-## Deploy & Launch on Intel Arc Vulkan1 (`llama-server --grammar-file`)
-
-Download `microplanner-Q6_K.gguf` (or `microplanner-Q8_0.gguf`) from `MyDrive/freefall/FreefallModels/microplanner/<model>/` into:
-
-```text
-C:\IFI_SourceCode\models\microplanner\
-```
-
-Launch `llama-server` on Intel Arc Pro 140T (Vulkan1) with strict GBNF grammar enforcement:
+Download `microplanner-v5-Q4_K_M.gguf` (or `Q6_K`) into `models\microplanner\` and launch `llama-server` with GBNF grammar enforcement:
 
 ```powershell
 llama-server.exe `
-  -m C:\IFI_SourceCode\models\microplanner\microplanner-Q6_K.gguf `
+  -m .\models\microplanner\microplanner-v5-Q4_K_M.gguf `
   --grammar-file brain\src\freefall\server\batch_grammar.gbnf `
   --device Vulkan1 `
   -ngl 99 `
@@ -110,3 +99,11 @@ llama-server.exe `
   --host 127.0.0.1 `
   --port 8082
 ```
+
+Set `FREEFALL_MICROPLANNER_URL=http://127.0.0.1:8082` (or pass `--microplanner-url` to `freefall install-mcp`). The earlier v4 notebook (`colab/freefall_microplanner_sft_dpo.ipynb`) remains available for the ultra-compact `Qwen/Qwen3.5-0.8B` option.
+
+### Earlier Notebooks (Legacy)
+
+- `colab/freefall_all_in_one_v5_and_grounder.ipynb` - [Open in Colab](https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_all_in_one_v5_and_grounder.ipynb): chained Micro-Planner v5 + Grounder v2 in one session (use the standalone Grounder v3 notebook above for the current Grounder).
+- `colab/freefall_grounder_v2_resume.ipynb` - [Open in Colab](https://colab.research.google.com/github/BenjaminHornung/freefall-windows/blob/main/colab/freefall_grounder_v2_resume.ipynb): standalone crash-proof resume for Grounder v2.
+- `colab/freefall_grounder_sft_grpo.ipynb`: earlier universal Grounder v1/v2 notebook.
