@@ -55,6 +55,14 @@ FAILURE_SNAPSHOT_ELEMENTS = 25
 ACT_FAILURE_SNAPSHOT_ELEMENTS = 20
 
 INTERRUPTED_ERROR = "interrupted: the user stopped the session or voice took over"
+# `stopped_reason` of a program that ended early for a live user correction.
+USER_STEER_REASON = "user_steer"
+# Lanes that can take queued corrections and return them as `steering`. Others, such as
+# `browser`, may return page content, which must never pass for the user's own words.
+STEERING_LANES: frozenset[str] = frozenset({"act", "point", "observe", "ui"})
+# Parts of their results that are results of their own: the `act` of a plan, the replay
+# of a macro and the frame of an `act`.
+NESTED_RESULT_KEYS: tuple[str, ...] = ("act", "result", "frame")
 
 _TIMEOUT_RE = re.compile(r"time(?:d)?[_ ]?out", re.IGNORECASE)
 # The brain appends "[strategy=..., attempts=..., readback=...]" after the status.
@@ -502,13 +510,38 @@ async def _wait_post_mutation_frame(
     await session.ring.wait_for(lambda frame: frame.seq > seq_after, timeout_s)
 
 
-def _step_summary(index: int, step: dict) -> dict:
-    return {
-        "index": index,
-        "op": step["op"],
-        "label": step["label"],
-        "args": dict(step["args"]),
-    }
+def _remaining_steps(steps: list[dict], start: int) -> list[dict]:
+    """Summarize the steps from `start` on, which the program did not run."""
+    return [
+        {
+            "index": index,
+            "op": step["op"],
+            "label": step["label"],
+            "args": dict(step["args"]),
+        }
+        for index, step in enumerate(steps[start:], start=start)
+    ]
+
+
+def _delivered_steering(lane: str, result: Any) -> list[str]:
+    """Return the user corrections a step already took from the queue into its result."""
+    if lane not in STEERING_LANES or not isinstance(result, dict):
+        return []
+    found = result.get("steering")
+    steering = list(found) if isinstance(found, list) else []
+    for key in NESTED_RESULT_KEYS:
+        steering.extend(_delivered_steering(lane, result.get(key)))
+    return steering
+
+
+def _attach_steering(out: dict, session: "Session", delivered: list[str]) -> dict:
+    """Add every correction the user gave during the program as `steering`."""
+    steering = list(delivered)
+    if getattr(session, "_pending_steer", None):
+        steering.extend(session.consume_steering())
+    if steering:
+        out["steering"] = steering
+    return out
 
 
 def _step_record(
@@ -548,6 +581,7 @@ async def run_program(
     *,
     return_final: str = "text",
     max_steps: int = DEFAULT_MAX_STEPS,
+    yield_on_steer: bool = False,
 ) -> dict:
     """Run allowlisted cross-lane steps sequentially in one cloud round-trip.
 
@@ -557,6 +591,11 @@ async def run_program(
 
     A user stop or a voice preemption always ends the program, whatever `on_fail`
     says: no further step or retry may send input after it.
+
+    Live corrections the user gave during the program are returned as `steering`.
+    With `yield_on_steer` such a correction also ends the program before its next
+    step, with `stopped_reason="user_steer"` and the `remaining_steps`, so the
+    caller can replan them. Nothing failed then, so `ok` stays True.
     """
     started = time.perf_counter()
     final_mode = _normalize_return_final(return_final)
@@ -571,8 +610,32 @@ async def run_program(
     # waits for a newer one. Only an `act` with `return_frame` clears it, because that
     # step already returned a frame from after its last command.
     stale_frame_seq: int | None = None
+    # Corrections that finished steps already took from the session's queue.
+    delivered: list[str] = []
 
     for index, step in enumerate(normalized):
+        # A user stop is no correction: the interrupted step below reports it.
+        if (
+            yield_on_steer
+            and (delivered or getattr(session, "_pending_steer", None))
+            and session._stop_generation == stop_generation
+        ):
+            yielded = {
+                "ok": True,
+                "stopped_reason": USER_STEER_REASON,
+                "completed_steps": completed,
+                "total_steps": len(normalized),
+                "remaining_steps": _remaining_steps(normalized, index),
+                "results": results,
+                "state": await collect_state_snapshot(
+                    session, max_elements=FAILURE_SNAPSHOT_ELEMENTS
+                ),
+                "timings": {
+                    "total_ms": _elapsed_ms(started),
+                    "steps_ms": steps_ms,
+                },
+            }
+            return _attach_steering(yielded, session, delivered)
         op = step["op"]
         lane, call_args = calls[index]
         label = step["label"]
@@ -593,6 +656,7 @@ async def run_program(
                 except Exception as exc:
                     error = _exception_message(exc)
                     halted = _is_user_halt(exc)
+                delivered.extend(_delivered_steering(lane, raw_result))
                 # A failed step counts too: it may have changed the screen halfway.
                 if _repaints_after_reply(lane, call_args):
                     stale_frame_seq = _newest_frame_seq(session)
@@ -652,19 +716,13 @@ async def run_program(
                     retried_lines=retried_lines,
                 )
             )
-            remaining_steps = [
-                _step_summary(remaining_index, remaining_step)
-                for remaining_index, remaining_step in enumerate(
-                    normalized[index + 1 :], start=index + 1
-                )
-            ]
             try:
                 state = await collect_state_snapshot(
                     session, max_elements=FAILURE_SNAPSHOT_ELEMENTS
                 )
             except Exception:
                 state = {"active_window": "", "elements": []}
-            return {
+            failure = {
                 "ok": False,
                 "completed_steps": completed,
                 "failed_step_index": index,
@@ -674,7 +732,7 @@ async def run_program(
                     "label": label,
                     "error": error,
                 },
-                "remaining_steps": remaining_steps,
+                "remaining_steps": _remaining_steps(normalized, index + 1),
                 "results": results,
                 "state": state,
                 "timings": {
@@ -682,6 +740,7 @@ async def run_program(
                     "steps_ms": steps_ms,
                 },
             }
+            return _attach_steering(failure, session, delivered)
 
     final_state = None
     if final_mode == "text":
@@ -693,6 +752,7 @@ async def run_program(
             if stale_frame_seq is not None:
                 await _wait_post_mutation_frame(session, stale_frame_seq)
             final_state = await session.call("observe", mode="image", detail="normal")
+            delivered.extend(_delivered_steering("observe", final_state))
         except Exception as exc:
             final_state = {"error": _exception_message(exc)}
 
@@ -708,4 +768,4 @@ async def run_program(
     }
     if final_state is not None:
         out["final_state"] = final_state
-    return out
+    return _attach_steering(out, session, delivered)

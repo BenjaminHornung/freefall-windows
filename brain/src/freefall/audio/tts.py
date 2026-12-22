@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import array
 import io
+import math
+import operator
 import struct
 import sys
 import wave
@@ -37,6 +39,10 @@ from ..config import split_spec
 
 TTS_SAMPLE_RATE_HZ = 24_000
 _SAMPLE_WIDTH_BYTES = 2
+# More zero crossings filter more sharply but cost time per output sample; the
+# rolloff leaves the filter room to fade out below the Nyquist frequency.
+_RESAMPLE_ZERO_CROSSINGS = 8
+_RESAMPLE_ROLLOFF = 0.9
 _DISABLED_SPECS = frozenset({"off", "none", "disabled"})
 
 
@@ -69,8 +75,34 @@ class TTSUnavailable(RuntimeError):
     """The optional local TTS runtime, model, or HTTP server is unavailable."""
 
 
+def _windowed_sinc_weights(fraction: float, cutoff: float, half_width: float) -> list[float]:
+    """Return low-pass weights for an output sample `fraction` past an input sample.
+
+    `cutoff` is relative to the input's Nyquist frequency. The weights sum to 1,
+    so the filter keeps the signal level exactly.
+    """
+    reach = math.ceil(half_width)
+    weights: list[float] = []
+    for offset in range(1 - reach, reach + 1):
+        distance = offset - fraction
+        if abs(distance) >= half_width:
+            weights.append(0.0)
+            continue
+        angle = math.pi * cutoff * distance
+        sinc = math.sin(angle) / angle if angle else 1.0
+        hann = 0.5 + 0.5 * math.cos(math.pi * distance / half_width)
+        weights.append(sinc * hann)
+    total = math.fsum(weights)
+    return [weight / total for weight in weights]
+
+
 def _resample_pcm16_mono(samples: Sequence[int], src_rate: int) -> list[int]:
-    """Linearly resample mono PCM16 samples to `TTS_SAMPLE_RATE_HZ`."""
+    """Resample mono PCM16 samples to `TTS_SAMPLE_RATE_HZ` with a low-pass filter.
+
+    A Hann-windowed sinc interpolates between input samples and removes what
+    24 kHz audio cannot carry, so 44.1/48 kHz voices do not alias and 22.05 kHz
+    voices keep their treble.
+    """
     if src_rate <= 0:
         raise ValueError("sample rate must be positive")
     if not samples:
@@ -78,26 +110,33 @@ def _resample_pcm16_mono(samples: Sequence[int], src_rate: int) -> list[int]:
     if src_rate == TTS_SAMPLE_RATE_HZ:
         return [int(sample) for sample in samples]
 
-    count = len(samples)
-    out_count = int(count * TTS_SAMPLE_RATE_HZ / src_rate)
-    out = [0] * out_count
-    step = src_rate / TTS_SAMPLE_RATE_HZ
-    last = count - 1
+    out_count = len(samples) * TTS_SAMPLE_RATE_HZ // src_rate
+    if out_count == 0:
+        return []
+    cutoff = _RESAMPLE_ROLLOFF * min(1.0, TTS_SAMPLE_RATE_HZ / src_rate)
+    half_width = _RESAMPLE_ZERO_CROSSINGS / cutoff
+    reach = math.ceil(half_width)
+    # Repeating the edge samples keeps the first and last output at full level.
+    padded = [float(samples[0])] * reach
+    padded.extend(map(float, samples))
+    padded.extend([float(samples[-1])] * reach)
+
+    # Output i lies at input position i * src_rate / 24000. Reduced to
+    # i * input_step / phases, only `phases` different fractions ever occur.
+    divisor = math.gcd(src_rate, TTS_SAMPLE_RATE_HZ)
+    phases = TTS_SAMPLE_RATE_HZ // divisor
+    input_step = src_rate // divisor
+    weights_by_phase: dict[int, list[float]] = {}
+    out: list[int] = []
     for i in range(out_count):
-        pos = i * step
-        j = int(pos)
-        if j >= last:
-            out[i] = int(samples[last])
-            continue
-        frac = pos - j
-        a = int(samples[j])
-        b = int(samples[j + 1])
-        value = int(round(a + (b - a) * frac))
-        if value > 32767:
-            value = 32767
-        elif value < -32768:
-            value = -32768
-        out[i] = value
+        position, phase = divmod(i * input_step, phases)
+        weights = weights_by_phase.get(phase)
+        if weights is None:
+            weights = _windowed_sinc_weights(phase / phases, cutoff, half_width)
+            weights_by_phase[phase] = weights
+        window = padded[position + 1 : position + 1 + 2 * reach]
+        value = round(sum(map(operator.mul, weights, window)))
+        out.append(max(-32768, min(32767, value)))
     return out
 
 
@@ -136,8 +175,8 @@ def _decode_pcm16_mono(raw: bytes, channels: int) -> list[int]:
 def wav_bytes_to_pcm24k(wav_data: bytes) -> bytes:
     """Decode a 16-bit PCM WAV (mono/stereo, any rate) to 24 kHz mono PCM16LE.
 
-    Stereo/multichannel audio is averaged to mono, then linearly resampled to
-    24,000 Hz with only Python's standard library.
+    Stereo/multichannel audio is averaged to mono, then low-pass filtered and
+    resampled to 24,000 Hz with only Python's standard library.
     """
     if not wav_data:
         raise ValueError("empty WAV audio")
@@ -184,7 +223,7 @@ def float32_to_pcm24k(samples: Sequence[float], src_rate: int) -> bytes:
 
     Accepts Python sequences, `array('f')`, and array-like objects such as
     numpy arrays or torch tensors (via `tolist()`). Samples are clamped and
-    linearly resampled to 24 kHz.
+    resampled to 24 kHz.
     """
     if src_rate <= 0:
         raise ValueError("sample rate must be positive")

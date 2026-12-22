@@ -7,6 +7,9 @@ import json
 import struct
 from types import SimpleNamespace
 
+import pytest
+
+from freefall.audio.tts_local import SupertonicTTS
 from freefall.config import Config
 from freefall.mcp import build
 from freefall.server.session import (
@@ -45,6 +48,57 @@ class FakeTTS:
         if self.gate is not None:
             await self.gate.wait()
         return SimpleNamespace(pcm24k=self.pcm)
+
+
+class WireWS(FakeWS):
+    """Record events and voice frames in wire order; `gate` holds back the first frame."""
+
+    def __init__(self, *, gate: asyncio.Event | None = None) -> None:
+        super().__init__()
+        self.gate = gate
+        self.wire: list[str] = []
+
+    async def send(self, data) -> None:
+        await super().send(data)
+        self.wire.append(self.events[-1]["type"])
+
+    async def send_bytes(self, data: bytes) -> None:
+        self.wire.append(chr(data[13]))
+        if self.gate is not None:
+            await self.gate.wait()
+
+    def voice(self) -> list[str]:
+        """Voice frames, named by the first letter of their phrase, and flushes."""
+        return [item for item in self.wire if len(item) == 1 or item == "voice.flush"]
+
+    async def wait_for_voice(self, count: int) -> None:
+        async with asyncio.timeout(1.0):
+            while len(self.voice()) < count:
+                await asyncio.sleep(0)
+
+
+class PhraseTTS:
+    """Speak each phrase as two frames of its first letter; `stuck` never finishes."""
+
+    def __init__(self, *, stuck: str = "") -> None:
+        self.stuck = stuck
+        self.started: list[str] = []
+
+    async def synthesize(self, text: str, *, language=None, voice=None):
+        self.started.append(text)
+        if text == self.stuck:
+            await asyncio.Event().wait()
+        return SimpleNamespace(pcm24k=text[0].encode() * (2 * CHUNK_BYTES))
+
+
+ALPHA, BRAVO, CHARLIE = "Alpha ist jetzt fertig.", "Bravo kommt gleich dran.", "Charlie folgt danach."
+SPEECH = f"{ALPHA} {BRAVO} {CHARLIE}"
+
+
+def _speaking_session(ws: FakeWS, adapter, **kwargs) -> Session:
+    session = Session(Config(provider="fake", decider="fake"), ws, **kwargs)
+    session._tts_override = adapter
+    return session
 
 
 def _say_texts(ws: FakeWS) -> list[str]:
@@ -306,6 +360,127 @@ def test_voice_ptt_forwards_language_and_emits_du_echo_without_tts():
         assert adapter.calls == []
         assert session._tts_task is None
         assert ws.binary == []
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_next_phrase_is_synthesized_while_the_current_one_streams():
+    async def run():
+        ws = WireWS(gate=asyncio.Event())
+        adapter = PhraseTTS()
+        session = _speaking_session(ws, adapter)
+        await session.say_and_speak(SPEECH)
+        await ws.wait_for_voice(1)
+        await asyncio.sleep(0)
+        assert adapter.started == [ALPHA, BRAVO]
+
+        ws.gate.set()
+        await asyncio.wait_for(session._tts_task, timeout=1.0)
+        assert ws.voice() == ["A", "A", "B", "B", "C", "C"]
+        await session.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("moment", ["streaming", "synthesizing"])
+def test_new_say_cuts_off_the_old_voice_and_is_spoken(moment):
+    async def run():
+        gate = asyncio.Event()
+        if moment == "synthesizing":
+            gate.set()
+        ws = WireWS(gate=gate)
+        adapter = PhraseTTS(stuck=BRAVO)
+        session = _speaking_session(ws, adapter)
+        await session.say_and_speak(SPEECH)
+        spoken = ["A"] if moment == "streaming" else ["A", "A"]
+        await ws.wait_for_voice(len(spoken))
+
+        await session.say_and_speak("Neuer Stand.")
+        gate.set()
+        await asyncio.wait_for(session._tts_task, timeout=1.0)
+        assert ws.voice() == [*spoken, "voice.flush", "N", "N"]
+        assert CHARLIE not in adapter.started
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_connect_loads_the_tts_engine_without_a_dummy_synthesis():
+    async def run():
+        loads: list[str] = []
+        adapter = SupertonicTTS(loader=lambda: loads.append("engine"))
+        session = _speaking_session(FakeWS(), adapter)
+        await session._warm_tts_background()
+        assert loads == ["engine"]
+        assert adapter.last_text == ""
+        await session.close()
+
+    asyncio.run(run())
+
+
+class FixedSTT:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        return self.text
+
+
+def _record_starts(session: Session) -> list[str]:
+    started: list[str] = []
+
+    async def start(text, **_kwargs):
+        started.append(text)
+
+    session.start = start
+    return started
+
+
+@pytest.mark.parametrize(
+    ("utterance", "silences"), [("Nimm lieber Spalte B", False), ("Stopp, falsch", True)]
+)
+def test_speech_steers_an_mcp_run_instead_of_starting_a_task(utterance, silences):
+    async def run():
+        ws = WireWS()
+        session = _speaking_session(
+            ws, PhraseTTS(stuck=BRAVO), stt_factory=lambda *_: FixedSTT(utterance)
+        )
+        started = _record_starts(session)
+        await session.call("say", text=SPEECH)
+        speech = session._tts_task
+        await ws.wait_for_voice(2)
+
+        await session.listen(b"\x00\x01" * 4800)
+        assert started == []
+        assert session.consume_steering() == [utterance]
+        assert _say_texts(ws)[-1] == f"Du: {utterance}"
+        spoken = session.ledger.read_since(0, sources={"voice"})[0]
+        assert [entry["summary"] for entry in spoken] == [utterance]
+        assert ws.voice() == (["A", "A", "voice.flush"] if silences else ["A", "A"])
+        assert speech.done() is silences
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_standalone_speech_starts_a_task_until_one_runs():
+    async def run():
+        cfg = Config(provider="fake", decider="fake", voice_stt="local:fake:unbenutzt")
+        session = Session(cfg, FakeWS(), stt_factory=lambda *_: FixedSTT("Oeffne Excel"))
+        started = _record_starts(session)
+        # Neither `freefall ledger` in a terminal nor a voice command is an MCP host.
+        await session.call("ledger", since=0)
+        router = await session._get_voice_router()
+        await router.executor.window("set_target", target="Excel")
+        await session.listen(b"\x00\x01" * 4800)
+        assert started == ["Oeffne Excel"]
+        assert session.consume_steering() == []
+
+        session.job = asyncio.create_task(asyncio.sleep(30))
+        await session.listen(b"\x00\x01" * 4800)
+        assert started == ["Oeffne Excel"]
+        assert session.consume_steering() == ["Oeffne Excel"]
         await session.close()
 
     asyncio.run(run())

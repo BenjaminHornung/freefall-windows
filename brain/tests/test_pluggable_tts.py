@@ -6,8 +6,10 @@ import asyncio
 import io
 import json
 import logging
+import math
 import subprocess
 import sys
+import threading
 import wave
 from pathlib import Path
 
@@ -146,6 +148,58 @@ def test_wav_bytes_to_pcm24k_downmixes_stereo_48k_to_mono_24k():
         wav_bytes_to_pcm24k(b"not a wav")
 
 
+@pytest.mark.parametrize(
+    ("rate", "frequency", "audible"),
+    [
+        (48_000, 15_000, False),  # Above 12 kHz: must not fold back to an audible 9 kHz.
+        (22_050, 4_000, True),  # Piper's rate: speech treble must stay undistorted.
+    ],
+)
+def test_resampling_keeps_speech_and_removes_what_24k_cannot_carry(rate, frequency, audible):
+    amplitude = 10_000
+
+    def tone(sample_rate: int, count: int) -> list[float]:
+        step = 2 * math.pi * frequency / sample_rate
+        return [amplitude * math.sin(step * i) for i in range(count)]
+
+    wav = _make_wav([round(value) for value in tone(rate, rate // 10)], channels=1, rate=rate)
+    heard = _decode_pcm16(wav_bytes_to_pcm24k(wav))
+    expected = tone(TTS_SAMPLE_RATE_HZ, len(heard)) if audible else [0.0] * len(heard)
+    # The tone starts and ends abruptly, so the first and last samples are not a pure tone.
+    errors = [abs(a - b) for a, b in zip(heard, expected)][100:-100]
+    assert max(errors) < 0.02 * amplitude
+
+
+def test_cancelled_phrase_never_shares_the_engine_with_the_next_one():
+    first_running = threading.Event()
+    release_first = threading.Event()
+    log: list[str] = []
+
+    def synth(text, _language, _voice):
+        log.append(f"{text} begins")
+        if text == "eins":
+            first_running.set()
+            release_first.wait(5)
+        log.append(f"{text} ends")
+        return b"\x00\x01" * 10
+
+    async def run():
+        adapter = tts_local.SupertonicTTS(synth=synth)
+        first = asyncio.create_task(adapter.synthesize("eins"))
+        await asyncio.to_thread(first_running.wait, 5)
+        second = asyncio.create_task(adapter.synthesize("zwei"))
+        await asyncio.sleep(0.05)
+        first.cancel()
+        second.cancel()
+        third = asyncio.create_task(adapter.synthesize("drei"))
+        await asyncio.sleep(0.05)
+        release_first.set()
+        assert (await asyncio.wait_for(third, 5)).pcm24k
+
+    asyncio.run(run())
+    assert log == ["eins begins", "eins ends", "drei begins", "drei ends"]
+
+
 def test_local_cmd_runs_without_shell_and_keeps_text_in_single_argv(
     tmp_path, monkeypatch
 ):
@@ -267,6 +321,10 @@ def test_local_http_rejects_unsafe_urls_and_parses_speech_wav(monkeypatch):
     assert payload["response_format"] == "wav"
     assert payload["model"] == "tts-1"
     assert payload["voice"] == "alloy"
+
+    # The model lives in the server, so only a request can warm it.
+    asyncio.run(adapter.warm())
+    assert len(seen) == 2
 
 
 def test_untrusted_cwd_config_ignores_tts_command_and_voice_keys(
