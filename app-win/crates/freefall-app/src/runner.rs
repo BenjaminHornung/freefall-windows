@@ -36,7 +36,8 @@ use freefall_win_sys::capture::capture_gdi_region_raw;
 use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
 use freefall_win_sys::hooks::start_interrupt_hooks_with_activity;
 use freefall_win_sys::input_bg::{
-    find_element_fuzzy, WinBackgroundActuator, WindowEventWatcher, FUZZY_THRESHOLD_DEFAULT,
+    find_element_fuzzy, WinBackgroundActuator, WindowEventWatcher, AX_QUERY_MAX_AGE_MS,
+    FUZZY_THRESHOLD_DEFAULT,
 };
 use freefall_win_sys::input_drive::{
     read_clipboard_text, write_clipboard_text, SessionHeldInputGuard, WinDriveActuator,
@@ -480,6 +481,8 @@ pub enum UiBridgeEvent {
         detail: String,
     },
     VoiceAudioPcm24k(Vec<u8>),
+    /// Stop agent speech now and drop all speech audio received so far.
+    VoiceFlush,
 }
 
 #[derive(Debug, Clone)]
@@ -1935,7 +1938,14 @@ async fn respond_ax_query(
     handle: SessionHandle,
 ) -> Result<()> {
     let (snap, age_ms, seq, query_error) =
-        match query_ax_cached_async(&bg_act, target_app, max_age_ms.unwrap_or(500), fresh).await {
+        match query_ax_cached_async(
+            &bg_act,
+            target_app,
+            max_age_ms.unwrap_or(AX_QUERY_MAX_AGE_MS),
+            fresh,
+        )
+        .await
+        {
             Ok((snap, age_ms, seq)) => (snap, age_ms, seq, None),
             Err(err) => (
                 AxSnapshot {
@@ -4544,6 +4554,9 @@ pub async fn run_client_session_with_drive_options(
                         }
                         BrainEvent::VoiceState { state, mode, detail } => {
                             let _ = ui_tx.send(UiBridgeEvent::VoiceState { state, mode, detail });
+                        }
+                        BrainEvent::VoiceFlush => {
+                            let _ = ui_tx.send(UiBridgeEvent::VoiceFlush);
                         }
                         _ => {}
                     }

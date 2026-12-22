@@ -32,7 +32,38 @@ pub struct CachedUiaSnapshot {
     pub root_hwnd: Option<u64>,
 }
 
+impl CachedUiaSnapshot {
+    fn from_walk(snapshot: AxSnapshot, seq: u64) -> Self {
+        Self {
+            seq,
+            age_ms: 0,
+            target_rect: snapshot.windows.first().copied(),
+            elements: snapshot.elements,
+            from_cache: false,
+            state_id: snapshot.state_id,
+            root_hwnd: snapshot.root_hwnd,
+        }
+    }
+}
+
+impl From<CachedUiaSnapshot> for AxSnapshot {
+    fn from(cached: CachedUiaSnapshot) -> Self {
+        Self {
+            windows: cached.target_rect.into_iter().collect(),
+            frame: cached
+                .target_rect
+                .map(|rect| [rect[2].max(1), rect[3].max(1)]),
+            elements: cached.elements,
+            state_id: cached.state_id,
+            root_hwnd: cached.root_hwnd,
+        }
+    }
+}
+
 const BACKGROUND_REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Age up to which an `ax.query` that does not ask for fresh data is answered
+/// from the cache instead of an 80-180 ms COM tree walk.
+pub const AX_QUERY_MAX_AGE_MS: u64 = 300;
 const FIND_CACHE_MAX_AGE_MS: u64 = 2_000;
 const FOREGROUND_TARGET_KEY: &str = "__foreground__";
 pub const MAX_RETAINED_LOOKS: usize = 8;
@@ -343,11 +374,6 @@ fn normalize_target_app(target_app: Option<&str>) -> Option<String> {
 
 fn lock_cache(cache: &Mutex<UiaCacheState>) -> MutexGuard<'_, UiaCacheState> {
     cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-struct FreshQueryReply {
-    snapshot: AxSnapshot,
-    seq: u64,
 }
 
 #[cfg(any(not(windows), test))]
@@ -944,7 +970,10 @@ enum ComJob {
     Warm,
     Query {
         target_app: Option<String>,
-        reply: SyncSender<Result<FreshQueryReply>>,
+        /// Oldest cached snapshot that may answer the query instead of a walk;
+        /// `None` always walks the tree.
+        reuse_max_age_ms: Option<u64>,
+        reply: SyncSender<Result<CachedUiaSnapshot>>,
     },
     RefreshCache {
         target_app: Option<String>,
@@ -1048,22 +1077,11 @@ impl WinBackgroundActuator {
             return Err(anyhow!("UIA paused while no active unlocked session"));
         }
         if !fresh {
-            if let Some(snapshot) = self.try_warm_cache(target_app, max_age_ms) {
+            if let Some(snapshot) = warm_snapshot(&self.cache, target_app, max_age_ms) {
                 return Ok(snapshot);
             }
         }
-        let (snapshot, seq) = self.query_fresh_snapshot(target_app)?;
-        let state_id = snapshot.state_id.clone();
-        let root_hwnd = snapshot.root_hwnd;
-        Ok(CachedUiaSnapshot {
-            seq,
-            age_ms: 0,
-            target_rect: snapshot.windows.first().copied(),
-            elements: snapshot.elements,
-            from_cache: false,
-            state_id,
-            root_hwnd,
-        })
+        self.query_worker(target_app, (!fresh).then_some(max_age_ms))
     }
 
     pub fn invalidate_cache(&self) {
@@ -1186,15 +1204,11 @@ impl WinBackgroundActuator {
         Ok(None)
     }
 
-    fn try_warm_cache(&self, target_app: Option<&str>, max_age_ms: u64) -> Option<CachedUiaSnapshot> {
-        let normalized = normalize_target_app(target_app);
-        let now = Instant::now();
-        let cache = lock_cache(&self.cache);
-        let hwnd = current_hwnd_for_cache(&cache, &normalized)?;
-        lookup_cached_snapshot(&cache, normalized, hwnd, now, max_age_ms)
-    }
-
-    fn query_fresh_snapshot(&self, target_app: Option<&str>) -> Result<(AxSnapshot, u64)> {
+    fn query_worker(
+        &self,
+        target_app: Option<&str>,
+        reuse_max_age_ms: Option<u64>,
+    ) -> Result<CachedUiaSnapshot> {
         if !self.active() {
             return Err(anyhow!("UIA paused while no active unlocked session"));
         }
@@ -1203,18 +1217,36 @@ impl WinBackgroundActuator {
         self.sender()?
             .send(ComJob::Query {
                 target_app: normalized,
+                reuse_max_age_ms,
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("UIA COM worker stopped"))?;
-        let reply = reply_rx
+        reply_rx
             .recv()
-            .map_err(|_| anyhow!("UIA COM worker dropped reply"))??;
-        Ok((reply.snapshot, reply.seq))
+            .map_err(|_| anyhow!("UIA COM worker dropped reply"))?
     }
 
     fn last_query_target(&self) -> Option<Option<String>> {
         lock_cache(&self.cache).last_query_target.clone()
     }
+}
+
+/// Cached snapshot of the window that `target_app` resolves to right now, unless
+/// it was invalidated or is older than `max_age_ms`.
+///
+/// Every entry holds a complete walk of up to `MAX_AX_ELEMENTS` elements. Name
+/// filters and smaller limits are applied by the caller, so a hit never hides
+/// elements that a new walk would return.
+fn warm_snapshot(
+    cache: &Mutex<UiaCacheState>,
+    target_app: Option<&str>,
+    max_age_ms: u64,
+) -> Option<CachedUiaSnapshot> {
+    let normalized = normalize_target_app(target_app);
+    let now = Instant::now();
+    let cache = lock_cache(cache);
+    let hwnd = current_hwnd_for_cache(&cache, &normalized)?;
+    lookup_cached_snapshot(&cache, normalized, hwnd, now, max_age_ms)
 }
 
 fn lookup_cached_snapshot(
@@ -1248,8 +1280,7 @@ fn lookup_cached_snapshot(
 
 impl AxProvider for WinBackgroundActuator {
     fn query(&self, target_app: Option<&str>) -> Result<AxSnapshot> {
-        self.query_fresh_snapshot(target_app)
-            .map(|(snapshot, _)| snapshot)
+        self.query_worker(target_app, None).map(AxSnapshot::from)
     }
 
     fn act_element(&self, id: &str, action: &str, value: Option<&str>) -> Result<()> {
@@ -2089,7 +2120,10 @@ mod win_uia {
 
     struct UiaQueryResult {
         snapshot: AxSnapshot,
-        hwnd: isize,
+        /// Window the target resolved to. It keys the cache, because that is
+        /// what the next lookup resolves; the walked `root_hwnd` differs when
+        /// an empty popup fell back to its owner window.
+        requested_hwnd: isize,
         seq: u64,
     }
 
@@ -2712,6 +2746,7 @@ mod win_uia {
     unsafe fn finish_uia_query(
         state: &mut WorkerState,
         cache: &Mutex<UiaCacheState>,
+        requested_hwnd: isize,
         hwnd: isize,
         mut snapshot: AxSnapshot,
     ) -> UiaQueryResult {
@@ -2730,7 +2765,7 @@ mod win_uia {
         });
         UiaQueryResult {
             snapshot,
-            hwnd,
+            requested_hwnd,
             seq,
         }
     }
@@ -2754,8 +2789,9 @@ mod win_uia {
                 state_id: None,
                 root_hwnd: None,
             };
-            return Ok(finish_uia_query(state, cache, 0, empty));
+            return Ok(finish_uia_query(state, cache, 0, 0, empty));
         };
+        let requested_hwnd = hwnd.0 as isize;
         let mut budget = super::UiaWalkBudget::starting_at(Instant::now());
         wake_accessibility(state, hwnd);
 
@@ -2966,7 +3002,13 @@ mod win_uia {
             state_id: None,
             root_hwnd: None,
         };
-        Ok(finish_uia_query(state, cache, hwnd.0 as isize, snapshot))
+        Ok(finish_uia_query(
+            state,
+            cache,
+            requested_hwnd,
+            hwnd.0 as isize,
+            snapshot,
+        ))
     }
 
     unsafe fn run_act_element(
@@ -3393,7 +3435,20 @@ mod win_uia {
             let state_mut = state.as_mut().expect("state initialized");
             match job {
                 ComJob::Warm => {}
-                ComJob::Query { target_app, reply } => {
+                ComJob::Query {
+                    target_app,
+                    reuse_max_age_ms,
+                    reply,
+                } => {
+                    // A background refresh that ran while this query waited in
+                    // the job queue may have walked the same window already.
+                    let reusable = reuse_max_age_ms.and_then(|max_age_ms| {
+                        warm_snapshot(cache.as_ref(), target_app.as_deref(), max_age_ms)
+                    });
+                    if let Some(snapshot) = reusable {
+                        let _ = reply.send(Ok(snapshot));
+                        continue;
+                    }
                     let expected_generation = lock_cache(cache.as_ref()).invalidation_generation;
                     let preferred = preferred_hwnd.load(Ordering::Acquire);
                     let res = match uia_ref {
@@ -3408,15 +3463,12 @@ mod win_uia {
                             store_fresh_snapshot_with_seq(
                                 cache.as_ref(),
                                 target_app.as_deref(),
-                                result.hwnd,
+                                result.requested_hwnd,
                                 result.seq,
                                 &result.snapshot,
                                 expected_generation,
                             );
-                            FreshQueryReply {
-                                snapshot: result.snapshot,
-                                seq: result.seq,
-                            }
+                            CachedUiaSnapshot::from_walk(result.snapshot, result.seq)
                         }),
                         Err(e) => Err(anyhow!("CUIAutomation unavailable: {e}")),
                     };
@@ -3449,7 +3501,7 @@ mod win_uia {
                             store_fresh_snapshot_with_seq(
                                 cache.as_ref(),
                                 target_app.as_deref(),
-                                result.hwnd,
+                                result.requested_hwnd,
                                 result.seq,
                                 &result.snapshot,
                                 expected_generation,
@@ -3524,7 +3576,18 @@ fn com_worker_loop(
         while let Ok(job) = rx.recv() {
             match job {
                 ComJob::Warm => {}
-                ComJob::Query { target_app, reply } => {
+                ComJob::Query {
+                    target_app,
+                    reuse_max_age_ms,
+                    reply,
+                } => {
+                    let reusable = reuse_max_age_ms.and_then(|max_age_ms| {
+                        warm_snapshot(cache.as_ref(), target_app.as_deref(), max_age_ms)
+                    });
+                    if let Some(snapshot) = reusable {
+                        let _ = reply.send(Ok(snapshot));
+                        continue;
+                    }
                     let snapshot = AxSnapshot {
                         windows: Vec::new(),
                         frame: None,
@@ -3538,7 +3601,7 @@ fn com_worker_loop(
                         0,
                         &snapshot,
                     );
-                    let _ = reply.send(Ok(FreshQueryReply { snapshot, seq }));
+                    let _ = reply.send(Ok(CachedUiaSnapshot::from_walk(snapshot, seq)));
                 }
                 ComJob::RefreshCache { target_app } => {
                     if activity.as_ref().is_some_and(|gate| !gate.is_active()) {
@@ -3687,6 +3750,68 @@ mod tests {
             .expect("post-invalidation query");
         assert!(!after_invalidate.from_cache);
         assert!(after_invalidate.elements.iter().all(|e| e.title != "Stale"));
+    }
+
+    #[test]
+    fn ax_query_cache_serves_recent_snapshots_and_expires_older_ones() {
+        let target = Some("ax-query-age");
+        let actuator = WinBackgroundActuator::new();
+        seed_warm_cache(
+            &actuator,
+            target,
+            vec![sample_element("e1", "Button", "Save")],
+        );
+        let hwnd = current_test_hwnd();
+        let cache = lock_cache(&actuator.cache);
+        let captured_at = cache
+            .entries
+            .values()
+            .next()
+            .expect("seeded entry")
+            .captured_at;
+        let is_served_after = |age_ms: u64| {
+            lookup_cached_snapshot(
+                &cache,
+                normalize_target_app(target),
+                hwnd,
+                captured_at + Duration::from_millis(age_ms),
+                AX_QUERY_MAX_AGE_MS,
+            )
+            .is_some()
+        };
+
+        assert!(is_served_after(0));
+        assert!(is_served_after(300));
+        assert!(
+            !is_served_after(301),
+            "an agent must not click elements from an outdated tree"
+        );
+    }
+
+    #[test]
+    fn queued_query_reuses_a_snapshot_stored_while_it_waited() {
+        let target = Some("no-such-app-freefall-queued-query");
+        let actuator = WinBackgroundActuator::new();
+        // The cache is warm by the time the worker takes the job, as after a
+        // background refresh that was queued ahead of the query.
+        let query_from_queue = |reuse_max_age_ms| {
+            seed_warm_cache(
+                &actuator,
+                target,
+                vec![sample_element("e1", "Button", "Refreshed")],
+            );
+            actuator
+                .query_worker(target, reuse_max_age_ms)
+                .expect("queued query")
+        };
+
+        let reused = query_from_queue(Some(AX_QUERY_MAX_AGE_MS));
+        assert!(reused.from_cache, "the tree must not be walked twice");
+        assert_eq!(reused.elements[0].title, "Refreshed");
+
+        let forced_fresh = query_from_queue(None);
+        assert!(!forced_fresh.from_cache, "fresh queries always walk");
+        assert!(forced_fresh.elements.is_empty());
     }
 
     #[test]

@@ -844,6 +844,13 @@ fn mic_suppressed_for_echo(audio_state: &SharedAudioPlayer) -> bool {
     should_suppress_mic_for_echo(is_playing, last_ended, Instant::now(), ANTI_ECHO_TAIL_MS)
 }
 
+/// Silences agent speech at once, for a superseded `say` or a user interrupt.
+fn flush_agent_speech(audio_state: &SharedAudioPlayer) {
+    if let Some(player) = lock_audio_player(audio_state).as_ref() {
+        player.flush();
+    }
+}
+
 struct VoiceInputHandle {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -861,7 +868,7 @@ impl VoiceInputHandle {
             .name(format!("freefall-voice-{voice_mode}"))
             .spawn(move || match voice_mode.as_str() {
                 "live" => run_live_voice_input(cmd_tx, audio_state, thread_stop),
-                "ptt" => run_ptt_voice_input(cmd_tx, thread_stop),
+                "ptt" => run_ptt_voice_input(cmd_tx, audio_state, thread_stop),
                 _ => {}
             }) {
             Ok(join) => Some(join),
@@ -931,7 +938,11 @@ fn run_live_voice_input(
     capture.stop();
 }
 
-fn run_ptt_voice_input(cmd_tx: mpsc::UnboundedSender<UiCommand>, stop: Arc<AtomicBool>) {
+fn run_ptt_voice_input(
+    cmd_tx: mpsc::UnboundedSender<UiCommand>,
+    audio_state: SharedAudioPlayer,
+    stop: Arc<AtomicBool>,
+) {
     let (mut hook, hotkey_rx) = match PttHotkeyHook::start(HotkeyConfig::default()) {
         Ok(pair) => pair,
         Err(err) => {
@@ -979,6 +990,8 @@ fn run_ptt_voice_input(cmd_tx: mpsc::UnboundedSender<UiCommand>, stop: Arc<Atomi
                 }
                 HotkeyEvent::ToggleLiveVoice => {}
                 HotkeyEvent::Cancel => {
+                    // The session may defer StopTask behind blocking work.
+                    flush_agent_speech(&audio_state);
                     if recording {
                         if let Some(mut active_capture) = capture.take() {
                             active_capture.stop();
@@ -1076,6 +1089,9 @@ fn spawn_ui_logger(
                     println!("connected: session={session_id} provider={provider}");
                 }
                 UiBridgeEvent::Label(l) => {
+                    if l.trim().eq_ignore_ascii_case("paused") {
+                        flush_agent_speech(&audio_state);
+                    }
                     if let Some(ov) = overlay.as_ref() {
                         ov.set_status(&l, state_from_label(&l));
                     }
@@ -1174,6 +1190,7 @@ fn spawn_ui_logger(
                         player.enqueue(bytes);
                     }
                 }
+                UiBridgeEvent::VoiceFlush => flush_agent_speech(&audio_state),
                 UiBridgeEvent::Confirm(c) => {
                     println!("confirm.request ({}): {} -> auto-denying in headless mode", c.confirm_id, c.summary);
                     let _ = cmd_tx.send(UiCommand::ConfirmReply {
@@ -1183,6 +1200,7 @@ fn spawn_ui_logger(
                 }
                 UiBridgeEvent::Log(msg) => {
                     if msg.starts_with("Interrupt:") {
+                        flush_agent_speech(&audio_state);
                         let active = drive_visual.on_log(&msg);
                         sync_drive_visuals(&overlay, &mut cursor_hider, &mut last_drive_active, active);
                         if let Some(ov) = overlay.as_ref() {

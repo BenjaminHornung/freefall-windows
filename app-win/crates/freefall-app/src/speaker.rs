@@ -3,6 +3,9 @@
 //! Mirrors the dynamic winmm.dll resolution in `mic.rs` (`LoadLibraryW` /
 //! `GetProcAddress`), so no extra crate features or native libraries are
 //! required. Non-Windows builds expose a compiling no-op stub.
+//!
+//! Playback keeps several buffers submitted at once so winmm never runs dry
+//! between two chunks, and fades the edges of every utterance.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -15,6 +18,8 @@ pub const SPEAKER_CHANNELS: u16 = 1;
 pub const SPEAKER_BITS_PER_SAMPLE: u16 = 16;
 pub const ANTI_ECHO_TAIL_MS: u64 = 250;
 
+const BYTES_PER_SAMPLE: usize = SPEAKER_BITS_PER_SAMPLE as usize / 8;
+
 /// 200 ms of 24 kHz mono PCM16: bounded playback buffer size.
 #[cfg_attr(not(windows), allow(dead_code))]
 const SPEAKER_CHUNK_MS: u32 = 200;
@@ -22,9 +27,17 @@ const SPEAKER_CHUNK_MS: u32 = 200;
 const SPEAKER_CHUNK_BYTES: usize = (SPEAKER_SAMPLE_RATE_HZ as usize / 1000)
     * SPEAKER_CHUNK_MS as usize
     * SPEAKER_CHANNELS as usize
-    * (SPEAKER_BITS_PER_SAMPLE as usize / 8);
+    * BYTES_PER_SAMPLE;
+/// Chunks that may wait for a free device buffer before new audio is dropped.
 #[cfg_attr(not(windows), allow(dead_code))]
-const SPEAKER_CHANNEL_CAPACITY: usize = 64;
+const SPEAKER_QUEUE_CAPACITY: usize = 64;
+
+/// 2 ms: too short to hear, long enough to remove the DC step that a hard
+/// start or stop sends to the loudspeaker as a click.
+const EDGE_FADE_MS: usize = 2;
+const EDGE_FADE_SAMPLES: usize = SPEAKER_SAMPLE_RATE_HZ as usize / 1000 * EDGE_FADE_MS;
+#[cfg_attr(not(windows), allow(dead_code))]
+const EDGE_FADE_BYTES: usize = EDGE_FADE_SAMPLES * BYTES_PER_SAMPLE;
 
 /// Returns `true` while TTS audio is playing or within `tail_ms` after the
 /// last playback buffer finished.
@@ -66,14 +79,84 @@ pub fn chunk_pcm16_samples(pcm: &[u8], max_chunk_bytes: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Which edge of a PCM chunk [`apply_pcm16_edge_fade`] ramps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmEdge {
+    /// Rises from silence at the first sample.
+    FadeIn,
+    /// Falls to silence at the last sample.
+    FadeOut,
+}
+
+/// Applies a linear gain ramp over up to `fade_samples` samples to one edge of
+/// little-endian PCM16 audio. The outermost sample becomes exactly zero; a
+/// chunk shorter than the ramp is faded over its whole length.
+pub fn apply_pcm16_edge_fade(pcm: &mut [u8], edge: PcmEdge, fade_samples: usize) {
+    let sample_count = pcm.len() / BYTES_PER_SAMPLE;
+    let ramp_samples = fade_samples.min(sample_count);
+    for distance_from_edge in 0..ramp_samples {
+        let sample_index = match edge {
+            PcmEdge::FadeIn => distance_from_edge,
+            PcmEdge::FadeOut => sample_count - 1 - distance_from_edge,
+        };
+        let offset = sample_index * BYTES_PER_SAMPLE;
+        let sample = i16::from_le_bytes([pcm[offset], pcm[offset + 1]]);
+        let faded = i64::from(sample) * distance_from_edge as i64 / ramp_samples as i64;
+        pcm[offset..offset + BYTES_PER_SAMPLE].copy_from_slice(&(faded as i16).to_le_bytes());
+    }
+}
+
+/// Fades the edges of an utterance that arrives as a chunk stream without an
+/// end marker. The newest 2 ms are held back until either more audio arrives
+/// (then they are played unchanged) or the utterance is over.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+struct UtteranceEdgeFader {
+    started: bool,
+    held_tail: Vec<u8>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl UtteranceEdgeFader {
+    /// Accepts the next chunk and returns the audio that is ready to play.
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut pcm = std::mem::take(&mut self.held_tail);
+        pcm.extend_from_slice(chunk);
+        if !self.started {
+            self.started = true;
+            apply_pcm16_edge_fade(&mut pcm, PcmEdge::FadeIn, EDGE_FADE_SAMPLES);
+        }
+        self.held_tail = pcm.split_off(pcm.len().saturating_sub(EDGE_FADE_BYTES));
+        pcm
+    }
+
+    fn holds_tail(&self) -> bool {
+        !self.held_tail.is_empty()
+    }
+
+    /// Ends the utterance and returns its faded-out tail.
+    fn finish(&mut self) -> Vec<u8> {
+        self.started = false;
+        let mut tail = std::mem::take(&mut self.held_tail);
+        apply_pcm16_edge_fade(&mut tail, PcmEdge::FadeOut, EDGE_FADE_SAMPLES);
+        tail
+    }
+
+    /// Drops the held tail; the next chunk starts a new utterance.
+    fn reset(&mut self) {
+        self.started = false;
+        self.held_tail.clear();
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::mem::{size_of, transmute_copy};
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-    use std::sync::OnceLock;
+    use std::sync::{Condvar, MutexGuard, OnceLock, PoisonError};
     use std::thread::JoinHandle;
 
     use anyhow::anyhow;
@@ -85,8 +168,20 @@ mod platform {
     const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
     const CALLBACK_NULL: u32 = 0;
     const WHDR_DONE: u32 = 0x0000_0001;
+    const TIME_SAMPLES: u32 = 0x0000_0002;
     const MMSYSERR_NOERROR: u32 = 0;
     const WAVERR_UNPREPARED: u32 = 34;
+
+    /// Buffers kept submitted at the same time. winmm starts the next buffer
+    /// without a gap as long as it is already queued when the current one ends.
+    const SPEAKER_QUEUE_DEPTH: usize = 4;
+    /// How often finished buffers are replaced while audio is playing.
+    const PLAYBACK_POLL: Duration = Duration::from_millis(5);
+    /// The faded tail is submitted this long before the device runs dry. It
+    /// covers the ~16 ms Windows timer granularity of `PLAYBACK_POLL`.
+    const TAIL_LEAD: Duration = Duration::from_millis(50);
+    /// How long a reset device may take to hand its buffers back.
+    const RESET_TIMEOUT: Duration = Duration::from_millis(500);
 
     type WaveOutOpenFn = unsafe extern "system" fn(
         *mut *mut c_void,
@@ -97,6 +192,7 @@ mod platform {
         u32,
     ) -> u32;
     type WaveOutHeaderFn = unsafe extern "system" fn(*mut c_void, *mut WaveHdr, u32) -> u32;
+    type WaveOutPositionFn = unsafe extern "system" fn(*mut c_void, *mut MmTime, u32) -> u32;
     type WaveOutSimpleFn = unsafe extern "system" fn(*mut c_void) -> u32;
 
     /// WAVEFORMATEX layout read by winmm.dll.
@@ -142,12 +238,22 @@ mod platform {
         reserved: usize,
     }
 
+    /// MMTIME layout: a type tag followed by an 8-byte union whose first word
+    /// is the sample count for `TIME_SAMPLES`.
+    #[repr(C)]
+    struct MmTime {
+        w_type: u32,
+        value: u32,
+        union_tail: u32,
+    }
+
     #[derive(Clone, Copy)]
     struct WinmmApi {
         wave_out_open: WaveOutOpenFn,
         wave_out_prepare_header: WaveOutHeaderFn,
         wave_out_write: WaveOutHeaderFn,
         wave_out_unprepare_header: WaveOutHeaderFn,
+        wave_out_get_position: WaveOutPositionFn,
         wave_out_reset: WaveOutSimpleFn,
         wave_out_close: WaveOutSimpleFn,
     }
@@ -192,6 +298,11 @@ mod platform {
                         b"waveOutUnprepareHeader\0",
                         "waveOutUnprepareHeader",
                     )?,
+                    wave_out_get_position: resolve(
+                        module,
+                        b"waveOutGetPosition\0",
+                        "waveOutGetPosition",
+                    )?,
                     wave_out_reset: resolve(module, b"waveOutReset\0", "waveOutReset")?,
                     wave_out_close: resolve(module, b"waveOutClose\0", "waveOutClose")?,
                 })
@@ -219,16 +330,41 @@ mod platform {
         }
     }
 
+    /// One buffer handed to winmm. Both allocations must stay alive and in
+    /// place until the header is unprepared.
+    struct InFlightBuffer {
+        header: Box<WaveHdr>,
+        pcm: Box<[u8]>,
+    }
+
     struct PlaybackResources {
         api: WinmmApi,
         handle: *mut c_void,
+        /// Submitted buffers in playback order.
+        in_flight: VecDeque<InFlightBuffer>,
+        /// Samples in the buffers already taken back since the last device
+        /// reset, i.e. the device position at which the front buffer starts.
+        reclaimed_samples: u32,
+        /// Estimated end of the submitted audio. The device starts slightly
+        /// after submission, so the estimate is early rather than late.
+        drained_at: Instant,
     }
 
-    // The playback thread has exclusive ownership; the device handle is only
-    // touched on that thread after start() hands resources over.
+    // The playback thread has exclusive ownership; the device handle and the
+    // buffers are only touched on that thread after start() hands them over.
     unsafe impl Send for PlaybackResources {}
 
     impl PlaybackResources {
+        fn new(api: WinmmApi, handle: *mut c_void) -> Self {
+            Self {
+                api,
+                handle,
+                in_flight: VecDeque::with_capacity(SPEAKER_QUEUE_DEPTH),
+                reclaimed_samples: 0,
+                drained_at: Instant::now(),
+            }
+        }
+
         fn open(api: WinmmApi) -> Result<Self> {
             let format = WaveFormatEx::pcm_24k_mono();
             let mut handle: *mut c_void = std::ptr::null_mut();
@@ -248,18 +384,32 @@ mod platform {
                     wave_out_error_label(result)
                 ));
             }
-            Ok(Self { api, handle })
+            Ok(Self::new(api, handle))
         }
 
-        fn play_chunk(&mut self, pcm: &[u8], running: &AtomicBool) -> Result<()> {
-            let len = pcm.len() & !1;
-            if len == 0 {
+        fn is_busy(&self) -> bool {
+            !self.in_flight.is_empty()
+        }
+
+        fn has_free_slot(&self) -> bool {
+            self.in_flight.len() < SPEAKER_QUEUE_DEPTH
+        }
+
+        /// `true` when the submitted audio ends within `TAIL_LEAD`.
+        fn is_running_dry(&self) -> bool {
+            self.in_flight.is_empty()
+                || self.drained_at.saturating_duration_since(Instant::now()) <= TAIL_LEAD
+        }
+
+        /// Prepares and queues one buffer without waiting for playback.
+        fn submit(&mut self, pcm: Vec<u8>) -> Result<()> {
+            if pcm.is_empty() {
                 return Ok(());
             }
-            let mut buffer = pcm[..len].to_vec().into_boxed_slice();
+            let mut pcm = pcm.into_boxed_slice();
             let mut header = Box::new(WaveHdr {
-                lp_data: buffer.as_mut_ptr(),
-                dw_buffer_length: len as u32,
+                lp_data: pcm.as_mut_ptr(),
+                dw_buffer_length: pcm.len() as u32,
                 dw_bytes_recorded: 0,
                 dw_user: 0,
                 dw_flags: 0,
@@ -292,41 +442,121 @@ mod platform {
                     wave_out_error_label(result)
                 ));
             }
-            loop {
-                let flags = unsafe { std::ptr::read_volatile(&header.dw_flags) };
-                if flags & WHDR_DONE != 0 {
-                    break;
-                }
-                if !running.load(Ordering::Relaxed) {
-                    unsafe {
-                        let _ = (self.api.wave_out_reset)(self.handle);
-                    }
-                    let deadline = Instant::now() + Duration::from_millis(500);
-                    while Instant::now() < deadline {
-                        let flags = unsafe { std::ptr::read_volatile(&header.dw_flags) };
-                        if flags & WHDR_DONE != 0 {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            let unprepare = unsafe {
-                (self.api.wave_out_unprepare_header)(self.handle, &mut *header, header_size)
+
+            let now = Instant::now();
+            let starts_at = if self.in_flight.is_empty() {
+                now
+            } else {
+                self.drained_at.max(now)
             };
-            if unprepare != MMSYSERR_NOERROR && unprepare != WAVERR_UNPREPARED {
+            let samples = (pcm.len() / BYTES_PER_SAMPLE) as u64;
+            self.drained_at = starts_at
+                + Duration::from_micros(samples * 1_000_000 / u64::from(SPEAKER_SAMPLE_RATE_HZ));
+            self.in_flight.push_back(InFlightBuffer { header, pcm });
+            Ok(())
+        }
+
+        fn submit_or_warn(&mut self, pcm: Vec<u8>) {
+            if let Err(err) = self.submit(pcm) {
+                tracing::warn!("freefall audio output failed: {err:#}");
+            }
+        }
+
+        /// Takes back every buffer the device has finished, oldest first.
+        fn reclaim_done(&mut self) {
+            while let Some(front) = self.in_flight.front() {
+                let flags = unsafe { std::ptr::read_volatile(&front.header.dw_flags) };
+                if flags & WHDR_DONE == 0 {
+                    return;
+                }
+                if let Some(buffer) = self.in_flight.pop_front() {
+                    let samples = (buffer.pcm.len() / BYTES_PER_SAMPLE) as u32;
+                    self.reclaimed_samples = self.reclaimed_samples.wrapping_add(samples);
+                    self.unprepare(buffer);
+                }
+            }
+        }
+
+        fn unprepare(&self, mut buffer: InFlightBuffer) {
+            let result = unsafe {
+                (self.api.wave_out_unprepare_header)(
+                    self.handle,
+                    &mut *buffer.header,
+                    size_of::<WaveHdr>() as u32,
+                )
+            };
+            if result != MMSYSERR_NOERROR && result != WAVERR_UNPREPARED {
                 // winmm may still reference the header/buffer; leak them
                 // rather than freeing memory the audio driver could read.
-                std::mem::forget(header);
                 std::mem::forget(buffer);
-                return Err(anyhow!(
-                    "failed to unprepare speaker buffer (waveOutUnprepareHeader error {unprepare}: {})",
-                    wave_out_error_label(unprepare)
-                ));
+                tracing::warn!(
+                    "failed to unprepare speaker buffer (waveOutUnprepareHeader error {result}: {})",
+                    wave_out_error_label(result)
+                );
             }
-            Ok(())
+        }
+
+        /// Stops the device and takes every submitted buffer back.
+        fn reset(&mut self) {
+            unsafe {
+                let _ = (self.api.wave_out_reset)(self.handle);
+            }
+            let deadline = Instant::now() + RESET_TIMEOUT;
+            self.reclaim_done();
+            while self.is_busy() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+                self.reclaim_done();
+            }
+            for buffer in self.in_flight.drain(..) {
+                // Never returned by the driver, which may still read them.
+                std::mem::forget(buffer);
+            }
+            self.reclaimed_samples = 0;
+        }
+
+        /// Cuts playback off at once. A 2 ms fade-out that continues at the
+        /// current playback position replaces the hard step to silence.
+        fn flush(&mut self) {
+            if !self.is_busy() {
+                return;
+            }
+            let mut fade_out = self.upcoming_pcm(EDGE_FADE_BYTES);
+            self.reset();
+            apply_pcm16_edge_fade(&mut fade_out, PcmEdge::FadeOut, EDGE_FADE_SAMPLES);
+            self.submit_or_warn(fade_out);
+        }
+
+        /// Up to `max_bytes` of submitted audio that the device plays next.
+        /// Empty when the driver cannot report a sample position.
+        fn upcoming_pcm(&self, max_bytes: usize) -> Vec<u8> {
+            let Some(position) = self.position_samples() else {
+                return Vec::new();
+            };
+            let played_samples = position.wrapping_sub(self.reclaimed_samples) as usize;
+            self.in_flight
+                .iter()
+                .flat_map(|buffer| buffer.pcm.iter().copied())
+                .skip(played_samples.saturating_mul(BYTES_PER_SAMPLE))
+                .take(max_bytes)
+                .collect()
+        }
+
+        /// Samples played since the device was opened or last reset.
+        fn position_samples(&self) -> Option<u32> {
+            let mut time = MmTime {
+                w_type: TIME_SAMPLES,
+                value: 0,
+                union_tail: 0,
+            };
+            let result = unsafe {
+                (self.api.wave_out_get_position)(
+                    self.handle,
+                    &mut time,
+                    size_of::<MmTime>() as u32,
+                )
+            };
+            // A driver without sample positions answers in another unit.
+            (result == MMSYSERR_NOERROR && time.w_type == TIME_SAMPLES).then_some(time.value)
         }
     }
 
@@ -335,63 +565,184 @@ mod platform {
             if self.handle.is_null() {
                 return;
             }
+            self.reset();
             unsafe {
-                let _ = (self.api.wave_out_reset)(self.handle);
                 let _ = (self.api.wave_out_close)(self.handle);
             }
             self.handle = std::ptr::null_mut();
         }
     }
 
-    fn playback_loop(
-        mut resources: PlaybackResources,
-        rx: Receiver<Vec<u8>>,
-        running: Arc<AtomicBool>,
-        is_playing: Arc<AtomicBool>,
-        last_ended_at: Arc<Mutex<Option<Instant>>>,
-    ) {
-        loop {
-            if !running.load(Ordering::Relaxed) {
-                break;
+    /// What the playback thread has to do next.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PlaybackSignal {
+        Play,
+        Flush,
+        Stop,
+    }
+
+    #[derive(Default)]
+    struct PlaybackQueue {
+        chunks: VecDeque<Vec<u8>>,
+        flush_requested: bool,
+        stopped: bool,
+    }
+
+    impl PlaybackQueue {
+        fn has_command(&self) -> bool {
+            self.flush_requested || self.stopped
+        }
+    }
+
+    /// Hands audio and commands to the playback thread. Both share one lock,
+    /// so a flush drops exactly the audio that was queued before it.
+    #[derive(Default)]
+    struct PlaybackControl {
+        queue: Mutex<PlaybackQueue>,
+        changed: Condvar,
+    }
+
+    impl PlaybackControl {
+        fn lock(&self) -> MutexGuard<'_, PlaybackQueue> {
+            self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Returns `false` when the chunk was dropped because the queue is full
+        /// or playback has stopped.
+        fn enqueue(&self, chunk: Vec<u8>) -> bool {
+            let mut queue = self.lock();
+            if queue.stopped || queue.chunks.len() >= SPEAKER_QUEUE_CAPACITY {
+                return false;
             }
-            let first = match rx.recv() {
-                Ok(chunk) => chunk,
-                Err(_) => break,
+            queue.chunks.push_back(chunk);
+            self.changed.notify_one();
+            true
+        }
+
+        fn flush(&self) {
+            let mut queue = self.lock();
+            queue.chunks.clear();
+            queue.flush_requested = true;
+            self.changed.notify_one();
+        }
+
+        fn stop(&self) {
+            self.lock().stopped = true;
+            self.changed.notify_one();
+        }
+
+        /// Next chunk to play. While a command is pending the queue already
+        /// belongs to the time after it, so nothing is handed out.
+        fn next_chunk(&self) -> Option<Vec<u8>> {
+            let mut queue = self.lock();
+            if queue.has_command() {
+                return None;
+            }
+            queue.chunks.pop_front()
+        }
+
+        /// Commands wake the thread at once. Without one, a busy device is
+        /// serviced every `PLAYBACK_POLL`; an idle device waits for audio.
+        fn wait(&self, device_busy: bool) -> PlaybackSignal {
+            let queue = self.lock();
+            let mut queue = if device_busy {
+                self.changed
+                    .wait_timeout_while(queue, PLAYBACK_POLL, |queue| !queue.has_command())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            } else {
+                self.changed
+                    .wait_while(queue, |queue| {
+                        !queue.has_command() && queue.chunks.is_empty()
+                    })
+                    .unwrap_or_else(PoisonError::into_inner)
             };
-            is_playing.store(true, Ordering::SeqCst);
-            let mut pending = Some(first);
-            let mut played_any = false;
-            while let Some(chunk) = pending.take() {
-                if !running.load(Ordering::Relaxed) {
-                    break;
-                }
-                if chunk.len() >= 2 {
-                    if let Err(err) = resources.play_chunk(&chunk, &running) {
-                        tracing::warn!("freefall audio output failed: {err:#}");
-                    }
-                    played_any = true;
-                }
-                pending = match rx.try_recv() {
-                    Ok(next) => Some(next),
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
-                };
-            }
-            is_playing.store(false, Ordering::SeqCst);
-            if played_any {
-                *last_ended_at
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+            if queue.stopped {
+                PlaybackSignal::Stop
+            } else if std::mem::take(&mut queue.flush_requested) {
+                PlaybackSignal::Flush
+            } else {
+                PlaybackSignal::Play
             }
         }
-        is_playing.store(false, Ordering::SeqCst);
+    }
+
+    /// Playback state read by the anti-echo gate of the microphone.
+    #[derive(Clone, Default)]
+    struct PlaybackStatus {
+        is_playing: Arc<AtomicBool>,
+        last_ended_at: Arc<Mutex<Option<Instant>>>,
+    }
+
+    impl PlaybackStatus {
+        fn mark_started(&self) {
+            self.is_playing.store(true, Ordering::SeqCst);
+        }
+
+        /// The end time is published first, so the microphone never sees
+        /// "not playing" without the echo tail that follows it.
+        fn mark_ended(&self) {
+            *self
+                .last_ended_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            self.is_playing.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn playback_loop(
+        mut device: PlaybackResources,
+        control: Arc<PlaybackControl>,
+        status: PlaybackStatus,
+    ) {
+        // Keeps refills and flushes on time while the machine is busy.
+        let _boost = freefall_win_sys::thread_priority::boost_capture_thread();
+        let mut fader = UtteranceEdgeFader::default();
+        let mut playing = false;
+        loop {
+            match control.wait(device.is_busy() || fader.holds_tail()) {
+                PlaybackSignal::Play => {}
+                PlaybackSignal::Flush => {
+                    fader.reset();
+                    device.flush();
+                    if std::mem::take(&mut playing) {
+                        status.mark_ended();
+                    }
+                }
+                PlaybackSignal::Stop => break,
+            }
+
+            device.reclaim_done();
+            let mut queue_drained = false;
+            while device.has_free_slot() {
+                let Some(chunk) = control.next_chunk() else {
+                    queue_drained = true;
+                    break;
+                };
+                if !playing {
+                    playing = true;
+                    status.mark_started();
+                }
+                device.submit_or_warn(fader.push(&chunk));
+            }
+            if queue_drained && fader.holds_tail() && device.is_running_dry() {
+                device.submit_or_warn(fader.finish());
+            }
+            if playing && queue_drained && !device.is_busy() && !fader.holds_tail() {
+                playing = false;
+                status.mark_ended();
+            }
+        }
+        drop(device);
+        if playing {
+            status.mark_ended();
+        }
     }
 
     /// Handle to a running 24 kHz mono PCM16 speaker playback thread.
     pub struct PcmAudioPlayer {
-        tx: Option<SyncSender<Vec<u8>>>,
-        running: Arc<AtomicBool>,
-        is_playing: Arc<AtomicBool>,
-        last_ended_at: Arc<Mutex<Option<Instant>>>,
+        control: Arc<PlaybackControl>,
+        status: PlaybackStatus,
         join: Option<JoinHandle<()>>,
     }
 
@@ -399,31 +750,21 @@ mod platform {
         /// Open the default output device and start the playback thread.
         pub fn start() -> Result<Self> {
             let api = WinmmApi::load()?;
-            let resources = PlaybackResources::open(api)?;
-            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(SPEAKER_CHANNEL_CAPACITY);
-            let running = Arc::new(AtomicBool::new(true));
-            let is_playing = Arc::new(AtomicBool::new(false));
-            let last_ended_at = Arc::new(Mutex::new(None));
-            let thread_running = Arc::clone(&running);
-            let thread_is_playing = Arc::clone(&is_playing);
-            let thread_last_ended = Arc::clone(&last_ended_at);
+            Self::spawn(PlaybackResources::open(api)?)
+        }
+
+        fn spawn(device: PlaybackResources) -> Result<Self> {
+            let control = Arc::new(PlaybackControl::default());
+            let status = PlaybackStatus::default();
+            let thread_control = Arc::clone(&control);
+            let thread_status = status.clone();
             let join = std::thread::Builder::new()
                 .name("freefall-audio-out".to_string())
-                .spawn(move || {
-                    playback_loop(
-                        resources,
-                        rx,
-                        thread_running,
-                        thread_is_playing,
-                        thread_last_ended,
-                    )
-                })
+                .spawn(move || playback_loop(device, thread_control, thread_status))
                 .map_err(|err| anyhow!("failed to spawn speaker playback thread: {err}"))?;
             Ok(Self {
-                tx: Some(tx),
-                running,
-                is_playing,
-                last_ended_at,
+                control,
+                status,
                 join: Some(join),
             })
         }
@@ -431,32 +772,34 @@ mod platform {
         /// Queue PCM16 bytes for playback. Oversized payloads are split into
         /// bounded 200 ms buffers; excess audio is dropped when the queue is full.
         pub fn enqueue(&self, pcm: Vec<u8>) {
-            let Some(tx) = self.tx.as_ref() else {
-                return;
-            };
             for chunk in chunk_pcm16_samples(&pcm, SPEAKER_CHUNK_BYTES) {
-                match tx.try_send(chunk) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => break,
+                if !self.control.enqueue(chunk) {
+                    break;
                 }
             }
         }
 
+        /// Silences everything queued so far and returns without waiting.
+        /// winmm stops within about one 10 ms device period. Audio enqueued
+        /// afterwards plays normally.
+        pub fn flush(&self) {
+            self.control.flush();
+        }
+
         pub fn is_playing_flag(&self) -> Arc<AtomicBool> {
-            Arc::clone(&self.is_playing)
+            Arc::clone(&self.status.is_playing)
         }
 
         pub fn last_ended_at(&self) -> Arc<Mutex<Option<Instant>>> {
-            Arc::clone(&self.last_ended_at)
+            Arc::clone(&self.status.last_ended_at)
         }
 
         pub fn stop(&mut self) {
-            self.running.store(false, Ordering::Relaxed);
-            self.tx.take();
+            self.control.stop();
             if let Some(join) = self.join.take() {
                 let _ = join.join();
             }
-            self.is_playing.store(false, Ordering::SeqCst);
+            self.status.is_playing.store(false, Ordering::SeqCst);
         }
     }
 
@@ -469,6 +812,257 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        const WAVERR_STILLPLAYING: u32 = 33;
+        /// Required ring size, stated independently of the implementation.
+        const GAPLESS_BUFFERS: usize = 4;
+
+        #[derive(Default)]
+        struct FakeDeviceState {
+            /// Addresses of the submitted headers that have not finished.
+            playing: VecDeque<usize>,
+            /// PCM of every buffer ever submitted.
+            written: Vec<Vec<u8>>,
+            prepared: usize,
+            resets: usize,
+            position_samples: u32,
+        }
+
+        /// In-memory winmm device whose buffers only finish on request.
+        #[derive(Default)]
+        struct FakeDevice {
+            state: Mutex<FakeDeviceState>,
+        }
+
+        unsafe fn mark_done(header: usize) {
+            let flags = std::ptr::addr_of_mut!((*(header as *mut WaveHdr)).dw_flags);
+            std::ptr::write_volatile(flags, std::ptr::read_volatile(flags) | WHDR_DONE);
+        }
+
+        unsafe fn fake_state<'a>(handle: *mut c_void) -> MutexGuard<'a, FakeDeviceState> {
+            (*(handle as *const FakeDevice)).state()
+        }
+
+        unsafe extern "system" fn fake_open(
+            _handle: *mut *mut c_void,
+            _device: u32,
+            _format: *const WaveFormatEx,
+            _callback: usize,
+            _instance: usize,
+            _flags: u32,
+        ) -> u32 {
+            MMSYSERR_NOERROR
+        }
+
+        unsafe extern "system" fn fake_prepare(
+            handle: *mut c_void,
+            _header: *mut WaveHdr,
+            _size: u32,
+        ) -> u32 {
+            fake_state(handle).prepared += 1;
+            MMSYSERR_NOERROR
+        }
+
+        unsafe extern "system" fn fake_write(
+            handle: *mut c_void,
+            header: *mut WaveHdr,
+            _size: u32,
+        ) -> u32 {
+            let mut state = fake_state(handle);
+            let length = (*header).dw_buffer_length as usize;
+            let pcm = std::slice::from_raw_parts((*header).lp_data, length).to_vec();
+            state.written.push(pcm);
+            state.playing.push_back(header as usize);
+            MMSYSERR_NOERROR
+        }
+
+        unsafe extern "system" fn fake_unprepare(
+            handle: *mut c_void,
+            header: *mut WaveHdr,
+            _size: u32,
+        ) -> u32 {
+            let mut state = fake_state(handle);
+            if state.playing.contains(&(header as usize)) {
+                return WAVERR_STILLPLAYING;
+            }
+            state.prepared -= 1;
+            MMSYSERR_NOERROR
+        }
+
+        unsafe extern "system" fn fake_position(
+            handle: *mut c_void,
+            time: *mut MmTime,
+            _size: u32,
+        ) -> u32 {
+            (*time).value = fake_state(handle).position_samples;
+            MMSYSERR_NOERROR
+        }
+
+        unsafe extern "system" fn fake_reset(handle: *mut c_void) -> u32 {
+            let mut state = fake_state(handle);
+            state.resets += 1;
+            state.position_samples = 0;
+            for header in std::mem::take(&mut state.playing) {
+                mark_done(header);
+            }
+            MMSYSERR_NOERROR
+        }
+
+        unsafe extern "system" fn fake_close(_handle: *mut c_void) -> u32 {
+            MMSYSERR_NOERROR
+        }
+
+        impl FakeDevice {
+            fn start_player(self: &Arc<Self>) -> PcmAudioPlayer {
+                let api = WinmmApi {
+                    wave_out_open: fake_open,
+                    wave_out_prepare_header: fake_prepare,
+                    wave_out_write: fake_write,
+                    wave_out_unprepare_header: fake_unprepare,
+                    wave_out_get_position: fake_position,
+                    wave_out_reset: fake_reset,
+                    wave_out_close: fake_close,
+                };
+                let handle = Arc::as_ptr(self) as *mut c_void;
+                PcmAudioPlayer::spawn(PlaybackResources::new(api, handle)).expect("start player")
+            }
+
+            fn state(&self) -> MutexGuard<'_, FakeDeviceState> {
+                self.state.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+
+            fn finish_oldest_buffer(&self) {
+                if let Some(header) = self.state().playing.pop_front() {
+                    unsafe { mark_done(header) };
+                }
+            }
+
+            fn play_to_the_end(&self, player: &PcmAudioPlayer) {
+                wait_until("playback ends", || {
+                    self.finish_oldest_buffer();
+                    !player.is_playing_flag().load(Ordering::SeqCst)
+                });
+            }
+        }
+
+        fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(Instant::now() < deadline, "timed out waiting until {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn constant_pcm(level: i16, samples: usize) -> Vec<u8> {
+            level.to_le_bytes().repeat(samples)
+        }
+
+        #[test]
+        fn playback_keeps_four_buffers_submitted_and_loses_no_audio() {
+            const CHUNKS: usize = 6;
+            let chunk_samples = SPEAKER_CHUNK_BYTES / BYTES_PER_SAMPLE;
+            let device = Arc::new(FakeDevice::default());
+            let mut player = device.start_player();
+
+            player.enqueue(constant_pcm(1_000, CHUNKS * chunk_samples));
+            wait_until("four buffers are submitted", || {
+                device.state().playing.len() == GAPLESS_BUFFERS
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            assert_eq!(
+                device.state().written.len(),
+                GAPLESS_BUFFERS,
+                "no more buffers than slots may be submitted"
+            );
+
+            device.finish_oldest_buffer();
+            wait_until("the finished slot is refilled", || {
+                device.state().written.len() == GAPLESS_BUFFERS + 1
+            });
+            assert!(player.is_playing_flag().load(Ordering::SeqCst));
+
+            device.play_to_the_end(&player);
+            let played = device.state().written.concat();
+            assert_eq!(played.len(), CHUNKS * SPEAKER_CHUNK_BYTES);
+            assert_eq!(played[..2], [0, 0], "utterance starts silent");
+            assert_eq!(played[played.len() - 2..], [0, 0], "utterance ends silent");
+            assert!(
+                played[EDGE_FADE_BYTES..played.len() - EDGE_FADE_BYTES]
+                    == constant_pcm(1_000, CHUNKS * chunk_samples - 2 * EDGE_FADE_SAMPLES)[..],
+                "audio between the edges, including chunk borders, must be unchanged"
+            );
+            assert_eq!(device.state().prepared, 0, "every buffer is unprepared");
+            assert!(player.last_ended_at().lock().unwrap().is_some());
+            player.stop();
+        }
+
+        #[test]
+        fn flush_silences_stale_speech_but_keeps_speech_queued_after_it() {
+            let device = Arc::new(FakeDevice::default());
+            let mut player = device.start_player();
+
+            player.enqueue(constant_pcm(1_000, 10 * SPEAKER_CHUNK_BYTES / 2));
+            wait_until("stale speech fills the device", || {
+                device.state().playing.len() == GAPLESS_BUFFERS
+            });
+            device.state().position_samples = 100;
+
+            player.flush();
+            player.enqueue(constant_pcm(2_000, 2_400));
+            wait_until("fresh speech is submitted", || {
+                device.state().written.len() >= GAPLESS_BUFFERS + 2
+            });
+            {
+                let state = device.state();
+                assert_eq!(state.resets, 1, "the device must be reset");
+                assert_eq!(
+                    state.prepared,
+                    state.playing.len(),
+                    "stale buffers must be unprepared"
+                );
+                let fade_out = &state.written[GAPLESS_BUFFERS];
+                assert_eq!(fade_out.len(), EDGE_FADE_BYTES);
+                assert_eq!(fade_out[fade_out.len() - 2..], [0, 0]);
+                let fresh = &state.written[GAPLESS_BUFFERS + 1];
+                assert!(
+                    fresh[EDGE_FADE_BYTES..]
+                        .chunks_exact(2)
+                        .all(|sample| sample == 2_000i16.to_le_bytes()),
+                    "only speech queued after the flush may follow it"
+                );
+            }
+
+            // Without newer speech, a flush ends playback for the echo gate ...
+            player.flush();
+            wait_until("playback is reported as ended", || {
+                !player.is_playing_flag().load(Ordering::SeqCst)
+            });
+            device.play_to_the_end(&player);
+            let ended_at = *player.last_ended_at().lock().unwrap();
+            assert!(ended_at.is_some());
+
+            // ... and an idle flush must not mute the microphone again.
+            player.flush();
+            std::thread::sleep(Duration::from_millis(40));
+            assert_eq!(*player.last_ended_at().lock().unwrap(), ended_at);
+            player.stop();
+        }
+
+        #[test]
+        fn chunks_queued_behind_a_pending_flush_wait_for_the_device_reset() {
+            let control = PlaybackControl::default();
+            assert!(control.enqueue(vec![1, 1]));
+            control.flush();
+            assert!(control.enqueue(vec![2, 2]));
+
+            assert_eq!(
+                control.next_chunk(),
+                None,
+                "fresh speech submitted before the reset would be discarded by it"
+            );
+            assert_eq!(control.wait(true), PlaybackSignal::Flush);
+            assert_eq!(control.next_chunk(), Some(vec![2, 2]));
+        }
 
         #[test]
         fn wave_format_and_header_layout_match_winmm_expectations() {
@@ -488,6 +1082,7 @@ mod platform {
             assert_eq!(w_bits_per_sample, 16);
             assert_eq!(cb_size, 0);
             assert_eq!(size_of::<WaveFormatEx>(), 18);
+            assert_eq!(size_of::<MmTime>(), 12);
 
             let expected_header = if cfg!(target_pointer_width = "64") {
                 48
@@ -530,6 +1125,8 @@ mod platform {
         }
 
         pub fn enqueue(&self, _pcm: Vec<u8>) {}
+
+        pub fn flush(&self) {}
 
         pub fn is_playing_flag(&self) -> Arc<AtomicBool> {
             Arc::clone(&self.is_playing)
@@ -630,5 +1227,29 @@ mod tests {
             vec![vec![0u8; 4], vec![0u8; 4]]
         );
         assert!(chunk_pcm16_samples(&[0u8; 4], 1).is_empty());
+    }
+
+    #[test]
+    fn edge_fade_ramps_one_edge_linearly_and_leaves_the_rest_untouched() {
+        let faded = |samples: &[i16], edge| -> Vec<i16> {
+            let mut pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            apply_pcm16_edge_fade(&mut pcm, edge, 4);
+            pcm.chunks_exact(2)
+                .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+                .collect()
+        };
+
+        assert_eq!(
+            faded(&[1_000; 6], PcmEdge::FadeIn),
+            [0, 250, 500, 750, 1_000, 1_000]
+        );
+        assert_eq!(
+            faded(&[1_000; 6], PcmEdge::FadeOut),
+            [1_000, 1_000, 750, 500, 250, 0]
+        );
+        // Full-scale negative samples keep their sign, and a chunk shorter
+        // than the ramp still ends in silence.
+        assert_eq!(faded(&[i16::MIN; 2], PcmEdge::FadeOut), [-16_384, 0]);
+        assert!(faded(&[], PcmEdge::FadeIn).is_empty());
     }
 }

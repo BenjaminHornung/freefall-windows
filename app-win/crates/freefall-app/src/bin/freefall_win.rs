@@ -2727,7 +2727,8 @@ mod win_gui {
                     append_log(state, &format!("Voice ({voice_state}): {detail}"));
                 }
             }
-            UiBridgeEvent::VoiceAudioPcm24k(_) => {}
+            // This GUI plays no agent speech, so there is nothing to flush either.
+            UiBridgeEvent::VoiceAudioPcm24k(_) | UiBridgeEvent::VoiceFlush => {}
             UiBridgeEvent::Confirm(pending) => {
                 if let Some(ov) = state.overlay.as_ref() {
                     ov.set_status("Confirm", OverlayBuddyState::Hold);

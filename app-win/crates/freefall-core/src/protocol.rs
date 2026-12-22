@@ -391,6 +391,8 @@ pub enum BrainEvent {
         mode: String,
         detail: String,
     },
+    /// Stop agent speech now and drop all speech audio received so far.
+    VoiceFlush,
     Error {
         code: String,
         message: String,
@@ -534,6 +536,7 @@ impl BrainEvent {
                 mode: d.get("mode").and_then(Value::as_str).unwrap_or_default().to_string(),
                 detail: d.get("detail").and_then(Value::as_str).unwrap_or_default().to_string(),
             },
+            "voice.flush" => Self::VoiceFlush,
             "error" => Self::Error {
                 code: d.get("code").and_then(Value::as_str).unwrap_or("error").to_string(),
                 message: d.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -1133,6 +1136,19 @@ mod tests {
             }
             other => panic!("expected VoiceState variant, got {other:?}"),
         }
+
+        // An unrecognized flush would be ignored and stale speech would play on.
+        let flush = Envelope {
+            kind: "voice.flush".to_string(),
+            id: "evt_voice_flush".to_string(),
+            session: Some("s_abc".to_string()),
+            ts: 6.5,
+            data: json!({ "reason": "superseded" }),
+        };
+        assert_eq!(
+            BrainEvent::from_envelope(&flush).unwrap(),
+            BrainEvent::VoiceFlush
+        );
 
         let ptt = VoicePttEventData {
             active: true,
