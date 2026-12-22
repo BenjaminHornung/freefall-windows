@@ -23,8 +23,9 @@ from .._win32 import KeepAwake
 from ..audio.stt import make_stt
 from ..brain import BrainConfig
 from ..capture.annotate import (
-    compute_diff_crop,
+    GrayCache,
     crop_zoom_jpeg,
+    diff_and_encode,
     draw_set_of_mark,
     format_ui_tree_compact,
     scale_ui_elements_to_frame,
@@ -209,6 +210,35 @@ def _observe_coord_metadata(
                 round(frame_h / image_h, 4),
             ]
     return out
+
+
+def _render_observe_image(
+    jpeg: bytes,
+    *,
+    crop,
+    som_crop,
+    zoom: float,
+    max_edge: int | None,
+    quality: int,
+    elements: list[dict] | None = None,
+) -> tuple[bytes, int, int]:
+    """Crop/zoom/resize and optionally overlay Set-of-Mark boxes off the event loop."""
+    jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+        jpeg,
+        crop=crop,
+        zoom=zoom,
+        max_edge=max_edge,
+        quality=quality,
+    )
+    if elements:
+        jpeg_bytes = draw_set_of_mark(
+            jpeg_bytes,
+            elements,
+            crop=som_crop,
+            zoom=zoom,
+            quality=quality,
+        )
+    return jpeg_bytes, out_w, out_h
 
 
 def _batch_ends_with_settle(lines: list[str]) -> bool:
@@ -1176,6 +1206,7 @@ class Session:
         self._last_ax_root_hwnd = None
         self._last_ui_snapshot: list[dict] | None = None
         self._last_observed_jpeg: bytes | None = None
+        self._diff_gray_cache = GrayCache(maxsize=2)
         self._last_ocr_lines: list[dict] | None = None
         self.guard_refresh = None
         self.guard_stopped = False
@@ -4268,32 +4299,24 @@ class Session:
                     baseline = diff_baseline if isinstance(diff_baseline, (bytes, bytearray)) else self._last_observed_jpeg
                     t_img = self.clock.now()
                     explicit_crop = list(crop) if crop is not None else None
-                    if explicit_crop is not None:
-                        if baseline is not None:
-                            base_bytes = bytes(baseline)
-                            if base_bytes == f.jpeg:
-                                unchanged = True
-                            else:
-                                base_crop, _, _ = crop_zoom_jpeg(
-                                    base_bytes,
-                                    crop=explicit_crop,
-                                    quality=90,
-                                )
-                                curr_crop, _, _ = crop_zoom_jpeg(
-                                    f.jpeg,
-                                    crop=explicit_crop,
-                                    quality=90,
-                                )
-                                _, unchanged = compute_diff_crop(base_crop, curr_crop)
-                        else:
-                            unchanged = False
-                        diff_rect = explicit_crop if not unchanged else None
-                    else:
-                        diff_rect, unchanged = compute_diff_crop(
-                            bytes(baseline) if baseline is not None else None,
-                            f.jpeg,
-                            changed_rect=f.meta.get("changed_rect") if diff_baseline is None else None,
-                        )
+                    edge = (
+                        int(max_edge)
+                        if max_edge is not None
+                        else DETAIL_MAX_EDGE.get(detail, 960)
+                    )
+                    res = await asyncio.to_thread(
+                        diff_and_encode,
+                        bytes(baseline) if baseline is not None else None,
+                        f.jpeg,
+                        changed_rect=f.meta.get("changed_rect") if diff_baseline is None else None,
+                        crop=explicit_crop,
+                        zoom=zoom,
+                        max_edge=edge,
+                        quality=min(quality, 68),
+                        gray_cache=self._diff_gray_cache,
+                    )
+                    unchanged = res.diff.unchanged
+                    diff_rect = res.diff.crop_box if not unchanged else None
                     out = dict(
                         width=f.width,
                         height=f.height,
@@ -4309,29 +4332,16 @@ class Session:
                         image_included=False,
                         tasks=self._recent_tasks(),
                     )
-                    if not unchanged:
-                        edge = (
-                            int(max_edge)
-                            if max_edge is not None
-                            else DETAIL_MAX_EDGE.get(detail, 960)
-                        )
-                        encode_crop = diff_rect if diff_rect is not None else [0, 0, f.width, f.height]
-                        jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
-                            f.jpeg,
-                            crop=encode_crop,
-                            zoom=zoom,
-                            max_edge=edge,
-                            quality=min(quality, 68),
-                        )
-                        out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
-                        out["width"], out["height"] = out_w, out_h
+                    if not unchanged and res.jpeg is not None:
+                        out["jpeg"] = base64.b64encode(res.jpeg).decode()
+                        out["width"], out["height"] = res.width, res.height
                         out["image_included"] = True
                         out.update(
                             _observe_coord_metadata(
                                 f.width,
                                 f.height,
-                                out_w,
-                                out_h,
+                                res.width,
+                                res.height,
                                 cropped=diff_rect is not None,
                             )
                         )
@@ -4545,21 +4555,16 @@ class Session:
                         # set (its passthrough check runs after the resize), so pass
                         # the full frame explicitly to guarantee the compact JPEG.
                         encode_crop = crop if crop is not None else [0, 0, f.width, f.height]
-                        jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+                        jpeg_bytes, out_w, out_h = await asyncio.to_thread(
+                            _render_observe_image,
                             f.jpeg,
                             crop=encode_crop,
+                            som_crop=crop,
                             zoom=zoom,
                             max_edge=edge,
                             quality=66,
+                            elements=raw_elements if annotate_ui else None,
                         )
-                        if annotate_ui and raw_elements:
-                            jpeg_bytes = draw_set_of_mark(
-                                jpeg_bytes,
-                                raw_elements,
-                                crop=crop,
-                                zoom=zoom,
-                                quality=66,
-                            )
                         out["jpeg"] = base64.b64encode(jpeg_bytes).decode()
                         out["width"], out["height"] = out_w, out_h
                         out["full_width"], out["full_height"] = f.width, f.height
@@ -4602,21 +4607,16 @@ class Session:
                     if max_edge is not None
                     else DETAIL_MAX_EDGE.get(detail, 1280)
                 )
-                jpeg_bytes, out_w, out_h = crop_zoom_jpeg(
+                jpeg_bytes, out_w, out_h = await asyncio.to_thread(
+                    _render_observe_image,
                     f.jpeg,
                     crop=crop,
+                    som_crop=crop,
                     zoom=zoom,
                     max_edge=edge,
                     quality=quality,
+                    elements=raw_elements if annotate_ui else None,
                 )
-                if annotate_ui and raw_elements:
-                    jpeg_bytes = draw_set_of_mark(
-                        jpeg_bytes,
-                        raw_elements,
-                        crop=crop,
-                        zoom=zoom,
-                        quality=quality,
-                    )
                 self._last_observed_jpeg = f.jpeg
                 timings["image_ms"] = self._elapsed_ms(t_img)
 

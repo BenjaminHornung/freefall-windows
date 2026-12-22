@@ -60,33 +60,83 @@ def _buf() -> BytesIO:
     return b
 
 
-def crop_zoom_jpeg(
-    jpeg: bytes,
+@dataclass(frozen=True)
+class DiffEncodeResult:
+    """Result of diff analysis plus the optional encoded JPEG of the changed region."""
+
+    diff: DiffCrop
+    jpeg: bytes | None
+    width: int
+    height: int
+
+
+class GrayCache:
+    """Thread-safe bounded cache mapping exact JPEG ``bytes`` objects to grayscale frames.
+
+    Keys are matched by object identity (``cached is data``) while holding a strong
+    reference inside the bounded entry list, avoiding both full-buffer hashing and
+    stale ``id()`` reuse after garbage collection.
+    """
+
+    def __init__(self, maxsize: int = 2) -> None:
+        self._maxsize = max(0, int(maxsize))
+        self._lock = threading.Lock()
+        self._entries: list[tuple[bytes, Image.Image]] = []
+
+    def get(self, jpeg: bytes) -> Image.Image | None:
+        with self._lock:
+            for idx, (cached_bytes, gray) in enumerate(self._entries):
+                if cached_bytes is jpeg:
+                    if idx != len(self._entries) - 1:
+                        self._entries.append(self._entries.pop(idx))
+                    return gray
+        return None
+
+    def put(self, jpeg: bytes, gray: Image.Image) -> None:
+        if self._maxsize <= 0:
+            return
+        with self._lock:
+            for idx, (cached_bytes, _) in enumerate(self._entries):
+                if cached_bytes is jpeg:
+                    self._entries.pop(idx)
+                    self._entries.append((jpeg, gray))
+                    return
+            self._entries.append((jpeg, gray))
+            while len(self._entries) > self._maxsize:
+                self._entries.pop(0)
+
+
+def _crop_box(
+    crop: list[int] | tuple[int, int, int, int],
+    width: int,
+    height: int,
+) -> PixelBox:
+    if len(crop) != 4:
+        raise ValueError("crop must be [x, y, w, h]")
+    x, y, w, h = (int(crop[0]), int(crop[1]), int(crop[2]), int(crop[3]))
+    x0 = max(0, min(width - 1, x))
+    y0 = max(0, min(height - 1, y))
+    x1 = max(x0 + 1, min(width, x + max(1, w)))
+    y1 = max(y0 + 1, min(height, y + max(1, h)))
+    return x0, y0, x1, y1
+
+
+def _crop_zoom_encode_rgb(
+    rgb: Image.Image,
+    original_jpeg: bytes,
     *,
     crop: list[int] | tuple[int, int, int, int] | None = None,
     zoom: float = 1.0,
     max_edge: int | None = None,
     quality: int = 78,
 ) -> tuple[bytes, int, int]:
-    """Optionally crop [x, y, w, h], zoom (>1.0), and/or cap max_edge on a JPEG."""
-    with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
-        im.load()
-        rgb = im if im.mode == "RGB" else im.convert("RGB")
-
     # Remember whether any step really touched the pixels: a capped max_edge
     # resizes rgb, so re-testing rgb.size afterwards would hand back the
     # original full-resolution bytes next to the downscaled dimensions.
     scaled = False
 
     if crop is not None:
-        if len(crop) != 4:
-            raise ValueError("crop must be [x, y, w, h]")
-        x, y, w, h = (int(crop[0]), int(crop[1]), int(crop[2]), int(crop[3]))
-        x0 = max(0, min(rgb.width - 1, x))
-        y0 = max(0, min(rgb.height - 1, y))
-        x1 = max(x0 + 1, min(rgb.width, x + max(1, w)))
-        y1 = max(y0 + 1, min(rgb.height, y + max(1, h)))
-        rgb = rgb.crop((x0, y0, x1, y1))
+        rgb = rgb.crop(_crop_box(crop, rgb.width, rgb.height))
         scaled = True
 
     if zoom and zoom > 1.01:
@@ -105,11 +155,54 @@ def crop_zoom_jpeg(
         scaled = True
 
     if not scaled:
-        return jpeg, rgb.width, rgb.height
+        return original_jpeg, rgb.width, rgb.height
 
     out = _buf()
     rgb.save(out, "JPEG", quality=max(30, min(95, int(quality))), subsampling=2)
     return out.getvalue(), rgb.width, rgb.height
+
+
+def _decode_rgb_and_gray(jpeg: bytes) -> tuple[Image.Image, Image.Image]:
+    """Decode JPEG bytes once into RGB and derive grayscale via exact RGB->L."""
+    im = Image.open(BytesIO(jpeg), formats=["JPEG"])
+    try:
+        im.load()
+        if im.mode == "RGB":
+            rgb = im
+            im = None
+        else:
+            rgb = im.convert("RGB")
+    finally:
+        if im is not None:
+            im.close()
+    try:
+        gray = rgb.convert("L")
+    except Exception:
+        rgb.close()
+        raise
+    return rgb, gray
+
+
+def crop_zoom_jpeg(
+    jpeg: bytes,
+    *,
+    crop: list[int] | tuple[int, int, int, int] | None = None,
+    zoom: float = 1.0,
+    max_edge: int | None = None,
+    quality: int = 78,
+) -> tuple[bytes, int, int]:
+    """Optionally crop [x, y, w, h], zoom (>1.0), and/or cap max_edge on a JPEG."""
+    with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
+        im.load()
+        rgb = im if im.mode == "RGB" else im.convert("RGB")
+        return _crop_zoom_encode_rgb(
+            rgb,
+            jpeg,
+            crop=crop,
+            zoom=zoom,
+            max_edge=max_edge,
+            quality=quality,
+        )
 
 
 def draw_set_of_mark(
@@ -405,6 +498,100 @@ def _without_noise(
     return real + specks if speck_area >= noise_area else real
 
 
+def _reported_change_box(
+    changed_rect: list[int] | tuple[int, int, int, int] | None,
+    full_w: int,
+    full_h: int,
+    noise_area: float,
+) -> PixelBox | None:
+    reported = _changed_rect_box(changed_rect, full_w, full_h)
+    if reported is None:
+        return None
+    width, height = reported[2] - reported[0], reported[3] - reported[1]
+    if not _is_thin_strip(width, height) and width * height >= noise_area:
+        return reported
+    return None
+
+
+def _analyze_gray(
+    prev_gray: Image.Image | None,
+    curr_gray: Image.Image | None,
+    *,
+    orig_w: int,
+    orig_h: int,
+    changed_rect: list[int] | tuple[int, int, int, int] | None = None,
+    pad: int = 48,
+    min_size: int = 240,
+    max_area_ratio: float = 0.65,
+    threshold: int = 12,
+) -> DiffCrop:
+    """Locate the changed region between two grayscale frames, ignoring blinking carets."""
+    full_frame = DiffCrop(crop_box=None, unchanged=False, area_ratio=1.0)
+    if orig_w <= 0 or orig_h <= 0:
+        return full_frame
+    frame_area = orig_w * orig_h
+    noise_area = min(DIFF_NOISE_AREA_PX, frame_area * DIFF_NOISE_MAX_FRAME_SHARE)
+
+    def padded_crop(box: PixelBox, *, noise_filtered: bool) -> DiffCrop:
+        rect = _expand_and_clamp_box(box, orig_w, orig_h, pad=pad, min_size=min_size)
+        area_ratio = rect[2] * rect[3] / frame_area
+        if area_ratio > max_area_ratio:
+            return replace(full_frame, noise_filtered=noise_filtered)
+        return DiffCrop(
+            crop_box=rect,
+            unchanged=False,
+            area_ratio=round(area_ratio, 4),
+            noise_filtered=noise_filtered,
+        )
+
+    reported = _reported_change_box(changed_rect, orig_w, orig_h, noise_area)
+    if reported is not None:
+        return padded_crop(reported, noise_filtered=False)
+    # The rect covers only the newest frame: a caret blink there says nothing
+    # about larger changes since prev_gray, so compare the pixels instead.
+
+    if prev_gray is None or curr_gray is None:
+        return full_frame
+    if prev_gray.size != (orig_w, orig_h) or curr_gray.size != (orig_w, orig_h):
+        return full_frame
+
+    step = 4 if max(orig_w, orig_h) >= 400 else 1
+    sw = max(1, orig_w // step)
+    sh = max(1, orig_h // step)
+    diff = ImageChops.difference(
+        prev_gray.resize((sw, sh), Image.Resampling.BOX),
+        curr_gray.resize((sw, sh), Image.Resampling.BOX),
+    )
+    mask = diff.point(lambda px: 255 if px >= threshold else 0)
+    if mask.histogram()[255] > sw * sh * max_area_ratio:
+        # The changed cells alone exceed the largest crop, so skip grouping them.
+        return full_frame
+    regions = [
+        (
+            int(x0 * orig_w / sw),
+            int(y0 * orig_h / sh),
+            int((x1 * orig_w + sw - 1) / sw),
+            int((y1 * orig_h + sh - 1) / sh),
+        )
+        for x0, y0, x1, y1 in _changed_regions(mask, DIFF_REGION_TILE_PX // step)
+    ]
+    real = _without_noise(
+        regions, prev_gray, curr_gray, threshold=threshold, noise_area=noise_area
+    )
+    noise_filtered = len(real) < len(regions)
+    if not real:
+        return DiffCrop(
+            crop_box=None, unchanged=True, area_ratio=0.0, noise_filtered=noise_filtered
+        )
+    union = (
+        min(box[0] for box in real),
+        min(box[1] for box in real),
+        max(box[2] for box in real),
+        max(box[3] for box in real),
+    )
+    return padded_crop(union, noise_filtered=noise_filtered)
+
+
 def analyze_diff_crop(
     prev_jpeg: bytes | None,
     curr_jpeg: bytes,
@@ -430,73 +617,187 @@ def analyze_diff_crop(
             return full_frame
         frame_area = full_w * full_h
         noise_area = min(DIFF_NOISE_AREA_PX, frame_area * DIFF_NOISE_MAX_FRAME_SHARE)
-
-        def padded_crop(box: PixelBox, *, noise_filtered: bool) -> DiffCrop:
-            rect = _expand_and_clamp_box(box, full_w, full_h, pad=pad, min_size=min_size)
-            area_ratio = rect[2] * rect[3] / frame_area
-            if area_ratio > max_area_ratio:
-                return replace(full_frame, noise_filtered=noise_filtered)
-            return DiffCrop(
-                crop_box=rect,
-                unchanged=False,
-                area_ratio=round(area_ratio, 4),
-                noise_filtered=noise_filtered,
+        reported = _reported_change_box(changed_rect, full_w, full_h, noise_area)
+        if reported is not None or prev_jpeg is None:
+            return _analyze_gray(
+                None,
+                None,
+                orig_w=full_w,
+                orig_h=full_h,
+                changed_rect=changed_rect,
+                pad=pad,
+                min_size=min_size,
+                max_area_ratio=max_area_ratio,
+                threshold=threshold,
             )
-
-        reported = _changed_rect_box(changed_rect, full_w, full_h)
-        if reported is not None:
-            width, height = reported[2] - reported[0], reported[3] - reported[1]
-            if not _is_thin_strip(width, height) and width * height >= noise_area:
-                return padded_crop(reported, noise_filtered=False)
-            # The rect covers only the newest frame: a caret blink there says nothing
-            # about larger changes since prev_jpeg, so compare the pixels instead.
-
-        if prev_jpeg is None:
-            return full_frame
 
         curr_im.load()
         with Image.open(BytesIO(prev_jpeg), formats=["JPEG"]) as prev_im:
             if prev_im.size != (full_w, full_h):
                 return full_frame
             prev_im.load()
-            prev_gray = prev_im.convert("L")
-            curr_gray = curr_im.convert("L")
+            prev_rgb = prev_im if prev_im.mode == "RGB" else prev_im.convert("RGB")
+            curr_rgb = curr_im if curr_im.mode == "RGB" else curr_im.convert("RGB")
+            prev_gray = prev_rgb.convert("L")
+            curr_gray = curr_rgb.convert("L")
 
-    step = 4 if max(full_w, full_h) >= 400 else 1
-    sw = max(1, full_w // step)
-    sh = max(1, full_h // step)
-    diff = ImageChops.difference(
-        prev_gray.resize((sw, sh), Image.Resampling.BOX),
-        curr_gray.resize((sw, sh), Image.Resampling.BOX),
+    return _analyze_gray(
+        prev_gray,
+        curr_gray,
+        orig_w=full_w,
+        orig_h=full_h,
+        changed_rect=changed_rect,
+        pad=pad,
+        min_size=min_size,
+        max_area_ratio=max_area_ratio,
+        threshold=threshold,
     )
-    mask = diff.point(lambda px: 255 if px >= threshold else 0)
-    if mask.histogram()[255] > sw * sh * max_area_ratio:
-        # The changed cells alone exceed the largest crop, so skip grouping them.
-        return full_frame
-    regions = [
-        (
-            int(x0 * full_w / sw),
-            int(y0 * full_h / sh),
-            int((x1 * full_w + sw - 1) / sw),
-            int((y1 * full_h + sh - 1) / sh),
+
+
+def diff_and_encode(
+    prev_jpeg: bytes | None,
+    curr_jpeg: bytes,
+    *,
+    changed_rect: list[int] | tuple[int, int, int, int] | None = None,
+    crop: list[int] | tuple[int, int, int, int] | None = None,
+    zoom: float = 1.0,
+    max_edge: int | None = None,
+    quality: int = 68,
+    pad: int = 48,
+    min_size: int = 240,
+    max_area_ratio: float = 0.65,
+    threshold: int = 12,
+    gray_cache: GrayCache | None = None,
+) -> DiffEncodeResult:
+    """Analyze the diff between two JPEGs and encode the changed region in one decode pass."""
+    prev_bytes = prev_jpeg if prev_jpeg is None or type(prev_jpeg) is bytes else bytes(prev_jpeg)
+    curr_bytes = curr_jpeg if type(curr_jpeg) is bytes else bytes(curr_jpeg)
+
+    if prev_bytes is not None and prev_bytes == curr_bytes:
+        return DiffEncodeResult(
+            diff=DiffCrop(crop_box=None, unchanged=True, area_ratio=0.0),
+            jpeg=None,
+            width=0,
+            height=0,
         )
-        for x0, y0, x1, y1 in _changed_regions(mask, DIFF_REGION_TILE_PX // step)
-    ]
-    real = _without_noise(
-        regions, prev_gray, curr_gray, threshold=threshold, noise_area=noise_area
+
+    explicit_crop = list(crop) if crop is not None else None
+    if explicit_crop is not None and len(explicit_crop) != 4:
+        raise ValueError("crop must be [x, y, w, h]")
+
+    # Look up prev_gray before inserting curr_gray so a 1-slot cache never evicts prev.
+    prev_gray_cached = (
+        gray_cache.get(prev_bytes)
+        if gray_cache is not None and prev_bytes is not None
+        else None
     )
-    noise_filtered = len(real) < len(regions)
-    if not real:
-        return DiffCrop(
-            crop_box=None, unchanged=True, area_ratio=0.0, noise_filtered=noise_filtered
+
+    curr_rgb, curr_gray = _decode_rgb_and_gray(curr_bytes)
+    try:
+        full_w, full_h = curr_rgb.size
+        frame_area = full_w * full_h
+
+        def _load_prev_gray() -> Image.Image:
+            if prev_gray_cached is not None:
+                return prev_gray_cached
+            prev_rgb, prev_gray = _decode_rgb_and_gray(prev_bytes)
+            prev_rgb.close()
+            if gray_cache is not None:
+                gray_cache.put(prev_bytes, prev_gray)
+            return prev_gray
+
+        if explicit_crop is not None:
+            curr_box = _crop_box(explicit_crop, full_w, full_h)
+            if prev_bytes is None:
+                unchanged = False
+                noise_filtered = False
+            else:
+                prev_gray = _load_prev_gray()
+                prev_box = _crop_box(explicit_crop, prev_gray.width, prev_gray.height)
+                prev_sub = prev_gray.crop(prev_box)
+                curr_sub = curr_gray.crop(curr_box)
+                sub_diff = _analyze_gray(
+                    prev_sub,
+                    curr_sub,
+                    orig_w=curr_sub.width,
+                    orig_h=curr_sub.height,
+                    changed_rect=None,
+                    pad=pad,
+                    min_size=min_size,
+                    max_area_ratio=max_area_ratio,
+                    threshold=threshold,
+                )
+                unchanged = sub_diff.unchanged
+                noise_filtered = sub_diff.noise_filtered
+            if gray_cache is not None:
+                gray_cache.put(curr_bytes, curr_gray)
+            if unchanged:
+                return DiffEncodeResult(
+                    diff=DiffCrop(
+                        crop_box=None,
+                        unchanged=True,
+                        area_ratio=0.0,
+                        noise_filtered=noise_filtered,
+                    ),
+                    jpeg=None,
+                    width=full_w,
+                    height=full_h,
+                )
+            area_ratio = (
+                round(
+                    ((curr_box[2] - curr_box[0]) * (curr_box[3] - curr_box[1])) / frame_area,
+                    4,
+                )
+                if frame_area > 0
+                else 1.0
+            )
+            diff = DiffCrop(
+                crop_box=explicit_crop,
+                unchanged=False,
+                area_ratio=area_ratio,
+                noise_filtered=noise_filtered,
+            )
+            jpeg_bytes, out_w, out_h = _crop_zoom_encode_rgb(
+                curr_rgb,
+                curr_bytes,
+                crop=explicit_crop,
+                zoom=zoom,
+                max_edge=max_edge,
+                quality=quality,
+            )
+            return DiffEncodeResult(diff=diff, jpeg=jpeg_bytes, width=out_w, height=out_h)
+
+        noise_area = min(DIFF_NOISE_AREA_PX, frame_area * DIFF_NOISE_MAX_FRAME_SHARE) if frame_area > 0 else 0
+        reported = _reported_change_box(changed_rect, full_w, full_h, noise_area) if frame_area > 0 else None
+        prev_gray = _load_prev_gray() if prev_bytes is not None and reported is None else None
+        if gray_cache is not None:
+            gray_cache.put(curr_bytes, curr_gray)
+
+        diff = _analyze_gray(
+            prev_gray,
+            curr_gray,
+            orig_w=full_w,
+            orig_h=full_h,
+            changed_rect=changed_rect,
+            pad=pad,
+            min_size=min_size,
+            max_area_ratio=max_area_ratio,
+            threshold=threshold,
         )
-    union = (
-        min(box[0] for box in real),
-        min(box[1] for box in real),
-        max(box[2] for box in real),
-        max(box[3] for box in real),
-    )
-    return padded_crop(union, noise_filtered=noise_filtered)
+        if diff.unchanged:
+            return DiffEncodeResult(diff=diff, jpeg=None, width=full_w, height=full_h)
+        encode_crop = diff.crop_box if diff.crop_box is not None else [0, 0, full_w, full_h]
+        jpeg_bytes, out_w, out_h = _crop_zoom_encode_rgb(
+            curr_rgb,
+            curr_bytes,
+            crop=encode_crop,
+            zoom=zoom,
+            max_edge=max_edge,
+            quality=quality,
+        )
+        return DiffEncodeResult(diff=diff, jpeg=jpeg_bytes, width=out_w, height=out_h)
+    finally:
+        curr_rgb.close()
 
 
 def compute_diff_crop(

@@ -11,6 +11,8 @@ from __future__ import annotations
 import array
 import asyncio
 import io
+import math
+import numbers
 import os
 import re
 import shlex
@@ -254,6 +256,16 @@ def _raw_pcm16_to_pcm24k(pcm: bytes, sample_rate: int) -> bytes:
     return wav_bytes_to_pcm24k(buf.getvalue())
 
 
+def _parse_sample_rate(candidate: Any) -> int | None:
+    if not isinstance(candidate, numbers.Real) or isinstance(candidate, bool):
+        return None
+    if not math.isfinite(candidate):
+        return None
+    if 4_000 <= candidate <= 192_000:
+        return int(candidate)
+    return None
+
+
 def _audio_to_pcm24k(audio: Any, sample_rate: int = TTS_SAMPLE_RATE_HZ) -> bytes:
     """Normalize WAV bytes, raw PCM16 bytes, or float waveforms to 24k PCM16."""
     if audio is None:
@@ -272,15 +284,21 @@ def _audio_to_pcm24k(audio: Any, sample_rate: int = TTS_SAMPLE_RATE_HZ) -> bytes
                 break
         rate = int(sample_rate)
         for key in ("sample_rate", "sampling_rate", "sr"):
-            candidate = audio.get(key)
-            if (
-                isinstance(candidate, (int, float))
-                and not isinstance(candidate, bool)
-                and 4_000 <= candidate <= 192_000
-            ):
-                rate = int(candidate)
+            parsed = _parse_sample_rate(audio.get(key))
+            if parsed is not None:
+                rate = parsed
                 break
         return _audio_to_pcm24k(nested, rate)
+    if hasattr(audio, "detach"):
+        try:
+            audio = audio.detach()
+        except Exception:
+            pass
+    if hasattr(audio, "cpu"):
+        try:
+            audio = audio.cpu()
+        except Exception:
+            pass
     if hasattr(audio, "numpy"):
         try:
             audio = audio.numpy()
@@ -294,10 +312,9 @@ def _audio_to_pcm24k(audio: Any, sample_rate: int = TTS_SAMPLE_RATE_HZ) -> bytes
 def _extract_audio_rate(result: Any, default_rate: int) -> tuple[Any, int]:
     if isinstance(result, tuple) and len(result) == 2:
         audio, maybe_rate = result
-        if isinstance(maybe_rate, (int, float)) and not isinstance(maybe_rate, bool):
-            rate = int(maybe_rate)
-            if 4_000 <= rate <= 192_000:
-                return audio, rate
+        parsed = _parse_sample_rate(maybe_rate)
+        if parsed is not None:
+            return audio, parsed
         return audio, default_rate
     return result, default_rate
 
