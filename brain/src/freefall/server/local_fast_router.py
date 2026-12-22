@@ -9,6 +9,7 @@ planner/cloud orchestrator keeps full control.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from ..commands import DEFAULT_SCROLL_PX
@@ -22,6 +23,10 @@ MIN_TOP1_MARGIN = 10.0
 INTERACTIVE_ROLE_BONUS = 12.0
 
 _CONNECTORS = (" and ", " then ", " und ", " dann ", "->", ",", ";")
+_SAFE_CONNECTORS = (" and ", " und ")
+_UNSAFE_CONNECTORS = tuple(
+    connector for connector in _CONNECTORS if connector not in _SAFE_CONNECTORS
+)
 # Checked against goals here and against control labels by `_has_destructive_label`.
 _DESTRUCTIVE_RE = re.compile(
     r"\b(?:"
@@ -134,14 +139,15 @@ class FastRouteMatch:
     confidence: float
 
 
-def _normalize_goal(goal: str) -> str | None:
-    cleaned = str(goal or "").strip()
+def _normalize_goal(goal: str, *, allow_safe_connectors: bool = False) -> str | None:
+    cleaned = unicodedata.normalize("NFC", str(goal or "")).strip()
     if not cleaned or len(cleaned) > MAX_GOAL_CHARS:
         return None
     if "\n" in cleaned or "\r" in cleaned:
         return None
     low = " ".join(cleaned.lower().split())
-    if any(connector in low for connector in _CONNECTORS):
+    connectors = _UNSAFE_CONNECTORS if allow_safe_connectors else _CONNECTORS
+    if any(connector in low for connector in connectors):
         return None
     if _DESTRUCTIVE_RE.search(low):
         return None
@@ -149,7 +155,8 @@ def _normalize_goal(goal: str) -> str | None:
 
 
 def _word_tokens(text: str) -> list[str]:
-    return re.findall(r"[^\W_]+", str(text or "").lower(), flags=re.UNICODE)
+    normalized = unicodedata.normalize("NFC", str(text or "")).lower()
+    return re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
 
 
 def _normalize_phrase(text: str) -> str:
@@ -262,11 +269,59 @@ def _eligible_elements(elements: list[dict] | None) -> list[dict]:
             continue
         if el.get("is_password") is True:
             continue
-        title_low = str(el.get("title") or "").strip().lower()
+        title_low = unicodedata.normalize("NFC", str(el.get("title") or "")).strip().lower()
         if title_low in _NEVER_DISAMBIGUATE_TITLES:
             continue
         eligible.append(el)
     return eligible
+
+
+def _is_destructive_element(el: dict) -> bool:
+    if _has_destructive_label(el):
+        return True
+    title = unicodedata.normalize("NFC", str(el.get("title") or ""))
+    description = unicodedata.normalize("NFC", str(el.get("description") or ""))
+    if title == (el.get("title") or "") and description == (el.get("description") or ""):
+        return False
+    return _has_destructive_label({"title": title, "description": description})
+
+
+def _pick_exact_match(exact_matches: list[dict]) -> dict | None:
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        interactive = [
+            el
+            for el in exact_matches
+            if str(el.get("role") or "").strip().lower() in _INTERACTIVE_ROLES
+        ]
+        if len(interactive) == 1:
+            return interactive[0]
+    return None
+
+
+def _exact_title_click_match(
+    label: str, elements: list[dict] | None
+) -> FastRouteMatch | None:
+    if not elements or not label or label in _NEVER_DISAMBIGUATE_TITLES:
+        return None
+    eligible = _eligible_elements(elements)
+    if not eligible:
+        return None
+    exact_matches = [
+        el
+        for el in eligible
+        if unicodedata.normalize("NFC", str(el.get("title") or "")).strip().lower() == label
+    ]
+    chosen = _pick_exact_match(exact_matches)
+    if chosen is None or _is_destructive_element(chosen):
+        return None
+    line = _click_line_for_element(chosen)
+    if line is None:
+        return None
+    return FastRouteMatch(
+        lines=[line], reason="unique_uia_click", confidence=1.0
+    )
 
 
 def _click_line_for_element(el: dict) -> str | None:
@@ -360,15 +415,14 @@ def _click_match(low: str, elements: list[dict] | None) -> FastRouteMatch | None
     exact_matches = [
         el
         for el in eligible
-        if str(el.get("title") or "").strip().lower() == label
+        if unicodedata.normalize("NFC", str(el.get("title") or "")).strip().lower() == label
         or str(el.get("id") or "").strip().lower().removeprefix("#") == label
     ]
-    if len(exact_matches) > 1:
-        return None
-    if len(exact_matches) == 1:
-        if _has_destructive_label(exact_matches[0]):
+    if exact_matches:
+        chosen = _pick_exact_match(exact_matches)
+        if chosen is None or _is_destructive_element(chosen):
             return None
-        line = _click_line_for_element(exact_matches[0])
+        line = _click_line_for_element(chosen)
         if line is None:
             return None
         return FastRouteMatch(
@@ -389,7 +443,7 @@ def _click_match(low: str, elements: list[dict] | None) -> FastRouteMatch | None
     best_score, best_el = scored[0]
     if len(scored) > 1 and (best_score - scored[1][0]) <= MIN_TOP1_MARGIN:
         return None
-    if _has_destructive_label(best_el):
+    if _is_destructive_element(best_el):
         # The goal never named the destructive action, and `ui#id` would hide it
         # from the risk gate: leave the click to the planner.
         return None
@@ -407,7 +461,11 @@ def try_fast_route(
     """Resolve a safe single-step goal deterministically, or fail closed."""
     low = _normalize_goal(goal)
     if low is None:
-        return None
+        connector_low = _normalize_goal(goal, allow_safe_connectors=True)
+        if connector_low is None:
+            return None
+        label = _click_target(connector_low) or _strip_outer_quotes(connector_low)
+        return _exact_title_click_match(label, elements)
     for resolver in (_scroll_match, _shortcut_match):
         found = resolver(low)
         if found is not None:

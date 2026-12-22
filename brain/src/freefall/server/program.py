@@ -65,6 +65,7 @@ POST_MUTATION_FRAME_TIMEOUT_S = 0.50
 # The client pushes a window switch, and an app builds its UI, only after the step replied.
 EXPECT_TIMEOUT_S = 0.50
 EXPECT_POLL_S = 0.05
+EXPECT_EVENT_WAIT_S = 0.15
 FAILURE_SNAPSHOT_ELEMENTS = 25
 ACT_FAILURE_SNAPSHOT_ELEMENTS = 20
 
@@ -536,12 +537,21 @@ async def _expect_error(session: "Session", expect: dict[str, str], result: Any)
     result_text = expect.get("result_contains")
     if result_text is not None and not _result_contains(result, result_text):
         return f"expect failed: step result does not contain {result_text!r}"
+    wait_ui_event = getattr(session, "wait_ui_event", None)
     deadline = time.perf_counter() + EXPECT_TIMEOUT_S
     while True:
+        seq = getattr(session, "_ui_event_seq", 0)
         error = await _screen_expect_error(session, expect)
-        if error is None or time.perf_counter() >= deadline:
+        remaining = deadline - time.perf_counter()
+        if error is None or remaining <= 0:
             return error
-        await asyncio.sleep(EXPECT_POLL_S)
+        if callable(wait_ui_event):
+            wait_s = min(remaining, EXPECT_EVENT_WAIT_S)
+            new_seq = await wait_ui_event(seq, wait_s)
+            if wait_s == remaining and new_seq == seq:
+                return error
+        else:
+            await asyncio.sleep(min(remaining, EXPECT_POLL_S))
 
 
 def _retry_call_args(
