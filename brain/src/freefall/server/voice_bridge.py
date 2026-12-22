@@ -275,8 +275,10 @@ class VoiceSubscriberBus:
                 await sub.ws.send(payload_text)
                 acked = await asyncio.wait_for(ack_fut, timeout=ack_timeout_s)
             except Exception:
-                sub.ack_waiters.pop(utterance.id, None)
                 continue
+            finally:
+                if sub.ack_waiters.get(utterance.id) is ack_fut:
+                    sub.ack_waiters.pop(utterance.id, None)
             if acked:
                 return VoiceDeliveryResult(
                     delivered=True,
@@ -680,19 +682,20 @@ class CmdVoiceBridge:
         if not utterance.text:
             return VoiceDeliveryResult(delivered=False, backend=self.name, error="empty utterance")
         safe_target = str(target or "").strip()
-        replacements = {
-            "{text}": utterance.text,
-            "{id}": utterance.id,
-            "{mode}": utterance.mode,
-            "{target}": safe_target,
+        values = {
+            "text": utterance.text,
+            "id": utterance.id,
+            "mode": utterance.mode,
+            "target": safe_target,
         }
-        argv: list[str] = []
-        for token in self._tokens:
-            val = token
-            for needle, rep in replacements.items():
-                if needle in val:
-                    val = val.replace(needle, rep)
-            argv.append(val)
+        argv = [
+            re.sub(
+                r"\{(text|id|mode|target)\}",
+                lambda m: values[m.group(1)],
+                token,
+            )
+            for token in self._tokens
+        ]
         env = dict(os.environ)
         env.update(
             {
