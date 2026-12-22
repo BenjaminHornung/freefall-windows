@@ -28,6 +28,8 @@ SEMANTIC_MAX_CLICK_ATTEMPTS = 3
 MIDBATCH_UI_WAIT_S = 0.65
 MIDBATCH_UI_POLL_S = 0.08
 MIDBATCH_UI_RECENT_ACTION_S = 1.0
+# A `point` line must not wait longer for its UIA lookup before it asks the grounder.
+POINT_UIA_TIMEOUT_S = 0.6
 # The expect loop ticks every 60 ms, so cooldowns just under one/two ticks
 # yield ~60 ms stale-index re-polls and ~120 ms older-client re-checks.
 EXPECT_OCR_STALE_COOLDOWN_S = 0.05
@@ -424,25 +426,96 @@ def _match_ui_detailed(
     return None, "not_found", f"no UIA element matches {needle!r}"
 
 
+_CONTROL_STATE_WORDS: frozenset[str] = frozenset({
+    "checked",
+    "unchecked",
+    "indeterminate",
+    "selected",
+    "expanded",
+    "collapsed",
+    "partially_expanded",
+})
+_COLLAPSED_STATES: frozenset[str] = frozenset({"collapsed", "partially_expanded"})
+_SPLIT_CONTROL_ROLES: frozenset[str] = frozenset({"splitbutton", "radiobutton"})
+# Where to click the main part of a split control, as a share of its longer side. The
+# arrow takes the lower part of a tall control and the right part of a wide one.
+_SPLIT_PRIMARY_Y_SHARE = 0.30
+_SPLIT_PRIMARY_X_SHARE = 0.35
+
+
+def _element_patterns(el: dict) -> set[str]:
+    return {str(p).strip().lower() for p in (el.get("patterns") or [])}
+
+
+def _control_states(el: dict) -> frozenset[str]:
+    """Return the UIA state words of a control, such as ``{"selected", "collapsed"}``.
+
+    Every client reports one state word in ``value`` when the control has no text of
+    its own. Newer clients add an optional ``state`` that can name several of them.
+    """
+    raw = el.get("state")
+    text = " ".join(map(str, raw)) if isinstance(raw, (list, tuple)) else raw
+    words = set(re.findall(r"[a-z_]+", text.lower())) if isinstance(text, str) else set()
+    words.add(str(el.get("value") or "").strip().lower())
+    if el.get("selected"):
+        words.add("selected")
+    return _CONTROL_STATE_WORDS & words
+
+
+def _is_split_control(el: dict) -> bool:
+    """True for a control with a main function and a separate dropdown arrow.
+
+    Paint reports its brushes split button as a RadioButton. A plain dropdown such as
+    Paint's "Rotate" has the role Button and no main function besides its menu.
+    """
+    patterns = _element_patterns(el)
+    return (
+        _normalize_ui_role(el.get("role")) in _SPLIT_CONTROL_ROLES
+        and "expand" in patterns
+        and not patterns.isdisjoint({"invoke", "select"})
+    )
+
+
+def _split_primary_point(rect: tuple[float, float, float, float]) -> tuple[int, int]:
+    """Return the point that triggers a split control's main function, not its arrow."""
+    left, top, width, height = rect
+    if height > width:
+        return round(left + width / 2), math.ceil(top + _SPLIT_PRIMARY_Y_SHARE * height)
+    return math.ceil(left + _SPLIT_PRIMARY_X_SHARE * width), round(top + height / 2)
+
+
+def _click_point(el: dict) -> tuple[int, int] | None:
+    """Return where a click activates the control itself."""
+    rect = _element_box_rect(el)
+    if rect is not None and _is_split_control(el):
+        return _split_primary_point(rect)
+    return _center(el)
+
+
 def smart_uia_action_for_element(el: dict) -> str:
     """Pick the native UIA pattern action for a click on one matched element.
 
     Pure and deterministic so both the dispatcher and offline planners share
-    one policy: collapsed expanders expand, unselected selection items select,
-    checkboxes/switches toggle, invokable controls invoke, everything else
-    falls back to a coordinate click.
+    one policy: split controls invoke their main function, collapsed expanders
+    expand, unselected selection items select, checkboxes/switches toggle,
+    invokable controls invoke, everything else falls back to a coordinate click.
     """
     if not isinstance(el, dict):
         return "click"
-    patterns = {str(p).strip().lower() for p in (el.get("patterns") or [])}
+    # Before the expand rule: an unselected split control also reports "collapsed".
+    if _is_split_control(el):
+        return "invoke"
+    patterns = _element_patterns(el)
     role = str(el.get("role") or "").strip().lower()
     val = str(el.get("value") or "").strip().lower()
-    if "expand" in patterns and val in {"collapsed", "partially_expanded"}:
+    states = _control_states(el)
+    # A combo box that reports its text as value keeps the click that focuses its field.
+    if "expand" in patterns and _COLLAPSED_STATES & ({val} if val else states):
         return "expand"
     if (
         "select" in patterns
         and role in {"listitem", "tabitem", "treeitem", "menuitem", "radiobutton"}
-        and val != "selected"
+        and "selected" not in states
     ):
         return "select"
     if "toggle" in patterns and role in {"checkbox", "switch"}:
@@ -562,7 +635,10 @@ def _snap_point_to_uia(
         _distance, _area, matched = min(nearby, key=lambda item: item[:2])
     else:
         return x, y, None
-    left, top, width, height = _element_box_rect(matched)
+    rect = _element_box_rect(matched)
+    if _is_split_control(matched):
+        return *_split_primary_point(rect), matched
+    left, top, width, height = rect
     return round(left + width / 2.0), round(top + height / 2.0), matched
 
 
@@ -570,6 +646,138 @@ def _fold_label(text: object) -> str:
     """Lowercase, fold umlauts (``ä`` -> ``ae``) and drop punctuation for comparison."""
     folded = str(text or "")[:_MAX_SCORED_LABEL_CHARS].lower().translate(_UMLAUT_FOLD)
     return " ".join(re.findall(r"[^\W_]+", folded))
+
+
+# English and German names of the same ribbon, menu or toolbar command. To teach `point`
+# another command, add a group or a name. Never list a destructive command, nor a name
+# that is one elsewhere: German Office also calls redo "Wiederherstellen" (restore).
+_UI_LABEL_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("bold", "fett"),
+    ("italic", "kursiv"),
+    ("underline", "unterstrichen", "unterstreichen"),
+    ("center", "align center", "zentriert", "zentrieren"),
+    ("align left", "linksbündig", "linksbündig ausrichten"),
+    ("align right", "rechtsbündig", "rechtsbündig ausrichten"),
+    ("save", "speichern"),
+    ("undo", "rückgängig", "rückgängig machen"),
+    ("redo", "wiederholen"),
+    ("brush", "brushes", "pinsel"),
+    ("pencil", "bleistift"),
+    ("eraser", "radierer"),
+    ("fill", "fill with color", "füllen", "mit farbe füllen"),
+    ("crop", "zuschneiden"),
+    ("copy", "kopieren"),
+    ("paste", "einfügen"),
+    ("find", "search", "suchen"),
+    ("replace", "ersetzen"),
+)
+_UI_LABEL_ALIASES: dict[str, frozenset[str]] = {
+    _fold_label(name): frozenset(map(_fold_label, group))
+    for group in _UI_LABEL_ALIAS_GROUPS
+    for name in group
+}
+# Aliases name commands. Other controls can share the title of one: the German Office tab
+# "Einfügen" means Insert, while the button "Einfügen" means Paste.
+_ALIAS_TARGET_ROLES: frozenset[str] = frozenset({
+    "button",
+    "splitbutton",
+    "togglebutton",
+    "radiobutton",
+    "checkbox",
+    "menuitem",
+    "listitem",
+})
+_MIN_FOLDED_LABEL_CHARS = 3  # folding drops punctuation: "C++" must not match "C"
+
+# Only verbs that mean one plain left click. "Close", "check" or "double-click" ask for
+# something else than a click on the named control.
+_POINT_CLICK_RE = re.compile(
+    r"(?:please\s+|bitte\s+)?(?:left[-\s])?"
+    r"(?P<verb>click|tap|press|hit|select|choose|open|activate|toggle|"
+    r"klicken?|klick|tippe|drücken?|druecken?|wähle|waehle|öffne|oeffne|aktiviere)"
+    r"(?:\s+(?:on|auf))?\s+(?P<target>.+?)[\s.!]*",
+    re.IGNORECASE,
+)
+_POINT_QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
+_POINT_ARTICLES: frozenset[str] = frozenset({
+    "the", "a", "an", "das", "die", "der", "den", "dem", "im", "in",
+})
+_POINT_CONTROL_NOUNS: frozenset[str] = frozenset({
+    "button", "icon", "tool", "tab", "menu", "item", "option", "command", "link",
+    "field", "box", "checkbox", "ribbon", "toolbar",
+    "schaltfläche", "schaltflaeche", "knopf", "symbol", "werkzeug", "registerkarte",
+    "reiter", "menü", "menue", "menüpunkt", "eintrag", "befehl", "feld", "menüband",
+    "symbolleiste",
+})
+# Unquoted, these describe how a target looks: "the red button" is for the grounder.
+_POINT_COLOR_WORDS: frozenset[str] = frozenset({
+    "red", "orange", "yellow", "green", "blue", "purple", "pink", "brown", "black",
+    "white", "gray", "grey",
+    "rot", "gelb", "grün", "gruen", "blau", "lila", "rosa", "braun", "schwarz", "weiß",
+    "weiss", "grau",
+})
+_POINT_MENU_WORDS: frozenset[str] = frozenset({
+    "open", "öffne", "oeffne", "menu", "menü", "menue",
+})
+
+
+def _point_labels(instruction: str) -> list[str]:
+    """Return the control labels a plain click instruction may name, most literal first.
+
+    Anything beyond "click <label>" yields no label and stays with the visual lanes:
+    other gestures, several steps, positions ("next to ...") and appearances.
+    """
+    match = _POINT_CLICK_RE.fullmatch(" ".join(str(instruction).split()))
+    if match is None:
+        return []
+    target = match["target"]
+    quoted = _POINT_QUOTED_RE.findall(target)
+    if quoted:
+        other_words = re.findall(r"\w+", _POINT_QUOTED_RE.sub(" ", target).lower())
+        if len(quoted) > 1 or not _POINT_ARTICLES | _POINT_CONTROL_NOUNS >= set(other_words):
+            return []
+        return [quoted[0][1:-1].strip()]
+    words = target.split()
+    while len(words) > 1 and words[0].lower() in _POINT_ARTICLES:
+        words.pop(0)
+    labels = [" ".join(words)]
+    while len(words) > 1 and words[0].lower() in _POINT_CONTROL_NOUNS:
+        words.pop(0)
+    while len(words) > 1 and words[-1].lower() in _POINT_CONTROL_NOUNS:
+        words.pop()
+    if _POINT_COLOR_WORDS.issuperset(word.lower() for word in words):
+        return []
+    if len(words) < len(labels[0].split()):
+        labels.append(" ".join(words))
+    return labels
+
+
+def _match_point_label(label: str, controls: list[dict]) -> list[dict]:
+    """Return the controls called ``label``: literally, or by spelling and alias.
+
+    A destructive control matches its literal name only.
+    """
+    literal = " ".join(label.lower().split())
+    matches = [
+        el
+        for el in controls
+        if literal
+        in (
+            " ".join(str(el.get("title") or "").lower().split()),
+            " ".join(str(el.get("description") or "").lower().split()),
+        )
+    ]
+    folded = _fold_label(label)
+    if not matches and len(folded) >= _MIN_FOLDED_LABEL_CHARS:
+        aliases = _UI_LABEL_ALIASES.get(folded, frozenset())
+        for el in controls:
+            title = _fold_label(el.get("title"))
+            is_alias = (
+                title in aliases and _normalize_ui_role(el.get("role")) in _ALIAS_TARGET_ROLES
+            )
+            if (title == folded or is_alias) and not _has_destructive_label(el):
+                matches.append(el)
+    return _drop_redundant_wrapper_candidates(matches)
 
 
 def _label_similarity(needle: str, label: str) -> float:
@@ -679,6 +887,7 @@ def _ui_snapshot_of(elements: list[dict] | None) -> tuple | None:
             str(e.get("role") or ""),
             str(e.get("title") or ""),
             str(e.get("value") or ""),
+            " ".join(sorted(_control_states(e))),
         )
         for e in elements
         if isinstance(e, dict)
@@ -986,7 +1195,7 @@ def _uia_lookup_from_elements(
             ax_state_id=state_id,
             ax_root_hwnd=root_hwnd,
         )
-    point = _center(el)
+    point = _click_point(el)
     if point is None:
         return SemanticLookup(
             None, "ambiguous", "UIA element has no usable center", elements=elements
@@ -998,21 +1207,54 @@ def _uia_lookup_from_elements(
             f"UIA element at {point[0]},{point[1]} is outside the {frame.width}x{frame.height} frame",
             elements=elements,
         )
-    already_selected = (
-        bool(el.get("selected"))
-        or str(el.get("value") or "").strip().lower() == "selected"
-        or "selected" in str(el.get("state") or "").strip().lower()
-    )
     return SemanticLookup(
         point,
         ui_snapshot=_ui_snapshot_of(elements),
-        already_selected=already_selected,
+        already_selected="selected" in _control_states(el),
         element=el,
         uia_action=smart_uia_action_for_element(el),
         ax_state_id=state_id,
         ax_root_hwnd=root_hwnd,
         elements=elements,
     )
+
+
+def _uia_point_line(instruction: str, elements: list[dict], frame) -> str | None:
+    """Return the ``click ui:"..."`` line for a `point` instruction naming one control.
+
+    None hands the instruction to the visual lanes: it is no plain click on a label, or
+    not exactly one usable control has that name. The line carries the control's own
+    title, so the safety gate sees what is clicked.
+    """
+    controls = [
+        el
+        for el in elements
+        if _is_interactive_control(el)
+        and el.get("enabled") is not False
+        and el.get("occluded") is not True
+    ]
+    for label in _point_labels(instruction):
+        matches = _match_point_label(label, controls)
+        if matches:
+            break
+    else:
+        return None
+    if len(matches) > 1 or matches[0].get("is_password"):
+        return None
+    matched = matches[0]
+    words = set(re.findall(r"\w+", _POINT_QUOTED_RE.sub(" ", instruction).lower()))
+    if _is_split_control(matched) and words & _POINT_MENU_WORDS:
+        return None  # "open the brushes menu" means the arrow, not the main function
+    name = str(matched.get("title") or matched.get("description") or "").strip()
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    line = f'click ui:"{escaped}"'
+    parsed = parse_line(line)
+    target_value = parsed.args.get("target") if isinstance(parsed, Command) else None
+    if not isinstance(target_value, Target) or target_value.kind != "ui":
+        return None
+    # The line is resolved again when it runs and must reach this very control.
+    lookup = _uia_lookup_from_elements(target_value, elements, frame)
+    return line if lookup.point is not None and lookup.element is matched else None
 
 
 def _recover_fuzzy_uia_lookup(
@@ -1674,10 +1916,19 @@ def _stale_state_result(
     )
 
 
+def _native_result_shows_change(res: dict, el: dict) -> bool:
+    """True when the state an ``ax.act`` result reports was not there before the action."""
+    readback = _compact_readback(res.get("readback")).lower()
+    states = _control_states({"state": res.get("state"), "value": readback})
+    if states:
+        return not states <= _control_states(el)
+    return bool(readback) and readback != str(el.get("value") or "").strip().lower()
+
+
 def _uia_action_for_command(
-    cmd: Command, el: dict, lookup: SemanticLookup
+    cmd: Command, el: dict, lookup: SemanticLookup, *, mode: str | None = None
 ) -> tuple[str | None, str | None]:
-    patterns = {str(p).strip().lower() for p in (el.get("patterns") or [])}
+    patterns = _element_patterns(el)
     role = _normalize_ui_role(el.get("role"))
     if cmd.verb == "type":
         if bool(el.get("is_password")):
@@ -1693,6 +1944,9 @@ def _uia_action_for_command(
     if cmd.verb == "click":
         action = str(lookup.uia_action or smart_uia_action_for_element(el) or "").strip().lower()
         if action in {"expand", "select", "toggle"}:
+            return action, None
+        if action == "invoke" and mode == "background" and _is_split_control(el):
+            # Drive mode clicks the main part for real instead, see `_click_point`.
             return action, None
         if action in {"range_value", "increment", "decrement"}:
             raw_value = cmd.args.get("value")
@@ -1746,9 +2000,18 @@ class WireSink(Executor):
         return await self._execute_semantic(cmd, frame, local=True)
 
     async def _try_smart_uia_action(
-        self, cmd: Command, lookup: SemanticLookup, frame=None
+        self,
+        cmd: Command,
+        lookup: SemanticLookup,
+        frame=None,
+        *,
+        attempts: list[dict] | None = None,
     ) -> ExecResult | None:
-        """Use native UIA actions when the command targets a supported control."""
+        """Use native UIA actions when the command targets a supported control.
+
+        None means that the caller may click the coordinates instead. What was tried
+        natively before that is appended to ``attempts``.
+        """
         s = self.s
         el = lookup.element
         if not isinstance(el, dict) or cmd.verb not in ("click", "type"):
@@ -1761,13 +2024,15 @@ class WireSink(Executor):
         ax_act = getattr(s, "ax_act", None)
         if not callable(ax_act):
             return None
-        action, value = _uia_action_for_command(cmd, el, lookup)
+        action, value = _uia_action_for_command(cmd, el, lookup, mode=s.mode)
         if not action:
             return None
+        ring = getattr(s, "ring", None)
+        before_frame = ring.newest() if ring is not None else frame
         target_value = cmd.args.get("target")
         is_raw = isinstance(target_value, Target) and target_value.kind == "ui_id"
         state_id = lookup.ax_state_id or getattr(s, "_last_ax_state_id", None)
-        attempts: list[dict] = []
+        attempts = [] if attempts is None else attempts
         try:
             res = await _invoke_ax_act(s, el_id, action, value, state_id=state_id)
         except Exception:
@@ -1815,13 +2080,16 @@ class WireSink(Executor):
                     detail="fresh UIA match has no element id",
                     attempts=attempts,
                 )
-            fresh_action, fresh_value = _uia_action_for_command(cmd, fresh_el, fresh_lookup)
+            fresh_action, fresh_value = _uia_action_for_command(
+                cmd, fresh_el, fresh_lookup, mode=s.mode
+            )
             if not fresh_action:
                 return _stale_state_result(
                     cmd,
                     detail="fresh UIA match no longer supports the action",
                     attempts=attempts,
                 )
+            lookup, el = fresh_lookup, fresh_el
             el_id = fresh_id
             action = fresh_action
             value = fresh_value
@@ -1860,12 +2128,22 @@ class WireSink(Executor):
                 )
                 return self._failure_result(cmd, failure, attempts)
             return None
+        # Recorded before the readback, whose UIA walk is then newer than the action.
+        posted_t = s.clock.now()
+        if cmd.verb in MUTATING:
+            acted = getattr(s, "acted", None)
+            if isinstance(acted, list):
+                acted.append((posted_t, cmd.verb, cmd.raw))
         readback = _compact_readback(res.get("readback"))
         detail = f"native UIA {action} on {el_id}"
+        verify_method: str | None = f"uia_{action}"
+        if action in ("select", "invoke") and not _native_result_shows_change(res, el):
+            # `ok` only says that the control accepted the call, not that it did anything.
+            verify_method = await self._verify_native_action(lookup, before_frame)
         attempt = {
             "strategy": "uia",
-            "status": "verified",
-            "verify_method": f"uia_{action}",
+            "status": "verified" if verify_method else "unverified",
+            "verify_method": verify_method,
             "detail": detail,
             **lookup.attempt_meta,
         }
@@ -1873,21 +2151,49 @@ class WireSink(Executor):
             attempt["readback"] = readback
             attempt["detail"] = f"{detail} readback={readback}"
         attempts.append(attempt)
-        if cmd.verb in MUTATING:
-            acted = getattr(s, "acted", None)
-            if isinstance(acted, list):
-                acted.append((s.clock.now(), cmd.verb, cmd.raw))
+        if verify_method is None:
+            failure = action_failure(
+                "occluded",
+                f"{detail} changed neither the control nor the screen",
+                hint="The action may already have taken effect; observe fresh state before repeating it.",
+            )
+            attempt["reason_code"] = failure.reason_code
+            if action == "select":
+                return None  # selecting twice is harmless, so a real click may follow
+            # Invoking twice is not: "Paste" would paste twice.
+            return self._failure_result(cmd, failure, attempts)
         final = ExecResult(
             cmd,
-            posted_t=s.clock.now(),
+            posted_t=posted_t,
             strategy="uia",
-            verify_method=f"uia_{action}",
+            verify_method=verify_method,
             attempts=attempts,
         )
         if readback:
             final.readback = readback
         final.command = cmd
         return final
+
+    async def _verify_native_action(self, lookup: SemanticLookup, before_frame) -> str | None:
+        """Return the evidence that a native action took effect, None without any.
+
+        Same standard as for a coordinate click: the screen or the UIA state changed, or
+        the control was selected already, so that there was nothing to change.
+        """
+        if lookup.already_selected:
+            return "already_selected"
+        s = self.s
+        x, y = lookup.point
+        verdict = await verify_click(
+            s.ring,
+            before_frame,
+            x,
+            y,
+            before_ui=lookup.ui_snapshot,
+            ui_snapshot_fn=await _ui_snapshot_reader(s),
+            timeout_s=SEMANTIC_VERIFY_TIMEOUT_S,
+        )
+        return verdict.method if verdict.verified else None
 
     @staticmethod
     def _failure_result(
@@ -1969,7 +2275,9 @@ class WireSink(Executor):
                     uia_miss = attempts[-1]
                 continue
             resolved_any = True
-            native_result = await self._try_smart_uia_action(cmd, lookup, step_frame)
+            native_result = await self._try_smart_uia_action(
+                cmd, lookup, step_frame, attempts=attempts
+            )
             if native_result is not None:
                 return native_result
             x, y = lookup.point
@@ -2347,6 +2655,75 @@ class WireSink(Executor):
         return res
 
 
+class _UiaPointer:
+    """Pointer lane that runs one ``click ui:"..."`` line resolved by `_uia_point_line`."""
+
+    name = "uia"
+
+    def __init__(self, line: str, sink: WireSink):
+        self._line = line
+        self._sink = sink
+
+    async def point(
+        self,
+        instruction,
+        *,
+        frames,
+        dispatch,
+        should_stop=lambda: False,
+        stop_after_press: bool = False,
+    ):
+        # Imported lazily: the pointer package loads its HTTP and websocket clients.
+        from ..point.dexter import PointResult
+
+        trace = current_trace()
+        if trace is not None:
+            trace.note(lane=self.name)
+        started = time.perf_counter()
+        self._sink.last_result = None
+        clicked = await dispatch(self._line)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        result = PointResult(
+            "pressed" if stop_after_press else "done",
+            steps=1,
+            step_ms=[elapsed_ms],
+            lines=[self._line],
+            first_press_ms=elapsed_ms,
+            lane=self.name,
+        )
+        if not clicked:
+            error = getattr(self._sink.last_result, "error", None)
+            result.status = "error" if error else "stopped"
+            result.detail = error or "command not run"
+            result.first_press_ms = None
+        return result
+
+
+class _SnappingPointer:
+    """Pointer lane whose left clicks land in the center of the UIA control they hit."""
+
+    def __init__(self, pointer, elements: asyncio.Task):
+        self._pointer = pointer
+        self._elements = elements
+        self.name = pointer.name
+
+    async def point(self, instruction, *, dispatch, **kwargs):
+        async def snapped_dispatch(line: str) -> bool:
+            return await dispatch(await self._snap(line))
+
+        return await self._pointer.point(instruction, dispatch=snapped_dispatch, **kwargs)
+
+    async def _snap(self, line: str) -> str:
+        parts = line.split()
+        point = _capture_point(parts) if len(parts) == 3 and parts[0] == "click" else None
+        if point is None:
+            return line
+        x, y, matched = _snap_point_to_uia(*point, await self._elements)
+        if matched is None or _is_split_control(matched):
+            return line  # on a split control the grounder may have aimed at the arrow
+        return f"click {x} {y}"
+
+
 class SessionBrain(Brain):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2361,6 +2738,56 @@ class SessionBrain(Brain):
                 return "|".join(parts)
 
             setter(identity)
+
+    async def _point_uia_elements(self) -> list[dict]:
+        try:
+            return await asyncio.wait_for(
+                _query_uia_elements(self.executor.s), POINT_UIA_TIMEOUT_S
+            )
+        except Exception:
+            return []  # without a UIA tree the visual lanes work as before
+
+    async def _point(self, cmd, timing, frame):
+        """Resolve a `point` line through UIA before any vision model is asked.
+
+        How the requested lane decides:
+
+        - ``auto`` (default) is UIA-first: when a plain click names exactly one control,
+          that control is clicked. A UIA walk takes about 0.1 s, the grounder seconds.
+          Everything else goes to the pointer unchanged.
+        - ``ground`` always asks the grounder. Callers use it to override UIA, for
+          example to test the grounder or to hit something that UIA names wrongly, so
+          UIA may only center the click in the control that the grounder hit.
+        - ``dexter`` never touches UIA.
+        """
+        s = self.executor.s
+        lane = str(cmd.args.get("lane") or "auto")
+        if (
+            lane == "dexter"
+            or s.local
+            or self.executor.scripted
+            or "ax.query" not in s.capabilities
+        ):
+            return await super()._point(cmd, timing, frame)
+        pointer = self.pointer
+        elements_task: asyncio.Task | None = None
+        if lane == "ground":
+            if pointer is not None:
+                # Overlaps the grounder request, so the walk costs no extra time.
+                elements_task = asyncio.create_task(self._point_uia_elements())
+                self.pointer = _SnappingPointer(pointer, elements_task)
+        elif _point_labels(cmd.args["text"]):
+            elements = await self._point_uia_elements()
+            line = _uia_point_line(cmd.args["text"], elements, self.ring.newest() or frame)
+            if line is not None:
+                self.pointer = _UiaPointer(line, self.executor)
+        try:
+            await super()._point(cmd, timing, frame)
+        finally:
+            self.pointer = pointer
+            if elements_task is not None:
+                elements_task.cancel()
+                await asyncio.gather(elements_task, return_exceptions=True)
 
     async def _dispatch(self, cmd, timing, frame, assessment=None):
         if cmd.verb == "point":

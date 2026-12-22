@@ -6,6 +6,7 @@ import asyncio
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from freefall.config import Config
@@ -144,6 +145,7 @@ def test_auto_learning_promotes_clean_multi_step_act_batches(tmp_path: Path):
         assert len(selectors) == 2
         assert all(sel.get("automation_id") for sel in selectors)
 
+        sess._invalidate_ax_cache()  # learning walks the tree again once it is outdated
         await sess.call("act", lines=lines, goal_tag="Filter Invoices")
         reloaded = EchoPathStore(store_path)
         promoted = reloaded.get(macro.macro_id)
@@ -155,8 +157,9 @@ def test_auto_learning_promotes_clean_multi_step_act_batches(tmp_path: Path):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("uia_tree", ["cached", "walk_failed"])
 def test_auto_learning_refuses_recording_when_targeted_element_is_password(
-    tmp_path: Path,
+    tmp_path: Path, uia_tree: str
 ):
     async def _run():
         store_path = tmp_path / "password.json"
@@ -185,6 +188,13 @@ def test_auto_learning_refuses_recording_when_targeted_element_is_password(
         ]
         sess = _FakeSession(store_path, ui_elements=elements)
         _prepare(sess)
+        if uia_tree == "walk_failed":
+
+            async def _failed_walk(*, fresh: bool = False):
+                return None
+
+            sess._invalidate_ax_cache()
+            sess.ax_query = _failed_walk  # type: ignore[method-assign]
         lines = ['click ui:"Password"', 'click ui:"Sign in"']
         await sess.call("act", lines=lines, goal_tag="Sign in")
         assert sess._echopath.list_macros() == []

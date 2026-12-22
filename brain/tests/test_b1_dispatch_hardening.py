@@ -349,7 +349,9 @@ def test_semantic_click_recovers_german_paraphrase_without_ocr_or_grounder() -> 
         async def ax_act(element_id, action="click", value=None, *, state_id=None):
             native.append((element_id, action))
             # The tree changes between the query and the first action.
-            return {"ok": True} if len(native) > 1 else {"ok": False, "stale_state": True}
+            if len(native) == 1:
+                return {"ok": False, "stale_state": True}
+            return {"ok": True, "readback": "selected"}
 
         session.ax_act = ax_act
         result = await _click(session, 'click ui:"Auswahl-Werkzeug"')
