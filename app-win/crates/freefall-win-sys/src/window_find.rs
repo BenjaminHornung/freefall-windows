@@ -1068,7 +1068,8 @@ pub fn bring_hwnd_to_foreground(_hwnd_raw: usize) -> bool {
 fn activate_window(win: WindowSummary) -> Result<WindowSummary> {
     #[cfg(windows)]
     {
-        let focused = bring_hwnd_to_foreground(win.id as usize);
+        let activate_hwnd = unsafe { window_show_targets(win.id as usize).activate };
+        let focused = bring_hwnd_to_foreground(activate_hwnd);
         // The next observe/UIA query must see the new foreground window, not
         // a cached list with the previous app still marked focused.
         invalidate_visible_windows_cache();
@@ -1112,6 +1113,64 @@ fn foreground_popup_owned_by(_hwnd: isize) -> Option<isize> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowShowTargets {
+    owner: usize,
+    activate: usize,
+}
+
+/// Resolves which HWND receives ShowWindowAsync (the root owner, falling back
+/// to `hwnd`) and which HWND should be activated (the owner's last active
+/// popup, falling back to the owner) so modal dialogs keep focus.
+fn resolve_window_show_targets(
+    hwnd: usize,
+    root_owner: Option<usize>,
+    last_active_popup: Option<usize>,
+) -> WindowShowTargets {
+    let owner = root_owner.filter(|id| *id != 0).unwrap_or(hwnd);
+    let activate = last_active_popup
+        .filter(|id| *id != 0)
+        .unwrap_or(owner);
+    WindowShowTargets { owner, activate }
+}
+
+#[cfg(windows)]
+unsafe fn window_show_targets(hwnd_raw: usize) -> WindowShowTargets {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetLastActivePopup, IsWindow, GA_ROOTOWNER,
+    };
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    if hwnd_raw == 0 || !IsWindow(hwnd).as_bool() {
+        return WindowShowTargets {
+            owner: hwnd_raw,
+            activate: hwnd_raw,
+        };
+    }
+    let root = GetAncestor(hwnd, GA_ROOTOWNER);
+    let root_owner = (!root.0.is_null()).then_some(root.0 as usize);
+    let owner_raw = root_owner.unwrap_or(hwnd_raw);
+    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+    let popup = if IsWindow(owner).as_bool() {
+        GetLastActivePopup(owner)
+    } else {
+        owner
+    };
+    let last_active_popup = (!popup.0.is_null() && IsWindow(popup).as_bool())
+        .then_some(popup.0 as usize);
+    resolve_window_show_targets(hwnd_raw, root_owner, last_active_popup)
+}
+
+#[cfg(windows)]
+fn window_owner_raw(hwnd_raw: usize) -> usize {
+    unsafe { window_show_targets(hwnd_raw).owner }
+}
+
+#[cfg(not(windows))]
+fn window_owner_raw(hwnd_raw: usize) -> usize {
+    hwnd_raw
+}
+
 /// Multi-monitor aware variant of [`focus_window`]: resolves the target with
 /// [`match_target_window_preferring_display`] so focusing a generic app name
 /// selects the freshly launched / focused / active-display window instead of an
@@ -1125,9 +1184,23 @@ pub fn focus_window_preferring_display(
     // A dialog of the launched window keeps the focus it already has. Activating
     // its disabled owner instead would take the keyboard away from the dialog.
     let preferred_hwnd = preferred_hwnd
-        .and_then(foreground_popup_owned_by)
-        .filter(|popup| hwnd_matches_target(&wins, *popup, target))
-        .or(preferred_hwnd);
+        .map(|preferred| {
+            #[cfg(windows)]
+            {
+                let active = unsafe {
+                    window_show_targets(preferred.max(0) as usize).activate as isize
+                };
+                if active != preferred && hwnd_matches_target(&wins, active, target) {
+                    return active;
+                }
+            }
+            if let Some(popup) = foreground_popup_owned_by(preferred) {
+                if hwnd_matches_target(&wins, popup, target) {
+                    return popup;
+                }
+            }
+            preferred
+        });
     let win =
         match_target_window_preferring_display(&wins, target, active_display_rect, preferred_hwnd)
             .cloned()
@@ -1168,7 +1241,7 @@ pub fn maximize_window_preferring_display(
     // Windows ignores the request silently for windows of an elevated process.
     anyhow::ensure!(
         wait_for_condition(
-            || is_window_maximized(hwnd),
+            || is_window_maximized(window_owner_raw(hwnd)),
             FOREGROUND_SETTLE_TIMEOUT,
             FOREGROUND_POLL_INTERVAL,
         ),
@@ -1301,17 +1374,37 @@ fn show_window_and_measure(
     show_command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
 ) -> Option<[i32; 4]> {
     use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, ShowWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsIconic, IsWindow, IsZoomed, ShowWindowAsync, SW_MAXIMIZE, SW_RESTORE,
+    };
 
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     unsafe {
         if !IsWindow(hwnd).as_bool() {
             return None;
         }
-        let _ = ShowWindow(hwnd, show_command);
+        let owner_raw = window_show_targets(hwnd_raw).owner;
+        let owner = HWND(owner_raw as *mut core::ffi::c_void);
+        if owner_raw == 0 || !IsWindow(owner).as_bool() {
+            return None;
+        }
+        let _ = ShowWindowAsync(owner, show_command);
+        let _ = wait_for_condition(
+            || {
+                if show_command.0 == SW_MAXIMIZE.0 {
+                    IsZoomed(owner).as_bool()
+                } else if show_command.0 == SW_RESTORE.0 {
+                    !IsZoomed(owner).as_bool() && !IsIconic(owner).as_bool()
+                } else {
+                    true
+                }
+            },
+            FOREGROUND_SETTLE_TIMEOUT,
+            FOREGROUND_POLL_INTERVAL,
+        );
         invalidate_visible_windows_cache();
         let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_ok() {
+        if GetWindowRect(owner, &mut rc).is_ok() {
             Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
         } else {
             None
@@ -1619,6 +1712,42 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(20), "must wait for foreground settle");
         assert!(elapsed < Duration::from_millis(1000), "wait must remain bounded");
+    }
+
+    #[test]
+    fn show_targets_follow_root_owner_and_last_active_modal_popup() {
+        // Modal dialog owned by the app's main window: maximize/restore the
+        // owner, then move focus to the dialog so it keeps keyboard focus.
+        assert_eq!(
+            resolve_window_show_targets(100, Some(200), Some(300)),
+            WindowShowTargets {
+                owner: 200,
+                activate: 300,
+            }
+        );
+        // Null root owner falls back to the requested window; null popup falls
+        // back to the owner.
+        assert_eq!(
+            resolve_window_show_targets(100, None, None),
+            WindowShowTargets {
+                owner: 100,
+                activate: 100,
+            }
+        );
+        assert_eq!(
+            resolve_window_show_targets(100, Some(200), None),
+            WindowShowTargets {
+                owner: 200,
+                activate: 200,
+            }
+        );
+        assert_eq!(
+            resolve_window_show_targets(100, Some(0), Some(0)),
+            WindowShowTargets {
+                owner: 100,
+                activate: 100,
+            }
+        );
     }
 }
 

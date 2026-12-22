@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -22,6 +22,7 @@ pub struct OcrWorker {
     index: Arc<Mutex<OcrIndex>>,
     slot: Arc<(Mutex<Option<OcrJob>>, Condvar)>,
     stop: Arc<AtomicBool>,
+    clear_epoch: Arc<AtomicU64>,
 }
 
 impl Default for OcrWorker {
@@ -36,10 +37,12 @@ impl OcrWorker {
         let slot: Arc<(Mutex<Option<OcrJob>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let clear_epoch = Arc::new(AtomicU64::new(0));
 
         let idx_bg = Arc::clone(&index);
         let slot_bg = Arc::clone(&slot);
         let stop_bg = Arc::clone(&stop);
+        let epoch_bg = Arc::clone(&clear_epoch);
         let _ = std::thread::Builder::new()
             .name("freefall-ocr-bg".into())
             .spawn(move || {
@@ -61,10 +64,14 @@ impl OcrWorker {
                     guard.take()
                 };
                 if let Some(j) = job {
+                    let epoch = epoch_bg.load(Ordering::Acquire);
                     if let Ok(lines) =
                         recognize_pixels(&j.pixels, j.width, j.height, j.is_bgra)
                     {
                         let mut idx = idx_bg.lock().unwrap();
+                        if epoch_bg.load(Ordering::Acquire) != epoch {
+                            continue;
+                        }
                         if let Some(rect) = j.patch_rect {
                             idx.replace_region(j.frame_seq, j.full_size, rect, lines);
                         } else {
@@ -75,7 +82,12 @@ impl OcrWorker {
                 }
             });
 
-        Self { index, slot, stop }
+        Self {
+            index,
+            slot,
+            stop,
+            clear_epoch,
+        }
     }
 
     pub fn index(&self) -> Arc<Mutex<OcrIndex>> {
@@ -91,6 +103,22 @@ impl OcrWorker {
     /// Monotonic frame sequence of the latest completed OCR index update.
     pub fn indexed_seq(&self) -> u64 {
         self.index.lock().unwrap().indexed_seq()
+    }
+
+    /// Drop any queued OCR job and the currently indexed text.
+    pub fn clear(&self) {
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        let (lock, _) = &*self.slot;
+        let mut slot = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+        drop(slot);
+        let mut index = self
+            .index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        index.clear();
     }
 
     /// Submit a full-frame or dirty-rect OCR update without blocking the capture thread.
@@ -126,22 +154,9 @@ impl OcrWorker {
         let w_i = width as i32;
         let h_i = height as i32;
         let full_size = [w_i, h_i];
-        let incoming_patch = if let Some([rx, ry, rw, rh]) = changed_rect {
-            let area = (rw.max(0) as i64) * (rh.max(0) as i64);
-            let full_area = (w_i as i64) * (h_i as i64);
-            // If the dirty area covers < 60% of the screen AND we already have an index, OCR only the padded patch.
-            let has_index = !self.index.lock().unwrap().is_empty();
-            if has_index && area > 0 && area * 10 < full_area * 6 {
-                let x0 = (rx - 12).clamp(0, w_i - 1);
-                let y0 = (ry - 12).clamp(0, h_i - 1);
-                let x1 = (rx + rw + 12).clamp(x0 + 1, w_i);
-                let y1 = (ry + rh + 12).clamp(y0 + 1, h_i);
-                Some([x0, y0, x1 - x0, y1 - y0])
-            } else {
-                None
-            }
-        } else {
-            None
+        let incoming_patch = {
+            let idx = self.index.lock().unwrap();
+            plan_ocr_patch(idx.is_empty(), idx.frame_size, full_size, changed_rect)
         };
 
         let (lock, cv) = &*self.slot;
@@ -267,6 +282,33 @@ impl Drop for OcrWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.slot.1.notify_all();
+    }
+}
+
+fn plan_ocr_patch(
+    index_empty: bool,
+    index_frame_size: [i32; 2],
+    full_size: [i32; 2],
+    changed_rect: Option<[i32; 4]>,
+) -> Option<[i32; 4]> {
+    // Incremental patches are only valid when the existing index was built
+    // from the same frame geometry; a resize or display switch needs a full pass.
+    if index_empty || index_frame_size != full_size {
+        return None;
+    }
+    let [rx, ry, rw, rh] = changed_rect?;
+    let [w_i, h_i] = full_size;
+    let area = (rw.max(0) as i64) * (rh.max(0) as i64);
+    let full_area = (w_i as i64) * (h_i as i64);
+    // If the dirty area covers < 60% of the screen, OCR only the padded patch.
+    if area > 0 && area * 10 < full_area * 6 {
+        let x0 = (rx - 12).clamp(0, w_i - 1);
+        let y0 = (ry - 12).clamp(0, h_i - 1);
+        let x1 = (rx + rw + 12).clamp(x0 + 1, w_i);
+        let y1 = (ry + rh + 12).clamp(y0 + 1, h_i);
+        Some([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        None
     }
 }
 
@@ -615,5 +657,65 @@ mod tests {
         // Degenerate frames or rects fall back to full-frame instead of an empty crop.
         assert_eq!(merge_dirty_patch_rects(Some([0, 0, 10, 10]), Some([0, 0, 10, 10]), [0, 0]), None);
         assert_eq!(merge_dirty_patch_rects(Some([0, 0, 0, 0]), Some([0, 0, 0, 0]), full), None);
+    }
+
+    #[test]
+    fn geometry_change_forces_full_frame_ocr_instead_of_stale_patch() {
+        let full = [1920, 1080];
+        let changed = Some([100, 100, 20, 20]);
+
+        assert_eq!(plan_ocr_patch(true, full, full, changed), None);
+        assert_eq!(plan_ocr_patch(false, [1280, 720], full, changed), None);
+        assert_eq!(plan_ocr_patch(false, [0, 0], full, changed), None);
+        assert!(plan_ocr_patch(false, full, full, changed).is_some());
+        assert_eq!(plan_ocr_patch(false, full, full, None), None);
+        assert_eq!(
+            plan_ocr_patch(false, full, full, Some([0, 0, 1800, 1000])),
+            None
+        );
+    }
+
+    #[test]
+    fn clear_empties_pending_job_and_stored_ocr_index() {
+        let worker = OcrWorker {
+            index: Arc::new(Mutex::new(OcrIndex::new())),
+            slot: Arc::new((Mutex::new(None), Condvar::new())),
+            stop: Arc::new(AtomicBool::new(true)),
+            clear_epoch: Arc::new(AtomicU64::new(0)),
+        };
+        {
+            let mut idx = worker.index.lock().unwrap();
+            idx.replace_all(
+                7,
+                [640, 480],
+                vec![OcrLine {
+                    text: "secret pre-lock text".into(),
+                    x: 10,
+                    y: 20,
+                    w: 120,
+                    h: 24,
+                    words: Vec::new(),
+                }],
+            );
+        }
+        {
+            let (lock, _) = &*worker.slot;
+            *lock.lock().unwrap() = Some(OcrJob {
+                full_size: [640, 480],
+                patch_rect: None,
+                width: 4,
+                height: 4,
+                is_bgra: true,
+                pixels: vec![0; 4 * 4 * 4],
+                frame_seq: 8,
+            });
+        }
+        assert!(!worker.index.lock().unwrap().is_empty());
+        worker.clear();
+        assert!((worker.slot.0).lock().unwrap().is_none());
+        let idx = worker.index.lock().unwrap();
+        assert!(idx.is_empty());
+        assert!(idx.lines.is_empty());
+        assert_eq!(idx.frame_size, [0, 0]);
     }
 }

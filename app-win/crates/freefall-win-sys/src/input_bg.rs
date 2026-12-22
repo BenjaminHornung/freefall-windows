@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use freefall_core::traits::{AxActOutcome, AxProvider, AxSnapshot, BackgroundActu
 use crate::input_drive::win_vk_for_key;
 #[cfg(windows)]
 use crate::window_find::{
-    list_visible_windows, list_visible_windows_cached, match_target_window,
+    list_visible_windows, list_visible_windows_cached, match_target_window_preferring_display,
     VISIBLE_WINDOWS_TTL_MS,
 };
 
@@ -47,6 +48,24 @@ pub const MAX_AX_ELEMENTS: usize = 768;
 /// renderer child windows inside a bounded time budget.
 const MAX_WAKE_CHILDREN: usize = 3;
 const WAKE_CHILD_BUDGET_MS: u64 = 180;
+
+/// UIAutomation action timeout HRESULT (`UIA_E_TIMEOUT`): the action may have
+/// already taken effect, so no keyboard/mouse fallback may run afterward.
+const UIA_E_TIMEOUT_HR: i32 = 0x8013_1505_u32 as i32;
+const UIA_ACTION_TIMEOUT_MESSAGE: &str =
+    "UIA action timed out (outcome unknown; skipping fallback to avoid duplicate input)";
+
+fn is_uia_timeout_hr(hr: i32) -> bool {
+    hr == UIA_E_TIMEOUT_HR
+}
+
+fn uia_action_timeout_error() -> anyhow::Error {
+    anyhow!(UIA_ACTION_TIMEOUT_MESSAGE)
+}
+
+fn uia_action_skips_fallback(message: &str) -> bool {
+    message.starts_with("UIA action timed out")
+}
 
 #[cfg(any(windows, test))]
 fn ax_element_capacity_reached(element_count: usize) -> bool {
@@ -851,6 +870,7 @@ pub struct WinBackgroundActuator {
     worker: Option<std::thread::JoinHandle<()>>,
     cache: Arc<Mutex<UiaCacheState>>,
     activity: Option<Arc<ActivityGate>>,
+    preferred_hwnd: Arc<AtomicIsize>,
 }
 
 impl Drop for WinBackgroundActuator {
@@ -882,15 +902,20 @@ impl WinBackgroundActuator {
         let cache = Arc::new(Mutex::new(UiaCacheState::default()));
         let worker_cache = Arc::clone(&cache);
         let worker_activity = activity.clone();
+        let preferred_hwnd = Arc::new(AtomicIsize::new(0));
+        let worker_preferred_hwnd = Arc::clone(&preferred_hwnd);
         let worker = std::thread::Builder::new()
             .name("freefall-uia-com".to_string())
-            .spawn(move || com_worker_loop(rx, worker_cache, worker_activity))
+            .spawn(move || {
+                com_worker_loop(rx, worker_cache, worker_activity, worker_preferred_hwnd)
+            })
             .expect("spawn COM worker");
         Self {
             tx: Some(tx),
             worker: Some(worker),
             cache,
             activity,
+            preferred_hwnd,
         }
     }
 
@@ -947,6 +972,19 @@ impl WinBackgroundActuator {
         cache.invalidation_generation = cache.invalidation_generation.saturating_add(1);
         for entry in cache.entries.values_mut() {
             entry.dirty = true;
+        }
+    }
+
+    pub fn invalidation_generation(&self) -> u64 {
+        lock_cache(&self.cache).invalidation_generation
+    }
+
+    /// Prefer the freshly launched/focused HWND when resolving target windows.
+    pub fn set_preferred_hwnd(&self, hwnd: isize) {
+        let next = hwnd.max(0);
+        let previous = self.preferred_hwnd.swap(next, Ordering::AcqRel);
+        if previous != next {
+            self.invalidate_cache();
         }
     }
 
@@ -1158,9 +1196,9 @@ impl AxProvider for WinBackgroundActuator {
     }
 }
 
-impl BackgroundActuator for WinBackgroundActuator {
-    fn execute_background(
-        &mut self,
+impl WinBackgroundActuator {
+    pub fn execute_background(
+        &self,
         cmd: &ParsedCommand,
         target_app: &str,
         mapping: &DisplayMapping,
@@ -1185,6 +1223,17 @@ impl BackgroundActuator for WinBackgroundActuator {
             self.trigger_background_refresh(Some(target_app.to_string()));
         }
         result
+    }
+}
+
+impl BackgroundActuator for WinBackgroundActuator {
+    fn execute_background(
+        &mut self,
+        cmd: &ParsedCommand,
+        target_app: &str,
+        mapping: &DisplayMapping,
+    ) -> Result<()> {
+        WinBackgroundActuator::execute_background(self, cmd, target_app, mapping)
     }
 }
 
@@ -1327,6 +1376,7 @@ mod win_uia {
 
     struct WorkerState {
         last_hwnd: Option<(String, HWND)>,
+        preferred_hwnd: isize,
         last_target_element: Option<IUIAutomationElement>,
         cached_target_hwnd: isize,
         cached_target_rect: [i32; 4],
@@ -1353,6 +1403,7 @@ mod win_uia {
             };
             Self {
                 last_hwnd: None,
+                preferred_hwnd: 0,
                 last_target_element: None,
                 cached_target_hwnd: 0,
                 cached_target_rect: [0; 4],
@@ -1390,7 +1441,15 @@ mod win_uia {
             self.root_gen
         }
 
-        unsafe fn resolve_hwnd(&mut self, target_app: Option<&str>) -> Option<(HWND, [i32; 4])> {
+        unsafe fn resolve_hwnd(
+            &mut self,
+            target_app: Option<&str>,
+            preferred_hwnd: isize,
+        ) -> Option<(HWND, [i32; 4])> {
+            if self.preferred_hwnd != preferred_hwnd {
+                self.preferred_hwnd = preferred_hwnd;
+                self.last_hwnd = None;
+            }
             let window_rect = |hwnd: HWND| -> Option<[i32; 4]> {
                 let mut rc = RECT::default();
                 let ok_dwm = DwmGetWindowAttribute(
@@ -1413,6 +1472,7 @@ mod win_uia {
                     return None;
                 };
                 let key = target.trim().to_ascii_lowercase();
+                let preferred = (preferred_hwnd > 0).then_some(preferred_hwnd);
                 let mut base_hwnd: Option<HWND> = None;
                 if let Some((cached_key, cached_hwnd)) = &self.last_hwnd {
                     if *cached_key == key
@@ -1424,7 +1484,12 @@ mod win_uia {
                 }
                 if base_hwnd.is_none() {
                     if let Ok(wins) = list_visible_windows() {
-                        if let Some(w) = match_target_window(&wins, target) {
+                        if let Some(w) = match_target_window_preferring_display(
+                            &wins,
+                            target,
+                            None,
+                            preferred,
+                        ) {
                             let hwnd = HWND(w.id as usize as *mut core::ffi::c_void);
                             self.last_hwnd = Some((key, hwnd));
                             base_hwnd = Some(hwnd);
@@ -1576,7 +1641,13 @@ mod win_uia {
             .name("freefall-uia-invoke".into())
             .spawn(move || {
                 let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-                let res = send_inv.0.Invoke().map_err(|e| e.to_string());
+                let res = match send_inv.0.Invoke() {
+                    Ok(()) => Ok(()),
+                    Err(err) if super::is_uia_timeout_hr(err.code().0) => {
+                        Err(super::UIA_ACTION_TIMEOUT_MESSAGE.to_string())
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
                 drop(send_inv);
                 if com_ok {
                     CoUninitialize();
@@ -1586,6 +1657,9 @@ mod win_uia {
             .map_err(|e| anyhow!("failed to spawn UIA invoke helper: {e}"))?;
         match rx.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) if super::uia_action_skips_fallback(&msg) => {
+                Err(super::uia_action_timeout_error())
+            }
             Ok(Err(msg)) => Err(anyhow!("UIA Invoke failed: {msg}")),
             // Modal dialog is holding Invoke() open on the helper thread: the
             // click/invoke succeeded and the UIA worker stays free to inspect
@@ -1604,11 +1678,20 @@ mod win_uia {
         )
     }
 
+    fn map_uia_action_error(err: windows::core::Error) -> anyhow::Error {
+        if super::is_uia_timeout_hr(err.code().0) {
+            super::uia_action_timeout_error()
+        } else {
+            anyhow::Error::new(err)
+        }
+    }
+
     fn should_propagate_act_error(message: &str) -> bool {
         message.starts_with("protected_password_element:")
             || message.starts_with("stale_state:")
             || message.starts_with("value_read_only:")
             || message.starts_with("range_")
+            || super::uia_action_skips_fallback(message)
     }
 
     unsafe fn ensure_not_password_element(el: &IUIAutomationElement) -> Result<()> {
@@ -1691,7 +1774,7 @@ mod win_uia {
                     el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 {
                     ensure_value_pattern_writable(&vp)?;
-                    vp.SetValue(&BSTR::from(txt))?;
+                    vp.SetValue(&BSTR::from(txt)).map_err(map_uia_action_error)?;
                     return Ok(value_pattern_readback(&vp));
                 }
                 if let Ok(rp) = el
@@ -1705,7 +1788,7 @@ mod win_uia {
                     let min = rp.CurrentMinimum()?;
                     let max = rp.CurrentMaximum()?;
                     let target = validate_range_value(parsed, min, max)?;
-                    rp.SetValue(target)?;
+                    rp.SetValue(target).map_err(map_uia_action_error)?;
                     return Ok(range_value_readback(&rp));
                 }
                 anyhow::bail!("element does not expose ValuePattern")
@@ -1725,13 +1808,13 @@ mod win_uia {
                 let step = rp.CurrentSmallChange()?;
                 let direction = if normalized == "increment" { 1 } else { -1 };
                 let target = compute_range_step(current, min, max, step, direction)?;
-                rp.SetValue(target)?;
+                rp.SetValue(target).map_err(map_uia_action_error)?;
                 Ok(range_value_readback(&rp))
             }
             "toggle" => {
                 let tp =
                     el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)?;
-                tp.Toggle()?;
+                tp.Toggle().map_err(map_uia_action_error)?;
                 Ok(toggle_readback(&tp))
             }
             "expand" => {
@@ -1739,7 +1822,7 @@ mod win_uia {
                     .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                         UIA_ExpandCollapsePatternId,
                     )?;
-                ep.Expand()?;
+                ep.Expand().map_err(map_uia_action_error)?;
                 Ok(expand_collapse_readback(&ep))
             }
             "collapse" => {
@@ -1747,14 +1830,14 @@ mod win_uia {
                     .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                         UIA_ExpandCollapsePatternId,
                     )?;
-                ep.Collapse()?;
+                ep.Collapse().map_err(map_uia_action_error)?;
                 Ok(expand_collapse_readback(&ep))
             }
             "select" => {
                 let sp = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                     UIA_SelectionItemPatternId,
                 )?;
-                sp.Select()?;
+                sp.Select().map_err(map_uia_action_error)?;
                 let selected = sp
                     .CurrentIsSelected()
                     .map(|b| b.as_bool())
@@ -1765,44 +1848,66 @@ mod win_uia {
                 let sp =
                     el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)?;
                 match value.unwrap_or("down").to_ascii_lowercase().as_str() {
-                    "up" => sp.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeDecrement)?,
-                    "left" => sp.Scroll(ScrollAmount_LargeDecrement, ScrollAmount_NoAmount)?,
-                    "right" => sp.Scroll(ScrollAmount_LargeIncrement, ScrollAmount_NoAmount)?,
-                    _ => sp.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement)?,
+                    "up" => sp
+                        .Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeDecrement)
+                        .map_err(map_uia_action_error)?,
+                    "left" => sp
+                        .Scroll(ScrollAmount_LargeDecrement, ScrollAmount_NoAmount)
+                        .map_err(map_uia_action_error)?,
+                    "right" => sp
+                        .Scroll(ScrollAmount_LargeIncrement, ScrollAmount_NoAmount)
+                        .map_err(map_uia_action_error)?,
+                    _ => sp
+                        .Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement)
+                        .map_err(map_uia_action_error)?,
                 }
                 Ok(None)
             }
             "focus" => {
-                el.SetFocus()?;
+                el.SetFocus().map_err(map_uia_action_error)?;
                 Ok(None)
             }
             _ => {
                 if let Ok(inv) =
                     el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 {
-                    if invoke_pattern_nonblocking(inv, Duration::from_millis(650)).is_ok() {
-                        return Ok(None);
+                    match invoke_pattern_nonblocking(inv, Duration::from_millis(650)) {
+                        Ok(()) => return Ok(None),
+                        Err(err) if should_propagate_act_error(&err.to_string()) => return Err(err),
+                        Err(_) => {}
                     }
                 }
                 if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                     UIA_SelectionItemPatternId,
                 ) {
-                    if sp.Select().is_ok() {
-                        return Ok(None);
+                    match sp.Select() {
+                        Ok(()) => return Ok(None),
+                        Err(err) if super::is_uia_timeout_hr(err.code().0) => {
+                            return Err(super::uia_action_timeout_error());
+                        }
+                        Err(_) => {}
                     }
                 }
                 if let Ok(tp) =
                     el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 {
-                    if tp.Toggle().is_ok() {
-                        return Ok(None);
+                    match tp.Toggle() {
+                        Ok(()) => return Ok(None),
+                        Err(err) if super::is_uia_timeout_hr(err.code().0) => {
+                            return Err(super::uia_action_timeout_error());
+                        }
+                        Err(_) => {}
                     }
                 }
                 if let Ok(ep) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
                 ) {
-                    if ep.Expand().is_ok() {
-                        return Ok(None);
+                    match ep.Expand() {
+                        Ok(()) => return Ok(None),
+                        Err(err) if super::is_uia_timeout_hr(err.code().0) => {
+                            return Err(super::uia_action_timeout_error());
+                        }
+                        Err(_) => {}
                     }
                 }
                 anyhow::bail!("no invokable UIA pattern on element")
@@ -1856,36 +1961,33 @@ mod win_uia {
         }
     }
 
-    unsafe fn send_wm_getobject(target: HWND) {
-        let _ = SendMessageTimeoutW(
-            target,
-            WM_GETOBJECT,
-            WPARAM(0),
-            LPARAM(OBJID_CLIENT.0 as isize),
-            SMTO_ABORTIFHUNG,
-            150,
-            None,
-        );
-        let _ = SendMessageTimeoutW(
-            target,
-            WM_GETOBJECT,
-            WPARAM(0),
-            LPARAM(UIA_ROOT_OBJECT_ID),
-            SMTO_ABORTIFHUNG,
-            150,
-            None,
-        );
+    unsafe fn send_wm_getobject(target: HWND) -> bool {
+        let mut woke = false;
+        for object_id in [OBJID_CLIENT.0 as isize, UIA_ROOT_OBJECT_ID] {
+            let result = SendMessageTimeoutW(
+                target,
+                WM_GETOBJECT,
+                WPARAM(0),
+                LPARAM(object_id),
+                SMTO_ABORTIFHUNG,
+                150,
+                None,
+            );
+            woke |= result.0 != 0;
+        }
+        woke
     }
 
-    unsafe fn send_wm_getobject_budget(target: HWND, budget: std::time::Duration) {
+    unsafe fn send_wm_getobject_budget(target: HWND, budget: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + budget;
+        let mut woke = false;
         for object_id in [OBJID_CLIENT.0 as isize, UIA_ROOT_OBJECT_ID] {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let timeout_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
-            let _ = SendMessageTimeoutW(
+            let result = SendMessageTimeoutW(
                 target,
                 WM_GETOBJECT,
                 WPARAM(0),
@@ -1894,42 +1996,9 @@ mod win_uia {
                 timeout_ms,
                 None,
             );
+            woke |= result.0 != 0;
         }
-    }
-
-    unsafe fn collect_wake_child_hwnds(parent: HWND) -> Vec<HWND> {
-        #[derive(Clone, Copy)]
-        struct WakeCandidate {
-            hwnd: HWND,
-            priority: u8,
-        }
-
-        unsafe extern "system" fn enum_child(child: HWND, lparam: LPARAM) -> BOOL {
-            if child.0.is_null() || !IsWindow(child).as_bool() {
-                return BOOL(1);
-            }
-            let priority = super::child_hwnd_priority(&hwnd_class_name(child));
-            let list = &mut *(lparam.0 as *mut Vec<WakeCandidate>);
-            list.push(WakeCandidate {
-                hwnd: child,
-                priority,
-            });
-            BOOL(1)
-        }
-
-        let mut candidates: Vec<WakeCandidate> = Vec::new();
-        let _ = EnumChildWindows(
-            parent,
-            Some(enum_child),
-            LPARAM((&mut candidates as *mut Vec<WakeCandidate>) as isize),
-        );
-        candidates.sort_by_key(|candidate| candidate.priority);
-        let mut seen = HashSet::with_capacity(candidates.len());
-        candidates
-            .into_iter()
-            .filter(|candidate| seen.insert(candidate.hwnd.0 as isize))
-            .map(|candidate| candidate.hwnd)
-            .collect()
+        woke
     }
 
     unsafe fn wake_accessibility(state: &mut WorkerState, hwnd: HWND) {
@@ -1942,11 +2011,16 @@ mod win_uia {
                 .woken_hwnds
                 .retain(|&h| IsWindow(HWND(h as *mut core::ffi::c_void)).as_bool());
         }
-        state.woken_hwnds.insert(key);
-        send_wm_getobject(hwnd);
+        if send_wm_getobject(hwnd) {
+            state.woken_hwnds.insert(key);
+        }
         let started = std::time::Instant::now();
         let mut woken_children = 0usize;
-        for child in collect_wake_child_hwnds(hwnd) {
+        for child in collect_prioritized_child_hwnds(hwnd) {
+            let child_key = child.0 as isize;
+            if child_key == 0 || state.woken_hwnds.contains(&child_key) {
+                continue;
+            }
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if !super::wake_budget_allows(
                 woken_children,
@@ -1959,8 +2033,13 @@ mod win_uia {
             let remaining_ms = super::WAKE_CHILD_BUDGET_MS
                 .saturating_sub(elapsed_ms)
                 .max(1);
-            send_wm_getobject_budget(child, std::time::Duration::from_millis(remaining_ms));
             woken_children += 1;
+            if send_wm_getobject_budget(
+                child,
+                std::time::Duration::from_millis(remaining_ms),
+            ) {
+                state.woken_hwnds.insert(child_key);
+            }
         }
     }
 
@@ -2514,8 +2593,9 @@ mod win_uia {
         state: &mut WorkerState,
         cache: &Mutex<UiaCacheState>,
         target_app: Option<&str>,
+        preferred_hwnd: isize,
     ) -> Result<UiaQueryResult> {
-        let Some((mut hwnd, mut rect)) = state.resolve_hwnd(target_app) else {
+        let Some((mut hwnd, mut rect)) = state.resolve_hwnd(target_app, preferred_hwnd) else {
             state.cached_target_hwnd = 0;
             state.cached_target_rect = [0; 4];
             state.elements.clear();
@@ -2535,58 +2615,94 @@ mod win_uia {
             Some(c) => c.clone(),
             None => uia.CreateTrueCondition()?,
         };
-        let mut root = uia.ElementFromHandle(hwnd)?;
-        let (mut array, mut used_cache) = if let Some(req) = state.cache_req.as_ref() {
-            (root.FindAllBuildCache(TreeScope_Descendants, &cond, req)?, true)
-        } else {
-            (root.FindAll(TreeScope_Descendants, &cond)?, false)
-        };
+        let mut last_error: Option<anyhow::Error> = None;
+        let mut array: Option<IUIAutomationElementArray> = None;
+        let mut used_cache = false;
+        match uia.ElementFromHandle(hwnd) {
+            Ok(root) => {
+                let root_res = if let Some(req) = state.cache_req.as_ref() {
+                    root.FindAllBuildCache(TreeScope_Descendants, &cond, req)
+                        .map(|a| (a, true))
+                } else {
+                    root.FindAll(TreeScope_Descendants, &cond)
+                        .map(|a| (a, false))
+                };
+                match root_res {
+                    Ok((found, cached)) => {
+                        array = Some(found);
+                        used_cache = cached;
+                    }
+                    Err(err) => {
+                        last_error = Some(anyhow!("UIA descendant walk failed: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                last_error = Some(anyhow!("UIA ElementFromHandle failed: {err}"));
+            }
+        }
         // Office ribbon popups / flyouts (e.g. Excel Table Styles gallery) can
         // take focus while exposing 0 interactive UIA children on the popup HWND
         // itself. Fall back to walking the owning top-level window when empty,
         // whether target_app is foreground or pinned to an exe.
-        if array.Length().unwrap_or(0) == 0 {
+        if array.as_ref().map_or(true, |a| a.Length().unwrap_or(0) == 0) {
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
                 if !owner.0.is_null() && IsWindow(owner).as_bool() && owner != hwnd {
                     wake_accessibility(state, owner);
-                    if let Ok(owner_root) = uia.ElementFromHandle(owner) {
-                        let owner_res = if let Some(req) = state.cache_req.as_ref() {
-                            owner_root
-                                .FindAllBuildCache(TreeScope_Descendants, &cond, req)
-                                .map(|a| (a, true))
-                        } else {
-                            owner_root
-                                .FindAll(TreeScope_Descendants, &cond)
-                                .map(|a| (a, false))
-                        };
-                        if let Ok((owner_arr, owner_cached)) = owner_res {
-                            if owner_arr.Length().unwrap_or(0) > 0 {
-                                hwnd = owner;
-                                root = owner_root;
-                                let _ = &root;
-                                array = owner_arr;
-                                used_cache = owner_cached;
-                                if let Some(owner_rect) = {
-                                    let mut rc = RECT::default();
-                                    let ok_dwm = DwmGetWindowAttribute(
-                                        owner,
-                                        DWMWA_EXTENDED_FRAME_BOUNDS,
-                                        (&mut rc as *mut RECT).cast(),
-                                        std::mem::size_of::<RECT>() as u32,
-                                    )
-                                    .is_ok();
-                                    if (ok_dwm || GetWindowRect(owner, &mut rc).is_ok())
-                                        && rc.right > rc.left
-                                        && rc.bottom > rc.top
-                                    {
-                                        Some([rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top])
-                                    } else {
-                                        None
+                    match uia.ElementFromHandle(owner) {
+                        Ok(owner_root) => {
+                            let owner_res = if let Some(req) = state.cache_req.as_ref() {
+                                owner_root
+                                    .FindAllBuildCache(TreeScope_Descendants, &cond, req)
+                                    .map(|a| (a, true))
+                            } else {
+                                owner_root
+                                    .FindAll(TreeScope_Descendants, &cond)
+                                    .map(|a| (a, false))
+                            };
+                            match owner_res {
+                                Ok((owner_arr, owner_cached)) => {
+                                    if owner_arr.Length().unwrap_or(0) > 0 {
+                                        hwnd = owner;
+                                        array = Some(owner_arr);
+                                        used_cache = owner_cached;
+                                        if let Some(owner_rect) = {
+                                            let mut rc = RECT::default();
+                                            let ok_dwm = DwmGetWindowAttribute(
+                                                owner,
+                                                DWMWA_EXTENDED_FRAME_BOUNDS,
+                                                (&mut rc as *mut RECT).cast(),
+                                                std::mem::size_of::<RECT>() as u32,
+                                            )
+                                            .is_ok();
+                                            if (ok_dwm || GetWindowRect(owner, &mut rc).is_ok())
+                                                && rc.right > rc.left
+                                                && rc.bottom > rc.top
+                                            {
+                                                Some([
+                                                    rc.left,
+                                                    rc.top,
+                                                    rc.right - rc.left,
+                                                    rc.bottom - rc.top,
+                                                ])
+                                            } else {
+                                                None
+                                            }
+                                        } {
+                                            rect = owner_rect;
+                                        }
                                     }
-                                } {
-                                    rect = owner_rect;
+                                }
+                                Err(err) => {
+                                    last_error =
+                                        Some(anyhow!("UIA owner walk failed: {err}"));
                                 }
                             }
+                        }
+                        Err(err) => {
+                            last_error = Some(anyhow!(
+                                "UIA owner ElementFromHandle failed: {err}"
+                            ));
                         }
                     }
                 }
@@ -2610,17 +2726,19 @@ mod win_uia {
         GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
         let hwnd_raw = hwnd.0 as usize;
 
-        collect_uia_array_elements(
-            &array,
-            used_cache,
-            rect,
-            hwnd_raw,
-            target_pid,
-            window_is_offscreen,
-            state,
-            &mut elements,
-            &mut next_id,
-        );
+        if let Some(array_ref) = array.as_ref() {
+            collect_uia_array_elements(
+                array_ref,
+                used_cache,
+                rect,
+                hwnd_raw,
+                target_pid,
+                window_is_offscreen,
+                state,
+                &mut elements,
+                &mut next_id,
+            );
+        }
 
         // Chromium 138+ orphaned fragment root bug in background mode: when
         // top-down ElementFromHandle(hwnd) yields 0 interactive elements, walk
@@ -2631,8 +2749,12 @@ mod win_uia {
                 if super::ax_element_capacity_reached(elements.len()) {
                     break;
                 }
-                let Ok(child_root) = uia.ElementFromHandle(child) else {
-                    continue;
+                let child_root = match uia.ElementFromHandle(child) {
+                    Ok(root) => root,
+                    Err(err) => {
+                        last_error = Some(anyhow!("UIA child ElementFromHandle failed: {err}"));
+                        continue;
+                    }
                 };
                 let child_res = if let Some(req) = state.cache_req.as_ref() {
                     child_root
@@ -2643,18 +2765,23 @@ mod win_uia {
                         .FindAll(TreeScope_Descendants, &cond)
                         .map(|a| (a, false))
                 };
-                if let Ok((child_arr, child_cached)) = child_res {
-                    collect_uia_array_elements(
-                        &child_arr,
-                        child_cached,
-                        rect,
-                        hwnd_raw,
-                        target_pid,
-                        window_is_offscreen,
-                        state,
-                        &mut elements,
-                        &mut next_id,
-                    );
+                match child_res {
+                    Ok((child_arr, child_cached)) => {
+                        collect_uia_array_elements(
+                            &child_arr,
+                            child_cached,
+                            rect,
+                            hwnd_raw,
+                            target_pid,
+                            window_is_offscreen,
+                            state,
+                            &mut elements,
+                            &mut next_id,
+                        );
+                    }
+                    Err(err) => {
+                        last_error = Some(anyhow!("UIA child walk failed: {err}"));
+                    }
                 }
             }
         }
@@ -2677,6 +2804,11 @@ mod win_uia {
             );
         }
 
+        if elements.is_empty() {
+            if let Some(err) = last_error {
+                return Err(err);
+            }
+        }
         let snapshot = AxSnapshot {
             windows: vec![rect],
             frame: Some([rect[2].max(1), rect[3].max(1)]),
@@ -2744,8 +2876,12 @@ mod win_uia {
                 }
             }
             CachedTarget::Msaa { acc, child_id } => {
-                if acc.accDoDefaultAction(&VARIANT::from(*child_id)).is_ok() {
-                    return Ok(None);
+                match acc.accDoDefaultAction(&VARIANT::from(*child_id)) {
+                    Ok(()) => return Ok(None),
+                    Err(err) if super::is_uia_timeout_hr(err.code().0) => {
+                        return Err(super::uia_action_timeout_error());
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -2810,9 +2946,10 @@ mod win_uia {
         cmd: &ParsedCommand,
         target_app: &str,
         mapping: &DisplayMapping,
+        preferred_hwnd: isize,
     ) -> Result<()> {
         let (hwnd, rect) = state
-            .resolve_hwnd(Some(target_app))
+            .resolve_hwnd(Some(target_app), preferred_hwnd)
             .ok_or_else(|| anyhow!("target window {target_app:?} not found"))?;
 
         // PrintWindow captures the full GetWindowRect frame (including DWM shadow border),
@@ -2839,7 +2976,13 @@ mod win_uia {
                             || state.cached_target_rect != rect
                             || state.elements.is_empty()
                         {
-                            let _ = run_uia_query(auto, state, cache, Some(target_app));
+                            let _ = run_uia_query(
+                                auto,
+                                state,
+                                cache,
+                                Some(target_app),
+                                preferred_hwnd,
+                            );
                         }
                         let best_id = super::find_click_hit_id(
                             state.element_order.iter().filter_map(|id| {
@@ -2855,13 +2998,23 @@ mod win_uia {
                                     CachedTarget::Uia(el) => {
                                         let el = el.clone();
                                         state.last_target_element = Some(el.clone());
-                                        if try_invoke_element(&el, "invoke", None).is_ok() {
-                                            return Ok(());
+                                        match try_invoke_element(&el, "invoke", None) {
+                                            Ok(_) => return Ok(()),
+                                            Err(err)
+                                                if should_propagate_act_error(&err.to_string()) =>
+                                            {
+                                                return Err(err);
+                                            }
+                                            Err(_) => {}
                                         }
                                     }
                                     CachedTarget::Msaa { acc, child_id } => {
-                                        if acc.accDoDefaultAction(&VARIANT::from(*child_id)).is_ok() {
-                                            return Ok(());
+                                        match acc.accDoDefaultAction(&VARIANT::from(*child_id)) {
+                                            Ok(()) => return Ok(()),
+                                            Err(err) if super::is_uia_timeout_hr(err.code().0) => {
+                                                return Err(super::uia_action_timeout_error());
+                                            }
+                                            Err(_) => {}
                                         }
                                     }
                                 }
@@ -2911,10 +3064,14 @@ mod win_uia {
                     if let Ok(vp) =
                         el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     {
-                        if ensure_value_pattern_writable(&vp).is_ok()
-                            && vp.SetValue(&BSTR::from(text)).is_ok()
-                        {
-                            return Ok(());
+                        if ensure_value_pattern_writable(&vp).is_ok() {
+                            match vp.SetValue(&BSTR::from(text)) {
+                                Ok(()) => return Ok(()),
+                                Err(err) if super::is_uia_timeout_hr(err.code().0) => {
+                                    return Err(super::uia_action_timeout_error());
+                                }
+                                Err(_) => {}
+                            }
                         }
                     }
                 }
@@ -2924,7 +3081,13 @@ mod win_uia {
                         || state.cached_target_rect != rect
                         || state.elements.is_empty()
                     {
-                        let _ = run_uia_query(auto, state, cache, Some(target_app));
+                        let _ = run_uia_query(
+                            auto,
+                            state,
+                            cache,
+                            Some(target_app),
+                            preferred_hwnd,
+                        );
                     }
                     let mut chosen: Option<&CachedEl> = state
                         .element_order
@@ -2950,11 +3113,19 @@ mod win_uia {
                             if let Ok(vp) = el
                                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                             {
-                                if ensure_value_pattern_writable(&vp).is_ok()
-                                    && vp.SetValue(&BSTR::from(text)).is_ok()
-                                {
-                                    state.last_target_element = Some(el.clone());
-                                    return Ok(());
+                                if ensure_value_pattern_writable(&vp).is_ok() {
+                                    match vp.SetValue(&BSTR::from(text)) {
+                                        Ok(()) => {
+                                            state.last_target_element = Some(el.clone());
+                                            return Ok(());
+                                        }
+                                        Err(err)
+                                            if super::is_uia_timeout_hr(err.code().0) =>
+                                        {
+                                            return Err(super::uia_action_timeout_error());
+                                        }
+                                        Err(_) => {}
+                                    }
                                 }
                             }
                         }
@@ -3046,6 +3217,7 @@ mod win_uia {
         rx: mpsc::Receiver<ComJob>,
         cache: Arc<Mutex<UiaCacheState>>,
         activity: Option<Arc<ActivityGate>>,
+        preferred_hwnd: Arc<AtomicIsize>,
     ) {
         // Initialize COM and CUIAutomation lazily on the first job so pure in-memory
         // cache tests never touch COM/UIAutomationCore, and release every COM interface
@@ -3072,12 +3244,14 @@ mod win_uia {
                 ComJob::Warm => {}
                 ComJob::Query { target_app, reply } => {
                     let expected_generation = lock_cache(cache.as_ref()).invalidation_generation;
+                    let preferred = preferred_hwnd.load(Ordering::Acquire);
                     let res = match uia_ref {
                         Ok(auto) => run_uia_query(
                             auto,
                             state_mut,
                             cache.as_ref(),
                             target_app.as_deref(),
+                            preferred,
                         )
                         .map(|result| {
                             store_fresh_snapshot_with_seq(
@@ -3112,12 +3286,14 @@ mod win_uia {
                         state.refresh_in_flight_gen = Some(current);
                         current
                     };
+                    let preferred = preferred_hwnd.load(Ordering::Acquire);
                     if let Ok(auto) = uia_ref {
                         if let Ok(result) = run_uia_query(
                             auto,
                             state_mut,
                             cache.as_ref(),
                             target_app.as_deref(),
+                            preferred,
                         ) {
                             store_fresh_snapshot_with_seq(
                                 cache.as_ref(),
@@ -3140,6 +3316,7 @@ mod win_uia {
                     mapping,
                     reply,
                 } => {
+                    let preferred = preferred_hwnd.load(Ordering::Acquire);
                     let res = run_background_action(
                         uia_ref.as_ref().ok(),
                         state_mut,
@@ -3147,6 +3324,7 @@ mod win_uia {
                         &cmd,
                         &target_app,
                         &mapping,
+                        preferred,
                     );
                     let _ = reply.send(res);
                 }
@@ -3182,14 +3360,16 @@ fn com_worker_loop(
     rx: mpsc::Receiver<ComJob>,
     cache: Arc<Mutex<UiaCacheState>>,
     activity: Option<Arc<ActivityGate>>,
+    preferred_hwnd: Arc<AtomicIsize>,
 ) {
     #[cfg(windows)]
     unsafe {
-        win_uia::worker_loop(rx, cache, activity);
+        win_uia::worker_loop(rx, cache, activity, preferred_hwnd);
     }
 
     #[cfg(not(windows))]
     {
+        let _ = preferred_hwnd;
         while let Ok(job) = rx.recv() {
             match job {
                 ComJob::Warm => {}
@@ -3993,6 +4173,19 @@ mod tests {
             !wake_budget_allows(0, WAKE_CHILD_BUDGET_MS, MAX_WAKE_CHILDREN, WAKE_CHILD_BUDGET_MS),
             "wake budget must stop child messages at 180 ms"
         );
+    }
+
+    #[test]
+    fn uia_timeout_is_detected_and_never_falls_back_to_duplicate_input() {
+        assert_eq!(UIA_E_TIMEOUT_HR, -2146233083);
+        assert!(is_uia_timeout_hr(0x8013_1505_u32 as i32));
+        assert!(is_uia_timeout_hr(-2_146_233_083));
+        assert!(!is_uia_timeout_hr(0));
+        assert!(!is_uia_timeout_hr(0x8000_4005_u32 as i32));
+
+        assert_eq!(uia_action_timeout_error().to_string(), UIA_ACTION_TIMEOUT_MESSAGE);
+        assert!(uia_action_skips_fallback(UIA_ACTION_TIMEOUT_MESSAGE));
+        assert!(!uia_action_skips_fallback("UIA Invoke failed: other"));
     }
 
     #[test]

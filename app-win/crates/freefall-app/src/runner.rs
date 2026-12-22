@@ -24,7 +24,7 @@ use freefall_core::protocol::{
 };
 use freefall_core::safety::{HeldTracker, InputInterrupt, PendingConfirm};
 use freefall_core::traits::{
-    AxActOutcome, AxProvider, AxSnapshot, BackgroundActuator, CaptureTick, Capturer,
+    AxActOutcome, AxProvider, AxSnapshot, CaptureTick, Capturer,
     CredentialStore, InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, RawFrame,
     WindowSummary,
 };
@@ -106,9 +106,7 @@ fn should_invalidate_uia_cache(kind: &str) -> bool {
 }
 
 fn invalidate_uia_cache(bg_act: &SharedBgActuator) {
-    if let Ok(bg) = bg_act.lock() {
-        bg.invalidate_cache();
-    }
+    bg_act.invalidate_cache();
 }
 
 const GHOST_CURSOR_TTL_MS: u64 = 2600;
@@ -725,9 +723,7 @@ fn follow_active_display_for_window(
     };
     *active_display = target;
     shared_cap.set_display_id(target_id);
-    if let Ok(bg) = bg_act.lock() {
-        bg.invalidate_cache();
-    }
+    bg_act.invalidate_cache();
     shared_cap.trigger_now();
     (active_display.id, true)
 }
@@ -773,16 +769,37 @@ fn focused_window_json(
 
 /// Newest window launched in this session that is still visible and matches
 /// `target`. Launching another app in between must not lose the preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaunchedWindow {
+    hwnd: isize,
+    pid: u32,
+}
+
+/// Rejects a recycled HWND: the live window at `hwnd` must still belong to
+/// the PID that was launched.
+fn launched_entry_matches_window(windows: &[WindowSummary], launched: LaunchedWindow) -> bool {
+    windows
+        .iter()
+        .any(|w| w.id as isize == launched.hwnd && w.pid == launched.pid)
+}
+
+fn prune_launched_hwnds(windows: &[WindowSummary], launched_hwnds: &mut Vec<LaunchedWindow>) {
+    launched_hwnds.retain(|launched| launched_entry_matches_window(windows, *launched));
+}
+
 fn preferred_launched_hwnd(
     target: &str,
     windows: &[WindowSummary],
-    launched_hwnds: &[isize],
+    launched_hwnds: &[LaunchedWindow],
 ) -> Option<isize> {
     launched_hwnds
         .iter()
         .rev()
-        .copied()
-        .find(|hwnd| hwnd_matches_target(windows, *hwnd, target))
+        .find(|launched| {
+            launched_entry_matches_window(windows, **launched)
+                && hwnd_matches_target(windows, launched.hwnd, target)
+        })
+        .map(|launched| launched.hwnd)
 }
 
 /// Brings a window Freefall parked off-screen back onto its monitor. A window
@@ -847,17 +864,16 @@ fn plan_window_show(mode: &str, is_parked: bool) -> WindowShowPlan {
     }
 }
 
-fn show_target_window(
+fn show_target_window_native(
     show_op: WindowShowOp,
     target: &str,
     mode: &str,
-    launched_hwnds: &[isize],
+    launched_hwnds: &mut Vec<LaunchedWindow>,
     fallback_displays: &[DisplayInfo],
-    active_display: &mut DisplayInfo,
-    shared_cap: &SharedCapture,
-    bg_act: &SharedBgActuator,
-) -> Result<serde_json::Value> {
+    active_display: &DisplayInfo,
+) -> Result<WindowSummary> {
     let windows = list_visible_windows()?;
+    prune_launched_hwnds(&windows, launched_hwnds);
     let preferred_hwnd = preferred_launched_hwnd(target, &windows, launched_hwnds);
     if let Some(matched) = match_target_window_preferring_display(
         &windows,
@@ -882,39 +898,20 @@ fn show_target_window(
 
     let displays = freefall_win_sys::displays::cached_displays()
         .unwrap_or_else(|_| fallback_displays.to_vec());
-    let window = match show_op {
+    match show_op {
         WindowShowOp::Maximize => maximize_window_preferring_display(
             target,
             active_display.id,
             &displays,
             preferred_hwnd,
-        )?,
+        ),
         WindowShowOp::Restore => restore_window_preferring_display(
             target,
             active_display.id,
             &displays,
             preferred_hwnd,
-        )?,
-    };
-    // Resizing moved every control: drop cached UIA boxes and grab a new frame.
-    if let Ok(bg) = bg_act.lock() {
-        bg.invalidate_cache();
+        ),
     }
-    shared_cap.trigger_now();
-    let (display_id, display_switched) = follow_active_display_for_window(
-        window.rect,
-        fallback_displays,
-        active_display,
-        shared_cap,
-        bg_act,
-    );
-    let mut data = focused_window_json(&window, display_id, display_switched);
-    data["hwnd"] = json!(window.id);
-    data["maximized"] = json!(is_window_maximized(window.id as usize));
-    if show_op == WindowShowOp::Restore {
-        data["restored"] = json!(true);
-    }
-    Ok(data)
 }
 
 fn focus_target_window(
@@ -1111,11 +1108,10 @@ struct CaptureControl {
 /// 4 FPS misses a change that is only visible for a few dozen milliseconds.
 const URGENT_CAPTURE_PERIOD_MS: u64 = 25;
 
-/// Smallest OS dirty rect that is treated as a real visual change even when
-/// the sampled pixel grid did not flag a change. Tiny rects (< 1600 px^2) and
-/// thin 1-4 px strips are caret blink / marching-ant noise.
-const OS_DIRTY_RECT_MIN_AREA: i64 = 1_600;
-const OS_DIRTY_RECT_MIN_EDGE: i32 = 12;
+/// Only caret-like thin strips (shortest side <= 4 px) are treated as noise
+/// when the sampled pixel grid did not flag a change. Any larger small rect is
+/// a real visual change worth emitting even when it falls between grid probes.
+const OS_DIRTY_RECT_NOISE_MAX_SHORTEST_SIDE: i32 = 4;
 
 fn is_noisy_os_dirty_rect(rect: [i32; 4], frame_w: u32, frame_h: u32) -> bool {
     if frame_w == 0 || frame_h == 0 {
@@ -1133,29 +1129,64 @@ fn is_noisy_os_dirty_rect(rect: [i32; 4], frame_w: u32, frame_h: u32) -> bool {
         .clamp(0, frame_h);
     let width = right.saturating_sub(left).max(0);
     let height = bottom.saturating_sub(top).max(0);
-    let area = i64::from(width) * i64::from(height);
-    width < OS_DIRTY_RECT_MIN_EDGE
-        || height < OS_DIRTY_RECT_MIN_EDGE
-        || area < OS_DIRTY_RECT_MIN_AREA
+    width.min(height) <= OS_DIRTY_RECT_NOISE_MAX_SHORTEST_SIDE
+}
+
+fn union_os_rects(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    let ax1 = a[0].saturating_add(a[2].max(0));
+    let ay1 = a[1].saturating_add(a[3].max(0));
+    let bx1 = b[0].saturating_add(b[2].max(0));
+    let by1 = b[1].saturating_add(b[3].max(0));
+    let x0 = a[0].min(b[0]);
+    let y0 = a[1].min(b[1]);
+    let x1 = ax1.max(bx1);
+    let y1 = ay1.max(by1);
+    [
+        x0,
+        y0,
+        x1.saturating_sub(x0).max(1),
+        y1.saturating_sub(y0).max(1),
+    ]
+}
+
+/// Accumulates OS dirty rectangles across throttled ticks. A frame-size change
+/// invalidates the old coordinate space; callers clear the pending rect once
+/// the union is published.
+fn accumulate_pending_os_rect(
+    pending: Option<[i32; 4]>,
+    incoming: Option<[i32; 4]>,
+    frame_changed: bool,
+) -> Option<[i32; 4]> {
+    let base = if frame_changed { None } else { pending };
+    match (base, incoming) {
+        (Some(a), Some(b)) => Some(union_os_rects(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Combines the pixel-level `FrameGate` decision with an optional OS dirty
 /// rect. The gate is always evaluated so its previous-frame reference stays
 /// current even while OS dirty rects are present. Tiny/thin OS dirty rects are
 /// suppressed when the grid saw no change so blinking carets or marching ants
-/// cannot keep a settle wait alive; a substantial urgent dirty rect is still
-/// preserved for urgent sampling.
+/// cannot keep a settle wait alive; any non-caret dirty rect is preserved
+/// regardless of urgency because DXGI already consumed that frame.
 fn filter_os_changed_rect(
     os_rect: Option<[i32; 4]>,
     gate_result: Option<Option<[i32; 4]>>,
     frame_w: u32,
     frame_h: u32,
-    urgent: bool,
 ) -> Option<Option<[i32; 4]>> {
     if let Some(gate_rect) = gate_result {
-        // Real sampled pixel change (or heartbeat): keep OS dirty rect
-        // precision when present, otherwise use the gate's bounding box.
-        return Some(os_rect.or(gate_rect));
+        if gate_rect.is_some() {
+            // Real sampled pixel change: keep OS dirty rect precision when
+            // present, otherwise use the gate's bounding box.
+            return Some(os_rect.or(gate_rect));
+        }
+        // Heartbeat with no sampled change: preserve a non-caret dirty rect
+        // but never turn caret noise into a dirty-rect encode.
+        return Some(os_rect.filter(|rect| !is_noisy_os_dirty_rect(*rect, frame_w, frame_h)));
     }
     let Some(rect) = os_rect else {
         return None;
@@ -1163,12 +1194,7 @@ fn filter_os_changed_rect(
     if is_noisy_os_dirty_rect(rect, frame_w, frame_h) {
         return None;
     }
-    if urgent {
-        return Some(Some(rect));
-    }
-    // Gate proved the sampled frame did not materially change; non-urgent OS
-    // dirty rects would only force redundant encodes.
-    None
+    Some(Some(rect))
 }
 
 /// Capture thread tick period: the configured frame period, shortened while a
@@ -1389,7 +1415,7 @@ impl Drop for CaptureThreadManager {
     }
 }
 
-type SharedBgActuator = Arc<Mutex<WinBackgroundActuator>>;
+type SharedBgActuator = Arc<WinBackgroundActuator>;
 
 /// Native-resolution source of `capture.crop`. Written only by the capture
 /// thread and always from the same capture as the newest wire frame.
@@ -1464,15 +1490,10 @@ fn resolved_ui_target(target_app: Option<&str>) -> String {
 async fn run_uia_blocking<T, F>(actuator: &SharedBgActuator, job: F) -> Result<T>
 where
     T: Send + 'static,
-    F: FnOnce(&mut WinBackgroundActuator) -> Result<T> + Send + 'static,
+    F: FnOnce(&WinBackgroundActuator) -> Result<T> + Send + 'static,
 {
     let actuator = Arc::clone(actuator);
-    tokio::task::spawn_blocking(move || {
-        let mut bg = actuator
-            .lock()
-            .map_err(|_| anyhow!("UIA actuator lock poisoned"))?;
-        job(&mut bg)
-    })
+    tokio::task::spawn_blocking(move || job(&actuator))
     .await
     .map_err(|err| anyhow!("UIA blocking task failed: {err}"))?
 }
@@ -1907,22 +1928,22 @@ async fn respond_ax_query(
     last_ax_targets: Arc<Mutex<HashMap<String, AxTargetBox>>>,
     handle: SessionHandle,
 ) -> Result<()> {
-    let (snap, age_ms, seq) =
-        query_ax_cached_async(&bg_act, target_app, max_age_ms.unwrap_or(500), fresh)
-            .await
-            .unwrap_or_else(|_| {
-                (
-                    AxSnapshot {
-                        windows: Vec::new(),
-                        frame: None,
-                        elements: Vec::new(),
-                        state_id: None,
-                        root_hwnd: None,
-                    },
-                    0,
-                    0,
-                )
-            });
+    let (snap, age_ms, seq, query_error) =
+        match query_ax_cached_async(&bg_act, target_app, max_age_ms.unwrap_or(500), fresh).await {
+            Ok((snap, age_ms, seq)) => (snap, age_ms, seq, None),
+            Err(err) => (
+                AxSnapshot {
+                    windows: Vec::new(),
+                    frame: None,
+                    elements: Vec::new(),
+                    state_id: None,
+                    root_hwnd: None,
+                },
+                0,
+                0,
+                Some(err.to_string()),
+            ),
+        };
     let win_origin = snap.windows.first().copied().unwrap_or([0, 0, 0, 0]);
     if let Ok(mut targets) = last_ax_targets.lock() {
         targets.clear();
@@ -1966,18 +1987,22 @@ async fn respond_ax_query(
             shot_dims.1,
         );
     }
-    handle
-        .send_ax_result(AxResultData {
-            query_id,
-            windows: snap.windows,
-            frame: snap.frame,
-            elements: wire_elements,
-            age_ms: Some(age_ms),
-            seq: Some(seq),
-            state_id: snap.state_id,
-            root_hwnd: snap.root_hwnd,
-        })
-        .await
+    let mut payload = serde_json::to_value(AxResultData {
+        query_id,
+        windows: snap.windows,
+        frame: snap.frame,
+        elements: wire_elements,
+        age_ms: Some(age_ms),
+        seq: Some(seq),
+        state_id: snap.state_id,
+        root_hwnd: snap.root_hwnd,
+    })?;
+    if let Some(error) = query_error {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("error".to_string(), json!(error));
+        }
+    }
+    handle.send_event("ax.result", payload).await
 }
 
 async fn respond_ocr_query(
@@ -2021,19 +2046,15 @@ async fn respond_ocr_query(
     };
     let worker = Arc::clone(&ocr_worker);
     let queried = tokio::task::spawn_blocking(move || {
-        let result = {
-            let fallback_ref = fallback
-                .as_ref()
-                .map(|f| (f.pixels.as_slice(), f.width, f.height, f.is_bgra));
-            worker.query(query.as_deref(), worker_rect, fallback_ref)
-        };
-        (result, worker.indexed_seq())
+        let fallback_ref = fallback
+            .as_ref()
+            .map(|f| (f.pixels.as_slice(), f.width, f.height, f.is_bgra));
+        worker.query(query.as_deref(), worker_rect, fallback_ref)
     })
     .await;
-    let (mut frame, mut lines, elapsed_ms, indexed_seq) = match queried {
-        Ok((Ok(result), indexed_seq)) => (result.0, result.1, result.2, indexed_seq),
-        Ok((Err(_), indexed_seq)) => (None, Vec::new(), 0.0, indexed_seq),
-        Err(_) => (None, Vec::new(), 0.0, 0),
+    let (mut frame, mut lines, elapsed_ms) = match queried {
+        Ok(Ok(result)) => (result.0, result.1, result.2),
+        Ok(Err(_)) | Err(_) => (None, Vec::new(), 0.0),
     };
     let source_space = frame
         .map(|[w, h]| (w.max(0) as u32, h.max(0) as u32))
@@ -2049,14 +2070,26 @@ async fn respond_ocr_query(
             frame = Some([destination.0 as i32, destination.1 as i32]);
         }
     }
-    let mut payload = serde_json::to_value(OcrResultData {
+    let refusal_query_id = query_id.clone();
+    let payload = serde_json::to_value(OcrResultData {
         query_id,
         frame,
         lines,
         elapsed_ms,
     })?;
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("indexed_seq".to_string(), json!(indexed_seq));
+    if !shared_cap.activity.is_active() {
+        ocr_worker.clear();
+        return handle
+            .send_event(
+                "ocr.result",
+                json!({
+                    "query_id": refusal_query_id,
+                    "lines": [],
+                    "elapsed_ms": 0.0,
+                    "error": "session inactive or screen locked; OCR result withheld",
+                }),
+            )
+            .await;
     }
     handle.send_event("ocr.result", payload).await
 }
@@ -2108,12 +2141,19 @@ async fn respond_capture_crop(
     quality: u8,
     max_edge: u32,
     latest_native: SharedNativeFrame,
+    activity: Arc<ActivityGate>,
     handle: SessionHandle,
 ) -> Result<()> {
+    let refused_id = id.clone();
     let result = tokio::task::spawn_blocking(move || {
         crop_latest_native_frame(&latest_native, id, wire_box, quality, max_edge)
     })
     .await?;
+    let result = if activity.is_active() {
+        result
+    } else {
+        CaptureCropResultData::refused(refused_id, "session inactive or screen locked")
+    };
     handle
         .send_event("capture.crop.result", serde_json::to_value(result)?)
         .await
@@ -2476,9 +2516,12 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
             let period = Duration::from_millis((1000.0 / fps).round() as u64);
             let mut first = true;
             let mut fresh_after_resume = false;
+            let mut pending_os_rect: Option<[i32; 4]> = None;
+            let mut pending_os_frame: Option<(u32, u32)> = None;
 
             loop {
                 if !shared.activity.is_active() {
+                    ocr.clear();
                     *shared.latest_wire.lock().unwrap() = None;
                     *shared.latest_raw_for_ocr.lock().unwrap() = None;
                     *latest_native.lock().unwrap() = None;
@@ -2500,6 +2543,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                 }
                 if fresh_after_resume {
                     fresh_after_resume = false;
+                    ocr.clear();
                     capturer.prepare_for_fresh_capture();
                     gate = FrameGate::new(fps, 1.0);
                     first = true;
@@ -2562,14 +2606,22 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                 }
 
                 let ts = shared.start_instant.elapsed().as_secs_f64();
-                let os_rect = raw.os_changed_rect;
-                let gate_result = if urgent {
+                let frame_dims = (raw.width, raw.height);
+                let frame_changed = pending_os_frame != Some(frame_dims);
+                pending_os_rect = accumulate_pending_os_rect(
+                    pending_os_rect,
+                    raw.os_changed_rect,
+                    frame_changed,
+                );
+                pending_os_frame = Some(frame_dims);
+                let os_rect = pending_os_rect;
+                let gate_result = if urgent || triggered || os_rect.is_some() {
                     gate.evaluate_unthrottled(&raw.pixels, raw.width, raw.height, ts)
                 } else {
-                    gate.evaluate(&raw.pixels, raw.width, raw.height, ts, working || triggered)
+                    gate.evaluate(&raw.pixels, raw.width, raw.height, ts, working)
                 };
                 let changed_rect =
-                    filter_os_changed_rect(os_rect, gate_result, raw.width, raw.height, urgent);
+                    filter_os_changed_rect(os_rect, gate_result, raw.width, raw.height);
 
                 if let Some(gate_rect) = changed_rect {
                     let (send_pixels, send_w, send_h) = if let Some((nw, nh)) = capturer
@@ -2644,6 +2696,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
                     )
                     .is_ok()
                     {
+                        pending_os_rect = None;
                         let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
                         let wire = CapturedWireFrame {
                             framed,
@@ -2706,12 +2759,10 @@ pub async fn run_client_session_with_drive_options(
     let ocr_worker = Arc::new(OcrWorker::new());
     let ocr_bg_enabled = std::env::var("FREEFALL_OCR_BG").as_deref() != Ok("0");
     // COM UIA calls run on spawn_blocking workers and never block the Tokio select loop.
-    let bg_act: SharedBgActuator = Arc::new(Mutex::new(WinBackgroundActuator::with_activity(
+    let bg_act: SharedBgActuator = Arc::new(WinBackgroundActuator::with_activity(
         Arc::clone(&activity),
-    )));
-    if let Ok(bg) = bg_act.lock() {
-        bg.warm_up();
-    }
+    ));
+    bg_act.warm_up();
     let (_hook_handle, mut interrupt_rx) =
         start_interrupt_hooks_with_activity(Some(Arc::clone(&activity)))?;
     let win_event_monitor = WinEventMonitor::start();
@@ -2844,7 +2895,7 @@ pub async fn run_client_session_with_drive_options(
     );
     let mut suppress_user_input_until: Option<Instant> = None;
     // Windows this session launched visibly, newest last.
-    let mut launched_hwnds: Vec<isize> = Vec::new();
+    let mut launched_hwnds: Vec<LaunchedWindow> = Vec::new();
 
     loop {
         tokio::select! {
@@ -3750,10 +3801,8 @@ pub async fn run_client_session_with_drive_options(
                             if any_input {
                                 invalidate_visible_windows_cache();
                                 shared_cap.trigger_now();
-                                if let Ok(bg) = bg_act.lock() {
-                                    bg.invalidate_cache();
-                                    bg.trigger_background_refresh(config.target_app.clone());
-                                }
+                                bg_act.invalidate_cache();
+                                bg_act.trigger_background_refresh(config.target_app.clone());
                             }
                         }
                         BrainEvent::AxQuery {
@@ -3892,6 +3941,7 @@ pub async fn run_client_session_with_drive_options(
                                     quality,
                                     max_edge,
                                     Arc::clone(&latest_native),
+                                    Arc::clone(&activity),
                                     handle.clone(),
                                 ),
                             );
@@ -3970,6 +4020,7 @@ pub async fn run_client_session_with_drive_options(
                                     let maximize_launch =
                                         should_maximize_launch(is_visible_launch, None);
                                     let work = display_work_area(display_id, active_display.id);
+                                    bg_act.set_preferred_hwnd(0);
                                     if is_visible_launch {
                                         let before_ids: Vec<u64> = list_visible_windows()
                                             .unwrap_or_default()
@@ -4018,16 +4069,18 @@ pub async fn run_client_session_with_drive_options(
                                                                 config.target_app.as_deref(),
                                                             ),
                                                         );
-                                                        if let Ok(bg) = bg_act.lock() {
-                                                            bg.invalidate_cache();
-                                                        }
+                                                        bg_act.invalidate_cache();
                                                     }
                                                     candidate
                                                 } else {
                                                     None
                                                 };
                                                 if let Some(w) = settled {
-                                                    launched_hwnds.push(w.id as isize);
+                                                    launched_hwnds.push(LaunchedWindow {
+                                                        hwnd: w.id as isize,
+                                                        pid: w.pid,
+                                                    });
+                                                    bg_act.set_preferred_hwnd(w.id as isize);
                                                     let (display_id_now, display_switched) =
                                                         follow_active_display_for_window(
                                                             w.rect,
@@ -4075,6 +4128,7 @@ pub async fn run_client_session_with_drive_options(
                                     let active_display_rect =
                                         display_physical_rect(&active_display);
                                     let windows = list_visible_windows().unwrap_or_default();
+                                    prune_launched_hwnds(&windows, &mut launched_hwnds);
                                     let preferred_hwnd =
                                         preferred_launched_hwnd(t, &windows, &launched_hwnds);
                                     let matched = match_target_window_preferring_display(
@@ -4083,6 +4137,9 @@ pub async fn run_client_session_with_drive_options(
                                         Some(active_display_rect),
                                         preferred_hwnd,
                                     );
+                                    let focus_preferred_hwnd =
+                                        matched.map(|w| w.id as isize).or(preferred_hwnd);
+                                    bg_act.set_preferred_hwnd(focus_preferred_hwnd.unwrap_or(0));
                                     match matched {
                                         Some(matched)
                                             if is_background
@@ -4123,7 +4180,7 @@ pub async fn run_client_session_with_drive_options(
                                             focus_target_window(
                                                 t,
                                                 Some(active_display_rect),
-                                                preferred_hwnd,
+                                                focus_preferred_hwnd,
                                                 &displays,
                                                 &mut active_display,
                                                 &shared_cap,
@@ -4143,22 +4200,28 @@ pub async fn run_client_session_with_drive_options(
                                         &config.mode,
                                         next.as_deref(),
                                     ));
-                                    if let Ok(bg) = bg_act.lock() {
-                                        bg.invalidate_cache();
-                                    }
+                                    bg_act.invalidate_cache();
+                                    let windows = list_visible_windows().unwrap_or_default();
+                                    prune_launched_hwnds(&windows, &mut launched_hwnds);
+                                    let preferred_hwnd = next.as_deref().and_then(|needle| {
+                                        match_target_window_preferring_display(
+                                            &windows,
+                                            needle,
+                                            Some(display_physical_rect(&active_display)),
+                                            None,
+                                        )
+                                        .map(|w| w.id as isize)
+                                    });
+                                    bg_act.set_preferred_hwnd(preferred_hwnd.unwrap_or(0));
                                     let (display_id, display_switched) = match next.as_deref() {
                                         Some(needle) => {
-                                            let matched_rect = list_visible_windows().ok().and_then(
-                                                |windows| {
-                                                    plan_set_target_auto_follow(
-                                                        needle,
-                                                        &windows,
-                                                        &displays,
-                                                        &active_display,
-                                                    )
-                                                    .map(|(rect, _, _)| rect)
-                                                },
-                                            );
+                                            let matched_rect = plan_set_target_auto_follow(
+                                                needle,
+                                                &windows,
+                                                &displays,
+                                                &active_display,
+                                            )
+                                            .map(|(rect, _, _)| rect);
                                             match matched_rect {
                                                 Some(rect) => follow_active_display_for_window(
                                                     rect,
@@ -4191,16 +4254,87 @@ pub async fn run_client_session_with_drive_options(
                                     }
                                 }
                                 other => match WindowShowOp::parse(other) {
-                                    Some(show_op) => show_target_window(
-                                        show_op,
-                                        target.as_deref().unwrap_or_default(),
-                                        &config.mode,
-                                        &launched_hwnds,
-                                        &displays,
-                                        &mut active_display,
-                                        &shared_cap,
-                                        &bg_act,
-                                    ),
+                                    Some(show_op) => {
+                                        let target_str = target.clone().unwrap_or_default();
+                                        let mode_str = config.mode.clone();
+                                        let launched_for_show = launched_hwnds.clone();
+                                        let fallback_displays = displays.clone();
+                                        let active_for_show = active_display.clone();
+                                        let (window_res, pruned_opt) = match run_blocking_responsive(
+                                            move || {
+                                                let mut launched = launched_for_show;
+                                                let res = show_target_window_native(
+                                                    show_op,
+                                                    &target_str,
+                                                    &mode_str,
+                                                    &mut launched,
+                                                    &fallback_displays,
+                                                    &active_for_show,
+                                                );
+                                                (res, launched)
+                                            },
+                                            &mut interrupt_rx,
+                                            Some(VoiceLane {
+                                                cmd_rx: &mut cmd_rx,
+                                                deferred: &mut deferred_cmds,
+                                                handle: &handle,
+                                            }),
+                                            |intr| {
+                                                let suppress_user_input =
+                                                    suppress_user_input_until.is_some_and(|until| {
+                                                        Instant::now() < until
+                                                    });
+                                                if respond_to_interrupt(
+                                                    intr,
+                                                    &config.mode,
+                                                    working_flag.load(Ordering::Relaxed),
+                                                    suppress_user_input,
+                                                    &mut held,
+                                                    &mut drive_act,
+                                                    &ui_tx,
+                                                    &handle,
+                                                ) {
+                                                    drive_prompt_gate.reset_on_pause();
+                                                }
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            Ok((res, launched)) => (res, Some(launched)),
+                                            Err(err) => (Err(err), None),
+                                        };
+                                        if let Some(launched) = pruned_opt {
+                                            launched_hwnds = launched;
+                                        }
+                                        match window_res {
+                                            Ok(window) => {
+                                                bg_act.set_preferred_hwnd(window.id as isize);
+                                                bg_act.invalidate_cache();
+                                                shared_cap.trigger_now();
+                                                let (display_id_now, display_switched) =
+                                                    follow_active_display_for_window(
+                                                        window.rect,
+                                                        &displays,
+                                                        &mut active_display,
+                                                        &shared_cap,
+                                                        &bg_act,
+                                                    );
+                                                let mut data = focused_window_json(
+                                                    &window,
+                                                    display_id_now,
+                                                    display_switched,
+                                                );
+                                                data["hwnd"] = json!(window.id);
+                                                data["maximized"] =
+                                                    json!(is_window_maximized(window.id as usize));
+                                                if show_op == WindowShowOp::Restore {
+                                                    data["restored"] = json!(true);
+                                                }
+                                                Ok(data)
+                                            }
+                                            Err(err) => Err(err),
+                                        }
+                                    }
                                     None => Err(anyhow!("unknown window.op {other:?}")),
                                 },
                             };
@@ -5105,6 +5239,48 @@ mod responsiveness_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_invalidation_increments_while_uia_job_runs() {
+        let actuator = Arc::new(WinBackgroundActuator::new());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let job = tokio::spawn({
+            let actuator = Arc::clone(&actuator);
+            async move {
+                run_uia_blocking(&actuator, move |_bg| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("UIA job started")
+        })
+        .await
+        .expect("startup wait joins");
+
+        let before = actuator.invalidation_generation();
+        let invalidator = {
+            let actuator = Arc::clone(&actuator);
+            tokio::task::spawn_blocking(move || {
+                actuator.invalidate_cache();
+                actuator.invalidation_generation()
+            })
+        };
+        let after = tokio::time::timeout(Duration::from_millis(500), invalidator)
+            .await
+            .expect("invalidation must not wait for an in-flight UIA walk")
+            .expect("invalidator joins");
+        assert_eq!(after, before + 1, "generation increments mid-walk");
+
+        let _ = release_tx.send(());
+        job.await.expect("job joins").expect("UIA job succeeds");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deferred_commands_survive_a_long_job_in_order() {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
         let mut deferred: VecDeque<UiCommand> = VecDeque::new();
@@ -5308,7 +5484,7 @@ mod settle_sampling_tests {
     }
 
     #[test]
-    fn noisy_os_dirty_rects_are_suppressed_unless_real_change_or_urgent_substantial() {
+    fn caret_noise_is_suppressed_while_small_real_rects_and_pending_survive() {
         let mut gate = FrameGate::new(4.0, 1.0);
         let baseline = vec![40u8; (W as usize) * (H as usize) * 4];
         let first = gate.evaluate_unthrottled(&baseline, W, H, 0.0);
@@ -5325,53 +5501,73 @@ mod settle_sampling_tests {
         let gate_result = gate.evaluate_unthrottled(&caret, W, H, 0.025);
         assert_eq!(gate_result, None, "1 px caret must not trip the sampled grid");
         assert_eq!(
-            filter_os_changed_rect(Some([31, 10, 1, 20]), gate_result, W, H, false),
+            filter_os_changed_rect(Some([31, 10, 1, 20]), gate_result, W, H),
             None
         );
         assert_eq!(
-            filter_os_changed_rect(Some([31, 10, 1, 20]), gate_result, W, H, true),
-            None,
-            "urgent settle sampling must not chase caret noise either"
+            filter_os_changed_rect(Some([31, 10, 1, 20]), Some(None), W, H),
+            Some(None),
+            "heartbeat suppresses caret dirty-rect noise but still sends the frame"
         );
 
         // Marching-ant strip across the selection border: 1 px tall.
         let marching_ant = Some([4, 4, 56, 1]);
         assert_eq!(
-            filter_os_changed_rect(marching_ant, None, W, H, false),
+            filter_os_changed_rect(marching_ant, None, W, H),
             None
         );
-        assert_eq!(
-            filter_os_changed_rect(marching_ant, None, W, H, true),
-            None
-        );
-        // Tiny area below 1600 px^2 is noise even when both edges are >= 12 px.
-        let tiny = Some([10, 10, 30, 30]);
-        assert_eq!(filter_os_changed_rect(tiny, None, W, H, false), None);
+        // Any non-caret rect is real, even when the 4 px grid missed it: no
+        // 1600 px^2 area cutoff and no urgency requirement.
+        let small10 = Some([10, 10, 10, 10]);
+        let small20 = Some([10, 10, 20, 20]);
+        let thirty = Some([10, 10, 30, 30]);
+        assert_eq!(filter_os_changed_rect(small10, None, W, H), Some(small10));
+        assert_eq!(filter_os_changed_rect(small20, None, W, H), Some(small20));
+        assert_eq!(filter_os_changed_rect(thirty, None, W, H), Some(thirty));
 
         // A real sampled change keeps the OS dirty rect precision.
         let changed = Some([10, 12, 20, 16]);
         assert_eq!(
-            filter_os_changed_rect(changed, Some(Some([0, 0, W as i32, H as i32])), W, H, false),
+            filter_os_changed_rect(changed, Some(Some([0, 0, W as i32, H as i32])), W, H),
             Some(changed)
         );
         // Without an OS rect the gate bounding box is used.
         assert_eq!(
-            filter_os_changed_rect(None, Some(Some([4, 8, 20, 16])), W, H, false),
+            filter_os_changed_rect(None, Some(Some([4, 8, 20, 16])), W, H),
             Some(Some([4, 8, 20, 16]))
         );
         // Heartbeat (gate Some(None)) preserves the outer frame.
         assert_eq!(
-            filter_os_changed_rect(changed, Some(None), W, H, false),
+            filter_os_changed_rect(changed, Some(None), W, H),
             Some(changed)
         );
-        // Substantial urgent OS dirty rect survives when the grid missed it.
+        // Substantial OS dirty rect survives even when the grid missed it.
         let large = Some([8, 8, 40, 40]);
+        assert_eq!(filter_os_changed_rect(large, None, W, H), Some(large));
+
+        // Pending dirty rects survive filter suppression and union across ticks;
+        // a frame-size change drops the stale coordinate space.
+        let mut pending = None;
+        pending = accumulate_pending_os_rect(pending, Some([31, 10, 1, 20]), false);
+        assert_eq!(pending, Some([31, 10, 1, 20]));
         assert_eq!(
-            filter_os_changed_rect(large, None, W, H, true),
-            Some(large),
-            "urgent frame preserved"
+            filter_os_changed_rect(pending, gate_result, W, H),
+            None,
+            "caret noise leaves the pending rect for the next tick"
         );
-        assert_eq!(filter_os_changed_rect(large, None, W, H, false), None);
+        pending = accumulate_pending_os_rect(pending, small20, false);
+        assert_eq!(pending, Some([10, 10, 22, 20]));
+        assert_eq!(
+            filter_os_changed_rect(pending, None, W, H),
+            Some(pending),
+            "the unioned pending rect is published once it is non-caret"
+        );
+        assert_eq!(
+            accumulate_pending_os_rect(Some([1, 1, 5, 5]), Some([2, 2, 10, 10]), true),
+            Some([2, 2, 10, 10]),
+            "frame-size change clears the old pending geometry"
+        );
+        assert_eq!(accumulate_pending_os_rect(Some([1, 1, 5, 5]), None, true), None);
     }
 
     #[test]
@@ -5381,7 +5577,7 @@ mod settle_sampling_tests {
         let first = gate.evaluate_unthrottled(&pixels, W, H, 0.0);
         let os_rect = Some([16, 16, 12, 12]);
         assert_eq!(
-            filter_os_changed_rect(os_rect, first, W, H, false),
+            filter_os_changed_rect(os_rect, first, W, H),
             Some(os_rect)
         );
 
@@ -5400,7 +5596,7 @@ mod settle_sampling_tests {
             "12x12 checkbox change must trip the pixel gate"
         );
         assert_eq!(
-            filter_os_changed_rect(os_rect, second, W, H, false),
+            filter_os_changed_rect(os_rect, second, W, H),
             Some(os_rect),
             "real small UI change keeps its OS dirty rect"
         );
@@ -5529,11 +5725,45 @@ mod settle_sampling_tests {
             window(30, "winword.exe"),
         ];
         // Paint 20, then Word 30, then Paint 40, which the user closed again.
-        let launched = [20isize, 30, 40];
+        let launched = [
+            LaunchedWindow {
+                hwnd: 20,
+                pid: 20,
+            },
+            LaunchedWindow {
+                hwnd: 30,
+                pid: 30,
+            },
+            LaunchedWindow {
+                hwnd: 40,
+                pid: 40,
+            },
+        ];
         assert_eq!(preferred_launched_hwnd("Paint", &windows, &launched), Some(20));
         assert_eq!(preferred_launched_hwnd("winword", &windows, &launched), Some(30));
         // Apps Freefall did not launch have no preferred window.
         assert_eq!(preferred_launched_hwnd("excel", &windows, &launched), None);
+
+        // HWND 20 was closed and recycled by another process: it must neither
+        // be preferred nor survive pruning.
+        let recycled_windows = vec![
+            WindowSummary {
+                id: 20,
+                pid: 999,
+                exe: "mspaint.exe".into(),
+                title: "Untitled".into(),
+                rect: [0, 0, 1200, 800],
+            },
+            window(10, "mspaint.exe"),
+        ];
+        let mut to_prune = launched.to_vec();
+        prune_launched_hwnds(&recycled_windows, &mut to_prune);
+        assert!(to_prune.is_empty(), "recycled HWND with a different PID must be pruned");
+        assert_eq!(
+            preferred_launched_hwnd("Paint", &recycled_windows, &launched),
+            None,
+            "a recycled HWND must never hijack the launched-window preference"
+        );
     }
 
     #[test]
