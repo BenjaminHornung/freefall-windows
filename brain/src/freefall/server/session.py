@@ -134,7 +134,7 @@ def encode_voice_pcm24k_frame(pcm_chunk: bytes, *, ts: float, seq: int) -> bytes
 
 
 _TTS_NON_SENTENCE_END_RE = re.compile(
-    r"(?:\b(?:z\.B|d\.h|Nr|ca|bzw|usw|Dr|St|u\.a|Prof|Abs|Abb|S)\.$|\b\d+\.$)",
+    r"(?:\b(?:z\.B|d\.h|z\.T|u\.a|e\.g|i\.e|Nr|ca|bzw|usw|Dr|St|Prof|Abs|Abb|S|etc|vs|Mr|Mrs|Ms|approx|ggf|evtl|inkl|vgl|Mio|Tel)\.$|\b\d+\.$)",
     re.IGNORECASE,
 )
 

@@ -264,15 +264,29 @@ def _audio_to_pcm24k(audio: Any, sample_rate: int = TTS_SAMPLE_RATE_HZ) -> bytes
             return wav_bytes_to_pcm24k(data)
         return _raw_pcm16_to_pcm24k(data, int(sample_rate))
     if isinstance(audio, dict):
-        nested = audio.get("audio") or audio.get("wav") or audio.get("samples")
-        rate = audio.get("sample_rate") or audio.get("sr") or sample_rate
-        return _audio_to_pcm24k(nested, int(rate))
+        nested = None
+        for key in ("audio", "wav", "samples"):
+            candidate = audio.get(key)
+            if candidate is not None:
+                nested = candidate
+                break
+        rate = int(sample_rate)
+        for key in ("sample_rate", "sampling_rate", "sr"):
+            candidate = audio.get(key)
+            if (
+                isinstance(candidate, (int, float))
+                and not isinstance(candidate, bool)
+                and 4_000 <= candidate <= 192_000
+            ):
+                rate = int(candidate)
+                break
+        return _audio_to_pcm24k(nested, rate)
     if hasattr(audio, "numpy"):
         try:
             audio = audio.numpy()
         except Exception:
             pass
-    if hasattr(audio, "tolist"):
+    if not hasattr(audio, "__array__") and hasattr(audio, "tolist"):
         audio = audio.tolist()
     return float32_to_pcm24k(audio, int(sample_rate))
 

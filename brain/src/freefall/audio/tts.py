@@ -140,6 +140,62 @@ def _resample_pcm16_mono(samples: Sequence[int], src_rate: int) -> list[int]:
     return out
 
 
+def _import_numpy() -> Any | None:
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    return np
+
+
+def _resample_pcm16_mono_numpy(samples: Any, src_rate: int, np: Any) -> Any:
+    """Vectorized Hann-windowed sinc resampler returning int16 numpy samples."""
+    if src_rate <= 0:
+        raise ValueError("sample rate must be positive")
+    arr = np.asarray(samples, dtype=np.float64).ravel()
+    n = int(arr.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.int16)
+    if src_rate == TTS_SAMPLE_RATE_HZ:
+        return np.clip(np.rint(arr), -32768, 32767).astype(np.int16)
+
+    out_count = n * TTS_SAMPLE_RATE_HZ // src_rate
+    if out_count == 0:
+        return np.empty(0, dtype=np.int16)
+    cutoff = _RESAMPLE_ROLLOFF * min(1.0, TTS_SAMPLE_RATE_HZ / src_rate)
+    half_width = _RESAMPLE_ZERO_CROSSINGS / cutoff
+    reach = math.ceil(half_width)
+    window_len = 2 * reach
+
+    padded = np.pad(arr, (reach, reach), mode="edge")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, window_len)
+
+    divisor = math.gcd(src_rate, TTS_SAMPLE_RATE_HZ)
+    phases = TTS_SAMPLE_RATE_HZ // divisor
+    input_step = src_rate // divisor
+
+    idx = np.arange(out_count, dtype=np.int64)
+    positions = (idx * input_step) // phases
+
+    out = np.empty(out_count, dtype=np.float64)
+    offsets = np.arange(1 - reach, reach + 1, dtype=np.float64)
+    for start in range(min(phases, out_count)):
+        phase = (start * input_step) % phases
+        distance = offsets - (phase / phases)
+        mask = np.abs(distance) < half_width
+        weights = np.zeros(window_len, dtype=np.float64)
+        d_m = distance[mask]
+        angle = math.pi * cutoff * d_m
+        safe_angle = np.where(angle == 0.0, 1.0, angle)
+        sinc = np.where(angle == 0.0, 1.0, np.sin(angle) / safe_angle)
+        hann = 0.5 + 0.5 * np.cos(math.pi * d_m / half_width)
+        weights[mask] = sinc * hann
+        weights /= np.sum(weights)
+        out[start::phases] = windows[positions[start::phases] + 1] @ weights
+
+    return np.clip(np.rint(out), -32768, 32767).astype(np.int16)
+
+
 def _pack_pcm16_mono(samples: Sequence[int]) -> bytes:
     pcm = array.array("h", samples)
     if sys.byteorder != "little":  # pragma: no cover - Windows/macOS are little-endian
@@ -199,6 +255,10 @@ def wav_bytes_to_pcm24k(wav_data: bytes) -> bytes:
     mono = _decode_pcm16_mono(raw, channels)
     if not mono:
         return b""
+    np = _import_numpy()
+    if np is not None:
+        arr = np.asarray(mono, dtype=np.int16)
+        return _resample_pcm16_mono_numpy(arr, src_rate, np).astype("<i2", copy=False).tobytes()
     return _pack_pcm16_mono(_resample_pcm16_mono(mono, src_rate))
 
 
@@ -227,6 +287,20 @@ def float32_to_pcm24k(samples: Sequence[float], src_rate: int) -> bytes:
     """
     if src_rate <= 0:
         raise ValueError("sample rate must be positive")
+    if hasattr(samples, "__array__"):
+        np = _import_numpy()
+        if np is not None:
+            arr = np.asarray(samples, dtype=np.float64).ravel()
+            if arr.size == 0:
+                return b""
+            pcm16_arr = np.clip(
+                np.rint(np.clip(arr, -1.0, 1.0) * 32767.0), -32768, 32767
+            ).astype(np.int16)
+            return (
+                _resample_pcm16_mono_numpy(pcm16_arr, src_rate, np)
+                .astype("<i2", copy=False)
+                .tobytes()
+            )
     values = _flatten_float_samples(samples)
     if not values:
         return b""
@@ -234,6 +308,14 @@ def float32_to_pcm24k(samples: Sequence[float], src_rate: int) -> bytes:
         max(-32768, min(32767, int(round(max(-1.0, min(1.0, value)) * 32767.0))))
         for value in values
     ]
+    np = _import_numpy()
+    if np is not None:
+        pcm16_arr = np.asarray(pcm16, dtype=np.int16)
+        return (
+            _resample_pcm16_mono_numpy(pcm16_arr, src_rate, np)
+            .astype("<i2", copy=False)
+            .tobytes()
+        )
     return _pack_pcm16_mono(_resample_pcm16_mono(pcm16, src_rate))
 
 
