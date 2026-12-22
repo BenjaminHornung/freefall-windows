@@ -95,6 +95,26 @@ def test_nothing_calls_the_snapshot_endpoint_that_never_existed() -> None:
         assert "/snapshot" not in text
 
 
+@pytest.mark.parametrize(
+    ("size", "instruction"),
+    [
+        ((1920, 1080), "Fett"),
+        ((1920, 1080), "icon"),
+        ((1366, 768), "Fett"),
+        ((1366, 768), "icon"),
+        ((500, 400), "Fett"),
+        ((500, 400), "icon"),
+    ],
+)
+def test_native_crop_size_matches_runtime_grounder(nb, size: tuple[int, int], instruction: str) -> None:
+    from freefall.point import grounder
+
+    assert nb._SMALL_VISUAL_TARGET_RE.pattern == grounder._SMALL_VISUAL_TARGET_RE.pattern
+    width, height = size
+    _, _, crop_w, crop_h = grounder._zoom_crop_box(width, height, width // 2, height // 2, instruction)
+    assert nb.native_crop_size(width, height, instruction=instruction) == (crop_w, crop_h)
+
+
 # --------------------------------------------------------------------- data rules
 def test_only_the_broken_scalecua_sources_are_excluded(nb, monkeypatch) -> None:
     def excluded(crop_human: str | None) -> tuple[str, ...]:

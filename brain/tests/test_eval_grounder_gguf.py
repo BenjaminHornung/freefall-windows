@@ -553,3 +553,66 @@ def test_wire_native_crop_feeds_the_stages_like_the_runtime(
     (case,) = result["cases"]
     assert case["hit"] is True, (case["x"], case["y"])
     assert (case["x"], case["y"]) == (pytest.approx(left + 9, abs=2), pytest.approx(top + 9, abs=2))
+
+
+def test_generated_benchmark_manifest_deduplicates_in_harvester(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "eval"
+    records = ege.generate_synthetic_benchmark(eval_dir, n_positive=2, n_negative=1, seed=19)
+    pos = next(r for r in records if not r["is_negative"])
+    eval_img_path = eval_dir / pos["image"]
+    with Image.open(eval_img_path) as im:
+        _, expected_dhash = hgt.compute_image_hashes(im)
+    assert all(isinstance(r.get("image_dhash"), str) and len(r["image_dhash"]) == 16 for r in records)
+    assert pos["image_dhash"] == expected_dhash
+
+    frames = [
+        {
+            "process_name": "leak.exe",
+            "window_title": "Leak",
+            "screenshot": str(eval_img_path),
+            "ui_elements": [{"name": "Leaked", "role": "Button", "bbox": [10, 10, 50, 40]}],
+        }
+    ]
+    manifest = hgt.harvest_frames(
+        frames,
+        tmp_path / "harvest",
+        eval_hashes_path=eval_dir / ege.MANIFEST_FILENAME,
+        neg_ratio=0.0,
+        val_ratio=0.0,
+    )
+    assert manifest["eval_duplicates_skipped"] == 1
+    assert manifest["positive_records"] == 0
+
+
+def test_normalize_bbox_xywh_fails_closed_on_ambiguous_normalized_coords(caplog) -> None:
+    stats = {"skipped_bbox_format": 0}
+    with caplog.at_level("WARNING"):
+        assert ege._normalize_bbox_xywh([0.62, 0.55, 0.70, 0.60], 1000, 1000, stats=stats) is None
+    assert stats["skipped_bbox_format"] == 1
+    assert caplog.records
+
+    assert (
+        ege._normalize_bbox_xywh(
+            [0.62, 0.55, 0.70, 0.60], 1000, 1000, bbox_format="norm_xyxy", stats=stats
+        )
+        == [620, 550, 80, 50]
+    )
+    assert (
+        ege._normalize_bbox_xywh(
+            [0.62, 0.55, 0.08, 0.05], 1000, 1000, bbox_format="norm_xywh", stats=stats
+        )
+        == [620, 550, 80, 50]
+    )
+    assert (
+        ege._normalize_bbox_xywh(
+            [0.0, 0.0, 1.0, 1.0], 1000, 1000, bbox_format="px_xywh", stats=stats
+        )
+        == [0, 0, 1, 1]
+    )
+    assert (
+        ege._normalize_bbox_xywh(
+            [0.62, 0.55, 0.70, 0.60], 1000, 1000, bbox_format="unknown", stats=stats
+        )
+        is None
+    )
+    assert stats["skipped_bbox_format"] == 2
