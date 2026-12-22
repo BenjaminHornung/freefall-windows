@@ -196,6 +196,7 @@ class DualLanePointer:
         presses = 0
         attempts: list[str] = []
         ui_task: asyncio.Task | None = None
+        trace = current_trace()
 
         def budgeted(inner: Callable[[str], Awaitable[bool]]) -> Callable[[str], Awaitable[bool]]:
             async def run(line: str) -> bool:
@@ -274,7 +275,29 @@ class DualLanePointer:
             result = await call_dexter(dispatch)
             return await self._verify_low_risk(frames, before_frame, result)
         if choice == "ground":
-            return _attach_attempts(await call_ground(dispatch), attempts)
+            before_click = None
+
+            async def dispatch_from_baseline(line: str) -> bool:
+                # Read at the click: a change during the grounder round trip
+                # would otherwise count as the reaction to it.
+                nonlocal before_click
+                if self.verify_change and not stop_after_press:
+                    before_click = await _read_frame(frames)
+                return await dispatch(line)
+
+            result = _attach_attempts(await call_ground(dispatch_from_baseline), attempts)
+            verify_mark = trace.mark() if trace is not None else None
+            result = await self._verify_low_risk(
+                frames, before_click, result, timeout_s=self.verify_timeout_s
+            )
+            if trace is not None:
+                trace.add_since("verify_ms", verify_mark)
+            if getattr(result, "verified", None) is False:
+                # No second lane may retry here, so the caller has to see it.
+                result.detail = f"unverified: {result.verify_detail}"
+                result.reason_code = "occluded"
+                result.hint = action_failure(result.reason_code).hint
+            return result
 
         if route_instruction(instruction) == "dexter":
             before_frame = await _read_frame(frames) if self.verify_change and not stop_after_press else None
@@ -287,7 +310,6 @@ class DualLanePointer:
             return PointResult("error", "no pointer lanes configured", lane="auto")
 
         presses_before = presses
-        trace = current_trace()
         want_ui = (
             self.verify_change
             and not stop_after_press
@@ -348,11 +370,17 @@ class DualLanePointer:
                     ui_task.cancel()
                 await asyncio.gather(ui_task, return_exceptions=True)
 
-    async def _verify_low_risk(self, frames, before, result: PointResult) -> PointResult:
-        """Low-risk verbs verify from the frame diff only; no UIA or OCR."""
+    async def _verify_low_risk(
+        self, frames, before, result: PointResult, *, timeout_s: float = 0.0
+    ) -> PointResult:
+        """Low-risk verbs verify from the frame diff only; no UIA or OCR.
+
+        Dexter's loop streams frames while it acts. A one-shot click returns
+        before the next frame can arrive, so its caller sets ``timeout_s``.
+        """
         if before is not None and result.status in ("done", "pressed"):
             try:
-                verdict = await verify_frame_diff(frames, before)
+                verdict = await verify_frame_diff(frames, before, timeout_s=timeout_s)
                 result.verified = verdict.verified
                 result.verify_method = verdict.method or "frame"
                 if not verdict.verified:

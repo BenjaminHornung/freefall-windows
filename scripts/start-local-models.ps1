@@ -432,12 +432,14 @@ if ($plan.Grounder) {
                     }
                 }
             }
+            # 256, not 1024: a full 1366x854 frame needs 1161 tokens anyway, so a
+            # higher floor only upscales the Stage-2 zoom crops and doubles their time.
             $grArgs = @("-m", $GroundModel, "--mmproj", $GroundMmproj) + $grDeviceArgs + @(
                 "--parallel", "1",
                 "-fa", "on",
                 "--ctx-size", "4096",
                 "--jinja",
-                "--image-min-tokens", "1024",
+                "--image-min-tokens", "256",
                 "--host", "127.0.0.1",
                 "--port", "$DexterPort",
                 "--no-webui"
@@ -447,7 +449,7 @@ if ($plan.Grounder) {
                 -RedirectStandardOutput (Join-Path $LogDir "grounder-v2.out.log") `
                 -RedirectStandardError (Join-Path $LogDir "grounder-v2.err.log") -PassThru
             Save-ServerPid "grounder_v2" $p.Id
-            Write-Host "Started Grounder v2 ($grLabel) on $grDeviceLabel :$DexterPort (PID $($p.Id))"
+            Write-Host "Started Grounder ($grLabel) on $grDeviceLabel :$DexterPort (PID $($p.Id))"
         } else {
             Write-Host "Grounder already healthy on :$DexterPort"
         }
