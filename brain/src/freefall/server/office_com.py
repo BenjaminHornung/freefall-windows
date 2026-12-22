@@ -441,6 +441,35 @@ def _find_list_object(ws: Any, cell_range: str, table_name: str) -> Any | None:
     return named
 
 
+def _fit_table_to_range(ws: Any, list_obj: Any, cell_range: str, op: str) -> dict[str, Any] | None:
+    """Make an existing table cover exactly ``cell_range``, or return why it cannot.
+
+    A table that grew or shrank in place keeps its top-left cell and is resized. Any
+    other range belongs to a different table that only shares the name.
+    """
+    target = _parse_range(cell_range)
+    address = str(getattr(getattr(list_obj, "Range", None), "Address", "") or "")
+    try:
+        current = _parse_range(address)
+    except ValueError:
+        current = None  # Unknown position: never guess.
+    if current == target:
+        return None
+    if current is not None and current[0] == target[0]:
+        list_obj.Resize(ws.Range(cell_range))
+        return None
+    name = str(getattr(list_obj, "Name", "") or "")
+    return _error(
+        "table_range_mismatch",
+        f"table_range_mismatch: table {name!r} covers {address or 'an unknown range'}, "
+        f"not {cell_range}; use its range or another table_name",
+        op=op,
+        table_name=name,
+        range=address,
+        requested_range=cell_range,
+    )
+
+
 def _worksheet_used_dims(ws: Any) -> tuple[int, int]:
     used = getattr(ws, "UsedRange", None)
     if used is None:
@@ -819,7 +848,8 @@ class OfficeComAdapter:
         """Create or restyle a ListObject table and ensure autofilter.
 
         Excel refuses a second table on the same cells, so an existing table with
-        this range or ``table_name`` is reused instead of added again.
+        this range or ``table_name`` is reused instead of added again. A named table
+        is resized when it starts at the same cell; elsewhere it is an error.
         """
         op = "excel_format_table"
         range_sheet, a1_range = _split_sheet_prefix(cell_range)
@@ -862,6 +892,10 @@ class OfficeComAdapter:
                 None,
                 xl_yes if has_headers else xl_no,
             )
+        else:
+            err = _fit_table_to_range(ws, list_obj, a1_range, op)
+            if err is not None:
+                return err
         list_obj.TableStyle = style_clean
         list_obj.ShowAutoFilter = True
         if table_name_clean:
@@ -951,6 +985,15 @@ class OfficeComAdapter:
                     width_map[col_key] = width
                 normalized_widths = width_map
             elif isinstance(column_widths, list):
+                (_, first_column), (_, last_column) = _parse_range(a1_range)
+                column_count = last_column - first_column + 1
+                if len(column_widths) > column_count:
+                    return _error(
+                        "invalid_args",
+                        f"column_widths has {len(column_widths)} entries but range "
+                        f"{cell_range!r} has only {column_count} column(s)",
+                        op=op,
+                    )
                 width_list: list[float] = []
                 for index, raw_width in enumerate(column_widths, start=1):
                     width = _bounded_float(raw_width, 1.0, 255.0)

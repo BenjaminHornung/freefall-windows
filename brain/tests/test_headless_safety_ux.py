@@ -10,6 +10,7 @@ from PIL import Image
 from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.safety.gate import SafetyGate
+from freefall.server import session as session_module
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -112,6 +113,61 @@ def test_session_copy_allows_paste_without_prompt_while_unknown_clipboard_asks()
                 assert batch_ws.commands == [copy_line, "press ctrl+v"]
             finally:
                 await batch_sess.close()
+
+    asyncio.run(run())
+
+
+def test_clipboard_changed_by_someone_else_asks_before_the_paste(monkeypatch):
+    clipboard = {"sequence": 100}
+    monkeypatch.setattr(
+        session_module, "_clipboard_sequence_number", lambda: clipboard["sequence"]
+    )
+    monkeypatch.setattr(session_module, "CLIPBOARD_COPY_SETTLE_S", 0.02)
+
+    class _ChangingClipboardWs(_HeadlessWs):
+        async def send(self, payload) -> None:
+            await super().send(payload)
+            if isinstance(payload, str) and json.loads(payload)["type"] == "computer.commands":
+                if self.commands[-1] == "press escape":
+                    change_clipboard()  # The user copies something else meanwhile.
+                elif self.commands[-1] == "press ctrl+c":
+                    # The app fills the clipboard only after ctrl+c was acknowledged.
+                    asyncio.get_running_loop().call_soon(change_clipboard)
+
+    def change_clipboard() -> None:
+        clipboard["sequence"] += 1
+
+    async def write_clipboard(_op, text=None):
+        change_clipboard()
+        return {"ok": True}
+
+    async def run():
+        sess, _ = _headless_session()
+        ws = sess.ws = _ChangingClipboardWs(sess)
+        sess._local_clipboard_op = write_clipboard
+
+        async def prompts_for(*lines: str) -> int:
+            ws.confirm_summaries.clear()
+            await sess.call("act", lines=list(lines), wait_change_ms=0)
+            return len(ws.confirm_summaries)
+
+        try:
+            await sess.call("clipboard", subop="write", text="report")
+            assert await prompts_for("press ctrl+v") == 0
+            assert await prompts_for('clipboard "table"', "press ctrl+v") == 0
+            change_clipboard()
+            assert await prompts_for("press ctrl+v") == 1
+
+            await sess.call("clipboard", subop="write", text="report")
+            assert await prompts_for("press escape", "press ctrl+v") == 1
+
+            assert await prompts_for("press ctrl+c", "press ctrl+v") == 0
+            await asyncio.sleep(0.1)
+            assert await prompts_for("press ctrl+v") == 0
+            change_clipboard()
+            assert await prompts_for("press ctrl+v") == 1
+        finally:
+            await sess.close()
 
     asyncio.run(run())
 

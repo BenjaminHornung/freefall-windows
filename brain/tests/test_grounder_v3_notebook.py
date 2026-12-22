@@ -34,14 +34,14 @@ CODE_CELLS = {c["id"]: "".join(c["source"]) for c in NOTEBOOK["cells"] if c["cel
 PURE_CELLS = [c["id"] for c in NOTEBOOK["cells"] if "pure" in c["metadata"].get("tags", [])]
 
 
-def _top_level(cell_id: str, *names: str) -> dict:
+def _top_level(cell_id: str, *names: str, **given) -> dict:
     """Evaluate only these top-level definitions of a cell that needs a GPU, Drive or the network."""
     def defines(node: ast.stmt) -> bool:
         if isinstance(node, ast.Assign):
             return any(isinstance(n, ast.Name) and n.id in names for t in node.targets for n in ast.walk(t))
         return getattr(node, "name", None) in names
 
-    namespace: dict = {"os": os}
+    namespace: dict = {"os": os, **given}
     body = [node for node in ast.parse(CODE_CELLS[cell_id]).body if defines(node)]
     exec(compile(ast.Module(body, []), f"<{cell_id}>", "exec"), namespace)
     return {name: namespace[name] for name in names}
@@ -515,10 +515,14 @@ def test_grpo_is_skipped_only_when_it_was_trained_on_the_current_data(nb, tmp_pa
 
 
 def test_data_fingerprint_changes_with_settings_split_and_records(nb) -> None:
-    records = [{"id": f"r{i}", "screenshot_sha256": f"sha{i}"} for i in range(4)]
+    records = [
+        {"id": f"r{i}", "screenshot_sha256": f"sha{i}", "instruction": "Öffnen", "bbox": [1, 2, 3, 4], "target": {"x": 5, "y": 6}}
+        for i in range(4)
+    ]
     settings = {"total_samples": 4, "val_ratio": 0.25, "negative_ratio": 0.18}
     fingerprint = nb.compute_data_fingerprint(records[:3], records[3:], **settings)
-    assert fingerprint == nb.compute_data_fingerprint(json.loads(json.dumps(records[:3])), records[3:], **settings)
+    reread = [dict(reversed(json.loads(json.dumps(record)).items())) for record in records[:3]]
+    assert fingerprint == nb.compute_data_fingerprint(reread, records[3:], **settings), "key order is no data change"
 
     other_image = [{**records[0], "screenshot_sha256": "changed"}, *records[1:3]]
     other_id = [{**records[0], "id": "changed"}, *records[1:3]]
@@ -528,7 +532,28 @@ def test_data_fingerprint_changes_with_settings_split_and_records(nb) -> None:
         nb.compute_data_fingerprint(other_image, records[3:], **settings),
         nb.compute_data_fingerprint(other_id, records[3:], **settings),
     ]
-    assert len({fingerprint, *changed}) == 5
+    for fix in ({"bbox": [1, 2, 3, 5]}, {"instruction": "Schließen"}, {"target": {"x": 5, "y": 7}}):
+        changed.append(nb.compute_data_fingerprint([{**records[0], **fix}, *records[1:3]], records[3:], **settings))
+        changed.append(nb.compute_data_fingerprint(records[:3], [{**records[3], **fix}], **settings))
+    assert len({fingerprint, *changed}) == 1 + len(changed)
+
+
+def test_dataset_cell_ties_the_fingerprint_to_every_data_setting_and_eval_label(nb) -> None:
+    given = {
+        "DATA_VERSION": 1, "TOTAL_SAMPLES": 100, "SOURCE_SHARES": {"public": 0.4, "uia": 0.6}, "NEGATIVE_RATIO": 0.18,
+        "SEED": 42, "VAL_RATIO": 0.12, "HARVEST_ZIPS": (), "GATE_POSITIVES": 4, "GATE_NEGATIVES": 2, "TUNE_POSITIVES": 3,
+        "TUNE_NEGATIVES": 1, "train_records": [{"id": "t"}], "val_records": [{"id": "v"}],
+        "screenspot_records": [{"id": "s", "bbox": [1, 2, 3, 4]}], "compute_data_fingerprint": nb.compute_data_fingerprint,
+    }
+
+    def fingerprint(**changes) -> str:
+        return _top_level("dataset", "DATA_CONFIG", "DATA_FINGERPRINT", **{**given, **changes})["DATA_FINGERPRINT"]
+
+    changes = [
+        {"DATA_VERSION": 2}, {"SEED": 43}, {"SOURCE_SHARES": {"public": 0.5, "uia": 0.5}}, {"VAL_RATIO": 0.2},
+        {"GATE_NEGATIVES": 3}, {"screenspot_records": [{"id": "s", "bbox": [1, 2, 3, 9]}]},
+    ]
+    assert len({fingerprint(), *(fingerprint(**change) for change in changes)}) == 1 + len(changes)
 
 
 def test_training_keeps_the_colab_safe_settings(monkeypatch) -> None:

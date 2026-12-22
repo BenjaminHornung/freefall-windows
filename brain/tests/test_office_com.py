@@ -109,6 +109,7 @@ class _FakeListObjects(list):
             TableStyle="",
             ShowAutoFilter=False,
         )
+        list_obj.Resize = lambda resized: setattr(list_obj, "Range", resized)
         self.append(list_obj)
         return list_obj
 
@@ -257,7 +258,7 @@ def _format_table(excel: _FakeExcelApp, cell_range: str, style: str, **kwargs) -
 
 @pytest.mark.parametrize(
     ("cell_range", "table_name"),
-    [(" $a$1:$D$11 ", None), ("Sales!A1:D11", None), ("A1:D12", "SALESTABLE")],
+    [(" $a$1:$D$11 ", None), ("Sales!A1:D11", None), ("A1:D11", "SALESTABLE")],
     ids=["same-range", "sheet-prefix", "same-name"],
 )
 def test_excel_format_table_restyles_the_existing_table(cell_range, table_name):
@@ -277,6 +278,25 @@ def test_excel_format_table_restyles_the_existing_table(cell_range, table_name):
     assert list(excel.sales.ListObjects) == [table]
     assert table.TableStyle == "TableStyleMedium3"
     assert table.ShowAutoFilter is True
+
+
+def test_excel_format_table_resizes_a_named_table_in_place_but_refuses_another_range():
+    excel = _FakeExcelApp()
+    _format_table(excel, "A1:D11", "TableStyleMedium2", table_name="SalesTable")
+    (table,) = excel.sales.ListObjects
+
+    for cell_range in ("A1:D20", "A1:C5"):
+        resized = _format_table(excel, cell_range, "TableStyleMedium2", table_name="SalesTable")
+        assert resized["ok"] is True, resized
+        assert resized["reused_existing"] is True
+        assert resized["range"] == table.Range.Address == cell_range
+
+    moved = _format_table(excel, "F1:H5", "TableStyleMedium3", table_name="SalesTable")
+    assert moved["ok"] is False
+    assert moved["code"] == "table_range_mismatch"
+    assert (moved["range"], moved["requested_range"]) == ("A1:C5", "F1:H5")
+    assert (table.Range.Address, table.TableStyle) == ("A1:C5", "TableStyleMedium2")
+    assert list(excel.sales.ListObjects) == [table]
 
 
 def test_excel_format_table_never_restyles_an_unrelated_table():
@@ -390,6 +410,7 @@ def test_excel_set_layout_rejects_invalid_range_widths_and_font_size():
         {"font_size": 5.5},
         {"font_size": 73},
         {"font_size": float("nan")},
+        {"column_widths": [20, 20, 20, 20]},  # A fourth width would change column D.
         {"column_widths": [20, 0]},
         {"column_widths": [20, float("inf")]},
         {"column_widths": {"A": 40, "B": -1}},

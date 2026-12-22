@@ -19,10 +19,11 @@ import logging
 import os
 import re
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from freefall.commands import _SMART, VERB_ALIASES, Command, Rejected, _clean, parse_line
 from freefall.server.program import resolve_step_call, run_program, validate_program_steps
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
     from freefall.server.session import Session
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 LifecycleState = Literal["candidate", "verified", "quarantined"]
 MacroKind = Literal["act", "program"]
@@ -72,6 +75,9 @@ _PROGRAM_GOAL_FILLERS: frozenset[str] = frozenset({"a", "an", "the", "please"})
 PROMOTE_AFTER_SUCCESSES = 2
 QUARANTINE_AFTER_CONSECUTIVE_FAILURES = 2
 MAX_MACROS = 200
+# Windows refuses to open or replace the store while another session holds it open.
+STORE_LOCK_RETRIES = 4
+STORE_LOCK_RETRY_DELAY_S = 0.02
 
 
 @dataclass
@@ -535,27 +541,83 @@ def _step_succeeded(result: Any) -> bool:
     return bool(result)
 
 
+def _normalized_lines(lines: Sequence[str]) -> list[str]:
+    """Return command lines in the form that decides whether two batches are the same."""
+    return [re.sub(r"\s+", " ", line).strip().lower() for line in lines]
+
+
+def _is_same_quarantined_macro(stored: WorkflowMacro | None, macro: WorkflowMacro) -> bool:
+    """True when ``stored`` is the same macro as ``macro``, but already quarantined."""
+    return (
+        stored is not None
+        and stored.lifecycle == "quarantined"
+        and stored.kind == macro.kind
+        and stored.steps == macro.steps
+        and stored.preconditions == macro.preconditions
+    )
+
+
+def _retry_while_locked(file_operation: Callable[[], _T]) -> _T:
+    """Run a file operation, waiting briefly while another session holds the file."""
+    for _attempt in range(STORE_LOCK_RETRIES):
+        try:
+            return file_operation()
+        except PermissionError:
+            time.sleep(STORE_LOCK_RETRY_DELAY_S)
+    return file_operation()
+
+
 class EchoPathStore:
-    """Atomic JSON-backed store for EchoPath compiled workflow macros."""
+    """JSON-backed macro store that several sessions may share.
+
+    Every change starts from the file's current content and replaces it atomically,
+    so a session never writes its old copy over another session's newer macros.
+    """
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._macros: dict[str, WorkflowMacro] = {}
-        if self.path.exists():
-            self._load()
+        # Macros this session changed while the file could not be read or written.
+        self._unsaved: set[str] = set()
+        self._is_file_readable = True
+        self._sync_from_disk()
 
-    def _load(self) -> None:
-        """Load every usable macro; a damaged file or entry never disables EchoPath."""
-        self._macros = {}
+    def _sync_from_disk(self) -> None:
+        """Take over what other sessions saved, keeping this session's unsaved changes.
+
+        A file that cannot be read right now (locked, no permission, I/O error) stays
+        untouched. Only a file with invalid content is set aside as ``.corrupt``.
+        """
+        self._is_file_readable = True
         try:
-            raw = self.path.read_text(encoding="utf-8")
-            data = json.loads(raw) if raw.strip() else []
-            items = data.get("macros", []) if isinstance(data, dict) else data
-            if not isinstance(items, list):
-                raise ValueError("the macro list is missing")
-        except (OSError, ValueError) as exc:  # ValueError covers invalid JSON and UTF-8.
+            raw = _retry_while_locked(self.path.read_bytes)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self._is_file_readable = False
+            logger.warning("EchoPath store %s cannot be read right now: %s", self.path, exc)
+            return
+        try:
+            stored = self._parse_store(raw)
+        except (TypeError, ValueError) as exc:  # ValueError covers invalid JSON and UTF-8.
             self._set_aside_corrupt_file(exc)
             return
+        for macro_id in self._unsaved:
+            unsaved = self._macros.get(macro_id)
+            if unsaved is not None and not _is_same_quarantined_macro(
+                stored.get(macro_id), unsaved
+            ):
+                stored[macro_id] = unsaved
+        self._macros = stored
+
+    def _parse_store(self, raw: bytes) -> dict[str, WorkflowMacro]:
+        """Return every usable macro; a damaged entry never disables the others."""
+        text = raw.decode("utf-8")
+        data = json.loads(text) if text.strip() else []
+        items = data.get("macros", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise ValueError("the macro list is missing")
+        macros: dict[str, WorkflowMacro] = {}
         for index, item in enumerate(items):
             try:
                 macro = self._loaded_macro(item)
@@ -568,7 +630,8 @@ class EchoPathStore:
                     exc,
                 )
                 continue
-            self._macros[macro.macro_id] = macro
+            macros[macro.macro_id] = macro
+        return macros
 
     def _loaded_macro(self, item: Any) -> WorkflowMacro:
         """Parse one stored macro and hold programs to the same rules as a save."""
@@ -596,7 +659,17 @@ class EchoPathStore:
             return
         logger.warning("EchoPath store %s is unreadable (%s); moved to %s", self.path, reason, backup)
 
-    def _save(self) -> None:
+    def _save(self, changed_macro_id: str) -> None:
+        """Write the macros after a change that started with ``_sync_from_disk``."""
+        self._unsaved.add(changed_macro_id)
+        if not self._is_file_readable:
+            # Writing now could undo another session's quarantine. The next save catches up.
+            logger.warning("EchoPath macro %s is not saved yet: %s", changed_macro_id, self.path)
+            return
+        self._write_store()
+        self._unsaved.clear()
+
+    def _write_store(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
@@ -611,7 +684,7 @@ class EchoPathStore:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(encoded)
-            os.replace(tmp_name, self.path)
+            _retry_while_locked(lambda: os.replace(tmp_name, self.path))
         except Exception:
             try:
                 os.unlink(tmp_name)
@@ -620,9 +693,21 @@ class EchoPathStore:
             raise
 
     def upsert(self, macro: WorkflowMacro) -> WorkflowMacro:
+        """Save ``macro`` and return the stored one.
+
+        The caller's copy may predate a quarantine by this or another session, so saving
+        an unchanged macro again never clears one; changed steps or preconditions do.
+        """
+        self._sync_from_disk()
+        stored = self._macros.get(macro.macro_id)
+        if stored is not None and _is_same_quarantined_macro(stored, macro):
+            return copy.deepcopy(stored)
+        return self._put(macro)
+
+    def _put(self, macro: WorkflowMacro) -> WorkflowMacro:
         self._macros[macro.macro_id] = copy.deepcopy(macro)
-        self._save()
-        return self.get(macro.macro_id)  # type: ignore[return-value]
+        self._save(macro.macro_id)
+        return copy.deepcopy(macro)
 
     def get(self, macro_id: str) -> WorkflowMacro | None:
         macro = self._macros.get(macro_id)
@@ -723,9 +808,16 @@ class EchoPathStore:
 
     def record_outcome(self, macro_id: str, ok: bool) -> WorkflowMacro:
         """Update counts and apply lifecycle promotion / quarantine governance."""
-        if macro_id not in self._macros:
+        executed = self._macros.get(macro_id)
+        self._sync_from_disk()
+        # Another session may have evicted the macro while this one replayed it.
+        macro = self._macros.get(macro_id) or executed
+        if macro is None:
             raise KeyError(f"Unknown macro_id {macro_id!r}")
-        macro = self._macros[macro_id]
+        if executed is not None and macro.steps != executed.steps:
+            # Another session replaced the steps, so this outcome says nothing about them.
+            return copy.deepcopy(macro)
+        self._macros[macro_id] = macro
         if ok:
             macro.success_count += 1
             macro.consecutive_failures = 0
@@ -742,7 +834,7 @@ class EchoPathStore:
                 and macro.lifecycle != "quarantined"
             ):
                 macro.lifecycle = "quarantined"
-        self._save()
+        self._save(macro_id)
         return copy.deepcopy(macro)
 
     def _evict_if_full(self) -> None:
@@ -823,7 +915,12 @@ class EchoPathStore:
         uia_selectors: list[str | Mapping[str, Any]] | None = None,
         allow_raw_coords: bool = False,
     ) -> WorkflowMacro | None:
-        """Auto-record a clean multi-step batch and promote after 2 clean passes."""
+        """Auto-record a clean multi-step batch and promote after 2 clean passes.
+
+        A goal has one act macro, and only a pass of the same lines confirms it. Other
+        lines for the goal (the next step of a local loop, or a new way to reach it)
+        restart a candidate and leave a verified or quarantined macro as it is.
+        """
         cleaned = [str(ln or "").strip() for ln in (lines or []) if str(ln or "").strip()]
         if len(cleaned) < 2:
             return None
@@ -847,16 +944,22 @@ class EchoPathStore:
             key_source = tag.lower()
             slug = re.sub(r"[^a-z0-9]+", "_", key_source).strip("_")[:40] or "goal"
         else:
-            key_source = "\n".join(re.sub(r"\s+", " ", ln).lower() for ln in cleaned)
+            key_source = "\n".join(_normalized_lines(cleaned))
             slug = "batch"
 
         digest = hashlib.sha256(f"{proc_norm}|{key_source}".encode("utf-8")).hexdigest()[:10]
         macro_id = f"auto_{proc_slug}_{slug}_{digest}"
 
-        if macro_id in self._macros:
-            return self.record_outcome(macro_id, True)
-
-        self._evict_if_full()
+        self._sync_from_disk()
+        existing = self._macros.get(macro_id)
+        if existing is None:
+            self._evict_if_full()
+        else:
+            known_lines = [str(step.get("line") or "") for step in existing.steps]
+            if _normalized_lines(known_lines) == _normalized_lines(cleaned):
+                return self.record_outcome(macro_id, True)
+            if existing.lifecycle != "candidate":
+                return None
 
         preconditions: dict[str, Any] = {}
         title = redact_secrets(str(window_title or "").strip())
@@ -880,7 +983,7 @@ class EchoPathStore:
             steps=steps,
             lifecycle="candidate",
         )
-        self.upsert(macro)
+        self._put(macro)
         return self.record_outcome(macro.macro_id, True)
 
     def _program_line_rejection(self, line: str) -> str | None:
@@ -992,6 +1095,7 @@ class EchoPathStore:
         if any(self._contains_secret(text) for _key, text in _iter_scalars(metadata)):
             raise ValueError("the macro name or preconditions contain a secret")
 
+        self._sync_from_disk()
         existing = self._macros.get(macro.macro_id)
         if existing is None:
             self._evict_if_full()
@@ -1004,7 +1108,7 @@ class EchoPathStore:
             macro.success_count = existing.success_count
             macro.failure_count = existing.failure_count
             macro.consecutive_failures = existing.consecutive_failures
-        return self.upsert(macro)
+        return self._put(macro)
 
 
 async def replay_program_macro(

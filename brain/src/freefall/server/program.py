@@ -39,8 +39,11 @@ ON_FAIL_MODES: frozenset[str] = frozenset({"stop", "skip", "retry"})
 # Lanes whose MCP tool calls its sub-operation `op` while `Session._call` reads `subop`.
 SUBOP_LANES: frozenset[str] = frozenset({"window", "ui", "browser", "clipboard"})
 
-# Window sub-operations that leave the captured screen as it is.
+# Sub-operations that leave the captured screen as it is.
 READ_ONLY_WINDOW_OPS: frozenset[str] = frozenset({"list", "set_target"})
+READ_ONLY_BROWSER_OPS: frozenset[str] = frozenset({"tabs", "snapshot", "screenshot"})
+# Macro sub-operations that run the stored steps.
+REPLAY_MACRO_OPS: frozenset[str] = frozenset({"replay", "replay_program", "auto_replay"})
 
 DEFAULT_MAX_STEPS = 32
 MAX_PROGRAM_STEPS = 100
@@ -443,17 +446,41 @@ def _retry_call_args(lane: str, call_args: dict, result: Any, error: str) -> dic
 
 
 def _repaints_after_reply(lane: str, call_args: dict) -> bool:
-    """True when the step changes the screen but replies before the app repaints.
+    """True when the step changes the screen but may reply before the app repaints.
 
-    Office COM and window calls return as soon as the app accepted the change, so
-    the newest captured frame can still show the old screen.
+    These lanes return as soon as the app accepted the input or the change, so the
+    newest captured frame can still show the old screen.
     """
+    if lane == "point":
+        return True
+    if lane == "act":
+        # `return_frame` already waited for a frame newer than the last command.
+        return not call_args.get("return_frame")
     subop = str(call_args.get("subop") or "")
     if lane == "window":
         return bool(subop) and subop not in READ_ONLY_WINDOW_OPS
-    if lane == "ui" and subop == "office":
-        params = call_args.get("params")
-        return isinstance(params, dict) and params.get("subop") in MUTATING_OFFICE_OPS
+    if lane == "browser":
+        return bool(subop) and subop not in READ_ONLY_BROWSER_OPS
+    if lane == "ui":
+        return _ui_step_repaints(subop, call_args)
+    return False
+
+
+def _ui_step_repaints(subop: str, call_args: dict) -> bool:
+    """True when a `ui` step invokes a control or runs an office, macro or plan change."""
+    if subop == "act":
+        return True
+    params = call_args.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    if subop == "plan":
+        return bool(params.get("execute") or params.get("loop"))
+    # `freefall_ui` also accepts the nested sub-operation as `value`.
+    nested_subop = str(normalize_subop_args(params).get("subop") or call_args.get("value") or "")
+    if subop == "office":
+        return nested_subop in MUTATING_OFFICE_OPS
+    if subop == "macro":
+        return nested_subop in REPLAY_MACRO_OPS
     return False
 
 
@@ -540,8 +567,9 @@ async def run_program(
     results: list[dict] = []
     steps_ms = 0.0
     completed = 0
-    # Newest frame when the last office/window mutation replied. Input steps settle in
-    # their own lane, so a later act or point clears it.
+    # Newest frame when the last step that changes the screen replied; the final image
+    # waits for a newer one. Only an `act` with `return_frame` clears it, because that
+    # step already returned a frame from after its last command.
     stale_frame_seq: int | None = None
 
     for index, step in enumerate(normalized):
@@ -569,15 +597,6 @@ async def run_program(
                 if _repaints_after_reply(lane, call_args):
                     stale_frame_seq = _newest_frame_seq(session)
                 elif lane == "act":
-                    # Only an `act` step that explicitly requested `return_frame`
-                    # waited for a fresh post-act frame; a plain `act` (like
-                    # `press ctrl+home` after `excel_set_layout`) still needs the
-                    # post-mutation repaint wait before `return_final="image"`.
-                    if call_args.get("return_frame"):
-                        stale_frame_seq = None
-                    else:
-                        stale_frame_seq = _newest_frame_seq(session)
-                elif lane == "point":
                     stale_frame_seq = None
             attempt_ms = _elapsed_ms(attempt_started)
             steps_ms = round(steps_ms + attempt_ms, 1)
