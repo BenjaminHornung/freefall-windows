@@ -719,6 +719,16 @@ def _split_url(url: str) -> tuple[str, int, str]:
     return host, port, f"{path}?{parts.query}" if parts.query else path
 
 
+class _NoDelayHTTPConnection(http.client.HTTPConnection):
+    """Loopback keep-alive socket with TCP_NODELAY to avoid 40 ms Linux Nagle/Delayed-ACK stalls."""
+
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            with suppress(OSError):
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 def _take_connection(
     host: str, port: int, timeout_s: float
 ) -> tuple[http.client.HTTPConnection, bool]:
@@ -726,7 +736,7 @@ def _take_connection(
     with _CONNECTION_LOCK:
         connection = _CONNECTIONS.pop((host, port), None)
     if connection is None:
-        return http.client.HTTPConnection(host, port, timeout=timeout_s), False
+        return _NoDelayHTTPConnection(host, port, timeout=timeout_s), False
     connection.timeout = timeout_s
     if connection.sock is not None:
         connection.sock.settimeout(timeout_s)

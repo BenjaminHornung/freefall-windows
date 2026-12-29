@@ -115,6 +115,7 @@ class _GroundStubChild:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
 
             def do_GET(self) -> None:  # noqa: N802 - http.server names these
                 body = b'{"status": "ok"}'

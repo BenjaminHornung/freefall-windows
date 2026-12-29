@@ -804,6 +804,13 @@ def test_locked_store_is_neither_renamed_nor_overwritten(tmp_path: Path, monkeyp
 
 @pytest.mark.parametrize("data_dir", [None, "runs"], ids=["default", "relative"])
 def test_session_ignores_macros_planted_in_the_working_directory(tmp_path, monkeypatch, data_dir):
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_home / "AppData" / "Local"))
+    monkeypatch.setenv("APPDATA", str(fake_home / "AppData" / "Roaming"))
+
     planted = tmp_path / "runs" / "echopath_macros.json"
     planted.parent.mkdir()
     planted.write_text(

@@ -148,6 +148,40 @@ def _import_numpy() -> Any | None:
     return np
 
 
+_RESAMPLE_FILTER_CACHE: dict[tuple[int, int], tuple[int, int, int, Any]] = {}
+
+
+def _polyphase_filter_bank(src_rate: int, dst_rate: int, np: Any) -> tuple[int, int, int, Any]:
+    key = (src_rate, dst_rate)
+    cached = _RESAMPLE_FILTER_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    cutoff = _RESAMPLE_ROLLOFF * min(1.0, dst_rate / src_rate)
+    half_width = _RESAMPLE_ZERO_CROSSINGS / cutoff
+    reach = math.ceil(half_width)
+    window_len = 2 * reach
+
+    divisor = math.gcd(src_rate, dst_rate)
+    phases = dst_rate // divisor
+    input_step = src_rate // divisor
+
+    starts = np.arange(phases, dtype=np.int64)
+    phase_frac = (((starts * input_step) % phases) / phases)[:, None]
+    offsets = np.arange(1 - reach, reach + 1, dtype=np.float64)[None, :]
+    distance = offsets - phase_frac
+    mask = np.abs(distance) < half_width
+    angle = math.pi * cutoff * distance
+    safe_angle = np.where(angle == 0.0, 1.0, angle)
+    sinc = np.where(angle == 0.0, 1.0, np.sin(angle) / safe_angle)
+    hann = 0.5 + 0.5 * np.cos(math.pi * distance / half_width)
+    weights = np.where(mask, sinc * hann, 0.0)
+    weights /= np.sum(weights, axis=1, keepdims=True)
+    result = (reach, phases, input_step, np.ascontiguousarray(weights, dtype=np.float64))
+    _RESAMPLE_FILTER_CACHE[key] = result
+    return result
+
+
 def _resample_pcm16_mono_numpy(samples: Any, src_rate: int, np: Any) -> Any:
     """Vectorized Hann-windowed sinc resampler returning int16 numpy samples."""
     if src_rate <= 0:
@@ -162,36 +196,19 @@ def _resample_pcm16_mono_numpy(samples: Any, src_rate: int, np: Any) -> Any:
     out_count = n * TTS_SAMPLE_RATE_HZ // src_rate
     if out_count == 0:
         return np.empty(0, dtype=np.int16)
-    cutoff = _RESAMPLE_ROLLOFF * min(1.0, TTS_SAMPLE_RATE_HZ / src_rate)
-    half_width = _RESAMPLE_ZERO_CROSSINGS / cutoff
-    reach = math.ceil(half_width)
+    reach, phases, input_step, phase_weights = _polyphase_filter_bank(
+        src_rate, TTS_SAMPLE_RATE_HZ, np
+    )
     window_len = 2 * reach
 
     padded = np.pad(arr, (reach, reach), mode="edge")
     windows = np.lib.stride_tricks.sliding_window_view(padded, window_len)
 
-    divisor = math.gcd(src_rate, TTS_SAMPLE_RATE_HZ)
-    phases = TTS_SAMPLE_RATE_HZ // divisor
-    input_step = src_rate // divisor
-
-    idx = np.arange(out_count, dtype=np.int64)
-    positions = (idx * input_step) // phases
-
     out = np.empty(out_count, dtype=np.float64)
-    offsets = np.arange(1 - reach, reach + 1, dtype=np.float64)
     for start in range(min(phases, out_count)):
-        phase = (start * input_step) % phases
-        distance = offsets - (phase / phases)
-        mask = np.abs(distance) < half_width
-        weights = np.zeros(window_len, dtype=np.float64)
-        d_m = distance[mask]
-        angle = math.pi * cutoff * d_m
-        safe_angle = np.where(angle == 0.0, 1.0, angle)
-        sinc = np.where(angle == 0.0, 1.0, np.sin(angle) / safe_angle)
-        hann = 0.5 + 0.5 * np.cos(math.pi * d_m / half_width)
-        weights[mask] = sinc * hann
-        weights /= np.sum(weights)
-        out[start::phases] = windows[positions[start::phases] + 1] @ weights
+        base = (start * input_step) // phases + 1
+        count = (out_count - 1 - start) // phases + 1
+        out[start::phases] = windows[base::input_step][:count] @ phase_weights[start]
 
     return np.clip(np.rint(out), -32768, 32767).astype(np.int16)
 

@@ -716,11 +716,14 @@ def _resolve_theme_path(theme_path_or_name: Any) -> tuple[Path | None, dict[str,
         return None, _error("invalid_theme", "theme contains NUL byte")
     normalized = raw.replace("/", "\\")
     windows_path = PureWindowsPath(normalized)
-    if (
+    is_remote_or_unc = (
         "://" in raw
-        or normalized.startswith("\\")
+        or normalized.startswith("\\\\")
+        or raw.startswith("\\")
         or windows_path.drive.startswith("\\\\")
-    ):
+        or (os.name == "nt" and normalized.startswith("\\"))
+    )
+    if is_remote_or_unc:
         return None, _error(
             "invalid_theme",
             f"Remote/UNC theme paths are not allowed: {theme_path_or_name!r}",

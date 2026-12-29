@@ -176,6 +176,16 @@ class _Ws:
             }))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_e2e_default_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_home / "AppData" / "Local"))
+    monkeypatch.setenv("APPDATA", str(fake_home / "AppData" / "Roaming"))
+
+
 def _remote_session(*, elements, ocr_lines=None, windows=None, command_handler=None, mode="background"):
     sess = Session(Config(decider="local", log_sessions=False))
     ws = _Ws(
