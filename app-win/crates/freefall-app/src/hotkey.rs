@@ -351,7 +351,7 @@ mod platform {
     }
 
     fn hook_thread_main(init_tx: SyncSender<Result<u32, String>>) {
-        let _boost = freefall_win_sys::thread_priority::boost_input_thread();
+        let _boost = crate::platform::thread_priority::boost_input_thread();
         unsafe {
             let thread_id = GetCurrentThreadId();
             let mut msg = MSG::default();

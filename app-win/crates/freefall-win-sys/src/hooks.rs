@@ -191,6 +191,7 @@ mod tests {
         assert!(!is_our_injected_event(0));
     }
 
+    #[cfg(windows)]
     #[test]
     fn interrupt_emission_pauses_when_locked_and_resumes_on_unlock() {
         let gate = std::sync::Arc::new(ActivityGate::new());

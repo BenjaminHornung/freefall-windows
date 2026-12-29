@@ -1905,7 +1905,7 @@ mod platform {
             if !active {
                 return;
             }
-            let displays = freefall_win_sys::displays::cached_display_details()
+            let displays = crate::platform::displays::cached_display_details()
                 .unwrap_or_default();
             let monitors: Vec<([i32; 4], f32)> = if displays.is_empty() {
                 let wa = primary_work_area();
@@ -2506,7 +2506,7 @@ mod platform {
     }
 
     fn all_monitor_work_areas() -> Vec<MonitorHudArea> {
-        let displays = freefall_win_sys::displays::cached_display_details().unwrap_or_default();
+        let displays = crate::platform::displays::cached_display_details().unwrap_or_default();
         if displays.is_empty() {
             return vec![MonitorHudArea {
                 rect: primary_work_area(),
@@ -2835,7 +2835,7 @@ mod platform {
                 // WM_DISPLAYCHANGE: invalidate display cache and schedule an
                 // asynchronous refresh so we never re-enter RefCell inside a
                 // synchronous Win32 callback.
-                freefall_win_sys::displays::invalidate_display_cache();
+                crate::platform::displays::invalidate_display_cache();
                 let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
                 LRESULT(0)
             }
@@ -2846,7 +2846,7 @@ mod platform {
                 // thread-UI borrow.
                 let reentrant = OVERLAY_THREAD_UI.with(|slot| slot.try_borrow_mut().is_err());
                 if !reentrant {
-                    freefall_win_sys::displays::invalidate_display_cache();
+                    crate::platform::displays::invalidate_display_cache();
                     let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
                 }
                 LRESULT(0)
@@ -2860,9 +2860,9 @@ mod platform {
     }
 
     fn overlay_thread_main(shared: Arc<OverlayShared>, ready_tx: SyncSender<Result<(), String>>) {
-        let _ = freefall_win_sys::dpi::ensure_per_monitor_dpi_aware();
-        let _ = freefall_win_sys::dpi::ensure_thread_per_monitor_dpi_aware();
-        freefall_win_sys::displays::invalidate_display_cache();
+        let _ = crate::platform::dpi::ensure_per_monitor_dpi_aware();
+        let _ = crate::platform::dpi::ensure_thread_per_monitor_dpi_aware();
+        crate::platform::displays::invalidate_display_cache();
         let mut ui = match unsafe { create_thread_ui(Arc::clone(&shared)) } {
             Ok(ui) => ui,
             Err(err) => {

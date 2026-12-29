@@ -696,7 +696,7 @@ mod platform {
         status: PlaybackStatus,
     ) {
         // Keeps refills and flushes on time while the machine is busy.
-        let _boost = freefall_win_sys::thread_priority::boost_capture_thread();
+        let _boost = crate::platform::thread_priority::boost_capture_thread();
         let mut fader = UtteranceEdgeFader::default();
         let mut playing = false;
         loop {

@@ -795,7 +795,7 @@ mod platform {
     }
 
     pub fn show_dialog() -> bool {
-        let _ = freefall_win_sys::dpi::ensure_per_monitor_dpi_aware();
+        let _ = crate::platform::dpi::ensure_per_monitor_dpi_aware();
         unsafe {
             let Ok(module) = GetModuleHandleW(None) else {
                 return false;

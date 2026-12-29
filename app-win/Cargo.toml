@@ -2,6 +2,7 @@
 members = [
     "crates/freefall-core",
     "crates/freefall-win-sys",
+    "crates/freefall-linux-sys",
     "crates/freefall-app",
 ]
 resolver = "2"

@@ -3816,7 +3816,10 @@ fn com_worker_loop(
                         state.refresh_in_flight_gen = None;
                     }
                 }
-                ComJob::Act { reply, .. } | ComJob::ActElement { reply, .. } => {
+                ComJob::Act { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("Windows UIA only runs on Windows")));
+                }
+                ComJob::ActElement { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("Windows UIA only runs on Windows")));
                 }
             }

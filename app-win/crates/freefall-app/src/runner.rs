@@ -28,25 +28,24 @@ use freefall_core::traits::{
     CredentialStore, InputActuator, KeepAwakeGuard, KeepAwakeProvider, PixelFormat, RawFrame,
     WindowSummary,
 };
-use freefall_win_sys::capture::{
-    downscale_4ch_max_edge, encode_jpeg_append, scale_rect_outward, LastNativeFrame, WinCapturer,
+use crate::platform::capture::{
+    downscale_4ch_max_edge, encode_jpeg_append, scale_rect_outward, LastNativeFrame,
 };
 #[cfg(windows)]
-use freefall_win_sys::capture::capture_gdi_region_raw;
-use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
-use freefall_win_sys::hooks::start_interrupt_hooks_with_activity;
-use freefall_win_sys::input_bg::{
-    find_element_fuzzy, WinBackgroundActuator, WindowEventWatcher, AX_QUERY_MAX_AGE_MS,
-    FUZZY_THRESHOLD_DEFAULT,
+use crate::platform::capture::capture_gdi_region_raw;
+use crate::platform::dpi::ensure_per_monitor_dpi_aware;
+use crate::platform::hooks::start_interrupt_hooks_with_activity;
+use crate::platform::input_bg::{
+    find_element_fuzzy, WindowEventWatcher, AX_QUERY_MAX_AGE_MS, FUZZY_THRESHOLD_DEFAULT,
 };
-use freefall_win_sys::input_drive::{
-    read_clipboard_text, write_clipboard_text, SessionHeldInputGuard, WinDriveActuator,
+use crate::platform::input_drive::{
+    read_clipboard_text, write_clipboard_text, SessionHeldInputGuard,
 };
-use freefall_win_sys::ocr::OcrWorker;
-use freefall_win_sys::session::is_session_locked;
-use freefall_win_sys::thread_priority::boost_capture_thread;
-use freefall_win_sys::win_events::{effective_windows_ttl, WinEventMonitor, WinEventNotice};
-use freefall_win_sys::window_find::{
+use crate::platform::ocr::OcrWorker;
+use crate::platform::session::is_session_locked;
+use crate::platform::thread_priority::boost_capture_thread;
+use crate::platform::win_events::{effective_windows_ttl, WinEventMonitor, WinEventNotice};
+use crate::platform::window_find::{
     display_for_window_rect, display_physical_rect, focus_window_preferring_display,
     hwnd_matches_target, invalidate_visible_windows_cache, is_hwnd_foreground,
     is_hwnd_or_owned_modal_foreground, is_window_maximized, launch_app, launch_app_with_options,
@@ -55,7 +54,11 @@ use freefall_win_sys::window_find::{
     restore_window_preferring_display, wait_and_settle_launched_window_with_options, ShownWindow,
     VISIBLE_WINDOWS_TTL_MS,
 };
-use freefall_win_sys::{WinCredentialStore, WinKeepAwake};
+use crate::platform::{
+    PlatformBackgroundActuator as WinBackgroundActuator, PlatformCapturer as WinCapturer,
+    PlatformCredentialStore as WinCredentialStore, PlatformDriveActuator as WinDriveActuator,
+    PlatformKeepAwake as WinKeepAwake,
+};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify, Semaphore};
 
@@ -714,7 +717,7 @@ fn follow_active_display_for_window(
     shared_cap: &SharedCapture,
     bg_act: &SharedBgActuator,
 ) -> (u32, bool) {
-    let current_displays = freefall_win_sys::displays::cached_displays()
+    let current_displays = crate::platform::displays::cached_displays()
         .unwrap_or_else(|_| fallback_displays.to_vec());
     let Some(target_id) = auto_follow_display_id(rect, &current_displays, active_display.id) else {
         return (active_display.id, false);
@@ -819,15 +822,15 @@ fn unpark_target_window(
     fallback_displays: &[DisplayInfo],
     active_display_id: u32,
 ) {
-    let was_parked = freefall_win_sys::workspace::is_window_parked(window.id as isize);
+    let was_parked = crate::platform::workspace::is_window_parked(window.id as isize);
     if !should_normalize_on_focus(was_parked) {
         return;
     }
-    let Ok(restored) = freefall_win_sys::workspace::unpark_window(window.id as isize) else {
+    let Ok(restored) = crate::platform::workspace::unpark_window(window.id as isize) else {
         return;
     };
     let restored_rect = restored.unwrap_or(window.rect);
-    let current_displays = freefall_win_sys::displays::cached_displays()
+    let current_displays = crate::platform::displays::cached_displays()
         .unwrap_or_else(|_| fallback_displays.to_vec());
     let work_display_id = display_for_window_rect(restored_rect, &current_displays)
         .map(|display| display.id)
@@ -891,7 +894,7 @@ fn show_target_window_native(
         Some(display_physical_rect(active_display)),
         preferred_hwnd,
     ) {
-        let is_parked = freefall_win_sys::workspace::is_window_parked(matched.id as isize);
+        let is_parked = crate::platform::workspace::is_window_parked(matched.id as isize);
         match plan_window_show(mode, is_parked) {
             WindowShowPlan::Show => {}
             WindowShowPlan::UnparkThenShow => {
@@ -906,7 +909,7 @@ fn show_target_window_native(
         }
     }
 
-    let displays = freefall_win_sys::displays::cached_displays()
+    let displays = crate::platform::displays::cached_displays()
         .unwrap_or_else(|_| fallback_displays.to_vec());
     match show_op {
         WindowShowOp::Maximize => maximize_window_preferring_display(
@@ -945,17 +948,17 @@ fn focus_target_window_native(
 
 fn display_work_area(display_id: Option<u32>, active_display_id: u32) -> (i32, i32, i32, i32) {
     let target_id = display_id.unwrap_or(active_display_id);
-    if let Some(d) = freefall_win_sys::displays::cached_display_details()
+    if let Some(d) = crate::platform::displays::cached_display_details()
         .unwrap_or_default()
         .iter()
         .find(|d| d.id == target_id)
     {
         if d.primary {
-            return freefall_win_sys::displays::primary_work_area();
+            return crate::platform::displays::primary_work_area();
         }
         return (d.left, d.top, d.left + d.width_px, d.top + d.height_px);
     }
-    freefall_win_sys::displays::primary_work_area()
+    crate::platform::displays::primary_work_area()
 }
 
 fn dispatch_workspace_op(
@@ -969,7 +972,7 @@ fn dispatch_workspace_op(
     height: Option<i32>,
     offscreen: Option<bool>,
 ) -> Result<serde_json::Value> {
-    freefall_win_sys::workspace::handle_workspace_op_ex(
+    crate::platform::workspace::handle_workspace_op_ex(
         op,
         mode,
         target,
@@ -983,7 +986,7 @@ fn dispatch_workspace_op(
 }
 
 fn workspace_status_value() -> serde_json::Value {
-    serde_json::to_value(freefall_win_sys::workspace::detect_workspace_status()).unwrap_or_default()
+    serde_json::to_value(crate::platform::workspace::detect_workspace_status()).unwrap_or_default()
 }
 
 fn workspace_op_triggers_capture(op: &str) -> bool {
@@ -1881,7 +1884,7 @@ async fn query_ax_cached_async(
         for w in list_visible_windows_cached(Duration::from_millis(VISIBLE_WINDOWS_TTL_MS))
             .unwrap_or_default()
             .into_iter()
-            .filter(|w| !freefall_win_sys::window_find::is_freefall_pip_window(w))
+            .filter(|w| !crate::platform::window_find::is_freefall_pip_window(w))
             .filter(|w| !w.title.starts_with("Freefall Overlay"))
             .filter(|w| {
                 target_app.trim().is_empty() || {
@@ -1995,7 +1998,7 @@ async fn respond_ax_query(
     }
     let mut wire_elements = snap.elements;
     if shot_dims.0 > 0 && shot_dims.1 > 0 && !wire_elements.is_empty() {
-        let display_fallback = freefall_win_sys::displays::cached_display_mapping(
+        let display_fallback = crate::platform::displays::cached_display_mapping(
             active_display.id,
             shot_dims.0,
             shot_dims.1,
@@ -2636,7 +2639,7 @@ fn spawn_capture_thread<C: CaptureSource + 'static>(
 
                 let t_cap = Instant::now();
                 let offscreen_hwnd = if target_app.is_none() {
-                    freefall_win_sys::workspace::active_offscreen_target_hwnd()
+                    crate::platform::workspace::active_offscreen_target_hwnd()
                 } else {
                     None
                 };
@@ -2861,11 +2864,19 @@ pub async fn run_client_session_with_drive_options(
     };
 
     let create = SessionCreateData {
-        client: "freefall-win/0.2".into(),
+        client: if cfg!(target_os = "linux") {
+            "freefall-linux/0.2".into()
+        } else {
+            "freefall-win/0.2".into()
+        },
         displays: displays.clone(),
         modes: vec!["dry-run".into(), "background".into(), "drive".into()],
         mode: config.mode.clone(),
-        input_backend: "windows".into(),
+        input_backend: if cfg!(target_os = "linux") {
+            "x11-xtest".into()
+        } else {
+            "windows".into()
+        },
         drive_consent: config.drive_consent,
         approval_mode: config.approval_mode.clone(),
         target_app: config.target_app.clone(),
@@ -3222,7 +3233,7 @@ pub async fn run_client_session_with_drive_options(
                                     }
                                 }
                             }
-                            let display_fallback = freefall_win_sys::displays::cached_display_mapping(
+                            let display_fallback = crate::platform::displays::cached_display_mapping(
                                 active_display.id,
                                 last_shot.0,
                                 last_shot.1,
@@ -4201,7 +4212,7 @@ pub async fn run_client_session_with_drive_options(
                                     match matched {
                                         Some(matched)
                                             if is_background
-                                                && freefall_win_sys::workspace::is_window_parked(
+                                                && crate::platform::workspace::is_window_parked(
                                                     matched.id as isize,
                                                 ) =>
                                         {
@@ -4340,7 +4351,7 @@ pub async fn run_client_session_with_drive_options(
                                 }
                                 "set_display" => {
                                     let did = display_id.unwrap_or(1);
-                                    let current = freefall_win_sys::displays::cached_displays()
+                                    let current = crate::platform::displays::cached_displays()
                                         .unwrap_or_else(|_| displays.clone());
                                     if let Some(found) = current.iter().find(|d| d.id == did).cloned() {
                                         active_display = found;
