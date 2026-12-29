@@ -241,6 +241,16 @@ def make_backend(
                 errors.append(f"mss: {exc}")
         raise CaptureError("; ".join(errors) or f"unknown capture backend {prefer}")
 
+    if sys.platform != "darwin":
+        if prefer in ("sck", "screencapturekit"):
+            raise CaptureError("sck is macOS-only; use --capture-backend mss on Linux")
+        if prefer in ("auto", "mss"):
+            try:
+                return MSSBackend()
+            except Exception as exc:
+                errors.append(f"mss: {exc}")
+        raise CaptureError("; ".join(errors) or f"unknown capture backend {prefer}")
+
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)

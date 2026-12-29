@@ -3571,8 +3571,12 @@ class Session:
                 si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                 si.wShowWindow = 4  # SW_SHOWNOACTIVATE
                 kw["startupinfo"] = si
+            elif os.name == "posix":
+                kw["start_new_session"] = True
             proc = subprocess.Popen(cmd, **kw)
             return {"ok": True, "pid": proc.pid}
+        if op in ("list", "focus", "maximize", "restore") and sys.platform.startswith("linux"):
+            return await self._local_window_op_linux(op, **args)
         if op in ("maximize", "restore") and sys.platform != "win32":
             raise ValueError(f"window {op} requires connected Windows client or Windows host")
         if op in ("list", "focus", "maximize", "restore"):
@@ -3643,6 +3647,157 @@ class Session:
             return {"ok": True, "windows": []}
         raise ValueError(f"unknown window op {op!r}")
 
+    async def _local_window_op_linux(self, op: str, **args):
+        import shutil
+
+        if not os.environ.get("DISPLAY"):
+            if os.environ.get("WAYLAND_DISPLAY"):
+                raise ValueError(
+                    f"window {op} on Linux Wayland requires an X11/XWayland DISPLAY "
+                    "(or connected freefall-client)"
+                )
+            raise ValueError(f"window {op} on Linux requires DISPLAY (X11/XWayland)")
+
+        wmctrl = shutil.which("wmctrl")
+        xdotool = shutil.which("xdotool")
+        if not wmctrl and not xdotool:
+            raise RuntimeError(
+                f"window {op} on Linux requires wmctrl or xdotool (install one or connect freefall-client)"
+            )
+
+        def _list_windows() -> list[dict]:
+            wins: list[dict] = []
+            if wmctrl:
+                proc = subprocess.run(
+                    [wmctrl, "-l", "-p", "-G"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        parts = line.split(None, 8)
+                        if len(parts) < 9:
+                            continue
+                        wid_hex, _desk, pid_s, x_s, y_s, w_s, h_s, _host, title = parts
+                        try:
+                            wid = int(wid_hex, 16)
+                            rect = [int(x_s), int(y_s), int(w_s), int(h_s)]
+                            pid = int(pid_s)
+                        except ValueError:
+                            continue
+                        exe = ""
+                        if pid > 0:
+                            try:
+                                exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+                            except OSError:
+                                exe = ""
+                        wins.append({"id": wid, "title": title, "exe": exe, "rect": rect})
+                    return wins
+            if xdotool:
+                proc = subprocess.run(
+                    [xdotool, "search", "--onlyvisible", "--name", ""],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    for raw_id in proc.stdout.splitlines():
+                        raw_id = raw_id.strip()
+                        if not raw_id.isdigit():
+                            continue
+                        wid = int(raw_id)
+                        name_proc = subprocess.run(
+                            [xdotool, "getwindowname", raw_id],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        title = name_proc.stdout.strip() if name_proc.returncode == 0 else ""
+                        if not title:
+                            continue
+                        geom_proc = subprocess.run(
+                            [xdotool, "getwindowgeometry", "--shell", raw_id],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        vals: dict[str, int] = {}
+                        if geom_proc.returncode == 0:
+                            for gline in geom_proc.stdout.splitlines():
+                                k, sep, v = gline.partition("=")
+                                if sep and v.lstrip("-").isdigit():
+                                    vals[k.strip()] = int(v.strip())
+                        rect = [vals.get("X", 0), vals.get("Y", 0), vals.get("WIDTH", 0), vals.get("HEIGHT", 0)]
+                        wins.append({"id": wid, "title": title, "exe": "", "rect": rect})
+            return wins
+
+        wins = await asyncio.to_thread(_list_windows)
+        if op == "list":
+            return {"ok": True, "windows": wins}
+
+        needle = (args.get("target") or "").lower()
+        match = next(
+            (w for w in wins if needle in w["title"].lower() or (w["exe"] and needle in w["exe"].lower())),
+            None,
+        )
+        if not match:
+            raise ValueError(f"window {args.get('target')!r} not found")
+        wid_hex = hex(int(match["id"]))
+
+        def _act() -> dict:
+            show_state: dict = {}
+            if op in ("maximize", "restore"):
+                if not wmctrl:
+                    raise RuntimeError(f"window {op} on Linux requires wmctrl")
+                action = "add" if op == "maximize" else "remove"
+                res = subprocess.run(
+                    [wmctrl, "-i", "-r", wid_hex, "-b", f"{action},maximized_vert,maximized_horz"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"wmctrl {op} failed for {match['title']!r}: {res.stderr.strip() or res.returncode}"
+                    )
+                show_state["maximized"] = op == "maximize"
+                if op == "restore":
+                    show_state["restored"] = True
+            if wmctrl:
+                res = subprocess.run(
+                    [wmctrl, "-i", "-a", wid_hex],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"failed to focus window {match['title']!r}: {res.stderr.strip() or res.returncode}"
+                    )
+            else:
+                res = subprocess.run(
+                    [xdotool, "windowactivate", "--sync", str(match["id"])],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"failed to focus window {match['title']!r}: {res.stderr.strip() or res.returncode}"
+                    )
+            return show_state
+
+        show_state = await asyncio.to_thread(_act)
+        return {"ok": True, "focused": True, **match, **show_state}
+
     async def _local_clipboard_op(self, op: str, text: str | None = None):
         if sys.platform == "win32":
             import ctypes
@@ -3677,6 +3832,57 @@ class Session:
                     return {"ok": True}
             finally:
                 user32.CloseClipboard()
+        if sys.platform.startswith("linux"):
+            import shutil
+
+            if os.environ.get("WAYLAND_DISPLAY"):
+                read_cmd = [shutil.which("wl-paste"), "--no-newline"] if shutil.which("wl-paste") else None
+                write_cmd = [shutil.which("wl-copy")] if shutil.which("wl-copy") else None
+            else:
+                read_cmd = None
+                write_cmd = None
+            if read_cmd is None and write_cmd is None:
+                xclip = shutil.which("xclip")
+                xsel = shutil.which("xsel")
+                if xclip:
+                    read_cmd = [xclip, "-selection", "clipboard", "-o"]
+                    write_cmd = [xclip, "-selection", "clipboard"]
+                elif xsel:
+                    read_cmd = [xsel, "--clipboard", "--output"]
+                    write_cmd = [xsel, "--clipboard", "--input"]
+            if op == "read":
+                if not read_cmd or not read_cmd[0]:
+                    raise RuntimeError("Linux clipboard read requires wl-paste, xclip, or xsel")
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    read_cmd,
+                    capture_output=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    # Empty clipboard often exits non-zero on xclip/wl-paste.
+                    stderr_l = proc.stderr.decode("utf-8", errors="replace").lower()
+                    if "nothing is copied" in stderr_l or "target string not available" in stderr_l or "no selection" in stderr_l or not proc.stderr.strip():
+                        return {"ok": True, "text": ""}
+                    raise RuntimeError(f"clipboard read failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+                return {"ok": True, "text": proc.stdout.decode("utf-8", errors="replace")}
+            if op == "write":
+                if not write_cmd or not write_cmd[0]:
+                    raise RuntimeError("Linux clipboard write requires wl-copy, xclip, or xsel")
+                val = "" if text is None else str(text)
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    write_cmd,
+                    input=val.encode("utf-8"),
+                    capture_output=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"clipboard write failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+                return {"ok": True}
+            raise ValueError(f"unknown clipboard op {op!r}")
         raise ValueError("clipboard requires connected Windows client or Windows host")
 
     async def _local_workspace_op(self, sub: str, **args):
