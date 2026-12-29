@@ -1073,7 +1073,9 @@ def test_spawn_sets_linux_pdeathsig_preexec_fn(monkeypatch):
         fn = deixis_runner._make_linux_pdeathsig_fn(deixis_runner.os.getppid())
         assert fn is not None
         fn()
-        assert calls == [(deixis_runner._PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)]
+        assert calls == [
+            (deixis_runner._PR_SET_PDEATHSIG, getattr(signal, "SIGKILL", 9), 0, 0, 0)
+        ]
 
 
 def test_make_linux_pdeathsig_fn_is_none_on_windows(monkeypatch):

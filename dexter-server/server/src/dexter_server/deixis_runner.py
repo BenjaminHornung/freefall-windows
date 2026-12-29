@@ -667,7 +667,7 @@ def _make_linux_pdeathsig_fn(parent_pid: int) -> Callable[[], None] | None:
             import signal  # noqa: PLC0415
 
             libc = ctypes.CDLL(None)
-            libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+            libc.prctl(_PR_SET_PDEATHSIG, getattr(signal, "SIGKILL", 9), 0, 0, 0)
             # Close the fork-to-prctl race if the parent exited already.
             if os.getppid() != parent_pid:
                 os._exit(1)
