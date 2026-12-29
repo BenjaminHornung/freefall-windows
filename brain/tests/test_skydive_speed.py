@@ -560,6 +560,7 @@ def test_observe_diff_honors_explicit_crop():
 
     async def _run():
         sess = Session(Config(decider="local"))
+        sess.local = False
         bridge = _SessionBridge(sess)
         base = _frame_with_box(None)
         sess.ring.push(Frame(base, 400, 300, 1.0), seq=1)

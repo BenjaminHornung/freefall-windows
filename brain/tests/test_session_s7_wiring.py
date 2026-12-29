@@ -31,6 +31,7 @@ class _FakeBrain:
 class _FakeSession(Session):
     def __init__(self, cfg: Config | None = None, *, on_raw=None):
         super().__init__(cfg or Config(decider="local", log_sessions=False))
+        self.local = False
         self.capabilities = {"ax.query", "window.op"}
         self.ui_elements: list[dict] = [
             {"id": "b1", "role": "Button", "title": "Save", "x": 10, "y": 10, "w": 60, "h": 24}

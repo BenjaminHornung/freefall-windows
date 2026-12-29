@@ -45,6 +45,7 @@ class _FakeSession(Session):
         ui_elements: list[dict] | None = None,
     ):
         super().__init__(Config(decider="local", log_sessions=False))
+        self.local = False
         self.capabilities = {"ax.query", "ax.act", "window.op"}
         self.ui_elements = list(ui_elements or [])
         self.ax_elements = list(ui_elements or [])

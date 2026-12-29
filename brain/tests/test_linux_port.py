@@ -35,7 +35,7 @@ def test_stt_local_linux_xdg_and_so_resolution(monkeypatch, tmp_path):
     monkeypatch.delenv("TRANSCRIBE_LIBRARY", raising=False)
     monkeypatch.delenv("FREEFALL_COHERE_GGUF", raising=False)
     monkeypatch.delenv("FREEFALL_MODELS_DIR", raising=False)
-    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
 
     py_dir = tmp_path / "freefall" / "transcribe-cpp-py"

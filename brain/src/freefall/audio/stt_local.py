@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -34,7 +35,7 @@ LOCAL_FAKE_SPEC = "local:fake"
 
 def _default_data_dir() -> Path:
     """Return the platform-appropriate Freefall local data directory."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app:
             return Path(local_app) / "freefall"
@@ -57,10 +58,8 @@ def _default_transcribe_py_dir() -> Path:
 
 
 def _default_transcribe_lib_candidates() -> tuple[Path, ...]:
-    import sys as _sys
-
     data_dir = _default_data_dir()
-    if os.name == "nt":
+    if sys.platform == "win32":
         lib_name = "transcribe.dll"
         return (
             data_dir / "transcribe-cpp-vulkan" / lib_name,
@@ -70,7 +69,7 @@ def _default_transcribe_lib_candidates() -> tuple[Path, ...]:
             / lib_name,
             data_dir / "transcribe-cpp" / lib_name,
         )
-    lib_name = "libtranscribe.dylib" if _sys.platform == "darwin" else "libtranscribe.so"
+    lib_name = "libtranscribe.dylib" if sys.platform == "darwin" else "libtranscribe.so"
     return (
         data_dir / "transcribe-cpp-vulkan" / lib_name,
         data_dir / "transcribe-cpp" / lib_name,
