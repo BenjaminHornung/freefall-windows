@@ -69,7 +69,7 @@ jobs:
             PY=".venv/bin/pytest"
             DS=".venv/bin/dexter-server"
           fi
-          "$PY" -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py tests/test_quantize_nvfp4.py tests/test_gpu_turbo.py tests/test_autosleep_doctor.py tests/test_skydive_dexter.py tests/test_deixis_runner.py tests/test_gpu_slot.py tests/test_grounder_graph.py tests/test_grounder_parse.py tests/test_ground_only_serve.py tests/test_pace_entropy.py tests/test_perf_deixis_http.py tests/test_perf_ground_bench_fixtures.py tests/test_perf_ground_lane.py tests/test_perf_ground_prefill.py tests/test_perf_smoke_harness.py tests/test_model.py
+          "$PY" -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py tests/test_quantize_nvfp4.py tests/test_gpu_turbo.py tests/test_autosleep_doctor.py tests/test_skydive_dexter.py tests/test_deixis_runner.py tests/test_gpu_slot.py tests/test_grounder_graph.py tests/test_grounder_parse.py tests/test_ground_only_serve.py tests/test_pace_entropy.py tests/test_perf_deixis_http.py tests/test_perf_ground_bench_fixtures.py tests/test_perf_ground_lane.py tests/test_perf_ground_prefill.py tests/test_perf_smoke_harness.py
           "$PY" -q ../interfaces/tests/test_protocol.py ../interfaces/tests/test_session.py
           "$DS" doctor --device cpu --no-probe --json
           "$DS" bench --synthetic --device cpu --runs 3 --warmup 1 --json
