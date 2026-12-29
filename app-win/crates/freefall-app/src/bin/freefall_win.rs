@@ -25,9 +25,9 @@ mod win_gui {
     use freefall_core::activity::ActivityGate;
     use freefall_core::safety::PendingConfirm;
     use freefall_core::traits::CredentialStore;
-    use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
-    use freefall_win_sys::window_find::list_visible_windows;
-    use freefall_win_sys::WinCredentialStore;
+    use freefall_app::platform::dpi::ensure_per_monitor_dpi_aware;
+    use freefall_app::platform::window_find::list_visible_windows;
+    use freefall_app::platform::PlatformCredentialStore as WinCredentialStore;
     use tokio::sync::mpsc;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
@@ -2121,7 +2121,7 @@ mod win_gui {
     }
 
     fn refresh_workspace_status(state: &mut GuiRuntime) {
-        let status = freefall_win_sys::workspace::detect_workspace_status();
+        let status = freefall_app::platform::workspace::detect_workspace_status();
         let mode_label = match status.recommended_mode.as_str() {
             "vdd" => "VDD",
             "pip" => "PiP · Offscreen",
@@ -2501,7 +2501,7 @@ mod win_gui {
         } else {
             None
         };
-        let result = freefall_win_sys::workspace::handle_workspace_op_ex(
+        let result = freefall_app::platform::workspace::handle_workspace_op_ex(
             op,
             Some("auto"),
             target.as_deref(),
@@ -2952,7 +2952,7 @@ mod win_gui {
                 LRESULT(0)
             }
             WM_DPICHANGED_MSG => {
-                freefall_win_sys::displays::invalidate_display_cache();
+                freefall_app::platform::displays::invalidate_display_cache();
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 72 {
                     PANEL_DPI.with(|d| d.set(new_dpi));
@@ -2994,7 +2994,7 @@ mod win_gui {
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE_MSG => {
-                freefall_win_sys::displays::invalidate_display_cache();
+                freefall_app::platform::displays::invalidate_display_cache();
                 STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(state) = guard.as_mut() {

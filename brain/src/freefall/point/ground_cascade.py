@@ -12,6 +12,7 @@ Implements:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import math
 from collections.abc import Awaitable, Callable, Sequence
@@ -20,6 +21,8 @@ from io import BytesIO
 from typing import Any
 
 from PIL import Image
+
+from .._jpeg import parse_jpeg_dimensions
 
 DEFAULT_CROP_FRAC = 0.5
 DEFAULT_AGREE_PX = 24.0
@@ -209,6 +212,9 @@ def _image_size(image_jpeg: bytes) -> tuple[int, int]:
 def _decodable_image_size(image_jpeg: bytes) -> tuple[int, int]:
     if not image_jpeg:
         raise ValueError("image bytes must not be empty")
+    dims = parse_jpeg_dimensions(image_jpeg)
+    if dims is not None:
+        return dims
     with Image.open(BytesIO(image_jpeg)) as img:
         img.load()
         width, height = img.size
@@ -425,10 +431,12 @@ class GroundCascade:
             box = compute_shift_crop(
                 width, height, point_x, point_y, crop_frac=self.crop_frac
             )
-            crop_jpeg, effective_box = _crop_image_bytes_with_box(image_jpeg, box)
+            crop_jpeg, effective_box = await asyncio.to_thread(
+                _crop_image_bytes_with_box, image_jpeg, box
+            )
         except Exception:
             try:
-                _decodable_image_size(image_jpeg)
+                await asyncio.to_thread(_decodable_image_size, image_jpeg)
             except Exception:
                 return None, 0, "invalid_image"
             # Image is valid but could not be cropped; retry on the full frame.

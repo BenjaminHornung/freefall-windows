@@ -45,16 +45,19 @@ def find_headless_client_binary() -> Path | None:
         if candidate.is_file():
             return candidate
 
+    exe_names = (
+        ("freefall-client.exe", "freefall-client")
+        if sys.platform == "win32"
+        else ("freefall-client", "freefall-client.exe")
+    )
     repo_root = Path(__file__).resolve().parents[4]
-    for rel in (
-        Path("app-win", "target", "release", "freefall-client.exe"),
-        Path("app-win", "target", "debug", "freefall-client.exe"),
-    ):
-        candidate = repo_root / rel
-        if candidate.is_file():
-            return candidate
+    for cfg in ("release", "debug"):
+        for name in exe_names:
+            candidate = repo_root / "app-win" / "target" / cfg / name
+            if candidate.is_file():
+                return candidate
 
-    for name in ("freefall-client", "freefall-client.exe"):
+    for name in exe_names:
         found = shutil.which(name)
         if found:
             return Path(found)

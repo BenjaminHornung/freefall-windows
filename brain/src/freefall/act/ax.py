@@ -101,6 +101,67 @@ def _element_chain_win32(gx: float, gy: float, depth: int = 4) -> list[AXElement
     return chain
 
 
+def _is_trusted_linux() -> bool:
+    import importlib.util
+    import os
+
+    if os.environ.get("AT_SPI_BUS_ADDRESS"):
+        return True
+    if importlib.util.find_spec("pyatspi") is not None:
+        return True
+    if os.environ.get("DISPLAY"):
+        return False
+    return False
+
+
+def _element_chain_linux(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
+    # Fail soft when AT-SPI2 bindings are absent; avoid importing macOS frameworks.
+    try:
+        import pyatspi  # type: ignore[import-not-found]
+    except Exception:
+        return []
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        for app in desktop:
+            if app is None:
+                continue
+            for win in app:
+                if win is None:
+                    continue
+                comp = win.queryComponent()
+                ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
+                if ext.x <= gx < ext.x + ext.width and ext.y <= gy < ext.y + ext.height:
+                    node = comp.getAccessibleAtPoint(round(gx), round(gy), pyatspi.DESKTOP_COORDS) or win
+                    chain: list[AXElement] = []
+                    cur = node
+                    for _ in range(depth + 1):
+                        if cur is None:
+                            break
+                        try:
+                            c = cur.queryComponent()
+                            e = c.getExtents(pyatspi.DESKTOP_COORDS)
+                            x, y, w, h = float(e.x), float(e.y), float(e.width), float(e.height)
+                        except Exception:
+                            x = y = w = h = 0.0
+                        chain.append(
+                            AXElement(
+                                role=str(getattr(cur, "getRoleName", lambda: "element")() or "element"),
+                                title=str(getattr(cur, "name", "") or ""),
+                                description=str(getattr(cur, "description", "") or ""),
+                                x=x,
+                                y=y,
+                                w=w,
+                                h=h,
+                                ref=cur,
+                            )
+                        )
+                        cur = getattr(cur, "parent", None)
+                    return chain
+    except Exception:
+        return []
+    return []
+
+
 def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
     """The element at a global point plus up to `depth` ancestors."""
     import sys
@@ -110,6 +171,10 @@ def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
             return _element_chain_win32(gx, gy, depth)
         except Exception:
             return []
+    if sys.platform.startswith("linux"):
+        return _element_chain_linux(gx, gy, depth)
+    if sys.platform != "darwin":
+        return []
     try:
         import ApplicationServices as AS
     except Exception:
@@ -136,6 +201,10 @@ def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
 
 def press(element: AXElement) -> bool:
     """AXPress the element (live mode only). True on success."""
+    import sys
+
+    if sys.platform != "darwin":
+        return False
     try:
         import ApplicationServices as AS
 
@@ -149,6 +218,10 @@ def is_trusted() -> bool:
 
     if sys.platform == "win32":
         return True
+    if sys.platform.startswith("linux"):
+        return _is_trusted_linux()
+    if sys.platform != "darwin":
+        return False
     try:
         import ApplicationServices as AS
 

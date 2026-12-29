@@ -1033,3 +1033,50 @@ def test_gui_owl_runner_budget_and_routing(monkeypatch, tmp_path):
     assert any("Click Save" in str(part.get("text") or "") for part in content)
     image_url = next(part["image_url"]["url"] for part in content if "image_url" in part)
     assert image_url.startswith("data:image/jpeg;base64,")
+
+
+_REAL_SPAWN = deixis_runner.spawn
+
+
+def test_spawn_sets_linux_pdeathsig_preexec_fn(monkeypatch):
+    seen: dict[str, object] = {}
+
+    class DummyProc:
+        pid = 4242
+
+    def fake_popen(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return DummyProc()
+
+    monkeypatch.setattr(deixis_runner.sys, "platform", "linux")
+    monkeypatch.setattr(deixis_runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(deixis_runner, "_attach_win32_kill_on_close_job", lambda _p: None)
+
+    _REAL_SPAWN(["llama-server", "--port", "9999"])
+    kwargs = seen["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert callable(kwargs.get("preexec_fn"))
+
+    # Verify calling the helper on Linux invokes prctl(PR_SET_PDEATHSIG, SIGKILL, ...).
+    calls: list[tuple[object, ...]] = []
+    if sys.platform.startswith("linux"):
+        import ctypes
+        import signal
+
+        class FakeLibc:
+            def prctl(self, *args):
+                calls.append(args)
+                return 0
+
+        monkeypatch.setattr(ctypes, "CDLL", lambda _name: FakeLibc())
+        fn = deixis_runner._make_linux_pdeathsig_fn(deixis_runner.os.getppid())
+        assert fn is not None
+        fn()
+        assert calls == [(deixis_runner._PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)]
+
+
+def test_make_linux_pdeathsig_fn_is_none_on_windows(monkeypatch):
+    monkeypatch.setattr(deixis_runner.sys, "platform", "win32")
+    assert deixis_runner._make_linux_pdeathsig_fn(1234) is None
+

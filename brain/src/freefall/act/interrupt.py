@@ -54,12 +54,32 @@ class UserInputMonitor:
         return time.monotonic() - self.last_user_input
 
     def _run(self) -> None:
+        import os
         import sys
 
         if sys.platform == "win32":
             from .interrupt_win import run_windows_hook_loop
 
             run_windows_hook_loop(self)
+            return
+        if sys.platform.startswith("linux"):
+            if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+                self.error = (
+                    "Linux Wayland global input monitor unavailable (use X11/Xephyr workspace "
+                    "or the Rust freefall-client kill switch)"
+                )
+            elif not os.environ.get("DISPLAY"):
+                self.error = "Linux input monitor unavailable (no DISPLAY set)"
+            else:
+                self.error = (
+                    "Linux X11 global input monitor unavailable in Python brain "
+                    "(use freefall-client X11 backend or AT-SPI/hotkey kill switch)"
+                )
+            self._ready.set()
+            return
+        if sys.platform != "darwin":
+            self.error = f"global input monitor unavailable on platform {sys.platform}"
+            self._ready.set()
             return
         try:
             import Quartz as Q
@@ -127,7 +147,7 @@ class UserInputMonitor:
 
             stop_windows_hook_loop(self)
             return
-        if self._loop is not None:
+        if sys.platform == "darwin" and self._loop is not None:
             import Quartz as Q
 
             Q.CFRunLoopStop(self._loop)

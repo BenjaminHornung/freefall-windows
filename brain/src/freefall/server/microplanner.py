@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..platforms import resolve_platform
 from ..point.dexter import is_loopback
 
 log = logging.getLogger(__name__)
@@ -41,6 +42,21 @@ SYSTEM_PROMPT = (
     'or {"action": "escalate_cloud", "reason": "..."} when the target is missing, '
     "the task requires visual-only reasoning, ui_epoch/modal state conflicts, or destructive confirmation is needed."
 )
+
+
+def system_prompt_for_platform(platform_hint: str | None = None) -> str:
+    """Return the micro-planner system prompt tailored to the target OS.
+
+    Defaults to the exact Windows wording when ``platform_hint`` is ``None`` so
+    existing model prompts and tests stay byte-identical.
+    """
+    if platform_hint is None:
+        return SYSTEM_PROMPT
+    info = resolve_platform(platform_hint)
+    if info.os_name == "windows":
+        return SYSTEM_PROMPT
+    label = "macOS" if info.os_name == "macos" else "Linux"
+    return SYSTEM_PROMPT.replace("Windows desktop", f"{label} desktop", 1)
 
 VALID_DSL_VERBS: frozenset[str] = frozenset({
     "click",
@@ -138,9 +154,17 @@ def format_microplanner_prompt(
     ui_epoch: int,
     a11y_tree: str,
     task_goal: str,
+    *,
+    platform_hint: str | None = None,
 ) -> str:
     """Format the exact prompt layout trained by Colab Notebook #2."""
+    prefix = ""
+    if platform_hint is not None:
+        info = resolve_platform(platform_hint)
+        if info.os_name != "windows":
+            prefix = f"[Platform]: {info.os_name}\n"
     return (
+        f"{prefix}"
         f"[Active Window]: {active_window}\n"
         f"[ui_epoch]: {ui_epoch}\n"
         f"[Compressed A11y Tree]\n{(a11y_tree or '').strip()}\n"

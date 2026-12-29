@@ -1905,7 +1905,7 @@ mod platform {
             if !active {
                 return;
             }
-            let displays = freefall_win_sys::displays::cached_display_details()
+            let displays = crate::platform::displays::cached_display_details()
                 .unwrap_or_default();
             let monitors: Vec<([i32; 4], f32)> = if displays.is_empty() {
                 let wa = primary_work_area();
@@ -2506,7 +2506,7 @@ mod platform {
     }
 
     fn all_monitor_work_areas() -> Vec<MonitorHudArea> {
-        let displays = freefall_win_sys::displays::cached_display_details().unwrap_or_default();
+        let displays = crate::platform::displays::cached_display_details().unwrap_or_default();
         if displays.is_empty() {
             return vec![MonitorHudArea {
                 rect: primary_work_area(),
@@ -2835,7 +2835,7 @@ mod platform {
                 // WM_DISPLAYCHANGE: invalidate display cache and schedule an
                 // asynchronous refresh so we never re-enter RefCell inside a
                 // synchronous Win32 callback.
-                freefall_win_sys::displays::invalidate_display_cache();
+                crate::platform::displays::invalidate_display_cache();
                 let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
                 LRESULT(0)
             }
@@ -2846,7 +2846,7 @@ mod platform {
                 // thread-UI borrow.
                 let reentrant = OVERLAY_THREAD_UI.with(|slot| slot.try_borrow_mut().is_err());
                 if !reentrant {
-                    freefall_win_sys::displays::invalidate_display_cache();
+                    crate::platform::displays::invalidate_display_cache();
                     let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
                 }
                 LRESULT(0)
@@ -2860,9 +2860,9 @@ mod platform {
     }
 
     fn overlay_thread_main(shared: Arc<OverlayShared>, ready_tx: SyncSender<Result<(), String>>) {
-        let _ = freefall_win_sys::dpi::ensure_per_monitor_dpi_aware();
-        let _ = freefall_win_sys::dpi::ensure_thread_per_monitor_dpi_aware();
-        freefall_win_sys::displays::invalidate_display_cache();
+        let _ = crate::platform::dpi::ensure_per_monitor_dpi_aware();
+        let _ = crate::platform::dpi::ensure_thread_per_monitor_dpi_aware();
+        crate::platform::displays::invalidate_display_cache();
         let mut ui = match unsafe { create_thread_ui(Arc::clone(&shared)) } {
             Ok(ui) => ui,
             Err(err) => {
@@ -3427,6 +3427,15 @@ mod platform {
             self.with_state(|stub, _| {
                 stub.animator.set_status(label.to_string(), state);
             });
+            #[cfg(all(target_os = "linux", not(test)))]
+            if self.enabled && !self.border_only && has_linux_gui() {
+                let summary = format!("Freefall — {label}");
+                let _ = std::thread::Builder::new()
+                    .name("freefall-hud-notify".into())
+                    .spawn(move || {
+                        let _ = crate::platform::wayland::notify_desktop_hud(&summary, "", 3500);
+                    });
+            }
         }
 
         pub fn set_metrics(&self, metrics: &str) {
@@ -3439,6 +3448,17 @@ mod platform {
             self.with_state(|stub, now| {
                 stub.animator.set_speech(text.to_string(), ttl_ms, now);
             });
+            #[cfg(all(target_os = "linux", not(test)))]
+            if self.enabled && !self.border_only && !text.trim().is_empty() && has_linux_gui() {
+                let body = text.trim().to_string();
+                let expire = ttl_ms.clamp(1200, 10_000) as i32;
+                let _ = std::thread::Builder::new()
+                    .name("freefall-hud-notify".into())
+                    .spawn(move || {
+                        let _ =
+                            crate::platform::wayland::notify_desktop_hud("Freefall", &body, expire);
+                    });
+            }
         }
 
         pub fn play_demo(&self) {
@@ -3447,7 +3467,7 @@ mod platform {
                     .set_status("Landed".to_string(), OverlayBuddyState::Landed);
                 stub.animator.set_metrics("demo | 60 fps".to_string());
                 stub.animator
-                    .set_speech("Ready on Windows 11".to_string(), 1800, now);
+                    .set_speech("Ready on Linux".to_string(), 1800, now);
                 stub.animator.trigger_click(0, 0, now);
             });
         }
@@ -3486,7 +3506,16 @@ mod platform {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.shutdown = true;
+            #[cfg(all(target_os = "linux", not(test)))]
+            if self.enabled && !self.border_only && has_linux_gui() {
+                crate::platform::wayland::close_desktop_hud();
+            }
         }
+    }
+
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn has_linux_gui() -> bool {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
     }
 
     impl Drop for OverlayManager {

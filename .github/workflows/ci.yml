@@ -69,7 +69,7 @@ jobs:
             PY=".venv/bin/pytest"
             DS=".venv/bin/dexter-server"
           fi
-          "$PY" -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py tests/test_quantize_nvfp4.py tests/test_gpu_turbo.py tests/test_autosleep_doctor.py tests/test_skydive_dexter.py
+          "$PY" -q tests/test_cli.py tests/test_prompt.py tests/test_optimizations.py tests/test_serve.py tests/test_quantize_nvfp4.py tests/test_gpu_turbo.py tests/test_autosleep_doctor.py tests/test_skydive_dexter.py tests/test_deixis_runner.py tests/test_gpu_slot.py tests/test_grounder_graph.py tests/test_grounder_parse.py tests/test_ground_only_serve.py tests/test_pace_entropy.py tests/test_perf_deixis_http.py tests/test_perf_ground_bench_fixtures.py tests/test_perf_ground_lane.py tests/test_perf_ground_prefill.py tests/test_perf_smoke_harness.py tests/test_model.py
           "$PY" -q ../interfaces/tests/test_protocol.py ../interfaces/tests/test_session.py
           "$DS" doctor --device cpu --no-probe --json
           "$DS" bench --synthetic --device cpu --runs 3 --warmup 1 --json
@@ -119,6 +119,11 @@ jobs:
         env:
           FREEFALL_REQUIRE_BRAIN_INTEROP: "1"
         run: cargo test --workspace
+      - name: Build native Linux freefall-client release binary
+        working-directory: app-win
+        run: |
+          cargo build --release --bin freefall-client
+          file target/release/freefall-client
       - name: Cross-compile Windows release binaries via mingw-w64
         working-directory: app-win
         run: |

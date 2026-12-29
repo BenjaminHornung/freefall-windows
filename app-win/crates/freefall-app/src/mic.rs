@@ -586,12 +586,194 @@ mod platform {
 #[cfg(windows)]
 pub use platform::PcmMicCapture;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Receiver, TrySendError};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    const CHANNEL_CAP: usize = 64;
+
+    pub(crate) fn select_linux_mic_backend<F>(has_bin: F) -> Option<(&'static str, &'static [&'static str])>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if has_bin("pw-record") {
+            return Some((
+                "pw-record",
+                &["--format", "s16", "--rate", "16000", "--channels", "1", "-"],
+            ));
+        }
+        if has_bin("parec") {
+            return Some((
+                "parec",
+                &[
+                    "--format=s16le",
+                    "--rate=16000",
+                    "--channels=1",
+                    "--raw",
+                    "--latency-msec=20",
+                ],
+            ));
+        }
+        if has_bin("arecord") {
+            return Some((
+                "arecord",
+                &["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"],
+            ));
+        }
+        None
+    }
+
+    fn bin_in_path(name: &str) -> bool {
+        let Some(path) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
+    }
+
+    /// Native Linux microphone capture streaming 16 kHz mono s16le via PipeWire
+    /// (`pw-record`), PulseAudio (`parec`), or ALSA (`arecord`) with zero C deps.
+    pub struct PcmMicCapture {
+        running: Arc<AtomicBool>,
+        dropped: Arc<AtomicU64>,
+        child: Arc<Mutex<Option<Child>>>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl PcmMicCapture {
+        pub fn prewarm() {}
+
+        pub fn start() -> Result<(Self, Receiver<Vec<u8>>)> {
+            let Some((bin, args)) = select_linux_mic_backend(bin_in_path) else {
+                anyhow::bail!(
+                    "Linux microphone capture requires pw-record (PipeWire), parec (PulseAudio), or arecord (ALSA)"
+                );
+            };
+            let mut child = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| anyhow::anyhow!("failed to spawn {bin}: {e}"))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("{bin} stdout pipe unavailable"))?;
+
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CAP);
+            let running = Arc::new(AtomicBool::new(true));
+            let dropped = Arc::new(AtomicU64::new(0));
+            let child_slot = Arc::new(Mutex::new(Some(child)));
+
+            let run_flag = Arc::clone(&running);
+            let drop_cnt = Arc::clone(&dropped);
+            let join = std::thread::Builder::new()
+                .name("freefall-linux-mic".to_string())
+                .spawn(move || {
+                    let mut buf = vec![0u8; MIC_CHUNK_BYTES];
+                    while run_flag.load(Ordering::Acquire) {
+                        let mut filled = 0usize;
+                        while filled < MIC_CHUNK_BYTES {
+                            match stdout.read(&mut buf[filled..]) {
+                                Ok(0) => {
+                                    run_flag.store(false, Ordering::Release);
+                                    return;
+                                }
+                                Ok(n) => filled += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => {
+                                    run_flag.store(false, Ordering::Release);
+                                    return;
+                                }
+                            }
+                        }
+                        match tx.try_send(buf.clone()) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                drop_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(TrySendError::Disconnected(_)) => {
+                                run_flag.store(false, Ordering::Release);
+                                return;
+                            }
+                        }
+                    }
+                })?;
+
+            Ok((
+                Self {
+                    running,
+                    dropped,
+                    child: child_slot,
+                    join: Some(join),
+                },
+                rx,
+            ))
+        }
+
+        pub fn is_running(&self) -> bool {
+            self.running.load(Ordering::Acquire)
+        }
+
+        pub fn dropped_chunks(&self) -> u64 {
+            self.dropped.load(Ordering::Relaxed)
+        }
+
+        pub fn stop(&mut self) {
+            self.running.store(false, Ordering::Release);
+            if let Ok(mut guard) = self.child.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for PcmMicCapture {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[cfg(test)]
+    mod linux_tests {
+        use super::*;
+
+        #[test]
+        fn selects_pipewire_then_pulse_then_alsa() {
+            assert_eq!(
+                select_linux_mic_backend(|b| b == "pw-record" || b == "parec").map(|(b, _)| b),
+                Some("pw-record")
+            );
+            assert_eq!(
+                select_linux_mic_backend(|b| b == "parec" || b == "arecord").map(|(b, _)| b),
+                Some("parec")
+            );
+            assert_eq!(
+                select_linux_mic_backend(|b| b == "arecord").map(|(b, _)| b),
+                Some("arecord")
+            );
+            assert!(select_linux_mic_backend(|_| false).is_none());
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
     use std::sync::mpsc::Receiver;
 
-    /// Non-Windows stub: native microphone capture is Windows-only.
+    /// Non-Windows/non-Linux stub.
     pub struct PcmMicCapture;
 
     impl PcmMicCapture {
@@ -599,7 +781,7 @@ mod platform {
 
         pub fn start() -> Result<(Self, Receiver<Vec<u8>>)> {
             Err(anyhow::anyhow!(
-                "microphone capture is only supported on Windows"
+                "microphone capture is not implemented on this platform"
             ))
         }
 

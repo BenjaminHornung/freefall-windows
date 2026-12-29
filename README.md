@@ -373,6 +373,41 @@ Explicit `-GrounderQuant`, `-GrounderDevice`, `-MicroPlannerQuant`, `-MicroPlann
 
 ---
 
+## Linux Support (X11, Wayland & Xephyr)
+
+Freefall also runs natively on Linux via the shared pure-Rust workspace (`crates/freefall-linux-sys`, zero C `-dev` build headers required), Python Brain/MCP (`freefall mcp` over private Unix sockets), and local GPU model scripts:
+
+| Capability | Linux Implementation |
+|---|---|
+| **Display & Capture** | X11 **MIT-SHM** (single-pass aligned `u32` copy + zero-copy `LastNativeFrame` buffer recycling + stack-allocated `x_map` downscaler) + **XDamage** dirty-rect tracking (`GetImage` fallback); native Wayland via persistent **PipeWire** stream (`xdg-desktop-portal` ScreenCast) or **`grim`** |
+| **Input, KillSwitch & PTT** | Persistent pooled X11 **XTest** connection with cached shifted/unshifted keymap (ASCII, German umlauts `äöüß`, `€`, numpad, horizontal scroll, held-input cleanup) + **XInput2** global Escape/user-input & **Push-to-Talk** raw keyboard monitor (filters XTest virtual devices); native Wayland via **`xdg-desktop-portal` RemoteDesktop** (persistent `restore_token`) |
+| **Accessibility (`freefall_ui`)** | Pure-Rust **AT-SPI2 D-Bus** (`zbus`) with pooled D-Bus connection, coalesced low-priority background `warm_up()`/refresh, canonical UIA-compatible roles/states, and direct `Action`/`EditableText`/`Value`/`Component` actions (works on X11 & Wayland) |
+| **Window Events, Ops & OCR** | Event-driven **`WinEventMonitor`** (Hyprland `.socket2.sock` & X11 `PropertyNotify`/`SubstructureNotify`), pooled EWMH + `_NET_WORKAREA` + cached `/proc/<pid>/exe`, Wayland adapters for **Hyprland** (`hyprctl`), **Sway** (`swaymsg`), and **KDE** (`kdotool`); dirty-rect cropped 1-byte **PGM** offline **Tesseract** OCR (`OMP_THREAD_LIMIT=1`) with per-thread Linux `nice` priorities |
+| **Parallel Workspaces** | Zero-admin isolated **`Xephyr`** live PiP workspace (runs on X11 and on Wayland via XWayland with independent mouse/focus) plus `Xvfb`/`gamescope`/`weston` readiness checks |
+| **Audio, Clipboard & HUD** | **PipeWire** (`pw-record`/`pw-play`) with PulseAudio/ALSA fallback; `wl-copy`/`wl-paste` or `xclip`/`xsel`; `systemd-inhibit` RAII keep-awake; fail-closed `zenity`/`kdialog` Drive consent; non-spamming `org.freedesktop.Notifications` HUD |
+
+```bash
+# Non-destructive Linux setup (Brain .venv + native release freefall-client + optional tool check)
+./scripts/setup-linux.sh --run-tests
+
+# Or inspect / benchmark manually
+./app-win/target/release/freefall-client doctor --json
+./app-win/target/release/freefall-client workspace
+./app-win/target/release/freefall-client bench-capture --frames 15 --max-edge 1366
+
+# Optional: start local GGUF model stack on Linux (ports 8771 / 8782 / 8082)
+./scripts/start-local-models.sh status
+
+# Register Freefall MCP (including OpenCode)
+brain/.venv/bin/freefall install-mcp --client opencode --dry-run
+```
+
+Measured native Linux `--release` `freefall-client` benchmarks (2-vCPU Linux VM, live X11 `1280x1024`):
+- Live X11 capture (`1280x1024 -> 1280x1024`): **`12.38 ms`** p50 (`0.001 ms` static `FrameGate` idle tick, `0.011 ms` spatial OCR index lookup)
+- Mock capture (`1280x720 -> 1280x720`): **`9.55 ms`** p50; (`1920x1080 -> 1366x768`): **`16.25 ms`** p50 (**47.9% faster** than legacy `31.20 ms`)
+
+---
+
 ## Running Tests & Cross-Compiling
 
 ```bash
@@ -386,9 +421,10 @@ cd dexter-server/server && uv venv && uv pip install --index-strategy unsafe-bes
 .venv/bin/dexter-server doctor --device cpu --no-probe --json
 .venv/bin/dexter-server bench --synthetic --device cpu --dtype bf16 --quantize int8 --runs 10 --warmup 2 --json
 
-# 3. Rust Workspace + Live Rust<->Python WebSocket Interop + Windows .exe cross-build
+# 3. Rust Workspace + Live Rust<->Python WebSocket Interop + Linux native & Windows .exe builds
 cd app-win
 FREEFALL_REQUIRE_BRAIN_INTEROP=1 cargo test --workspace
+cargo build --release --bin freefall-client
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 

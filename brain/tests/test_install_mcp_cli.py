@@ -294,6 +294,68 @@ def test_invalid_approval_mode_rejected_without_writing(tmp_path, capsys):
     assert not (tmp_path / "never.json").exists()
 
 
+def test_opencode_json_install_uses_mcp_local_schema(tmp_path, capsys):
+    config_path = tmp_path / "opencode.json"
+    original_payload = {
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "other": {
+                "type": "local",
+                "command": ["other-mcp"],
+                "environment": {"OTHER_VAR": "keep"},
+            },
+            "freefall": {
+                "type": "local",
+                "command": ["/old/freefall", "mcp"],
+                "environment": {"OLD_FLAG": "1"},
+            },
+        },
+    }
+    original_text = json.dumps(original_payload, indent=2) + "\n"
+    config_path.write_text(original_text, encoding="utf-8")
+
+    args = [
+        "install-mcp",
+        "--client",
+        "opencode",
+        "--target-path",
+        str(config_path),
+        "--approval-mode",
+        "per-task",
+        "--ground-url",
+        "http://127.0.0.1:8771",
+    ]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "updated" in out
+
+    updated = json.loads(config_path.read_text(encoding="utf-8"))
+    assert updated["$schema"] == "https://opencode.ai/config.json"
+    assert "mcpServers" not in updated
+    assert updated["mcp"]["other"] == original_payload["mcp"]["other"]
+    entry = updated["mcp"]["freefall"]
+    assert entry == {
+        "type": "local",
+        "command": [resolve_freefall_command(), "mcp"],
+        "environment": {
+            "FREEFALL_DECIDER": "local",
+            "FREEFALL_POINTER": "auto",
+            "FREEFALL_APPROVAL_MODE": "per-task",
+            "FREEFALL_GROUND_URL": "http://127.0.0.1:8771",
+        },
+    }
+    assert config_path.with_name("opencode.json.bak").read_text(encoding="utf-8") == original_text
+
+    assert main(args) == 0
+    assert "unchanged" in capsys.readouterr().out
+
+    from freefall.mcp.installer import default_client_path
+
+    assert default_client_path("opencode", home=tmp_path) == (
+        tmp_path / ".config" / "opencode" / "opencode.json"
+    )
+
+
 def test_doctor_reports_optional_lanes_and_voice_summary_without_secrets(
     monkeypatch, capsys
 ):

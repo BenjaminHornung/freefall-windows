@@ -351,7 +351,7 @@ mod platform {
     }
 
     fn hook_thread_main(init_tx: SyncSender<Result<u32, String>>) {
-        let _boost = freefall_win_sys::thread_priority::boost_input_thread();
+        let _boost = crate::platform::thread_priority::boost_input_thread();
         unsafe {
             let thread_id = GetCurrentThreadId();
             let mut msg = MSG::default();
@@ -470,18 +470,127 @@ mod platform {
 #[cfg(windows)]
 pub use platform::PttHotkeyHook;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    pub(crate) fn keysym_to_ptt_key(sym: u32) -> PttKey {
+        match sym {
+            0xffe3 => PttKey::LeftCtrl,
+            0xffe4 => PttKey::RightCtrl,
+            0xffe1 => PttKey::LeftShift,
+            0xffe2 => PttKey::RightShift,
+            0xffe9 => PttKey::LeftAlt,
+            0xffea => PttKey::RightAlt,
+            0x0020 => PttKey::Space,
+            0xff1b => PttKey::Esc,
+            0xffc6 => PttKey::F9,
+            other => PttKey::Other(other),
+        }
+    }
+
+    /// Native Linux global PTT hotkey hook backed by XInput2 raw key press/release events.
+    pub struct PttHotkeyHook {
+        stop: Arc<AtomicBool>,
+        raw_handle: Option<crate::platform::hooks::LinuxRawKeyHandle>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl PttHotkeyHook {
+        pub fn start(config: HotkeyConfig) -> Result<(Self, Receiver<HotkeyEvent>)> {
+            Self::start_with_activity(config, None)
+        }
+
+        pub fn start_with_activity(
+            config: HotkeyConfig,
+            activity: Option<Arc<freefall_core::activity::ActivityGate>>,
+        ) -> Result<(Self, Receiver<HotkeyEvent>)> {
+            let (raw_handle, raw_rx) = crate::platform::hooks::start_raw_keyboard_stream(activity)?;
+            let (tx, rx) = mpsc::channel::<HotkeyEvent>();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+
+            let join = std::thread::Builder::new()
+                .name("freefall-linux-ptt".into())
+                .spawn(move || {
+                    let mut state = PttHotkeyState::new(config);
+                    let start = Instant::now();
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match raw_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                            Ok((sym, down)) => {
+                                let now_ms = start.elapsed().as_millis() as u64;
+                                let key = keysym_to_ptt_key(sym);
+                                let outcome = state.on_key_event(key, down, now_ms);
+                                for ev in outcome.events {
+                                    if tx.send(ev).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                })?;
+
+            Ok((
+                Self {
+                    stop,
+                    raw_handle: Some(raw_handle),
+                    join: Some(join),
+                },
+                rx,
+            ))
+        }
+
+        pub fn stop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.raw_handle.take();
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for PttHotkeyHook {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[cfg(test)]
+    mod linux_tests {
+        use super::*;
+
+        #[test]
+        fn maps_x11_keysyms_to_ptt_keys() {
+            assert_eq!(keysym_to_ptt_key(0xffe3), PttKey::LeftCtrl);
+            assert_eq!(keysym_to_ptt_key(0xffe4), PttKey::RightCtrl);
+            assert_eq!(keysym_to_ptt_key(0xffe1), PttKey::LeftShift);
+            assert_eq!(keysym_to_ptt_key(0x0020), PttKey::Space);
+            assert_eq!(keysym_to_ptt_key(0xff1b), PttKey::Esc);
+            assert_eq!(keysym_to_ptt_key(0xffc6), PttKey::F9);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
     use std::sync::mpsc::Receiver;
 
-    /// Non-Windows stub: global low-level hooks are a Windows-only feature.
+    /// Non-Windows/non-Linux stub.
     pub struct PttHotkeyHook;
 
     impl PttHotkeyHook {
         pub fn start(_config: HotkeyConfig) -> Result<(Self, Receiver<HotkeyEvent>)> {
             Err(anyhow::anyhow!(
-                "PTT hotkey hook is only supported on Windows"
+                "PTT hotkey hook is not implemented on this platform"
             ))
         }
 
@@ -490,7 +599,7 @@ mod platform {
             _activity: Option<std::sync::Arc<freefall_core::activity::ActivityGate>>,
         ) -> Result<(Self, Receiver<HotkeyEvent>)> {
             Err(anyhow::anyhow!(
-                "PTT hotkey hook is only supported on Windows"
+                "PTT hotkey hook is not implemented on this platform"
             ))
         }
 

@@ -1,0 +1,18 @@
+[package]
+name = "freefall-linux-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+freefall-core = { path = "../freefall-core" }
+jpeg-encoder = { version = "0.6", features = ["simd"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = { version = "0.13", features = ["shm", "damage", "xtest", "randr", "xinput"] }
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }

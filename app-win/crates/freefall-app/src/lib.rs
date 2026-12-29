@@ -3,6 +3,7 @@ pub mod drive_dialog;
 pub mod hotkey;
 pub mod mic;
 pub mod overlay;
+pub mod platform;
 pub mod runner;
 pub mod speaker;
 pub mod theme;

@@ -24,14 +24,15 @@ use freefall_core::activity::ActivityGate;
 use freefall_core::frame_gate::FrameGate;
 use freefall_core::mapping::VirtualDesktopBounds;
 use freefall_core::traits::{Capturer, PixelFormat};
-use freefall_win_sys::capture::{
-    bgra_to_rgba_in_place, downscale_4ch_max_edge, encode_jpeg_into, encode_jpeg_rgba, WinCapturer,
+use freefall_app::platform::capture::{
+    bgra_to_rgba_in_place, downscale_4ch_max_edge, encode_jpeg_into, encode_jpeg_rgba,
 };
-use freefall_win_sys::displays::{
+use freefall_app::platform::displays::{
     enumerate_display_details, enumerate_displays, virtual_desktop_bounds, DisplayDetail,
 };
-use freefall_win_sys::dpi::ensure_per_monitor_dpi_aware;
-use freefall_win_sys::window_find::list_visible_windows;
+use freefall_app::platform::dpi::ensure_per_monitor_dpi_aware;
+use freefall_app::platform::window_find::list_visible_windows;
+use freefall_app::platform::PlatformCapturer as WinCapturer;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -42,7 +43,7 @@ mod voice_stt;
 
 fn print_help() {
     println!(
-        "freefall-client — Windows headless client for Freefall Brain\n\n\
+        "freefall-client — Freefall headless client\n\n\
          USAGE:\n\
          \tfreefall-client doctor [--json]\n\
          \tfreefall-client workspace\n\
@@ -172,7 +173,7 @@ fn build_doctor_json(
         displays.iter().map(DoctorDisplay::to_json).collect();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "os": "windows",
+        "os": std::env::consts::OS,
         "dpi_v2_enabled": dpi_v2_enabled,
         "virtual_desktop": {
             "left": virtual_desktop.left,
@@ -232,6 +233,12 @@ fn run_doctor(args: &[String]) -> Result<()> {
     }
 
     println!("freefall-client doctor");
+    #[cfg(target_os = "linux")]
+    println!(
+        "  linux backend:      {} (input={})",
+        freefall_app::platform::wayland::detect_session_backend().as_str(),
+        freefall_app::platform::wayland::input_backend_name(),
+    );
     println!("  per-monitor DPI v2: {}", if dpi_ok { "enabled" } else { "stub/non-win" });
     println!(
         "  virtual desktop:    {}x{} at ({}, {})",
@@ -275,7 +282,7 @@ fn run_doctor(args: &[String]) -> Result<()> {
 fn run_workspace() -> Result<()> {
     let _ = ensure_per_monitor_dpi_aware();
     let displays = enumerate_displays()?;
-    let workspace_status = freefall_win_sys::workspace::detect_workspace_status();
+    let workspace_status = freefall_app::platform::workspace::detect_workspace_status();
     let payload = json!({
         "displays": displays,
         "workspace": workspace_status,
@@ -1836,7 +1843,7 @@ mod tests {
         );
 
         assert_eq!(payload["version"], json!(env!("CARGO_PKG_VERSION")));
-        assert_eq!(payload["os"], json!("windows"));
+        assert_eq!(payload["os"], json!(std::env::consts::OS));
         assert_eq!(payload["dpi_v2_enabled"], json!(true));
         assert_eq!(payload["virtual_desktop"]["width"], json!(3840));
         assert_eq!(payload["displays"].as_array().unwrap().len(), 2);

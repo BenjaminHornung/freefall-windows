@@ -1,4 +1,4 @@
-"""Display enumeration and cursor position: Quartz on macOS, Win32 on Windows."""
+"""Display enumeration and cursor position: Quartz on macOS, Win32 on Windows, X11/mss on Linux."""
 from __future__ import annotations
 
 import sys
@@ -51,7 +51,13 @@ def list_displays() -> list[DisplayGeometry]:
         from .displays_win import list_displays as _win_list
 
         return _win_list()
-    return _list_displays_quartz()
+    if sys.platform.startswith("linux"):
+        from .displays_linux import list_displays as _linux_list
+
+        return _linux_list()
+    if sys.platform == "darwin":
+        return _list_displays_quartz()
+    return []
 
 
 def cursor_position() -> tuple[float, float]:
@@ -59,7 +65,13 @@ def cursor_position() -> tuple[float, float]:
         from .displays_win import cursor_position as _win_cursor
 
         return _win_cursor()
-    return _cursor_position_quartz()
+    if sys.platform.startswith("linux"):
+        from .displays_linux import cursor_position as _linux_cursor
+
+        return _linux_cursor()
+    if sys.platform == "darwin":
+        return _cursor_position_quartz()
+    return 0.0, 0.0
 
 
 def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None) -> DisplayGeometry | None:
