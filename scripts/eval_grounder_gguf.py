@@ -32,8 +32,10 @@ import io
 import json
 import logging
 import math
+import os
 import random
 import sys
+import tempfile
 import time
 import urllib.request
 from collections import defaultdict
@@ -58,7 +60,12 @@ from freefall.types import Frame  # noqa: E402
 GrounderPointer = GroundPointer
 logger = logging.getLogger(__name__)
 
-DEFAULT_DATASET_DIR = Path(r"C:\IFI_SourceCode\tmp\grounder-eval-400")
+_DEFAULT_DATASET_ENV = os.environ.get("FREEFALL_EVAL_DATASET_DIR", "").strip()
+DEFAULT_DATASET_DIR = (
+    Path(_DEFAULT_DATASET_ENV).expanduser()
+    if _DEFAULT_DATASET_ENV
+    else Path(tempfile.gettempdir()) / "freefall-grounder-eval-400"
+)
 DEFAULT_URL = "http://127.0.0.1:8771"
 DEFAULT_N_POSITIVE = 400
 DEFAULT_N_NEGATIVE = 150

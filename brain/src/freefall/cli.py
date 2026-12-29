@@ -1108,7 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
     install = sub.add_parser("install-mcp", help="install the Freefall MCP server into local agent configs")
     install.add_argument(
         "--client",
-        choices=["claude", "codex", "cursor", "project", "all"],
+        choices=["claude", "codex", "cursor", "opencode", "project", "all"],
         default="all",
         help="target config (default: all)",
     )

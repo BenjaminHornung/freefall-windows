@@ -32,20 +32,63 @@ COHERE_NANO_MODEL = "CohereLabs/cohere-transcribe-2.0-nano"
 DEFAULT_FASTER_WHISPER_MODEL = "small"
 LOCAL_FAKE_SPEC = "local:fake"
 
-_DEFAULT_TRANSCRIBE_PY = Path(r"C:\IFI_SourceCode\Utils\transcribe-cpp-py")
-_DEFAULT_TRANSCRIBE_VULKAN_LIB = Path(
-    r"C:\IFI_SourceCode\Utils\transcribe-cpp-vulkan\transcribe-native-windows-x86_64-cpu-vulkan\transcribe.dll"
-)
-_DEFAULT_COHERE_GGUF_PATHS = (
-    Path(r"C:\IFI_SourceCode\models\cohere-nano\cohere-transcribe-2.0-nano-Q4_K_M.gguf"),
-    Path(r"C:\IFI_SourceCode\models\cohere-nano\cohere-transcribe-2.0-nano-Q8_0.gguf"),
-)
+def _default_data_dir() -> Path:
+    """Return the platform-appropriate Freefall local data directory."""
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "freefall"
+        return Path.home() / "AppData" / "Local" / "freefall"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        return Path(xdg_data) / "freefall"
+    return Path.home() / ".local" / "share" / "freefall"
+
+
+def _default_models_dir() -> Path:
+    override = os.environ.get("FREEFALL_MODELS_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _default_data_dir() / "models"
+
+
+def _default_transcribe_py_dir() -> Path:
+    return _default_data_dir() / "transcribe-cpp-py"
+
+
+def _default_transcribe_lib_candidates() -> tuple[Path, ...]:
+    import sys as _sys
+
+    data_dir = _default_data_dir()
+    if os.name == "nt":
+        lib_name = "transcribe.dll"
+        return (
+            data_dir / "transcribe-cpp-vulkan" / lib_name,
+            data_dir
+            / "transcribe-cpp-vulkan"
+            / "transcribe-native-windows-x86_64-cpu-vulkan"
+            / lib_name,
+            data_dir / "transcribe-cpp" / lib_name,
+        )
+    lib_name = "libtranscribe.dylib" if _sys.platform == "darwin" else "libtranscribe.so"
+    return (
+        data_dir / "transcribe-cpp-vulkan" / lib_name,
+        data_dir / "transcribe-cpp" / lib_name,
+    )
+
+
+def _default_cohere_gguf_paths() -> tuple[Path, ...]:
+    cohere_dir = _default_models_dir() / "cohere-nano"
+    return (
+        cohere_dir / "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+        cohere_dir / "cohere-transcribe-2.0-nano-Q8_0.gguf",
+    )
 
 
 def resolve_cohere_cpp_paths() -> tuple[Path | None, Path | None, Path | None]:
     """Return `(py_dir, lib_path, gguf_path)` for local transcribe.cpp Cohere Nano."""
     py_env = os.environ.get("FREEFALL_TRANSCRIBE_PY", "").strip()
-    py_dir = Path(py_env) if py_env else _DEFAULT_TRANSCRIBE_PY
+    py_dir = Path(py_env).expanduser() if py_env else _default_transcribe_py_dir()
     if not py_dir.is_dir():
         py_dir = None
 
@@ -53,21 +96,23 @@ def resolve_cohere_cpp_paths() -> tuple[Path | None, Path | None, Path | None]:
         os.environ.get("FREEFALL_TRANSCRIBE_LIB", "").strip()
         or os.environ.get("TRANSCRIBE_LIBRARY", "").strip()
     )
-    lib_path = Path(lib_env) if lib_env else _DEFAULT_TRANSCRIBE_VULKAN_LIB
-    if not lib_path.is_file():
-        lib_path = None
+    if lib_env:
+        cand = Path(lib_env).expanduser()
+        lib_path = cand if cand.is_file() else None
+    else:
+        lib_path = next((p for p in _default_transcribe_lib_candidates() if p.is_file()), None)
 
     gguf_env = os.environ.get("FREEFALL_COHERE_GGUF", "").strip()
     if gguf_env:
-        cand = Path(gguf_env)
+        cand = Path(gguf_env).expanduser()
         gguf_path = cand if cand.is_file() else None
     else:
-        gguf_path = next((p for p in _DEFAULT_COHERE_GGUF_PATHS if p.is_file()), None)
+        gguf_path = next((p for p in _default_cohere_gguf_paths() if p.is_file()), None)
     return py_dir, lib_path, gguf_path
 
 
 def cohere_transcribe_cpp_available() -> bool:
-    """True when the local transcribe.cpp DLL + Cohere Nano GGUF weights exist."""
+    """True when the local transcribe.cpp library + Cohere Nano GGUF weights exist."""
     py_dir, lib_path, gguf_path = resolve_cohere_cpp_paths()
     return lib_path is not None and gguf_path is not None and (py_dir is not None or _has_transcribe_cpp_module())
 
@@ -506,8 +551,9 @@ class CohereTranscribeCppSTT(_LocalSTTBase):
             if self._loaded:
                 return
             if self.lib_path is None or not self.lib_path.is_file():
+                lib_hint = "transcribe.dll" if os.name == "nt" else "libtranscribe.so"
                 raise LocalSTTUnavailable(
-                    "local:cohere-cpp requires transcribe.dll (set FREEFALL_TRANSCRIBE_LIB)."
+                    f"local:cohere-cpp requires {lib_hint} (set FREEFALL_TRANSCRIBE_LIB)."
                 )
             if self.model_path is None or not self.model_path.is_file():
                 raise LocalSTTUnavailable(

@@ -10,6 +10,7 @@ vision tokens. Plain HTTP is accepted only for loopback endpoints; a remote
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -21,6 +22,7 @@ from urllib.parse import urlparse
 import httpx
 from PIL import Image
 
+from .._jpeg import parse_jpeg_dimensions
 from ..capture.gate import downscale, encode_jpeg
 from ..point.dexter import is_loopback
 from .dim_chrome import build_dimmed_transition_crop, build_roi_zoom_crop
@@ -50,6 +52,9 @@ def check_verifier_url(url: str) -> str:
 
 
 def _frame_to_data_uri(jpeg: bytes, max_edge: int = DEFAULT_MAX_EDGE) -> str:
+    dims = parse_jpeg_dimensions(jpeg)
+    if dims is not None and max(dims) <= max_edge:
+        return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     with Image.open(io.BytesIO(jpeg)) as im:
         rgb = downscale(im.convert("RGB"), max_edge)
         encoded = encode_jpeg(rgb, quality=70)
@@ -170,7 +175,7 @@ class D1VisualVerifier:
             return {}, 0.0
         started = time.perf_counter()
         try:
-            uri = _frame_to_data_uri(jpeg, max_edge=self.max_edge)
+            uri = await asyncio.to_thread(_frame_to_data_uri, jpeg, self.max_edge)
             payload = {
                 "state": state or "Inspect the current Windows desktop screenshot.",
                 "files": [uri],
@@ -276,7 +281,7 @@ class D1VisualVerifier:
                     for idx in uncertain
                 }
                 try:
-                    crop_jpeg = build_roi_zoom_crop(jpeg, roi_box=roi_box)
+                    crop_jpeg = await asyncio.to_thread(build_roi_zoom_crop, jpeg, roi_box=roi_box)
                     zoom_probs, zoom_elapsed_ms = await self.ask(
                         crop_jpeg,
                         state=(
@@ -399,7 +404,7 @@ class D1VisualVerifier:
         if enable_roi_zoom and low <= prob < upper:
             zoom_checked = True
             try:
-                crop_jpeg = build_roi_zoom_crop(jpeg, roi_box=roi_box)
+                crop_jpeg = await asyncio.to_thread(build_roi_zoom_crop, jpeg, roi_box=roi_box)
                 zoom_probs, zoom_elapsed_ms = await self.ask(
                     crop_jpeg,
                     state=f"Verify visual state on a zoomed ROI crop of Windows desktop: {text}",
@@ -471,12 +476,13 @@ class D1VisualVerifier:
         started = time.perf_counter()
         dim_stats: dict[str, Any] = {"changed_ratio": 0.0, "changed_box": None}
         try:
-            crop_jpeg, dim_stats = build_dimmed_transition_crop(
+            crop_jpeg, dim_stats = await asyncio.to_thread(
+                build_dimmed_transition_crop,
                 before_jpeg,
                 after_jpeg,
                 uia_diff_lines=uia_diff_lines,
             )
-            uri = _frame_to_data_uri(crop_jpeg, max_edge=self.max_edge)
+            uri = await asyncio.to_thread(_frame_to_data_uri, crop_jpeg, self.max_edge)
             payload = {
                 "state": f"Verify UI transition: {goal}",
                 "files": [uri],

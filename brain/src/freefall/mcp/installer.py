@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Mapping
 
-CLIENTS = ("claude", "codex", "cursor", "project")
+CLIENTS = ("claude", "codex", "cursor", "opencode", "project")
 APPROVAL_MODES = ("auto", "per-task", "per-action")
 
 _BASE_ENV: dict[str, str] = {
@@ -80,6 +80,8 @@ def default_client_path(
         return home_path / ".codex" / "config.toml"
     if client == "cursor":
         return home_path / ".cursor" / "mcp.json"
+    if client == "opencode":
+        return home_path / ".config" / "opencode" / "opencode.json"
     base = Path.cwd() if cwd is None else Path(cwd)
     return base / ".mcp.json"
 
@@ -315,6 +317,37 @@ def render_toml_config(
     return rendered
 
 
+def build_opencode_entry(command: str, env: Mapping[str, str]) -> dict[str, object]:
+    """Build the ``mcp.freefall`` JSON object for OpenCode."""
+    return {"type": "local", "command": [command, "mcp"], "environment": dict(env)}
+
+
+def render_opencode_config(
+    existing_text: str | None,
+    entry: Mapping[str, object],
+) -> str:
+    """Update ``mcp.freefall`` in an OpenCode JSON config, preserving all else."""
+    if existing_text is None or not existing_text.strip():
+        data: dict[str, object] = {}
+    else:
+        try:
+            loaded = json.loads(existing_text)
+        except json.JSONDecodeError as exc:
+            raise InstallerError(f"existing config is not valid JSON: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise InstallerError("existing config must be a JSON object")
+        data = loaded
+
+    servers = data.get("mcp")
+    if servers is None:
+        servers = {}
+        data["mcp"] = servers
+    elif not isinstance(servers, dict):
+        raise InstallerError("existing config 'mcp' must be a JSON object")
+    servers["freefall"] = dict(entry)
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
 def render_client_config(
     client: str,
     existing_text: str | None,
@@ -326,6 +359,11 @@ def render_client_config(
         content = render_toml_config(existing_text, command, env)
         newline = "\r\n" if existing_text and "\r\n" in existing_text else "\n"
         snippet = build_toml_block(command, env, newline=newline)
+        return content, snippet
+    if client == "opencode":
+        entry = build_opencode_entry(command, env)
+        content = render_opencode_config(existing_text, entry)
+        snippet = json.dumps({"mcp": {"freefall": entry}}, indent=2, ensure_ascii=False) + "\n"
         return content, snippet
     entry = build_json_entry(command, env)
     content = render_json_config(existing_text, entry)

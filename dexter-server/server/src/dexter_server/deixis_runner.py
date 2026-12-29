@@ -653,11 +653,40 @@ def _attach_win32_kill_on_close_job(proc: subprocess.Popen[Any]) -> None:
         log.debug("could not attach llama-server child to Windows Job Object", exc_info=True)
 
 
+_PR_SET_PDEATHSIG = 1
+
+
+def _make_linux_pdeathsig_fn(parent_pid: int) -> Callable[[], None] | None:
+    """Return a preexec_fn setting PR_SET_PDEATHSIG(SIGKILL) on Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+
+    def _set_pdeathsig() -> None:
+        try:
+            import ctypes  # noqa: PLC0415
+            import signal  # noqa: PLC0415
+
+            libc = ctypes.CDLL(None)
+            libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+            # Close the fork-to-prctl race if the parent exited already.
+            if os.getppid() != parent_pid:
+                os._exit(1)
+        except Exception:
+            pass
+
+    return _set_pdeathsig
+
+
 def spawn(command: list[str]) -> ChildProcess:
     """Starts llama-server with no console window and no inherited stdio."""
     flags = 0
+    popen_kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
         flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        preexec = _make_linux_pdeathsig_fn(os.getpid())
+        if preexec is not None:
+            popen_kwargs["preexec_fn"] = preexec
     try:
         proc = subprocess.Popen(  # noqa: S603 - the command is built here
             command,
@@ -665,6 +694,7 @@ def spawn(command: list[str]) -> ChildProcess:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=flags,
+            **popen_kwargs,
         )
     except OSError as error:
         raise DeixisUnavailableError(f"could not start {command[0]}: {error}") from error
