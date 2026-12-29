@@ -3,7 +3,9 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use freefall_core::activity::ActivityGate;
 #[cfg(any(windows, test))]
-use freefall_core::safety::{is_our_injected_event, should_emit_keyboard_interrupt};
+use freefall_core::safety::is_our_injected_event;
+#[cfg(windows)]
+use freefall_core::safety::should_emit_keyboard_interrupt;
 use freefall_core::safety::InputInterrupt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};

@@ -362,7 +362,91 @@ pub fn show_pre_drive_confirmation_dialog() -> bool {
     platform::show_dialog()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn show_pre_drive_confirmation_dialog() -> bool {
+    linux_dialog::show_dialog()
+}
+
+#[cfg(target_os = "linux")]
+mod linux_dialog {
+    use std::process::{Command, Stdio};
+
+    use super::{BODY_TEXT, CANCEL_LABEL, HEADLINE_TEXT, START_LABEL};
+
+    pub(crate) fn select_dialog_command<F>(has_bin: F) -> Option<(&'static str, Vec<String>)>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let body = format!("{HEADLINE_TEXT}\n\n{BODY_TEXT}");
+        if has_bin("zenity") {
+            return Some((
+                "zenity",
+                vec![
+                    "--question".into(),
+                    "--title=Freefall Drive".into(),
+                    format!("--text={body}"),
+                    format!("--ok-label={START_LABEL}"),
+                    format!("--cancel-label={CANCEL_LABEL}"),
+                ],
+            ));
+        }
+        if has_bin("kdialog") {
+            return Some((
+                "kdialog",
+                vec![
+                    "--title".into(),
+                    "Freefall Drive".into(),
+                    "--yes-label".into(),
+                    START_LABEL.into(),
+                    "--no-label".into(),
+                    CANCEL_LABEL.into(),
+                    "--yesno".into(),
+                    body,
+                ],
+            ));
+        }
+        None
+    }
+
+    fn bin_in_path(name: &str) -> bool {
+        let Some(path) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
+    }
+
+    pub fn show_dialog() -> bool {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return false;
+        }
+        let Some((bin, args)) = select_dialog_command(bin_in_path) else {
+            return false;
+        };
+        Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn selects_zenity_then_kdialog() {
+            let z = select_dialog_command(|b| b == "zenity" || b == "kdialog");
+            assert_eq!(z.as_ref().map(|(b, _)| *b), Some("zenity"));
+            let k = select_dialog_command(|b| b == "kdialog");
+            assert_eq!(k.as_ref().map(|(b, _)| *b), Some("kdialog"));
+            assert!(select_dialog_command(|_| false).is_none());
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn show_pre_drive_confirmation_dialog() -> bool {
     true
 }

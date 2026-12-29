@@ -38,6 +38,7 @@ pub mod sys {
     pub use freefall_linux_sys::ocr;
     pub use freefall_linux_sys::session;
     pub use freefall_linux_sys::thread_priority;
+    pub use freefall_linux_sys::wayland;
     pub use freefall_linux_sys::win_events;
     pub use freefall_linux_sys::window_find;
     pub use freefall_linux_sys::workspace;

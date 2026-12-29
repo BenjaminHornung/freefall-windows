@@ -373,6 +373,34 @@ Explicit `-GrounderQuant`, `-GrounderDevice`, `-MicroPlannerQuant`, `-MicroPlann
 
 ---
 
+## Linux Support (X11, Wayland & Xephyr)
+
+Freefall also runs natively on Linux via the shared Rust workspace (`crates/freefall-linux-sys`), Python Brain/MCP (`freefall mcp` over private Unix sockets), and local GPU model scripts:
+
+| Capability | Linux Implementation |
+|---|---|
+| **Display & Capture** | X11 **MIT-SHM** + **XDamage** dirty-rect tracking (auto `GetImage` fallback); native Wayland via **`grim`** (wlroots/Hyprland/Sway) or **`xdg-desktop-portal` ScreenCast + PipeWire** |
+| **Input & KillSwitch** | X11 **XTest** + **XInput2** global Escape/user-input monitor (filters XTest virtual devices); native Wayland via **`xdg-desktop-portal` RemoteDesktop** (persistent `restore_token`) |
+| **Accessibility (`freefall_ui`)** | Pure-Rust **AT-SPI2 D-Bus** tree walk (`zbus`), canonical UIA-compatible roles/states, and direct `Action`/`EditableText`/`Value`/`Component` actions (works on X11 & Wayland) |
+| **Window Ops & OCR** | X11 EWMH + cached `/proc/<pid>/exe`; Wayland adapters for **Hyprland** (`hyprctl`), **Sway** (`swaymsg`), and **KDE** (`kdotool`); offline **Tesseract** per-word OCR |
+| **Parallel Workspaces** | Zero-admin isolated **`Xephyr`** live PiP workspace (runs on X11 and on Wayland via XWayland with independent mouse/focus) plus `Xvfb`/`gamescope`/`weston` readiness checks |
+| **Audio, Clipboard & HUD** | **PipeWire** (`pw-record`/`pw-play`) with PulseAudio/ALSA fallback; `wl-copy`/`wl-paste` or `xclip`/`xsel`; `systemd-inhibit` RAII keep-awake; `zenity`/`kdialog` Drive consent; non-spamming `org.freedesktop.Notifications` HUD |
+
+```bash
+# Build native Linux client & inspect detected backend
+cd app-win && cargo build --release --bin freefall-client
+./target/release/freefall-client doctor --json
+./target/release/freefall-client workspace
+
+# Optional: start local GGUF model stack on Linux (ports 8771 / 8782 / 8082)
+./scripts/start-local-models.sh status
+
+# Register Freefall MCP (including OpenCode)
+brain/.venv/bin/freefall install-mcp --client opencode --dry-run
+```
+
+---
+
 ## Running Tests & Cross-Compiling
 
 ```bash
@@ -386,9 +414,10 @@ cd dexter-server/server && uv venv && uv pip install --index-strategy unsafe-bes
 .venv/bin/dexter-server doctor --device cpu --no-probe --json
 .venv/bin/dexter-server bench --synthetic --device cpu --dtype bf16 --quantize int8 --runs 10 --warmup 2 --json
 
-# 3. Rust Workspace + Live Rust<->Python WebSocket Interop + Windows .exe cross-build
+# 3. Rust Workspace + Live Rust<->Python WebSocket Interop + Linux native & Windows .exe builds
 cd app-win
 FREEFALL_REQUIRE_BRAIN_INTEROP=1 cargo test --workspace
+cargo build --release --bin freefall-client
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 

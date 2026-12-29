@@ -237,6 +237,11 @@ fn enumerate_x11_randr(_scale: f64) -> Option<Vec<DisplayDetail>> {
 pub fn enumerate_display_details() -> Result<Vec<DisplayDetail>> {
     DISPLAY_ENUMERATIONS.fetch_add(1, Ordering::Relaxed);
     let scale = env_scale_hint();
+    if crate::wayland::is_native_wayland_host() {
+        if let Some(details) = crate::wayland::wayland_list_displays() {
+            return Ok(details);
+        }
+    }
     if let Some(details) = enumerate_x11_randr(scale) {
         return Ok(details);
     }

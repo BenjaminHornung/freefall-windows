@@ -146,6 +146,10 @@ pub fn active_offscreen_target_hwnd() -> Option<isize> {
     lock_rt().active_target_hwnd
 }
 
+pub fn active_xephyr_display() -> Option<String> {
+    lock_rt().xephyr_display.clone()
+}
+
 pub fn start_xephyr_workspace(width: i32, height: i32) -> Result<String> {
     if !binary_in_path("Xephyr") {
         bail!("Xephyr is not installed (install xserver-xephyr for isolated Linux workspaces)");

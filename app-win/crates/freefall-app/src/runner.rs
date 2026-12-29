@@ -2872,10 +2872,15 @@ pub async fn run_client_session_with_drive_options(
         displays: displays.clone(),
         modes: vec!["dry-run".into(), "background".into(), "drive".into()],
         mode: config.mode.clone(),
-        input_backend: if cfg!(target_os = "linux") {
-            "x11-xtest".into()
-        } else {
-            "windows".into()
+        input_backend: {
+            #[cfg(target_os = "linux")]
+            {
+                crate::platform::wayland::input_backend_name().into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "windows".into()
+            }
         },
         drive_consent: config.drive_consent,
         approval_mode: config.approval_mode.clone(),

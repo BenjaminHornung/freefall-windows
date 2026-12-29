@@ -233,6 +233,12 @@ fn run_doctor(args: &[String]) -> Result<()> {
     }
 
     println!("freefall-client doctor");
+    #[cfg(target_os = "linux")]
+    println!(
+        "  linux backend:      {} (input={})",
+        freefall_app::platform::wayland::detect_session_backend().as_str(),
+        freefall_app::platform::wayland::input_backend_name(),
+    );
     println!("  per-monitor DPI v2: {}", if dpi_ok { "enabled" } else { "stub/non-win" });
     println!(
         "  virtual desktop:    {}x{} at ({}, {})",

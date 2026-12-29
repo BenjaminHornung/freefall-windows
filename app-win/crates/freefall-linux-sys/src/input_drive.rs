@@ -71,10 +71,12 @@ mod xtest_impl {
     const X11_MOTION_NOTIFY: u8 = 6;
 
     pub fn connect() -> Result<(RustConnection, u32)> {
-        if std::env::var_os("DISPLAY").is_none() {
+        let display_override = crate::workspace::active_xephyr_display()
+            .or_else(|| std::env::var("FREEFALL_DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+        if display_override.is_none() && std::env::var_os("DISPLAY").is_none() {
             anyhow::bail!("no DISPLAY set for XTest input");
         }
-        let (conn, screen_num) = x11rb::connect(None)?;
+        let (conn, screen_num) = x11rb::connect(display_override.as_deref())?;
         let root = conn.setup().roots[screen_num].root;
         Ok((conn, root))
     }
@@ -165,10 +167,13 @@ impl InputActuator for LinuxDriveActuator {
         &mut self,
         cmd: &ParsedCommand,
         mapping: &DisplayMapping,
-        _desktop: VirtualDesktopBounds,
+        desktop: VirtualDesktopBounds,
     ) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
+            if crate::wayland::is_native_wayland_host() {
+                return crate::wayland::execute_wayland_drive(cmd, mapping, desktop);
+            }
             let (conn, root) = xtest_impl::connect()?;
             let map_xy = |x: i32, y: i32| -> (i16, i16) {
                 let (px, py) = mapping.to_physical_px(f64::from(x), f64::from(y));
@@ -268,7 +273,7 @@ impl InputActuator for LinuxDriveActuator {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (cmd, mapping);
+            let _ = (cmd, mapping, desktop);
             anyhow::bail!("Linux XTest input only runs on Linux")
         }
     }
@@ -276,6 +281,9 @@ impl InputActuator for LinuxDriveActuator {
     fn release_all(&mut self, keys: &[String], buttons: &[MouseButton]) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
+            if crate::wayland::is_native_wayland_host() {
+                return crate::wayland::release_wayland_inputs(keys, buttons);
+            }
             let Ok((conn, root)) = xtest_impl::connect() else {
                 return Ok(());
             };

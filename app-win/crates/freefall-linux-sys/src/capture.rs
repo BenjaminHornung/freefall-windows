@@ -230,11 +230,119 @@ pub fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
 }
 
 #[cfg(target_os = "linux")]
+struct ShmSegment {
+    addr: *mut libc::c_void,
+    size: usize,
+    seg_id: u32,
+    width: u16,
+    height: u16,
+}
+
+#[cfg(target_os = "linux")]
+// Safety: ShmSegment is private to X11CaptureState and only read/written behind `&mut self`
+// (never dereferenced through shared `&self` references across threads).
+unsafe impl Send for ShmSegment {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for ShmSegment {}
+
+#[cfg(target_os = "linux")]
+impl ShmSegment {
+    fn create(
+        conn: &x11rb::rust_connection::RustConnection,
+        width: u16,
+        height: u16,
+    ) -> Option<Self> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::shm::ConnectionExt as _;
+
+        let size = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if size == 0 {
+            return None;
+        }
+        // SAFETY: POSIX SysV IPC shared memory allocation of `size` bytes.
+        let shm_id = unsafe { libc::shmget(libc::IPC_PRIVATE, size, libc::IPC_CREAT | 0o600) };
+        if shm_id < 0 {
+            return None;
+        }
+        // SAFETY: Attach freshly created SysV segment with default read/write mapping.
+        let addr = unsafe { libc::shmat(shm_id, std::ptr::null(), 0) };
+        if addr == (-1isize) as *mut libc::c_void || addr.is_null() {
+            unsafe {
+                libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return None;
+        }
+        let seg_id = match conn.generate_id() {
+            Ok(id) => id,
+            Err(_) => {
+                unsafe {
+                    libc::shmdt(addr);
+                    libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut());
+                }
+                return None;
+            }
+        };
+        let attached = conn
+            .shm_attach(seg_id, shm_id as u32, false)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some();
+        // Always mark IPC_RMID immediately after attach attempt so the kernel reclaims the
+        // segment automatically on process exit or SIGKILL even if Drop never runs.
+        unsafe {
+            libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut());
+        }
+        if !attached {
+            unsafe {
+                libc::shmdt(addr);
+            }
+            return None;
+        }
+        Some(Self {
+            addr,
+            size,
+            seg_id,
+            width,
+            height,
+        })
+    }
+
+    fn copy_bgra_into(&self, expected: usize, out: &mut Vec<u8>) {
+        let len = expected.min(self.size);
+        out.clear();
+        out.reserve(len);
+        // SAFETY: `self.addr` is mapped for `self.size` bytes while `self` is alive.
+        let src = unsafe { std::slice::from_raw_parts(self.addr as *const u8, len) };
+        out.extend_from_slice(src);
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ShmSegment {
+    fn drop(&mut self) {
+        if !self.addr.is_null() && self.addr != (-1isize) as *mut libc::c_void {
+            // SAFETY: Detaches the SysV shared memory mapping acquired in `ShmSegment::create`.
+            unsafe {
+                libc::shmdt(self.addr);
+            }
+            self.addr = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct X11CaptureState {
     conn: x11rb::rust_connection::RustConnection,
     root: u32,
     damage_id: Option<u32>,
     has_damage: bool,
+    has_shm: bool,
+    shm: Option<ShmSegment>,
     first_frame: bool,
 }
 
@@ -243,12 +351,20 @@ impl X11CaptureState {
     fn connect() -> Result<Self> {
         use x11rb::connection::Connection;
         use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
+        use x11rb::protocol::shm::ConnectionExt as _;
 
-        if std::env::var_os("DISPLAY").is_none() {
+        let display_override = crate::workspace::active_xephyr_display()
+            .or_else(|| std::env::var("FREEFALL_DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+        if display_override.is_none() && std::env::var_os("DISPLAY").is_none() {
             anyhow::bail!("no DISPLAY set for X11 capture");
         }
-        let (conn, screen_num) = x11rb::connect(None)?;
+        let (conn, screen_num) = x11rb::connect(display_override.as_deref())?;
         let root = conn.setup().roots[screen_num].root;
+        let has_shm = conn
+            .shm_query_version()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some();
         let mut damage_id = None;
         let mut has_damage = false;
         if let Ok(ext) = conn.damage_query_version(1, 1) {
@@ -270,6 +386,8 @@ impl X11CaptureState {
             root,
             damage_id,
             has_damage,
+            has_shm,
+            shm: None,
             first_frame: true,
         })
     }
@@ -311,15 +429,87 @@ impl X11CaptureState {
         dirty
     }
 
-    fn grab_drawable(
-        &self,
+    fn detach_shm(&mut self) {
+        use x11rb::protocol::shm::ConnectionExt as _;
+        if let Some(old) = self.shm.take() {
+            let _ = self.conn.shm_detach(old.seg_id);
+        }
+    }
+
+    fn try_grab_shm(
+        &mut self,
         drawable: u32,
         x: i16,
         y: i16,
         width: u16,
         height: u16,
+        buf: &mut Vec<u8>,
+    ) -> bool {
+        use x11rb::protocol::shm::ConnectionExt as _;
+        use x11rb::protocol::xproto::ImageFormat;
+
+        if !self.has_shm {
+            return false;
+        }
+        let needs_alloc = match self.shm.as_ref() {
+            Some(seg) => seg.width != width || seg.height != height,
+            None => true,
+        };
+        if needs_alloc {
+            self.detach_shm();
+            match ShmSegment::create(&self.conn, width, height) {
+                Some(seg) => self.shm = Some(seg),
+                None => {
+                    self.has_shm = false;
+                    return false;
+                }
+            }
+        }
+        let Some(seg) = self.shm.as_ref() else {
+            return false;
+        };
+        let reply = self
+            .conn
+            .shm_get_image(
+                drawable,
+                x,
+                y,
+                width,
+                height,
+                !0,
+                ImageFormat::Z_PIXMAP.into(),
+                seg.seg_id,
+                0,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let Some(reply) = reply else {
+            self.detach_shm();
+            self.has_shm = false;
+            return false;
+        };
+        let expected = (width as usize) * (height as usize) * 4;
+        if (reply.size as usize) < expected {
+            return false;
+        }
+        seg.copy_bgra_into(expected, buf);
+        true
+    }
+
+    fn grab_drawable(
+        &mut self,
+        drawable: u32,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        mut recycled: Vec<u8>,
     ) -> Result<Vec<u8>> {
         use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+
+        if self.try_grab_shm(drawable, x, y, width, height, &mut recycled) {
+            return Ok(recycled);
+        }
 
         let reply = self
             .conn
@@ -340,6 +530,13 @@ impl X11CaptureState {
                 data.len()
             )
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for X11CaptureState {
+    fn drop(&mut self) {
+        self.detach_shm();
     }
 }
 
@@ -424,11 +621,12 @@ impl LinuxCapturer {
         {
             use x11rb::protocol::xproto::ConnectionExt as _;
 
+            let buf = self.recycled.pop().unwrap_or_default();
             let st = self.ensure_x11()?;
             let geom = st.conn.get_geometry(wid as u32)?.reply()?;
             let w = geom.width.max(1);
             let h = geom.height.max(1);
-            let pixels = st.grab_drawable(wid as u32, 0, 0, w, h)?;
+            let pixels = st.grab_drawable(wid as u32, 0, 0, w, h, buf)?;
             self.last_native = Some((pixels.clone(), u32::from(w), u32::from(h)));
             return Ok(RawFrame {
                 width: u32::from(w),
@@ -487,6 +685,23 @@ impl Capturer for LinuxCapturer {
         }
         #[cfg(target_os = "linux")]
         {
+            if crate::wayland::is_native_wayland_host() {
+                let output_name = crate::displays::cached_display_details()
+                    .ok()
+                    .and_then(|details| {
+                        details
+                            .iter()
+                            .find(|d| d.id == display_id)
+                            .or_else(|| details.first())
+                            .map(|d| d.device_name.clone())
+                    });
+                if let Ok(raw) =
+                    crate::wayland::capture_wayland_raw(display_id, output_name.as_deref())
+                {
+                    self.last_native = Some((raw.pixels.clone(), raw.width, raw.height));
+                    return Ok(CaptureTick::Frame(raw));
+                }
+            }
             if let Some(target) = target_app {
                 let wins = crate::window_find::list_visible_windows_cached(
                     std::time::Duration::from_millis(crate::window_find::VISIBLE_WINDOWS_TTL_MS),
@@ -519,6 +734,7 @@ impl Capturer for LinuxCapturer {
             let w = (disp.width_pt * disp.scale).round().max(1.0) as u16;
             let h = (disp.height_pt * disp.scale).round().max(1.0) as u16;
 
+            let buf = self.recycled.pop().unwrap_or_default();
             let st = self.ensure_x11()?;
             let dirty = if st.first_frame {
                 st.first_frame = false;
@@ -526,12 +742,17 @@ impl Capturer for LinuxCapturer {
             } else if st.has_damage {
                 match st.drain_damage_rect() {
                     Some(rect) => Some(rect),
-                    None => return Ok(CaptureTick::Unchanged),
+                    None => {
+                        if buf.capacity() > 0 {
+                            self.recycled.push(buf);
+                        }
+                        return Ok(CaptureTick::Unchanged);
+                    }
                 }
             } else {
                 None
             };
-            let pixels = st.grab_drawable(st.root, x, y, w, h)?;
+            let pixels = st.grab_drawable(st.root, x, y, w, h, buf)?;
             self.last_native = Some((pixels.clone(), u32::from(w), u32::from(h)));
             return Ok(CaptureTick::Frame(RawFrame {
                 width: u32::from(w),
@@ -601,7 +822,7 @@ pub fn capture_gdi_region_raw(
 ) -> Result<RawFrame> {
     #[cfg(target_os = "linux")]
     {
-        let st = X11CaptureState::connect()?;
+        let mut st = X11CaptureState::connect()?;
         let w = width.clamp(1, u16::MAX as u32) as u16;
         let h = height.clamp(1, u16::MAX as u32) as u16;
         let pixels = st.grab_drawable(
@@ -610,6 +831,7 @@ pub fn capture_gdi_region_raw(
             top.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             w,
             h,
+            Vec::new(),
         )?;
         return Ok(RawFrame {
             width: u32::from(w),
@@ -627,5 +849,23 @@ pub fn capture_gdi_region_raw(
     {
         let _ = (display_id, scale, left, top, width, height);
         anyhow::bail!("Linux X11 region capture only runs on Linux")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_capture_and_native_crop_roundtrip() {
+        let mut cap = LinuxCapturer::new(72).with_mock_size(320, 200);
+        let raw = cap.capture_raw(1, None).unwrap();
+        assert_eq!((raw.width, raw.height), (320, 200));
+        assert_eq!(raw.pixels.len(), 320 * 200 * 4);
+        assert_eq!(raw.pixels[3], 255);
+        let mut native = Vec::new();
+        assert_eq!(cap.read_native_pixels(&mut native).unwrap(), Some((320, 200)));
+        cap.recycle_pixels(raw.pixels);
+        assert_eq!(cap.recycled.len(), 1);
     }
 }

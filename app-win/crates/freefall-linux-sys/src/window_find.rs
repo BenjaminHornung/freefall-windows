@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -11,12 +12,15 @@ use freefall_core::protocol::DisplayInfo;
 use freefall_core::traits::{WindowFinder, WindowSummary};
 
 pub const VISIBLE_WINDOWS_TTL_MS: u64 = 250;
+#[cfg(target_os = "linux")]
 const EXE_CACHE_TTL: Duration = Duration::from_secs(30);
 
+#[cfg(target_os = "linux")]
 struct ExeNameCache {
     entries: HashMap<u32, (String, Instant)>,
 }
 
+#[cfg(target_os = "linux")]
 impl ExeNameCache {
     fn new() -> Self {
         Self {
@@ -49,6 +53,7 @@ struct CachedWindows {
 }
 
 static WINDOWS_CACHE: OnceLock<Mutex<Option<CachedWindows>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
 static EXE_CACHE: OnceLock<Mutex<ExeNameCache>> = OnceLock::new();
 static WINDOW_ENUMERATIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -146,10 +151,12 @@ mod x11_ewmh {
     use x11rb::rust_connection::RustConnection;
 
     pub fn connect_root() -> Result<(RustConnection, Window)> {
-        if std::env::var_os("DISPLAY").is_none() {
+        let display_override = crate::workspace::active_xephyr_display()
+            .or_else(|| std::env::var("FREEFALL_DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+        if display_override.is_none() && std::env::var_os("DISPLAY").is_none() {
             anyhow::bail!("no DISPLAY set for X11 EWMH");
         }
-        let (conn, screen_num) = x11rb::connect(None)?;
+        let (conn, screen_num) = x11rb::connect(display_override.as_deref())?;
         let root = conn.setup().roots[screen_num].root;
         Ok((conn, root))
     }
@@ -303,7 +310,17 @@ pub fn list_visible_windows() -> Result<Vec<WindowSummary>> {
     WINDOW_ENUMERATIONS.fetch_add(1, Ordering::Relaxed);
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("DISPLAY").is_none() {
+        if crate::wayland::is_native_wayland_host() {
+            if let Some(wins) = crate::wayland::wayland_list_windows() {
+                if !wins.is_empty() {
+                    return Ok(wins);
+                }
+            }
+        }
+        if crate::workspace::active_xephyr_display().is_none()
+            && std::env::var_os("FREEFALL_DISPLAY").is_none()
+            && std::env::var_os("DISPLAY").is_none()
+        {
             return Ok(Vec::new());
         }
         return x11_ewmh::list_windows().or_else(|_| Ok(Vec::new()));
@@ -431,7 +448,14 @@ pub fn focus_window_preferring_display(
     .cloned()
     .ok_or_else(|| anyhow!("window {target:?} not found"))?;
     #[cfg(target_os = "linux")]
-    x11_ewmh::focus(matched.id)?;
+    {
+        if crate::wayland::is_native_wayland_host() {
+            if crate::wayland::wayland_focus_window(matched.id).is_ok() {
+                return Ok(matched);
+            }
+        }
+        x11_ewmh::focus(matched.id)?;
+    }
     Ok(matched)
 }
 
@@ -452,6 +476,18 @@ pub fn maximize_window_preferring_display(
     };
     #[cfg(target_os = "linux")]
     {
+        if crate::wayland::is_native_wayland_host() {
+            if crate::wayland::wayland_set_maximized(matched.id, true).is_ok() {
+                return Ok(ShownWindow {
+                    window: matched,
+                    before,
+                    after: WindowShowState {
+                        maximized: true,
+                        minimized: false,
+                    },
+                });
+            }
+        }
         x11_ewmh::set_maximized(matched.id, true)?;
         let _ = x11_ewmh::focus(matched.id);
     }
@@ -483,6 +519,18 @@ pub fn restore_window_preferring_display(
     };
     #[cfg(target_os = "linux")]
     {
+        if crate::wayland::is_native_wayland_host() {
+            if crate::wayland::wayland_set_maximized(matched.id, false).is_ok() {
+                return Ok(ShownWindow {
+                    window: matched,
+                    before,
+                    after: WindowShowState {
+                        maximized: false,
+                        minimized: false,
+                    },
+                });
+            }
+        }
         x11_ewmh::set_maximized(matched.id, false)?;
         let _ = x11_ewmh::focus(matched.id);
     }

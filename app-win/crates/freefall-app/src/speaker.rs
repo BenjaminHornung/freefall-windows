@@ -1105,12 +1105,239 @@ mod platform {
 #[cfg(windows)]
 pub use platform::PcmAudioPlayer;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+    use std::thread::JoinHandle;
+
+    const IDLE_CLOSE_TIMEOUT: Duration = Duration::from_millis(350);
+
+    pub(crate) fn select_linux_speaker_backend<F>(
+        has_bin: F,
+    ) -> Option<(&'static str, &'static [&'static str])>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if has_bin("pw-play") {
+            return Some((
+                "pw-play",
+                &["--format", "s16", "--rate", "24000", "--channels", "1", "-"],
+            ));
+        }
+        if has_bin("paplay") {
+            return Some((
+                "paplay",
+                &[
+                    "--raw",
+                    "--format=s16le",
+                    "--rate=24000",
+                    "--channels=1",
+                    "--latency-msec=40",
+                ],
+            ));
+        }
+        if has_bin("aplay") {
+            return Some((
+                "aplay",
+                &["-q", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1", "-"],
+            ));
+        }
+        None
+    }
+
+    fn bin_in_path(name: &str) -> bool {
+        let Some(path) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
+    }
+
+    enum PlayerCmd {
+        Pcm(Vec<u8>),
+        Flush,
+        Stop,
+    }
+
+    fn close_child(
+        child_opt: &mut Option<Child>,
+        kill_now: bool,
+        is_playing: &AtomicBool,
+        last_ended_at: &Mutex<Option<Instant>>,
+    ) {
+        if let Some(mut child) = child_opt.take() {
+            drop(child.stdin.take());
+            if kill_now {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            is_playing.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = last_ended_at.lock() {
+                *guard = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Native Linux 24 kHz mono s16le speaker player via PipeWire (`pw-play`),
+    /// PulseAudio (`paplay`), or ALSA (`aplay`). Fails soft to a quiet sink on
+    /// headless hosts without audio utilities.
+    pub struct PcmAudioPlayer {
+        is_playing: Arc<AtomicBool>,
+        last_ended_at: Arc<Mutex<Option<Instant>>>,
+        tx: Option<Sender<PlayerCmd>>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl PcmAudioPlayer {
+        pub fn start() -> Result<Self> {
+            let is_playing = Arc::new(AtomicBool::new(false));
+            let last_ended_at = Arc::new(Mutex::new(None));
+            let Some((bin, args)) = select_linux_speaker_backend(bin_in_path) else {
+                return Ok(Self {
+                    is_playing,
+                    last_ended_at,
+                    tx: None,
+                    join: None,
+                });
+            };
+
+            let (tx, rx) = mpsc::channel::<PlayerCmd>();
+            let playing = Arc::clone(&is_playing);
+            let ended = Arc::clone(&last_ended_at);
+            let join = std::thread::Builder::new()
+                .name("freefall-linux-speaker".to_string())
+                .spawn(move || {
+                    let mut child: Option<Child> = None;
+                    loop {
+                        let msg = if child.is_some() {
+                            match rx.recv_timeout(IDLE_CLOSE_TIMEOUT) {
+                                Ok(cmd) => cmd,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    close_child(&mut child, false, &playing, &ended);
+                                    continue;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => PlayerCmd::Stop,
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(cmd) => cmd,
+                                Err(_) => PlayerCmd::Stop,
+                            }
+                        };
+
+                        match msg {
+                            PlayerCmd::Pcm(pcm) => {
+                                if pcm.is_empty() {
+                                    continue;
+                                }
+                                if child.is_none() {
+                                    if let Ok(spawned) = Command::new(bin)
+                                        .args(args)
+                                        .stdin(Stdio::piped())
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .spawn()
+                                    {
+                                        child = Some(spawned);
+                                        playing.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                if let Some(c) = child.as_mut() {
+                                    if let Some(stdin) = c.stdin.as_mut() {
+                                        if stdin.write_all(&pcm).is_err() {
+                                            close_child(&mut child, true, &playing, &ended);
+                                        }
+                                    }
+                                }
+                            }
+                            PlayerCmd::Flush => {
+                                close_child(&mut child, true, &playing, &ended);
+                            }
+                            PlayerCmd::Stop => {
+                                close_child(&mut child, true, &playing, &ended);
+                                return;
+                            }
+                        }
+                    }
+                })?;
+
+            Ok(Self {
+                is_playing,
+                last_ended_at,
+                tx: Some(tx),
+                join: Some(join),
+            })
+        }
+
+        pub fn enqueue(&self, pcm: Vec<u8>) {
+            if let Some(tx) = self.tx.as_ref() {
+                let _ = tx.send(PlayerCmd::Pcm(pcm));
+            }
+        }
+
+        pub fn flush(&self) {
+            if let Some(tx) = self.tx.as_ref() {
+                let _ = tx.send(PlayerCmd::Flush);
+            }
+        }
+
+        pub fn is_playing_flag(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.is_playing)
+        }
+
+        pub fn last_ended_at(&self) -> Arc<Mutex<Option<Instant>>> {
+            Arc::clone(&self.last_ended_at)
+        }
+
+        pub fn stop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(PlayerCmd::Stop);
+            }
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+            self.is_playing.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for PcmAudioPlayer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[cfg(test)]
+    mod linux_tests {
+        use super::*;
+
+        #[test]
+        fn selects_pipewire_then_pulse_then_alsa_player() {
+            assert_eq!(
+                select_linux_speaker_backend(|b| b == "pw-play" || b == "paplay").map(|(b, _)| b),
+                Some("pw-play")
+            );
+            assert_eq!(
+                select_linux_speaker_backend(|b| b == "paplay" || b == "aplay").map(|(b, _)| b),
+                Some("paplay")
+            );
+            assert_eq!(
+                select_linux_speaker_backend(|b| b == "aplay").map(|(b, _)| b),
+                Some("aplay")
+            );
+            assert!(select_linux_speaker_backend(|_| false).is_none());
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    /// Non-Windows stub: native speaker playback is Windows-only.
+    /// Non-Windows/non-Linux stub.
     pub struct PcmAudioPlayer {
         is_playing: Arc<AtomicBool>,
         last_ended_at: Arc<Mutex<Option<Instant>>>,
