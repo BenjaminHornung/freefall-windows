@@ -316,6 +316,150 @@ mod xi2_monitor {
 
         Ok((handle, xtest_count))
     }
+
+    /// Spawn an XInput2 raw key press/release listener emitting `(keysym, is_down)`
+    /// for physical keyboard devices (XTest slave devices filtered out).
+    pub fn spawn_raw_keys(
+        display_override: Option<String>,
+        tx: std::sync::mpsc::Sender<(u32, bool)>,
+        activity: Option<Arc<ActivityGate>>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<JoinHandle<()>> {
+        let (conn, screen_num) = x11rb::connect(display_override.as_deref())?;
+        let ver = conn.xinput_xi_query_version(2, 0)?.reply()?;
+        anyhow::ensure!(ver.major_version >= 2, "XInput2 >= 2.0 required");
+
+        let root = conn.setup().roots[screen_num].root;
+        let xtest_ids = query_xtest_device_ids(&conn);
+
+        // Build keycode -> primary keysym map once.
+        let setup = conn.setup();
+        let min_kc = setup.min_keycode;
+        let max_kc = setup.max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let mut kc_to_sym = std::collections::HashMap::<u32, u32>::new();
+        if let Some(reply) = conn
+            .get_keyboard_mapping(min_kc, count)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            let per = usize::from(reply.keysyms_per_keycode);
+            if per > 0 {
+                for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
+                    if let Some(&sym) = chunk.first().filter(|&&s| s != 0) {
+                        kc_to_sym.insert(u32::from(min_kc.saturating_add(i as u8)), sym);
+                    }
+                }
+            }
+        }
+
+        let mask = EventMask {
+            deviceid: u16::from(Device::ALL_MASTER),
+            mask: vec![XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE],
+        };
+        conn.xinput_xi_select_events(root, &[mask])?.check()?;
+        conn.flush()?;
+
+        let handle = std::thread::Builder::new()
+            .name("freefall-xi2-ptt".into())
+            .spawn(move || {
+                let _boost = crate::thread_priority::boost_input_thread();
+                let fd = conn.stream().as_raw_fd();
+                while !stop.load(Ordering::Acquire) {
+                    loop {
+                        match conn.poll_for_event() {
+                            Ok(Some(Event::XinputRawKeyPress(e))) => {
+                                if xtest_ids.contains(&e.sourceid) {
+                                    continue;
+                                }
+                                if activity.as_ref().is_some_and(|g| g.is_locked()) {
+                                    continue;
+                                }
+                                if let Some(&sym) = kc_to_sym.get(&e.detail) {
+                                    if tx.send((sym, true)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(Some(Event::XinputRawKeyRelease(e))) => {
+                                if xtest_ids.contains(&e.sourceid) {
+                                    continue;
+                                }
+                                if let Some(&sym) = kc_to_sym.get(&e.detail) {
+                                    if tx.send((sym, false)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => return,
+                        }
+                    }
+
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        break;
+                    }
+                }
+            })?;
+        Ok(handle)
+    }
+}
+
+pub struct LinuxRawKeyHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for LinuxRawKeyHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Start an XInput2 global raw key press/release stream `(keysym, is_down)` for PTT hotkeys.
+pub fn start_raw_keyboard_stream(
+    activity: Option<Arc<ActivityGate>>,
+) -> Result<(LinuxRawKeyHandle, std::sync::mpsc::Receiver<(u32, bool)>)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, bool)>();
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    {
+        let display_override = crate::workspace::active_xephyr_display()
+            .or_else(|| std::env::var("FREEFALL_DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+        if display_override.is_none() && std::env::var_os("DISPLAY").is_none() {
+            anyhow::bail!("Linux global PTT hotkey requires X11/XWayland DISPLAY");
+        }
+        let join = xi2_monitor::spawn_raw_keys(display_override, tx, activity, Arc::clone(&stop))?;
+        return Ok((
+            LinuxRawKeyHandle {
+                stop,
+                join: Some(join),
+            },
+            rx,
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (tx, activity, stop, rx);
+        anyhow::bail!("Linux raw keyboard stream only runs on Linux")
+    }
 }
 
 #[cfg(test)]

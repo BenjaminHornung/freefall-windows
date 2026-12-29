@@ -7,7 +7,11 @@
 //! `expand`/`collapse` actions directly over D-Bus without stealing cursor focus.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -344,10 +348,12 @@ struct AtSpiCacheEntry {
 
 #[derive(Debug, Default)]
 pub struct LinuxBackgroundActuator {
-    preferred_hwnd: AtomicIsize,
-    invalidation_gen: AtomicU64,
+    preferred_hwnd: Arc<AtomicIsize>,
+    invalidation_gen: Arc<AtomicU64>,
     at_spi_present: bool,
-    cache: Mutex<Option<AtSpiCacheEntry>>,
+    cache: Arc<Mutex<Option<AtSpiCacheEntry>>>,
+    #[cfg(target_os = "linux")]
+    refresh_in_flight: Arc<AtomicBool>,
 }
 
 impl LinuxBackgroundActuator {
@@ -361,14 +367,20 @@ impl LinuxBackgroundActuator {
 
     fn with_optional_activity(_activity: Option<Arc<ActivityGate>>) -> Self {
         Self {
-            preferred_hwnd: AtomicIsize::new(0),
-            invalidation_gen: AtomicU64::new(0),
+            preferred_hwnd: Arc::new(AtomicIsize::new(0)),
+            invalidation_gen: Arc::new(AtomicU64::new(0)),
             at_spi_present: at_spi_available(),
-            cache: Mutex::new(None),
+            cache: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn warm_up(&self) {}
+    pub fn warm_up(&self) {
+        if self.at_spi_present {
+            self.trigger_background_refresh(None);
+        }
+    }
 
     pub fn invalidate_cache(&self) {
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
@@ -381,7 +393,55 @@ impl LinuxBackgroundActuator {
         self.invalidation_gen.load(Ordering::Acquire)
     }
 
-    pub fn trigger_background_refresh(&self, _target_app: Option<String>) {}
+    pub fn trigger_background_refresh(&self, target_app: Option<String>) {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.at_spi_present {
+                return;
+            }
+            if self
+                .refresh_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let cache = Arc::clone(&self.cache);
+            let inv_gen = Arc::clone(&self.invalidation_gen);
+            let pref = Arc::clone(&self.preferred_hwnd);
+            let in_flight = Arc::clone(&self.refresh_in_flight);
+            let _ = std::thread::Builder::new()
+                .name("freefall-atspi-refresh".into())
+                .spawn(move || {
+                    crate::thread_priority::set_background_priority();
+                    let cur_gen = inv_gen.load(Ordering::Acquire);
+                    if let Ok(walked) = atspi_dbus::query_tree(target_app.as_deref(), cur_gen) {
+                        if inv_gen.load(Ordering::Acquire) == cur_gen {
+                            let pref_hwnd = {
+                                let id = pref.load(Ordering::Acquire);
+                                (id > 0).then_some(id as u64)
+                            };
+                            let entry = AtSpiCacheEntry {
+                                captured_at: Instant::now(),
+                                invalidation_gen: cur_gen,
+                                target_app,
+                                state_id: walked.state_id,
+                                root_hwnd: pref_hwnd.or(walked.root_id),
+                                windows: walked.windows,
+                                elements: walked.elements,
+                                nodes: walked.nodes,
+                            };
+                            if let Ok(mut guard) = cache.lock() {
+                                *guard = Some(entry);
+                            }
+                        }
+                    }
+                    in_flight.store(false, Ordering::Release);
+                });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = target_app;
+    }
 
     pub fn set_preferred_hwnd(&self, hwnd: isize) {
         self.preferred_hwnd.store(hwnd, Ordering::Release);
@@ -607,6 +667,9 @@ mod atspi_dbus {
         pub root_id: Option<u64>,
     }
 
+    static A11Y_ADDR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    static A11Y_CONN: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
+
     pub fn resolve_bus_address() -> Option<String> {
         if let Ok(addr) = std::env::var("AT_SPI_BUS_ADDRESS") {
             let trimmed = addr.trim();
@@ -614,19 +677,42 @@ mod atspi_dbus {
                 return Some(trimmed.to_string());
             }
         }
+        let cell = A11Y_ADDR.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cell.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return Some(cached.clone());
+            }
+        }
         let session = Connection::session().ok()?;
         let proxy = Proxy::new(&session, A11Y_BUS_DEST, A11Y_BUS_PATH, A11Y_BUS_IFACE).ok()?;
         let addr: String = proxy.call("GetAddress", &()).ok()?;
         let trimmed = addr.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        if trimmed.is_empty() {
+            return None;
+        }
+        let owned = trimmed.to_string();
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some(owned.clone());
+        }
+        Some(owned)
     }
 
     fn connect_a11y() -> Result<Connection> {
+        let cell = A11Y_CONN.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cell.lock() {
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone());
+            }
+        }
         let addr = resolve_bus_address()
             .ok_or_else(|| anyhow!("AT-SPI2 accessibility bus is unavailable"))?;
-        Builder::address(addr.as_str())?
+        let conn = Builder::address(addr.as_str())?
             .build()
-            .map_err(|e| anyhow!("failed to connect to AT-SPI2 bus: {e}"))
+            .map_err(|e| anyhow!("failed to connect to AT-SPI2 bus: {e}"))?;
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some(conn.clone());
+        }
+        Ok(conn)
     }
 
     fn get_children(

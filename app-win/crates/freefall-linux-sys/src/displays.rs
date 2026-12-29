@@ -369,6 +369,9 @@ pub fn display_enumeration_count() -> u64 {
 }
 
 pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    if let Some(wa) = crate::window_find::x11_work_area() {
+        return wa;
+    }
     if let Ok(details) = cached_display_details() {
         if let Some(primary) = details.iter().find(|d| d.primary).or_else(|| details.first()) {
             return (
@@ -420,21 +423,12 @@ pub fn virtual_desktop_bounds() -> VirtualDesktopBounds {
 }
 
 pub fn cursor_pos() -> Option<(i32, i32)> {
-    #[cfg(target_os = "linux")]
-    {
-        use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::ConnectionExt as _;
-
-        if std::env::var_os("DISPLAY").is_none() {
-            return None;
+    if crate::wayland::is_native_wayland_host() {
+        if let Some(pos) = crate::wayland::wayland_cursor_pos() {
+            return Some(pos);
         }
-        let (conn, screen_num) = x11rb::connect(None).ok()?;
-        let root = conn.setup().roots[screen_num].root;
-        let reply = conn.query_pointer(root).ok()?.reply().ok()?;
-        return Some((i32::from(reply.root_x), i32::from(reply.root_y)));
     }
-    #[cfg(not(target_os = "linux"))]
-    None
+    crate::window_find::x11_cursor_pos()
 }
 
 #[cfg(test)]

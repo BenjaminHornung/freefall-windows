@@ -92,21 +92,48 @@ pub fn downscale_4ch_max_edge(
     let nh = new_h as usize;
     let w = width as usize;
     let h = height as usize;
-    out.resize(nw * nh * 4, 0);
-    let mut x_map = vec![0usize; nw];
+    let dst_px = nw * nh;
+    let dst_len = dst_px * 4;
+    out.resize(dst_len, 0);
+
+    let mut stack_map = [0u32; 4096];
+    let mut heap_map: Vec<u32> = Vec::new();
+    let x_map: &mut [u32] = if nw <= stack_map.len() {
+        &mut stack_map[..nw]
+    } else {
+        heap_map.resize(nw, 0);
+        &mut heap_map
+    };
     for (dx, slot) in x_map.iter_mut().enumerate() {
-        *slot = (dx * w) / nw;
+        *slot = ((dx * w) / nw) as u32;
     }
-    let src_stride = w * 4;
-    let dst_stride = nw * 4;
-    for dy in 0..nh {
-        let sy = (dy * h) / nh;
-        let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
-        let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
-        for (dx, &sx) in x_map.iter().enumerate() {
-            let s = sx * 4;
-            let d = dx * 4;
-            dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+
+    let src_px = w * h;
+    // SAFETY: We only access aligned `u32` chunks when `align_to` confirms empty head/tail alignment.
+    let (s_head, s_u32, _s_tail) = unsafe { pixels[..expected].align_to::<u32>() };
+    let (d_head, d_u32, _d_tail) = unsafe { out[..dst_len].align_to_mut::<u32>() };
+
+    if s_head.is_empty() && d_head.is_empty() && s_u32.len() >= src_px && d_u32.len() >= dst_px {
+        for dy in 0..nh {
+            let sy = (dy * h) / nh;
+            let src_row = &s_u32[sy * w..(sy + 1) * w];
+            let dst_row = &mut d_u32[dy * nw..(dy + 1) * nw];
+            for (dst_px, &sx) in dst_row.iter_mut().zip(x_map.iter()) {
+                *dst_px = src_row[sx as usize];
+            }
+        }
+    } else {
+        let src_stride = w * 4;
+        let dst_stride = nw * 4;
+        for dy in 0..nh {
+            let sy = (dy * h) / nh;
+            let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+            let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+            for (dx, &sx) in x_map.iter().enumerate() {
+                let s = (sx as usize) * 4;
+                let d = dx * 4;
+                dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+            }
         }
     }
     Some((new_w, new_h))
@@ -311,13 +338,23 @@ impl ShmSegment {
 
     fn copy_bgra_into(&self, expected: usize, out: &mut Vec<u8>) {
         let len = expected.min(self.size);
-        out.clear();
-        out.reserve(len);
+        out.resize(len, 0);
         // SAFETY: `self.addr` is mapped for `self.size` bytes while `self` is alive.
         let src = unsafe { std::slice::from_raw_parts(self.addr as *const u8, len) };
-        out.extend_from_slice(src);
-        for px in out.chunks_exact_mut(4) {
-            px[3] = 255;
+        let (s_head, s_u32, s_tail) = unsafe { src.align_to::<u32>() };
+        let (d_head, d_u32, d_tail) = unsafe { out.align_to_mut::<u32>() };
+        if s_head.is_empty() && d_head.is_empty() && s_tail.is_empty() && d_tail.is_empty() {
+            // Single-pass copy + opaque alpha (BGRX -> BGRA with A=0xFF on little-endian)
+            // halves memory bandwidth vs copy followed by a second alpha-fix loop.
+            const ALPHA_MASK: u32 = u32::from_le_bytes([0, 0, 0, 0xFF]);
+            for (d, &s) in d_u32.iter_mut().zip(s_u32.iter()) {
+                *d = s | ALPHA_MASK;
+            }
+        } else {
+            out.copy_from_slice(src);
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
         }
     }
 }
@@ -519,10 +556,18 @@ impl X11CaptureState {
         let expected = (width as usize) * (height as usize) * 4;
         if data.len() >= expected {
             // X11 ZPixmap 32-bit truecolor on little-endian is BGRX.
-            for px in data[..expected].chunks_exact_mut(4) {
-                px[3] = 255;
-            }
             data.truncate(expected);
+            const ALPHA_MASK: u32 = u32::from_le_bytes([0, 0, 0, 0xFF]);
+            let (head, body, tail) = unsafe { data.align_to_mut::<u32>() };
+            if head.is_empty() && tail.is_empty() {
+                for px in body.iter_mut() {
+                    *px |= ALPHA_MASK;
+                }
+            } else {
+                for px in data.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
             Ok(data)
         } else {
             anyhow::bail!(
@@ -545,7 +590,6 @@ pub struct LinuxCapturer {
     max_edge: Option<u32>,
     mock_size: Option<(u32, u32)>,
     recycled: Vec<Vec<u8>>,
-    last_native: Option<(Vec<u8>, u32, u32)>,
     #[cfg(target_os = "linux")]
     x11: Option<X11CaptureState>,
 }
@@ -567,7 +611,6 @@ impl LinuxCapturer {
             max_edge,
             mock_size: None,
             recycled: Vec::new(),
-            last_native: None,
             #[cfg(target_os = "linux")]
             x11: None,
         }
@@ -599,13 +642,11 @@ impl LinuxCapturer {
         }
     }
 
-    pub fn read_native_pixels(&mut self, out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
-        let Some((pixels, w, h)) = self.last_native.as_ref() else {
-            return Ok(None);
-        };
-        out.clear();
-        out.extend_from_slice(pixels);
-        Ok(Some((*w, *h)))
+    /// `LinuxCapturer::capture_raw_tick` already returns native-resolution pixels in `RawFrame`,
+    /// so returning `Ok(None)` lets `runner.rs::refresh_native_frame` zero-copy move `raw.pixels`
+    /// straight into `LastNativeFrame` and recycle the old buffer back into `self.recycled`.
+    pub fn read_native_pixels(&mut self, _out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+        Ok(None)
     }
 
     #[cfg(target_os = "linux")]
@@ -627,7 +668,6 @@ impl LinuxCapturer {
             let w = geom.width.max(1);
             let h = geom.height.max(1);
             let pixels = st.grab_drawable(wid as u32, 0, 0, w, h, buf)?;
-            self.last_native = Some((pixels.clone(), u32::from(w), u32::from(h)));
             return Ok(RawFrame {
                 width: u32::from(w),
                 height: u32::from(h),
@@ -663,14 +703,14 @@ impl Capturer for LinuxCapturer {
         target_app: Option<&str>,
     ) -> Result<CaptureTick> {
         if let Some((mw, mh)) = self.mock_size {
-            let mut pixels = vec![0u8; (mw as usize) * (mh as usize) * 4];
+            let mut pixels = self.recycled.pop().unwrap_or_default();
+            pixels.resize((mw as usize) * (mh as usize) * 4, 0);
             for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
                 px[0] = (i & 0xFF) as u8;
                 px[1] = ((i >> 8) & 0xFF) as u8;
                 px[2] = 64;
                 px[3] = 255;
             }
-            self.last_native = Some((pixels.clone(), mw, mh));
             return Ok(CaptureTick::Frame(RawFrame {
                 width: mw,
                 height: mh,
@@ -698,7 +738,6 @@ impl Capturer for LinuxCapturer {
                 if let Ok(raw) =
                     crate::wayland::capture_wayland_raw(display_id, output_name.as_deref())
                 {
-                    self.last_native = Some((raw.pixels.clone(), raw.width, raw.height));
                     return Ok(CaptureTick::Frame(raw));
                 }
             }
@@ -753,7 +792,6 @@ impl Capturer for LinuxCapturer {
                 None
             };
             let pixels = st.grab_drawable(st.root, x, y, w, h, buf)?;
-            self.last_native = Some((pixels.clone(), u32::from(w), u32::from(h)));
             return Ok(CaptureTick::Frame(RawFrame {
                 width: u32::from(w),
                 height: u32::from(h),
@@ -857,14 +895,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mock_capture_and_native_crop_roundtrip() {
+    fn mock_capture_recycles_buffer_and_downscales_aligned() {
         let mut cap = LinuxCapturer::new(72).with_mock_size(320, 200);
         let raw = cap.capture_raw(1, None).unwrap();
         assert_eq!((raw.width, raw.height), (320, 200));
         assert_eq!(raw.pixels.len(), 320 * 200 * 4);
         assert_eq!(raw.pixels[3], 255);
+        // Native pixels are already inside `raw.pixels`; zero-copy move path returns None.
         let mut native = Vec::new();
-        assert_eq!(cap.read_native_pixels(&mut native).unwrap(), Some((320, 200)));
+        assert_eq!(cap.read_native_pixels(&mut native).unwrap(), None);
+
+        let mut scaled = Vec::new();
+        let (sw, sh) = downscale_4ch_max_edge(&raw.pixels, 320, 200, 160, &mut scaled).unwrap();
+        assert_eq!((sw, sh), (160, 100));
+        assert_eq!(scaled.len(), 160 * 100 * 4);
+        assert_eq!(scaled[3], 255);
+
         cap.recycle_pixels(raw.pixels);
         assert_eq!(cap.recycled.len(), 1);
     }

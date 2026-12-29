@@ -458,6 +458,22 @@ pub fn wayland_list_windows() -> Option<Vec<WindowSummary>> {
     None
 }
 
+pub fn wayland_cursor_pos() -> Option<(i32, i32)> {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        if let Ok(out) = Command::new("hyprctl").arg("cursorpos").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Some((xs, ys)) = s.trim().split_once(',') {
+                    if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
+                        return Some((x, y));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn wayland_focus_window(wid: u64) -> Result<()> {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         let arg = format!("address:0x{wid:x}");
@@ -886,6 +902,143 @@ mod portal_dbus {
         res
     }
 
+    struct PipeWireStream {
+        node_id: u32,
+        width: u32,
+        height: u32,
+        child: std::process::Child,
+        latest: std::sync::Arc<(Mutex<Option<Vec<u8>>>, std::sync::Condvar)>,
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for PipeWireStream {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::Release);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    static PIPEWIRE_STREAM: OnceLock<Mutex<Option<PipeWireStream>>> = OnceLock::new();
+
+    impl PipeWireStream {
+        fn start(node_id: u32, w: u32, h: u32) -> Result<Self> {
+            use std::io::Read;
+            use std::sync::atomic::AtomicBool;
+            use std::sync::{Arc, Condvar};
+
+            let expected = (w as usize) * (h as usize) * 4;
+            let mut child = Command::new("gst-launch-1.0")
+                .args([
+                    "-q",
+                    "pipewiresrc",
+                    &format!("path={node_id}"),
+                    "do-timestamp=true",
+                    "keepalive-time=1000",
+                    "!",
+                    "videoconvert",
+                    "!",
+                    "videoscale",
+                    "!",
+                    &format!("video/x-raw,format=BGRA,width={w},height={h}"),
+                    "!",
+                    "fdsink",
+                    "fd=1",
+                    "sync=false",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("gst-launch-1.0 stdout pipe unavailable"))?;
+
+            let latest: Arc<(Mutex<Option<Vec<u8>>>, Condvar)> =
+                Arc::new((Mutex::new(None), Condvar::new()));
+            let alive = Arc::new(AtomicBool::new(true));
+            let latest_bg = Arc::clone(&latest);
+            let alive_bg = Arc::clone(&alive);
+
+            let _ = std::thread::Builder::new()
+                .name("freefall-pw-capture".into())
+                .spawn(move || {
+                    const ALPHA_MASK: u32 = u32::from_le_bytes([0, 0, 0, 0xFF]);
+                    let mut buf = vec![0u8; expected];
+                    while alive_bg.load(Ordering::Acquire) {
+                        let mut filled = 0usize;
+                        while filled < expected {
+                            match stdout.read(&mut buf[filled..]) {
+                                Ok(0) => {
+                                    alive_bg.store(false, Ordering::Release);
+                                    latest_bg.1.notify_all();
+                                    return;
+                                }
+                                Ok(n) => filled += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => {
+                                    alive_bg.store(false, Ordering::Release);
+                                    latest_bg.1.notify_all();
+                                    return;
+                                }
+                            }
+                        }
+                        let (head, body, tail) = unsafe { buf.align_to_mut::<u32>() };
+                        if head.is_empty() && tail.is_empty() {
+                            for px in body.iter_mut() {
+                                *px |= ALPHA_MASK;
+                            }
+                        } else {
+                            for px in buf.chunks_exact_mut(4) {
+                                px[3] = 255;
+                            }
+                        }
+                        let (lock, cv) = &*latest_bg;
+                        if let Ok(mut guard) = lock.lock() {
+                            if let Some(prev) = guard.as_mut() {
+                                prev.clear();
+                                prev.extend_from_slice(&buf);
+                            } else {
+                                *guard = Some(buf.clone());
+                            }
+                            cv.notify_all();
+                        }
+                    }
+                });
+
+            Ok(Self {
+                node_id,
+                width: w,
+                height: h,
+                child,
+                latest,
+                alive,
+            })
+        }
+
+        fn is_healthy(&self, node_id: u32, w: u32, h: u32) -> bool {
+            self.node_id == node_id
+                && self.width == w
+                && self.height == h
+                && self.alive.load(Ordering::Acquire)
+        }
+
+        fn take_or_wait_frame(&self, timeout: std::time::Duration) -> Option<Vec<u8>> {
+            let (lock, cv) = &*self.latest;
+            let guard = lock.lock().ok()?;
+            if let Some(frame) = guard.as_ref() {
+                return Some(frame.clone());
+            }
+            let (guard, _) = cv
+                .wait_timeout_while(guard, timeout, |slot| {
+                    slot.is_none() && self.alive.load(Ordering::Acquire)
+                })
+                .ok()?;
+            guard.clone()
+        }
+    }
+
     pub fn capture_via_portal(display_id: u32) -> Result<RawFrame> {
         let node_id = with_portal_session(|sess| {
             sess.stream_node_id
@@ -903,38 +1056,20 @@ mod portal_dbus {
             .ok_or_else(|| anyhow!("no display geometry for PipeWire frame"))?;
         let w = (disp.width_pt * disp.scale).round().max(1.0) as u32;
         let h = (disp.height_pt * disp.scale).round().max(1.0) as u32;
-        let expected = (w as usize) * (h as usize) * 4;
-        let out = Command::new("gst-launch-1.0")
-            .args([
-                "-q",
-                "pipewiresrc",
-                &format!("path={node_id}"),
-                "num-buffers=1",
-                "!",
-                "videoconvert",
-                "!",
-                "videoscale",
-                "!",
-                &format!("video/x-raw,format=BGRA,width={w},height={h}"),
-                "!",
-                "fdsink",
-                "fd=1",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()?;
-        if !out.status.success() || out.stdout.len() < expected {
-            bail!(
-                "PipeWire capture failed (status={:?}, bytes={}, expected={expected})",
-                out.status.code(),
-                out.stdout.len()
-            );
+
+        let slot = PIPEWIRE_STREAM.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let needs_start = !guard
+            .as_ref()
+            .is_some_and(|s| s.is_healthy(node_id, w, h));
+        if needs_start {
+            *guard = None;
+            *guard = Some(PipeWireStream::start(node_id, w, h)?);
         }
-        let mut pixels = out.stdout;
-        pixels.truncate(expected);
-        for px in pixels.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+        let pixels = guard
+            .as_ref()
+            .and_then(|s| s.take_or_wait_frame(std::time::Duration::from_millis(1500)))
+            .ok_or_else(|| anyhow!("PipeWire stream produced no frame within timeout"))?;
         Ok(RawFrame {
             width: w,
             height: h,
@@ -949,6 +1084,10 @@ mod portal_dbus {
     }
 
     pub fn execute_drive(cmd: &ParsedCommand, mapping: &DisplayMapping) -> Result<()> {
+        if let ParsedCommand::Wait { ms } = cmd {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(*ms).min(10_000)));
+            return Ok(());
+        }
         with_portal_session(|sess| {
             let map_xy = |x: i32, y: i32| -> (f64, f64) {
                 let (px, py) = mapping.to_physical_px(f64::from(x), f64::from(y));
@@ -1004,10 +1143,21 @@ mod portal_dbus {
                         sess.button(MouseButton::Left, false)?;
                     }
                 }
-                ParsedCommand::Scroll { x, y, dy, .. } => {
+                ParsedCommand::Scroll { x, y, dx, dy } => {
                     let (gx, gy) = map_xy(*x, *y);
                     sess.move_abs(gx, gy)?;
-                    sess.scroll(*dy)?;
+                    if *dy != 0 {
+                        sess.scroll(*dy)?;
+                    }
+                    if *dx != 0 {
+                        let rd = sess.rd_proxy()?;
+                        let opts: HashMap<&str, Value<'_>> = HashMap::new();
+                        let steps = (*dx).clamp(-20, 20);
+                        rd.call::<_, _, ()>(
+                            "NotifyPointerAxisDiscrete",
+                            &(sess.session_path.as_ref(), opts, 1u32, steps),
+                        )?;
+                    }
                 }
                 ParsedCommand::Press { keys } => {
                     for k in keys {
